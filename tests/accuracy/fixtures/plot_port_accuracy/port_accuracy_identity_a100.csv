@@ -1,0 +1,8 @@
+label,reference,candidate,array,status,differing,total,max_abs_diff,ref_scale
+boltz2-store-recompute,8SVA_seed-1_output.npz,8SVA_seed-1_output.npz,array_0,identical,0,100,0.0,
+boltz2-store-recompute,8SVA_seed-1_output.npz,8SVA_seed-1_output.npz,array_1,identical,0,100,0.0,
+boltz2-store-recompute,8SVA_seed-1_output.npz,8SVA_seed-1_output.npz,array_2,identical,0,100,0.0,
+openfold3-store-recompute,8SVA_seed-1_output.npz,8SVA_seed-1_output.npz,array_0,identical,0,100,0.0,
+openfold3-store-recompute,8SVA_seed-1_output.npz,8SVA_seed-1_output.npz,array_1,identical,0,100,0.0,
+opendde-store-recompute,8SVA_seed-1_output.npz,8SVA_seed-1_output.npz,array_0,differs,4,100,0.25,1.0
+opendde-store-recompute,8SVA_seed-1_output.npz,8SVA_seed-1_output.npz,array_1,identical,0,100,0.0,

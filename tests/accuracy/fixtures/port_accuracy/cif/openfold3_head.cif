@@ -1,0 +1,53 @@
+data_structure
+#
+loop_
+_atom_site.group_PDB 
+_atom_site.type_symbol 
+_atom_site.label_atom_id 
+_atom_site.label_alt_id 
+_atom_site.label_comp_id 
+_atom_site.label_asym_id 
+_atom_site.label_seq_id 
+_atom_site.pdbx_PDB_ins_code 
+_atom_site.auth_seq_id 
+_atom_site.auth_comp_id 
+_atom_site.auth_asym_id 
+_atom_site.auth_atom_id 
+_atom_site.B_iso_or_equiv 
+_atom_site.pdbx_formal_charge 
+_atom_site.label_entity_id 
+_atom_site.Cartn_x 
+_atom_site.Cartn_y 
+_atom_site.Cartn_z 
+_atom_site.pdbx_PDB_model_num 
+_atom_site.id 
+ATOM   N N     . MET  A 1   . 1   MET  A N     36.10079  ? 3 46.40679     -73.725464   70.286896   1 1
+ATOM   C CA    . MET  A 1   . 1   MET  A CA    31.675858 ? 3 45.52451     -72.65765    70.03788    1 2
+ATOM   C C     . MET  A 1   . 1   MET  A C     37.198475 ? 3 45.692318    -72.18632    68.59425    1 3
+ATOM   O O     . MET  A 1   . 1   MET  A O     33.60767  ? 3 46.721306    -71.57326    68.272      1 4
+ATOM   C CB    . MET  A 1   . 1   MET  A CB    37.15479  ? 3 45.777378    -71.51902    71.04799    1 5
+ATOM   C CG    . MET  A 1   . 1   MET  A CG    34.186935 ? 3 45.40144     -71.92748    72.5318     1 6
+ATOM   S SD    . MET  A 1   . 1   MET  A SD    28.257883 ? 3 45.920776    -70.66513    73.78112    1 7
+ATOM   C CE    . MET  A 1   . 1   MET  A CE    25.355806 ? 3 45.00692     -71.27861    75.218376   1 8
+ATOM   N N     . GLY  A 2   . 2   GLY  A N     37.46913  ? 3 44.845966    -72.65053    67.681595   1 9
+ATOM   C CA    . GLY  A 2   . 2   GLY  A CA    35.356552 ? 3 45.00102     -72.363976   66.223236   1 10
+ATOM   C C     . GLY  A 2   . 2   GLY  A C     42.189304 ? 3 44.581345    -70.975235   65.89441    1 11
+ATOM   O O     . GLY  A 2   . 2   GLY  A O     38.562004 ? 3 43.430237    -70.583206   66.141235   1 12
+HETATM C C1    . LIG0 M .   ? 1   LIG0 M C1    68.13151  ? 2 5.143301     12.395173    -15.515371  1 1697
+HETATM C C2    . LIG0 M .   ? 1   LIG0 M C2    75.799904 ? 2 3.757233     12.667649    -15.858943  1 1698
+HETATM O O1    . LIG0 M .   ? 1   LIG0 M O1    67.94939  ? 2 3.1725898    12.248014    -16.85463   1 1699
+HETATM O O2    . LIG0 M .   ? 1   LIG0 M O2    76.18921  ? 2 3.1338089    13.505245    -15.024241  1 1700
+HETATM C C3    . LIG0 M .   ? 1   LIG0 M C3    78.02986  ? 2 1.7307569    13.5520935   -15.085576  1 1701
+HETATM C C4    . LIG0 M .   ? 1   LIG0 M C4    75.5932   ? 2 1.2684102    14.878088    -15.586335  1 1702
+HETATM N N1    . LIG0 M .   ? 1   LIG0 M N1    76.49473  1 2 0.37713104   15.527342    -14.636306  1 1703
+HETATM C C5    . LIG0 M .   ? 1   LIG0 M C5    75.78106  ? 2 -0.7462592   14.652087    -14.354709  1 1704
+HETATM C C6    . LIG0 M .   ? 1   LIG0 M C6    78.85672  ? 2 -0.31169862  13.3264885   -13.774413  1 1705
+HETATM C C7    . LIG0 M .   ? 1   LIG0 M C7    80.704414 ? 2 1.1931982    13.322876    -13.698683  1 1706
+HETATM C C8    . LIG0 M .   ? 1   LIG0 M C8    71.49477  ? 2 1.6435978    14.472888    -12.823444  1 1707
+HETATM C C9    . LIG0 M .   ? 1   LIG0 M C9    70.986115 ? 2 1.1295903    15.754777    -13.402693  1 1708
+#
+loop_
+_chem_comp.id 
+_chem_comp.type 
+_chem_comp.mon_nstd_flag 
+_chem_comp.name 

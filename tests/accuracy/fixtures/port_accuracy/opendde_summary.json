@@ -1,0 +1,42 @@
+{
+    "plddt": 71.85282897949219,
+    "gpde": 1.2439959049224854,
+    "ptm": 0.42821812629699707,
+    "iptm": 0.0,
+    "chain_gpde": [
+        1.2439959049224854
+    ],
+    "chain_pair_gpde": [
+        [
+            0.0
+        ]
+    ],
+    "chain_ptm": [
+        0.42821812629699707
+    ],
+    "chain_iptm": [
+        0.0
+    ],
+    "chain_pair_iptm": [
+        [
+            0.0
+        ]
+    ],
+    "chain_pair_iptm_global": [
+        [
+            0.0
+        ]
+    ],
+    "chain_plddt": [
+        0.7185282707214355
+    ],
+    "chain_pair_plddt": [
+        [
+            0.0
+        ]
+    ],
+    "has_clash": false,
+    "disorder": 0.0,
+    "ranking_score": 0.08564362674951553,
+    "num_recycles": 10
+}
