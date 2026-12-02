@@ -1,6 +1,6 @@
 # ResFold
 
-Physics- and geometry-guided 2D pair memory, two-stage GPU–CPU residual quantization, and native Triton kernels for the AlphaFold 3 family (`af3`, `boltz2`, `openfold3`). Branched cleanly from the frozen `streamfold` baseline at `/Users/rtae/workspace/thu/lab/streamfold`.
+Physics- and geometry-guid 2D pair memory, two-stage GPU–CPU residual quantization, and native Triton kernels for the AlphaFold 3 family (`af3`, `boltz2`, `openfold3`). Branched cleanly from the frozen `streamfold` baseline at `/Users/rtae/workspace/thu/lab/streamfold`.
 
 See [benchmarks/README.md](benchmarks/README.md) for measurement rules and [benchmarks/cluster/README.md](benchmarks/cluster/README.md) for cluster hardware and paths. Cite the [AF3 paper](https://doi.org/10.1038/s41586-024-07487-w) when publishing work that uses AF3 weights or outputs; `boltz2` (MIT) and `openfold3` (Apache 2.0) provide open-weight targets.
 
