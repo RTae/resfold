@@ -32,3 +32,5 @@ autoresearch-lessons.md
 
 # figure
 benchmarks/figures/data/*
+
+*.cif
