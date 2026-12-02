@@ -1,0 +1,5 @@
+# DeepSpeed for native OpenFold3 0.4.3, from its source archive, by its pinned hash. benchmarks/openfold3/install_p2.sh
+# builds it without build isolation, after PyTorch, with its Evoformer attention compiled for the H100.
+# Made with: uv pip compile IN --no-deps --generate-hashes --python-version 3.12 --index-url https://pypi.org/simple
+deepspeed==0.19.2 \
+    --hash=sha256:7e854b6ebe3d2bfa239f82958372927631c74e5324c7f08f17ce7ff5f6b06969

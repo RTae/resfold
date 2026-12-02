@@ -1,0 +1,18 @@
+# PyTorch for CUDA 12.9 of the native OpenFold3 0.4.3 control, from the PyTorch index alone, by its pinned hashes.
+# benchmarks/openfold3/install_p2.sh installs it without dependencies, after requirements-p2-linux-x86_64.lock.
+# Made with:
+#   uv pip compile IN --no-deps --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_28 \
+#     --index-url https://download.pytorch.org/whl/cu129
+torch==2.12.1+cu129 \
+    --hash=sha256:74a2a0a8da32b5ad6e9cd912745f97e001d3c6009badb2fc0b9b4c455f682e9a \
+    --hash=sha256:9c7c93ea2ecf19d38f2b19987b3d78b0811d65b8ece312716a4c9f9bb8d41840 \
+    --hash=sha256:a4cc4efaf8bf24fd81ac7693efccfb336d0d13ffc53ca5cc15448c9f232ef726 \
+    --hash=sha256:a8bc9051826fed34fb69e191eb77a7a0631414a4aafddfb4c1cb09a6bcea7044 \
+    --hash=sha256:d0ebb71e97699822e574e0c90b78a373e433309ae564644860fec8325a96a1e6 \
+    --hash=sha256:d1d2fb31e7e013404133f5156aab9b0fc784d17c2c9a5028cb083cb80f6c4cf9 \
+    --hash=sha256:d86d290c8c42df640cae8a74a10b3da4b29f8d7ba862d06db6a918fe3ab2310f \
+    --hash=sha256:d89fe4e14f1ab2301383ff916659be8f700bd1eb4958b38dffa282206083e9c7 \
+    --hash=sha256:dfac629c7e7a9a347170631835c0a6b4f062c622102bb23dce595f3291e8c4f3 \
+    --hash=sha256:e047f6763c2520699c4c21a6c43616fa37f9a6a826812ca6b7a63d13f0130ca2 \
+    --hash=sha256:ed0b374e122162c69d961b49cc3cee7f55c3ea3fccfa257296867a054dc80bed \
+    --hash=sha256:fb2adab402cc7f1bc048eb38070f9a9072aa75235436eab3b4a49e1ce0472eaf
