@@ -1,0 +1,26 @@
+version: 1
+sequences:
+  - protein:
+      id: [A, B]
+      sequence: QDYERQCEPMPHKHETKWPIYIWECYHYLTLPPMTMFDEQTRNHHYSSNNWQNTMAVWPIKDWEDILRHP
+      msa: "@INPUTS@/complex_dimer.csv"
+  - protein:
+      id: C
+      sequence: QNHECLCHAMIYESMWPYGTVLLTNCFVNRTWNRLRQEHEIEANPLSVDYKEGEQFASWQ
+      msa: "@INPUTS@/complex_second.csv"
+      modifications:
+        - position: 10
+          ccd: MSE
+  - dna:
+      id: D
+      sequence: AGGCGTCGTGAGGG
+  - ligand:
+      id: E
+      ccd: SAH
+  - ligand:
+      id: F
+      smiles: "CC(=O)Oc1ccccc1C(=O)O"
+constraints:
+  - bond:
+      atom1: [C, 5, SG]
+      atom2: [E, 1, CB]

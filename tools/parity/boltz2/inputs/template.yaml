@@ -1,0 +1,11 @@
+version: 1
+sequences:
+  - protein:
+      id: A
+      sequence: SYTASRQHLYVDKNTKIICQGFTGKQGTFHSQQALEYGTKLVGGTTPGKGGQTHLGLPVF
+      msa: empty
+templates:
+  - cif: /mnt/fuse4_data/tae/inputs/real/targets/superseded_20260928b/structures/7msr-assembly1.cif
+    chain_id: A
+    template_id: A
+    force: false

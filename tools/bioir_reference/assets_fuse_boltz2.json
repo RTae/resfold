@@ -1,0 +1,43 @@
+{
+  "checkpoint": {
+    "publisher": "boltz-community/boltz-2",
+    "publisher_revision": "cb04aeccdd480fd4db707f0bbafde538397fa2ac",
+    "publisher_revision_kind": "pinned native publisher source; checkpoint identity comes from independently matched release SHA-256",
+    "access": "existing-authorized",
+    "license": "MIT, boltz2/README.md:19,83",
+    "license_source": "https://github.com/jwohlwend/boltz",
+    "path": "/mnt/fuse4_data/tae/weights/programs/boltz2/boltz2_conf.ckpt",
+    "sha256": "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1",
+    "bytes": 2286561469
+  },
+  "ccd": {
+    "publisher": "boltz-community/boltz-1",
+    "publisher_revision": "cb04aeccdd480fd4db707f0bbafde538397fa2ac",
+    "publisher_revision_kind": "pinned native Boltz-2 source, whose CCD_URL names boltz-community/boltz-1 (boltz2/src/boltz/main.py:36), as BioIR's SupMat.Boltz2 does (bioir/bionemo_ir/hubs/metadata.py:192-199); file identity comes from BioIR's release SHA-256 (bioir/bionemo_ir/hubs/metadata.py:32). The file is a copy of the Boltz-1 cache",
+    "access": "existing-authorized",
+    "license": "MIT, boltz2/README.md:19,83",
+    "license_source": "https://github.com/jwohlwend/boltz",
+    "path": "/mnt/fuse4_data/tae/bioir-two-models-20261005-v011/assets/ccd.pkl",
+    "sha256": "2d3b2f03a3c5665944adba51e33263511e51b21c9cd05d902f9c4b7c1e58d2f4",
+    "bytes": 345859128
+  },
+  "mols_tar": {
+    "publisher": "boltz-community/boltz-2",
+    "publisher_revision": "cb04aeccdd480fd4db707f0bbafde538397fa2ac",
+    "publisher_revision_kind": "pinned native publisher source; checkpoint identity comes from independently matched release SHA-256",
+    "access": "existing-authorized",
+    "license": "MIT, boltz2/README.md:19,83",
+    "license_source": "https://github.com/jwohlwend/boltz",
+    "path": "/mnt/fuse4_data/tae/weights/programs/boltz2/mols.tar",
+    "sha256": "39e076d96dbec6b4e86982bbda16f3a53a2a60c9bdc17828d88f6f9a0c7d1fd7",
+    "bytes": 1855662080
+  },
+  "mol_dir": "/mnt/fuse4_data/tae/weights/programs/boltz2/mols",
+  "verification": {
+    "all_archive_members_match": true,
+    "molecule_files": 45227,
+    "molecule_tree_sha256": "87b5af4536d38514c251356e38d6c1236fef345ba92dcd3cfc07e5eacac56d7b",
+    "source": "asset_hash_verification.stdout",
+    "no_checkpoint_conversion": true
+  }
+}

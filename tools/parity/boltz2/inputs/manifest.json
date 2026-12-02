@@ -1,0 +1,66 @@
+{
+ "generator": "tools/parity/boltz2/make_inputs.py",
+ "seed": 2026,
+ "cases": {
+  "protein": {
+   "yaml": "protein.yaml",
+   "files": {
+    "protein.yaml": "d4e046e1fdf3fc67592d9211478979d9e13b12d05778353b46ab6d45b77764a1",
+    "protein.a3m": "aaeb2eb749210696a40f0b2a47d10bd96713d09e671e1d2057efb4ca8c3af598"
+   }
+  },
+  "complex": {
+   "yaml": "complex.yaml",
+   "files": {
+    "complex.yaml": "acc3593cceb5fb30646014044c40094bebe7d3280ad27e0ebbf76124499ac28c",
+    "complex_dimer.csv": "fab5a10f231cdd681b4c17a0b1068cd1bf3162da9f2628cad4d23f1b80a57604",
+    "complex_second.csv": "b84e4eabd885acd2610c90ac7035a3420a0042112da4d746387caa0e0a5cf330"
+   }
+  },
+  "cyclic": {
+   "yaml": "cyclic.yaml",
+   "files": {
+    "cyclic.yaml": "f3a72717687ebf704fa376cdbcd8396981b15966925756ff540648644a569c94"
+   }
+  },
+  "template": {
+   "yaml": "template.yaml",
+   "files": {
+    "template.yaml": "2cf02467bf974d92ca32c085a134d117d771253be3d957cfb683692cdfe484c9",
+    "/mnt/fuse4_data/tae/inputs/real/targets/superseded_20260928b/structures/7msr-assembly1.cif": "2a7073f7261d3edeedc16392527c4272c27cf50ea4e7336ff0b7c7b44051831b"
+   }
+  },
+  "smoke_n1024": {
+   "yaml": "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n1024/input.yaml",
+   "files": {
+    "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n1024/input.yaml": "063fb42565a9af16cb5fb4a731ea71ee14edebaeef80250410a21eb54e351d11",
+    "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n1024/query.a3m": "698cb2f5c2694b2a5282ff00957b5646861088f3f3ee542307823a86bdf55c71"
+   },
+   "dump": false
+  },
+  "bench_n1024": {
+   "yaml": "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n1024/input.yaml",
+   "files": {
+    "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n1024/input.yaml": "063fb42565a9af16cb5fb4a731ea71ee14edebaeef80250410a21eb54e351d11",
+    "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n1024/query.a3m": "698cb2f5c2694b2a5282ff00957b5646861088f3f3ee542307823a86bdf55c71"
+   },
+   "dump": false
+  },
+  "bench_n2048": {
+   "yaml": "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n2048/input.yaml",
+   "files": {
+    "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n2048/input.yaml": "514abf13edd404c7bbaecdb227c550259cbc0f0f016ad885567ac8bc6d8960e0",
+    "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n2048/query.a3m": "e2395c1aa6d1f767628d451aa3b0d12525eb2c710b17bcc5efc5d0ef5c363bdb"
+   },
+   "dump": false
+  },
+  "bench_n2560": {
+   "yaml": "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n2560/input.yaml",
+   "files": {
+    "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n2560/input.yaml": "9b706d28e11f2a85f97e376be9e58eecaa7e0a1c778fcedfb64c6f78e3a3a3d3",
+    "/mnt/fuse4_data/tae/bench_v2/native_inputs_adf29398/boltz2/n2560/query.a3m": "e2dcc400781e9af9161502414b5347af8ab219ccaaac871da12c560ef45b28af"
+   },
+   "dump": false
+  }
+ }
+}

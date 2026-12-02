@@ -1,0 +1,35 @@
+{
+  "checkpoint": {
+    "publisher": "OpenFold/OpenFold3",
+    "publisher_revision": "0bb17be5199846e806b6347b6e17c6249c88ff1b",
+    "publisher_revision_kind": "pinned native publisher source, OpenFold3 0.4.3, whose checkpoint registry names this S3 object (bioir/3rdparty/openfold-3/openfold3/entry_points/parameters.py:29,42-44,75-77); file identity comes from the SHA-256 of the owner-approved download, whose S3 ETag matched",
+    "publisher_object": "s3://openfold3-data/openfold3-parameters/of3-p2-155k.pt",
+    "publisher_etag": "7826b2e9cb1d387e7b641c39b80f67a5-273",
+    "access": "existing-authorized",
+    "approval": "owner, 2026-10-06: download of of3-p2-155k.pt and components.bcif to fuse",
+    "license": "Apache-2.0, bioir/3rdparty/openfold-3/README.md:9 and LICENSE",
+    "license_source": "https://github.com/aqlaboratory/openfold-3",
+    "path": "/mnt/fuse4_data/tae/weights/programs/openfold3/of3-p2-155k.pt",
+    "sha256": "af09eac4f29cef856633af07558cb143226fe95ebbef2c20921769d4a5f4bee4",
+    "bytes": 2287928196
+  },
+  "ccd": {
+    "publisher": "OpenFold/OpenFold3",
+    "publisher_revision": "0bb17be5199846e806b6347b6e17c6249c88ff1b",
+    "publisher_revision_kind": "pinned native publisher source, whose setup downloads this S3 object into Biotite (bioir/3rdparty/openfold-3/openfold3/setup_openfold.py:41-42,194-205,254); file identity comes from its SHA-256, equal to the copy that this setup installed on fuse on 2026-09-28. The S3 multipart ETag could not be recomputed, as its part size is unknown",
+    "publisher_object": "s3://openfold3-data/components.bcif",
+    "publisher_etag": "b251a30629b9c30d077a5b91aeefecb2-4",
+    "access": "existing-authorized",
+    "approval": "owner, 2026-10-06: download of of3-p2-155k.pt and components.bcif to fuse",
+    "license": "Apache-2.0, bioir/3rdparty/openfold-3/README.md:9 and LICENSE",
+    "license_source": "https://github.com/aqlaboratory/openfold-3",
+    "path": "/mnt/fuse4_data/tae/weights/programs/openfold3/components.bcif",
+    "sha256": "473d845c8b250b188dbed9bf505ae206692a178a2a7c4869bf8f9de707ffcc0c",
+    "bytes": 63393643
+  },
+  "verification": {
+    "source": "/mnt/fuse4_data/tae/weights/bench_v2/openfold3/download_20261006.log and the .sha256 file beside each file",
+    "readers": "both OpenFold3 arms: BioIR OpenFold3 (tools/bioir_reference/adapter.py) and native OpenFold3 0.4.3 (tools/openfold3_reference/p2.py)",
+    "no_checkpoint_conversion": true
+  }
+}
