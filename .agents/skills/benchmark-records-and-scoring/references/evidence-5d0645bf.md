@@ -1,0 +1,3 @@
+- `TRIATTN_OUT` is read only at `triattn_job.sh:257`. The ncu and cudatests stages override it (`:258-259`), and no other script reads it.
+- The dry run exits 0. The check stage's out and merge go to `triattn_bench_h100_chain.csv`, and no line names the old file.
+- The merge writes a missing file fresh (`triattn_bench.py:1897`). On fuse the new path is absent, and the old file is unchanged since Oct 30.

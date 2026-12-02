@@ -1,0 +1,1 @@
+login-node-light-reads: "Use when reading many logs on fuse0 or yes with head/tail." body: "Print each job's start and end with grep -m 2 -E 'start|end' job_a.log job_b.log, not a loop."

@@ -1,0 +1,1 @@
+The plan predicted r of 0.92 to 0.96 and named "r above 1.00 at either length" as the refutation: refuted at both lengths. Math rows copy no tile, so lost lockstep cannot explain it.

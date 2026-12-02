@@ -1,0 +1,1 @@
+CUDA tests: 24 passed, 3 skipped. Store and recompute folds both exited 0 (smoke_n1024, 1024 tokens, --precision native --passes 10 --steps 200 --samples 5). Then: "SUMMARY opendde-store-recompute: 1/7 arrays bit identical; largest max abs diff 1.409e-02 in coordinate".

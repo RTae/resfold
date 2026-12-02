@@ -1,0 +1,1 @@
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-04T11:49:53.670Z","content":"<agent-message from=\"a31e7c8c92a660e93\">\n[Subagent hand-back] ... On 16:00.0, cuBLAS BF16 measured 373.7 TFLOPS, just under rule 1's 380 bar. It is still full rate per clock.

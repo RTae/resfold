@@ -1,0 +1,1 @@
+benchmarks/kernels/cpu_band_rate.py:721-725 counts FlexAttention's template files over the whole shared inductor cache. Count only the current run's files.

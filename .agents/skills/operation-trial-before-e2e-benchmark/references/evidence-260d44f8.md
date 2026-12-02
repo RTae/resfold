@@ -1,0 +1,1 @@
+b `8903d0bc2`: a grid check cannot tell a wrong output from BF16 rounding here, so an untimed call compares each candidate with ours at every flash step. A heads-swapped stand-in is caught. Result goes in a new column, `max_abs_diff_flash_ours`; the gate's list needs it.

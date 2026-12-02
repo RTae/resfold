@@ -1,0 +1,1 @@
+Subagent brief in the window: "- Job 20089 ran on fuse1's CPUs and held CPUs 0-3,5-60,64-67,69-124 (log line 5). - Round 1 ran under `OMP_NUM_THREADS=29 OMP_PROC_BIND=close OMP_PLACES=cores numactl --physcpubind=0-3,5-29 --membind=0` (log line 81). - The driver then printed \"on 1 CPUs, 1 threads\" (log line 89). All 130 CSV rows record cpus=0 and threads=1."

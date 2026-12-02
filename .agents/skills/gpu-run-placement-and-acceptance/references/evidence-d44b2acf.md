@@ -1,0 +1,1 @@
+Reproduce, lines 286-298: the submit line that ran, with `$RUN` and `$CHECKOUT` in place of the run folder and the checkout path. I added `mkdir -p "$RUN"` so `-o` finds its folder. A last line names the arms TSV and `pro6000_A/result.json`.

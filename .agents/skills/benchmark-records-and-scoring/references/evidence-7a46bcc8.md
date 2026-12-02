@@ -1,0 +1,1 @@
+#30 rerun lines as written FAIL (collector exits on duplicate keys collect.py:306-309 / :1006-1008) -> new queue file gate11_A-Boltz2-rerun.txt with r1-rerun folders; lead decision: keep 20003/20004 port rows, pair within the rerun job, no collector change

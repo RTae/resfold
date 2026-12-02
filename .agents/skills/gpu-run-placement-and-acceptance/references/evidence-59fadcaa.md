@@ -1,0 +1,1 @@
+Canonical fuse1 h100 row permits170 tries; existing correct-card return also precedes retry-limit check. Reviewer proposes a diagnostic-only one-try row, preserving bus27:00.0, plus site scheduler restart evidence; no revision is built or approved as launch-ready.

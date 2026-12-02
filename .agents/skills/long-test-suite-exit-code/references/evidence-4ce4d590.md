@@ -1,0 +1,1 @@
+Whole suite on the rebuilt tip d3045c640 (the test process outlived the stopped shell, so no exit code): summary line "3128 passed, 462 skipped, 1 warning in 1531.77s", 0 failure lines; ruff rc 0 "All checks passed!".

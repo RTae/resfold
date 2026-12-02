@@ -1,0 +1,1 @@
+Lead's first reading, before the builder's report: "Load makes this gap more likely." The builder then wrote: "Your reading is wrong: no other test leaks a thread or a patch." and "A probe ran this path 200 times on a quiet machine. One round got 304 extra sleeps, all on MainThread from `subprocess.py:_wait`, and only one thread was alive."

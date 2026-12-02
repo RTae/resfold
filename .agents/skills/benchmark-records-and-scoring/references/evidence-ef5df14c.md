@@ -1,0 +1,1 @@
+Index: "benchmark-cli-writes-own-record [project]: Use when writing a benchmark CLI or its shell wrapper."

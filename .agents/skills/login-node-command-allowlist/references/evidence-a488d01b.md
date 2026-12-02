@@ -1,0 +1,1 @@
+Owner, 2026-10-22 ~20:30, after the lead explained that the CuTe install ran as Slurm job 20269 on fuse2 because the login node runs control commands only: "i mean you can use login node (fuse0) if you use uv, it's fine".

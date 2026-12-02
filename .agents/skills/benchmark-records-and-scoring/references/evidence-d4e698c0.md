@@ -1,0 +1,1 @@
+The bf16 grep checks the BF16 side correctly, because each record names the sampler's cache. It is not enough alone: two BF16 folders give identical folds, which pass. Also grep "diffusion_cache": "float32" in $R/streamfold/L*/raw/*_output.json, expecting 10 files per target.

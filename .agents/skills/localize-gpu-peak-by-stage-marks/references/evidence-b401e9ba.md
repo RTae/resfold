@@ -1,0 +1,1 @@
+**Correction to the record.** The 77.88 GiB peak of job 20312 belongs to the trunk: the driver takes the largest peak over all phases (`official_model.py:571-572`) and labels `peak_phase` with the failing phase (`:585`). The confidence phase's own peaks were 58.28 GiB allocated and 66.76 GiB reserved.

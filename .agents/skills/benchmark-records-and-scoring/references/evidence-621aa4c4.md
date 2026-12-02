@@ -1,0 +1,1 @@
+Lead's note on the CPU rerun: "CPU weak test fixed: cpu-band-rate 831f5d282 (fails on 29c10339d: message assert...)" and "cpu_band_rate.py:623 team check counts every thread (an idle pool passes) -> fix: count before the parallel call, require growth >= threads-1".

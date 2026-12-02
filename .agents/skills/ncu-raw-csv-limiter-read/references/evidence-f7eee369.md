@@ -1,0 +1,1 @@
+The variant's SM clock ran 3.2% and 4.1% higher. So its time gain is a clock gain, and in cycles it gains under 1%.

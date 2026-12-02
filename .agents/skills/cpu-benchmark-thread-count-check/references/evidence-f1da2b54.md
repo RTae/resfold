@@ -1,0 +1,1 @@
+cpu_band_rate.py:623 at 831f5d282 counts every thread of the process, so an idle second pool passes the team check. Fix: count the threads before the parallel call and require them to grow by at least threads − 1.

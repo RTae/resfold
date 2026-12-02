@@ -1,0 +1,1 @@
+`benchmarks/collect.py:113-116` reads template bands as False for a record with no status. So a check that the time limit killed looks like a second configuration (`:265-266`), and `:273-274` then hides the real stop: U5's row reads "two configurations" instead of the time limit.

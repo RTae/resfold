@@ -1,0 +1,1 @@
+Owner: "base on this which hardware do we use h100 or rtx6000 from hwat I understand h100 does not support fp8 int8 or int4". Vault read: "| FP8 | H100 or Blackwell | Ampere has none |" and "- **H100 is Hopper** with native FP8 E4M3 and E5M2."

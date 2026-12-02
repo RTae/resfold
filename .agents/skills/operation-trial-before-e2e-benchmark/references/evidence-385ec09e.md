@@ -1,0 +1,1 @@
+Its H100 trial (TL0, job 20113 on fuse2) failed rule 0: in all 112 TileLang rows the two calls gave different bits, and the error against float32 was 52 to 178 times ours (rule 0 allows under 10 times). ... the trial showed the 2e-2 bound passes a broken kernel

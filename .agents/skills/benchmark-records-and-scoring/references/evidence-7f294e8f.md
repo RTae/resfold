@@ -1,0 +1,3 @@
+[Subagent hand-back] Committed `5a50d6a43` fix(benchmark): name the floors' unverified counter. Not pushed; tree clean. `flash` output and JSON now state that gb202's HMMA counter is unverified (`caveat` field, printed line). The comment cites cublas-bf16 1,052 and triton-qk-bf16 995.
+
+The caveat fix is in, as one local commit, 5a50d6a43. The floors output now says plainly that this chip's counter is unchecked, and its 36 tests pass.

@@ -1,0 +1,6 @@
+- The real profile route resolves the target bucket, rejects conflicting explicit lengths, captures once, and uses the captured scope and mask, for either orientation. The generated route remains the default and labels its inputs as generated. triattn_bench.py:2336,2413.
+- The existing warm call, clone and reset stay outside measured NVTX. The existing final synchronization stays inside it. Warm-call shape/mask records and nested band identifiers keep flash launches and helpers attributable. triattn_bench.py:2281.
+- Capture hashes stream logical tensor values through bounded host copies and hash private files without exporting them. Hash wall time is recorded; hashing is not free. triattn_capture.py:156,176.
+- The scalar fingerprint fields reach ordinary real timing rows too, without changing their accuracy or time verdict functions. triattn_bench.py:350.
+- The descriptive reader reuses the existing hard-invalid check and accuracy guard. It keeps raw units, unknown metrics, zero values, individual launches, bands and helpers separate. triattn_floors.py:805,849.
+- Compiled binary identity stays unknown. A source hash is not a binary identity. Comparison status stays UNVERIFIED, and numerical utilization stays UNKNOWN. No new gate or GPU peak was introduced.

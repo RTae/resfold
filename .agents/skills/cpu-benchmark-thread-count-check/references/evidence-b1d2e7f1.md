@@ -1,0 +1,1 @@
+**The first run's CSV: the script refuses its rows** and exits 1. `REFUSED job 20089 round 1 near: 1 thread(s) on CPUs '0': one thread or one CPU is not a binding's team, as in the gate's first run`

@@ -1,0 +1,1 @@
+Do not form ratios with other jobs. Do not compare these array-keeping times with 03-time's other runs. Do not cite the trunk or confidence differences.

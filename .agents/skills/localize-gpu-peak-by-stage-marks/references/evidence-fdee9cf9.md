@@ -1,0 +1,1 @@
+A limit for the note: at 3,328 tokens, #321 and v0.5.0 failed while 10 to 21 GiB of reserved memory sat unused. Memory fragmentation set their bound.

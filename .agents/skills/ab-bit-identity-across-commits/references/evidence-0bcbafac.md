@@ -1,0 +1,1 @@
+1. **Row 3 blocker.** `compare_peaks.py:20` does not skip `phase_pools`. `gate_status.py:113` keys each pool by a CUDA stream pointer, and that pointer changes in every process (`official_model.py:380,772`). - I ran the comparer on two repeats of one configuration (job 9294, r1 and r2). It gave 14/38 peaks equal. Without the pools it gave 8/8.

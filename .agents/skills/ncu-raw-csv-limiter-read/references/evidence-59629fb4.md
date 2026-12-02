@@ -1,0 +1,1 @@
+Residual risks: in 23081 ncu printed the lock error on stdout with exit 0, so a query without --chip still hides it. No record yet shows a gb202 --chip listing, so read the first job.txt's "== ncu metrics" line. (verifier hand-back, 2026-11-10 08:31)

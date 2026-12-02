@@ -1,0 +1,1 @@
+- 2026-10-21 ~13:05 list rows 1102-1126 (1110 skipped: the owner typed it for 1100). Asked 1127-1129 from the port accuracy rerun notes plan (tmp/pacc_rerun_results/plan.md, D1-D3): 1127 identity scope, (a) keep the earlier bit-identity rows and state they ran the ports' earlier code [suggest a], (b) commit gate 11's ja store-vs-recompute checks now

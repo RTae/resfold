@@ -1,0 +1,3 @@
+Ideas 2, 5, 6 and 7 rank higher on the RTX 4090 and the A100, at 23 to 24 GiB/s and with the offload at shorter N. Their bounds there are unknown. First measure one job that pairs the offload with the diffusion offload on that card, with the phase split.
+A100, window [6272, 6528) at 5 samples and [6528, 7680) at 1 sample. Only pure-copy bounds exist, at 23 GiB/s:
+- No A100 offload time exists to give fractions. The A100's ratio of compute rate to link rate is close to the H100's, so its exposed share may be similar. That is unmeasured.

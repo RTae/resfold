@@ -1,0 +1,1 @@
+c `dcd90ffba`: biases are cleared at each case end and before each operation-level memory block. ... At the kernel level, cueq's float32 bias (0.25 GiB at 4096) still sits in cute's peak. Bench and job-script tests: 107 passed, 24 skipped; ruff clean.

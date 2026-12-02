@@ -1,0 +1,1 @@
+Bash record: "Diagnosis (tmp/chain_fix_b6b/diagnosis.md): blocks fell out of step, L2 serves 14% vs 78% of reads, fence 20 us timeouts end 96% vs 0.5% of waits at 8064, skew 7.3 vs 0.10 tiles; slow path ran only in forced first chunks (share 0 after); -q3 820 vs 906 instructions per key step."

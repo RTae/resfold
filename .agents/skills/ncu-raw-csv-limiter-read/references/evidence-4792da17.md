@@ -1,0 +1,3 @@
+- **No pipe or memory unit binds** (measured). The highest are the ALU pipe (`sm__inst_executed_pipe_alu`) at 42.8% and 42.1%, and issue (`smsp__issue_active`) at 44.3% and 44.2%. Shared memory sits at 36%, MUFU at 34.8% and tensor at 21%.
+- **The consumer warps' dependent instruction chain binds.** It is latency-bound, with 0.75 eligible warps per scheduler.
+- **The counter that separates M2 from ClaudeKit is path length** (measured on the SASS page). M2 runs 1,230 warp instructions per key step per consumer warp, ClaudeKit 645.5.

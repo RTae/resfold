@@ -1,0 +1,2 @@
+**Gate 32's original rule cannot judge any change to the bias.** It rejects noise the size of BF16 rounding in every cell, at 1.8 to 8.2 times our error.
+  - **Under the fair rule (at most 1.25 times the BF16-rounding error), the FP8 bias verdict holds.** E4M3 fails all 16 cells at 10.7 to 19.4 times; E5M2 is worse, at 21 to 45 times.

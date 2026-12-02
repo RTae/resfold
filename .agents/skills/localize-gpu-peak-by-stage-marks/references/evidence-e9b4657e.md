@@ -1,0 +1,1 @@
+"#207 is done, cutting peak memory significantly (e.g. 30.06 GiB → 19.71 GiB at 2048 tokens) with bit-identical outputs." and the rerun summary: "every gate 16/16 bit-identical + logits identical ... Peaks alloc/res GiB: 1024 store 6.75/7.28 ... 2048 store 19.71/21.91 ... phase diffusion. Base reproduced 9.32/10.58 and 30.06/35.06 (confidence)."

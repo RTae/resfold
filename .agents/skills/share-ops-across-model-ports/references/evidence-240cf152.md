@@ -1,0 +1,1 @@
+Shared `to_host_grid`: left out. The Boltz-2 offload test counts host grids through the model module's `HostGrid` (`tests/models/boltz2/test_offload.py:76-88`). A shared copy would also have had one caller. So commit 3 has a different subject: no pair copy is shared.

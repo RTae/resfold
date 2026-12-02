@@ -1,0 +1,1 @@
+A GPU off the four buses stops the job at once with exit 69, and nothing requeues it (card_guard.sh:123-125). ... So there is no requeue loop, which was the v1 blocker.

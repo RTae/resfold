@@ -1,0 +1,1 @@
+2. **G:145-148, scope for new data.** "all 16 cells" ties the frozen readings to the old cells, at 918 and 1,872 tokens. Rule 7 (lines 97 and 278) governs J2 at 2,048 and 4,096 tokens. The text never says whether J2 reads rule 7 as corrected. Fix: write "in every cell", and add one sentence on J2.

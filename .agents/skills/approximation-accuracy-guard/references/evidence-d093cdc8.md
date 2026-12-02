@@ -1,0 +1,1 @@
+3. **G:156.** "rejects today's BF16 path itself" describes a synthetic stand-in. Its mean exceeds 10 in one cell only (10.165), and its three seeds read 9.20 to 11.13 there. Fix: "BF16-size noise on all inputs alone reaches the bar of 10".

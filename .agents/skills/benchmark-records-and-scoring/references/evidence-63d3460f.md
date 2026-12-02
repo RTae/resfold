@@ -1,0 +1,1 @@
+"`lines_9rvy.txt:133`: \"exit 6\" is the run's code. The job ends 0 (`measure_all.sh:329`). The sign is `bits_differ` in o2's `record` line."

@@ -1,0 +1,1 @@
+102 | CUDA 12.9.0's Nsight Compute | fuse1 gave version 2025.2.0.0 and fuse3 gave 2026.1.1.0 from the same path. Line 100 must add gb202's metric name `dram__bytes_op_read.sum` |

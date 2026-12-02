@@ -1,0 +1,1 @@
+The port residency tests (boltz2 `:23`, openfold3 `:22`, opendde `:23`) become circular at SRC-3. Fix: freeze the residencies as literals first.

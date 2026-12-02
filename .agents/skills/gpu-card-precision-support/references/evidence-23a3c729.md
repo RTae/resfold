@@ -1,0 +1,1 @@
+Triton tl.dot BF16 3,612 (q.k shape) and 2,588 (p.v shape); Triton's FP8 and FP16 rows are "not_runnable: emulated". exp2 at 1,755 MHz.

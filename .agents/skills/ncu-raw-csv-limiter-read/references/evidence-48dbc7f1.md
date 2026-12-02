@@ -1,0 +1,1 @@
+Both come from `gpu__time_duration.sum` × `sm__cycles_elapsed.avg.per_second` / 1,568 key steps, as the median of 4 launches at 1.736 GHz. The same method reproduces R1's 4,412 and 6,743 cycles.

@@ -1,0 +1,1 @@
+4 faults planted over 3 tests, and each failed. The padded-row case passed the gate that drops slot 3, and only the valid row caught it.

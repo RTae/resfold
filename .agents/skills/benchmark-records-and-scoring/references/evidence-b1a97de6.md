@@ -1,0 +1,1 @@
+{"finding": "Recount depends on row order (port_accuracy_job_plan_model.py:961): fixed in 4cf18775c. Each program now takes the largest ratio of its rows. On the old code, the same two rows gave a high of 34.13 in one order and 39.73 in the other. Each smoke (smoke0, smoke1) replaces only its own modelled cost with its wall."}

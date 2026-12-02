@@ -1,0 +1,3 @@
+{"type":"user","message":{"role":"user","content":"76 a and let's move spack 12.9 since we haven't run bensmark i think it's fine"}}
+
+assistant: "Before a new result uses 12.9, our stack rule wants the GPU test job on the new stack, on each card type: the parity tests against official AF3, plus the store-against-recompute bit checks. ... Jobs already queued stay on 12.4.1, because each runs from its own checkout"

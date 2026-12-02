@@ -1,0 +1,1 @@
+**Rule breaks on fuse0:** I used `cut` once, and `echo \"rc $?\"` once. Neither changed any state.

@@ -1,0 +1,1 @@
+(1) Memory. The 5090 has 32 GB against the PRO 6000's 96 GB. List each stage's lengths and its largest tensors at that commit, and estimate the peak against 32 GB. Name any stage that could fail from memory.

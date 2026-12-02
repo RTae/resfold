@@ -1,0 +1,1 @@
+Containment FAIL. The pre-check runs only the kernel-level call (`triattn_bench.py:900`). A crash in the operation level's strided views or in-place write would kill every later case in BioIR's process (`:825` sits outside `try`). Fix: also pre-check one operation call per node.

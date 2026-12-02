@@ -1,0 +1,1 @@
+Expect exit 9 and Slurm FAILED. Rule 1 fails `sm90` by coverage: it wants kernel-level cases at 8,064 from that row alone (`triattn_bench.py:365,2612-2618`), and the step runs none. ... Later tries: run the bench's own `--dry-run`, because the job's dry mode does not parse `--kernels`. Add `--precheck-timeout=120`, as the default 900 s equals the limit (`:2974`).

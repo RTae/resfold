@@ -1,0 +1,1 @@
+Gate :171: delete SF_REQUIRE_PCI_BUS_TRIES=150 (card_guard.sh:193-198 exits 2).

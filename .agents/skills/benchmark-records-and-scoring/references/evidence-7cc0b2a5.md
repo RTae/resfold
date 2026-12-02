@@ -1,0 +1,1 @@
+Subagent hand-back (audit of the 8-bit attention error rows): "F2. The context lines print 'pass' for S6a (verdicts_from_rows.txt:52), because :611-616 apply the bias code only at i == 0. Fix: drop the state from context lines."

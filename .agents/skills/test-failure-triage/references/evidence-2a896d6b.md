@@ -1,0 +1,1 @@
+Monitor "step 4 checks job finishing (scripts rc line)": "notes rc=1 / 1 failed, 204 passed ... vault rc=1 ... [exited with code 0]". The final wrapper exit code was 0 while two suites reported rc=1.

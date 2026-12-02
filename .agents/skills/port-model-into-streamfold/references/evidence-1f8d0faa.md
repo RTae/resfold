@@ -1,0 +1,1 @@
+user: "while we wait we should also consider do a plan and prep for 18 I think we can do it in pallael" — assistant: "Both are read-only design and prep, with their own scratch folders. The builds stay in your order unless the plans show..."

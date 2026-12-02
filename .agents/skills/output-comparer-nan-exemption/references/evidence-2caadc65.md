@@ -1,0 +1,1 @@
+The not-finite clause prints on its own line before SUMMARY, so SUMMARY stays last and unchanged. A rerun shows `collect_onoff`, `tier1_queues` and `commit_bits.sh` all read the new form; the old form breaks each one

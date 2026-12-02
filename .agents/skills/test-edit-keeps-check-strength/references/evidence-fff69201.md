@@ -1,0 +1,1 @@
+Subagent hand-back: "I planted 7 faults, one at a time, and the new tests caught all 7. The file was restored to the same hash."

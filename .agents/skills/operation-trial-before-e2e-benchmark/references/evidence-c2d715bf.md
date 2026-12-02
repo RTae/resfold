@@ -1,0 +1,1 @@
+"At 8064 tokens one grid is 15.5 GiB, so J0 with a clone per kernel would need about 93 GiB on an 80 GB card. Instead, one working grid is reset before every call. The reset sits outside the timer, the memory call and the profiled call, so a case still holds 3 grids at most. One side effect: each operation-level `allocated_peak_gib` now holds one more grid than T0's rows did."

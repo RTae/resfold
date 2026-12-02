@@ -1,0 +1,1 @@
+257 a = T1 drop rule: drop a pair only on a foreign PID or a gap above 0.75 GiB (S1 baseline 0.47 GiB over 406 samples, no foreign PID); lead released T1 21151 at 19:38 (afterany S1 21150); collector threshold + gate text change sent.

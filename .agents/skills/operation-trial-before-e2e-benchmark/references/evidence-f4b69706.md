@@ -1,0 +1,1 @@
+Agent brief in this episode: "(d) the operation level changes the one grid across kernels and rounds (:665-668, :674-677, :695; fast_trunk.py:77-80 adds in place). Give each kernel its own clone of the grid, so each kernel starts from the same values. Keep the timed region unchanged: make the clone outside it."

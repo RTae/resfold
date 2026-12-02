@@ -1,0 +1,1 @@
+Build RUN hand-back: "The status fixture is a recorded status of job 17214. It now holds the old and the new keys together, a mix that no driver writes." Lead's SendMessage: "Fixture: keep job 17214's recorded status fixture as it was recorded, old keys only. Add a separate fixture with the new keys for a new-style status, and test that the collectors read both (RUN-6)."

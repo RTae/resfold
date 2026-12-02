@@ -1,0 +1,1 @@
+i think we can focus on rtx6000 or 5090 or h100 instred for your point 1. use h100 as main card another card for analysis

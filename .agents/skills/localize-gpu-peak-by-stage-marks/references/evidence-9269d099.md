@@ -1,0 +1,1 @@
+Verifier hand-back: "The allocated sense is exact. My replay uses its own rounding and does not import the reader. It matches all 92 marks to 0 B, and the running peak matches to 0 B at all 89 marks where the counter's peak rose." and "The block from before the trace is 8 MiB (`test_trace_to_curve.py:167-168`), and a block made inside the trace cancels its own rounding."

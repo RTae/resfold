@@ -1,0 +1,1 @@
+Lead's page edit, before the audit fix: "T1 tonight (light), measured 28 Oct 02:43 to 02:52: the stop holds for these two kernels." Replaced after the audit with: "no kernel passes 5.0 TF/s-eq on one socket, so the stop holds for these two kernels. One gate check is still open: the process held 59 and 111 threads, above the gate's bounds of 38 and 64."

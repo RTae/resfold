@@ -1,0 +1,3 @@
+1. A NaN by design counts as not finite. `compare_outputs.py:92`, `streamfold_run.py:548-549`. A protein plus an ion with one finite difference gives `nonfinite_arrays` 1 and "values not finite in chain_pair_iptm", against `streamfold_run.py:542-543`. Fix: flag rows with `nan_ok and not nan_mismatch`, skip them at both places, add that test.
+2. No test pins exact names. Mutants `k.endswith(NAN_BY_DESIGN)` and `k.split("/")[-1] in NAN_BY_DESIGN` at `compare_outputs.py:49` survive. Fix: add rows `foo_iptm` and `x/iptm`, both `nonfinite`.
+5. Ports. AF3: the three names. Boltz-2: `iptm` is exempt by name but never NaN by design (`src/models/boltz2/heads.py:166`); a NaN there still fails through `confidence_score`.

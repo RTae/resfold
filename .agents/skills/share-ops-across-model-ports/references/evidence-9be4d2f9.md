@@ -1,0 +1,1 @@
+also don't forget about src folder in case we can improve it i try too abstract every thing as much as poosible like common ops, offloading staff

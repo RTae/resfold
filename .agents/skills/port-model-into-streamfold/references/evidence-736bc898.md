@@ -1,0 +1,1 @@
+They were always this large: the old 9.96e-3 came only after leaving out the 6 flipped tokens. The exclusion and `BIN_EDGE` are gone. ... The smoke script now sets `pipefail`, saves pytest's own exit code and fails when no CUDA test passes. Its filter also shows `skipped`, `deselected` and `no tests ran`.

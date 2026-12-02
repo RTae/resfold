@@ -1,0 +1,1 @@
+1. benchmarks/run/collect.py:101-114 does not apply the drop rule at gate 22:191. Make the collector drop a whole pair, both runs, when either run's record lists a foreign PID, shows more than 0.1 GiB outside our processes, or has memory_samples 0. Name each dropped pair and its reason. Add a test.

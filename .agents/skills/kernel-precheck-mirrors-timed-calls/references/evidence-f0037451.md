@@ -1,0 +1,1 @@
+The first timed call of each case follows the bits step and is always today's order. It is the largest of today's rounds in 11 of 12 cases and sets F at 2,048 tokens on both cards (0.120, 0.126) and at 4,096 tokens on the H100 (0.061). Fix: one untimed call of each order after the bits step, or one extra round that the read drops, written into the gate's Method before any rerun.

@@ -1,0 +1,1 @@
+Final check fix: "Shared Triton cache. Fixed. When `SF_PY` is set, our process caches under `cache/ours-<env folder, / as _>`. When `SF_PY` is unset, the path stays `cache/ours`. ... Side effect: any stage run with `SF_PY` set (the CuTe environment, for example) now compiles once more into a new folder."

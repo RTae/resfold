@@ -1,0 +1,1 @@
+An earlier job's job-level row says "an earlier job of this folder; job {last} ran it again" (:653-655). That is wrong when a seed row keeps a seed that this earlier job folded. Examples: target 8SVA, OpenDDE port jobs 321218-321221 and the OpenFold3 reference jobs 321294-321303. Their own seeds are the scored ones.

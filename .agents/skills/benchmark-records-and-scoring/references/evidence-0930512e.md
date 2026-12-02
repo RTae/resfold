@@ -1,0 +1,1 @@
+L1 sums (`f9abcac56`): when no sums file exists, the job writes `SHA256SUMS.L1` from the 9 batches at its start. `job_<job>.txt` records that this pins the inputs and does not prove they match the 22 Oct runs. An existing file is checked as it is.

@@ -1,0 +1,1 @@
+Agent prompt: "never $S/openfold3_A/score.log or $S/opendde_A/score.log, which the fixed scorer and the OXT rewrite replaced." Agent prompt: "a `--rule3-log` for each of $S/boltz2_A/score.log, $S/openfold3_A_occ/score.log, $S/opendde_A_oxt/score.log"

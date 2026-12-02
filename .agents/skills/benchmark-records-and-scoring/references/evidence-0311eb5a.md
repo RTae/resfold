@@ -1,0 +1,1 @@
+tool_result: "'measured_peak_allocated_gib': None" from phases_confidence.json, next to status.json keys "status = fit" and "runner_status.allocated_peak_gib = 57.348302364349365"; and "ls -la ... mem_18432/r1" listing "S-offload-pair-trunk-diffusion-confidence-logits-...pkl.zst" with peak_frames_confidence.json, phases_confidence.json, record.json, status.json

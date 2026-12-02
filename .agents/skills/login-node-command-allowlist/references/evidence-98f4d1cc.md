@@ -1,0 +1,1 @@
+{"parentUuid":"a4b7b309-0d32-4584-a2a5-33db1b31758f","type":"user","message":{"role":"user","content":"I broke a login-node rule once: one ssh call ran a read-only `for` loop of `head`/`tail` over the logs."}}

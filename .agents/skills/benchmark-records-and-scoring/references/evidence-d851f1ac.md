@@ -1,0 +1,1 @@
+**Conflict:** port-offload's driver no longer requires OpenDDE's M % 16 == 0 (`opendde_model.py:194-201`). The branch's collector still marks such an input "no" (`collect.py:2635-2638`, from 555e2548b). A differing array there would pass as a note.

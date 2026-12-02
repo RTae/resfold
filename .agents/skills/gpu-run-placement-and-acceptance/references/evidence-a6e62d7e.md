@@ -1,0 +1,1 @@
+user: why it use h100 not rtx6000. assistant: The gate fixed the card before any run, for three reasons: Gate 25 names the H100. Its hardware line and its card rule put the memory run, the time pair and the length search on fuse1's H100.

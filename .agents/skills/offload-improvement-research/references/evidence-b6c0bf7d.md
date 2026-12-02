@@ -1,0 +1,1 @@
+The sub-agent hand-back: "Timing runs use 5 samples, 3 trunk passes and 20 steps. Prefetch only acts on the trunk, and 11 passes with 200 steps would take about 4,000 s per job. The bits job keeps DeepMind's settings. It also compares off directly against on."

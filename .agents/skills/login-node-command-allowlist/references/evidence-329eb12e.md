@@ -1,0 +1,4 @@
+- **Test-only** (rc 0 each, fuse2, start estimate 2026-11-08T14:01):
+    - 1a: test ID 22638.
+    - 1b: test ID 22639, without its dependency.
+    - C: test ID 22640, with `--wrap=true` in place of its wrap command, because that command holds `$(`, loops and `>`.

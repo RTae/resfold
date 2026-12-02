@@ -1,0 +1,1 @@
+The CPU reproduce command supplies a fixed `--basetemp /tmp/resource-rule-tests`. Pytest clears an existing basetemp directory before using it. This can delete another run's files and violates the requested non-destructive reproduce commands.

@@ -1,0 +1,1 @@
+**Gap.** Measured: today's Triton kernel takes 1.39 to 1.47 times ClaudeKit's operation time on fuse1's H100 at the 350 W cap. The CuTe kept build takes 1.467 and 1.533 times ClaudeKit's SM cycles at ncu's base clock on fuse2. The two readings do not compare, and the kept build was never timed at real clocks.

@@ -1,0 +1,1 @@
+The describe process must not write caches under /home (/home on fuse is full; CLAUDE.md "Keep data, run output and caches off /home"). Give it the same cache placement the job's own processes get

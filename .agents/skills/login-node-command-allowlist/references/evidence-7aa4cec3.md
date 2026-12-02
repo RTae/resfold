@@ -1,0 +1,1 @@
+Five early fuse0 reads broke "one command per call": a `for` loop of `git log`, one `sinfo` with `squeue`, two remote pipes (`ls | head`, `ls | grep | head`), and two `grep` reads joined by `;`. All were read-only and nothing was written. Later reads were single commands.

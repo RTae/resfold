@@ -1,0 +1,1 @@
+Reviewer hand-back: "Fuse path: yes, the 7 files must be in place. ... The pins are checked only at run time ... Run `sha256sum` on the 7 files on fuse0 before the submit and compare with the gate's table." Lead's status line: "The fuse kit path needs the 7 files placed and checked before the submit (sha256sum is not on the login allowlist: copy and hash on the Mac)."

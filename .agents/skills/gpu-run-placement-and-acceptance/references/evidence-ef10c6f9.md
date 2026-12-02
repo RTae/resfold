@@ -1,0 +1,2 @@
+{"tool_result":"5c5\n< --gres=gpu:H100:1\n---\n> --gres=gpu:4090:1\n13c13\n< rename-bits-dde-1024-trace\n---\n> rename-bits-dde-1024-trace-4090\n16c16\n< SF_CARD=h100\n---\n> SF_CARD=rtx4090\nfuse1\trtx4090\t98:00.0\tgpu:4090:1\t98:00.0\t12\t2\tbudget-memory,bits\t1000G"}
+ hold: "21602 PENDING JobHeldUser" after scontrol hold 21602

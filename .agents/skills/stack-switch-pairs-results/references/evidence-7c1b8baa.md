@@ -1,0 +1,1 @@
+Owner message: "for 92 we can use later version of cuda version in each cluster and let's do after row 27 check". Lead's note in the decision log: "torch 2.14 has no cu129 or cu124 build (planner's index read), so 'newest CUDA' applies to spack's tools (ncu, nvcc); the PyTorch build stays cu130 unless row 27 fails"

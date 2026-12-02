@@ -1,0 +1,1 @@
+"Label clash: r1 (19168) and the new r2 (19202) both get `queue_line` `gap_s10_record.txt:4`, as the two queue files share a name (`tier1_stage1.py:601-602`). The `job` column separates them. My choice: no code change; the how-to names both records and says so."

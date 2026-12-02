@@ -1,0 +1,3 @@
+The two leftover buffers are a lifetime bug. Their loop names keep them alive until the function returns (`src/models/af3/heads.py:484-487`). Freeing them needs no new compute.
+
+Fix two faults of the memory trace reader `benchmarks/run/trace_to_curve.py`. ... 1. `trace_to_curve.py:105-110`: the reader reports requested bytes with pending frees still counted live, not the allocated counter. For example, MSA block 1 reads 73.04 GiB against 72.54 GiB allocated. ... 2. `trace_to_curve.py:297-302`: a stage with no allocations reports None. Fix: fall back to the stage mark's allocated bytes, and say so in the row.

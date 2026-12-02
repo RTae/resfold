@@ -1,0 +1,1 @@
+**For this slide: the inputs came from an H100, and every format ran as an emulation on the CPU. No GPU computed in INT8, FP8 or INT4.** So the card's format support plays no part in this result.

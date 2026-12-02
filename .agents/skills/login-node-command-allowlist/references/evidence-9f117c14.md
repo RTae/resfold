@@ -1,0 +1,1 @@
+Same hand-back and brief as the previous patch of this run: the rule text itself carries the evidence, and the retelling sentence is removed.

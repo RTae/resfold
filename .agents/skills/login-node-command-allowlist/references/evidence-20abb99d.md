@@ -1,0 +1,1 @@
+Quick disclosure: the agent that verified the scoring line ran `echo` on fuse0 (outside the allowed login-node list), alongside the permitted `wc` and `df` commands, but wrote nothing and has since finished.

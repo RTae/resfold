@@ -1,0 +1,1 @@
+- The CSV is written once, at the end (`:561`), so a time-limit kill loses every row of the band. - Three jobs, one per target (`tsv/<T>.tsv`), would avoid that loss.

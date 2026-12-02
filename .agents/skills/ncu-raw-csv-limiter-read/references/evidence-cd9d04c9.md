@@ -1,0 +1,1 @@
+Calibration P7: MUFU 94.4% of peak (stop rule 5 passes) after the pass check was re-run on the Mac with the 0/1 pattern fix.

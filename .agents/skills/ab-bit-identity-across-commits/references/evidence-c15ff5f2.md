@@ -1,0 +1,1 @@
+The side A check only compares path strings (:254). It takes POC_COMMIT_A from the same folder it checks (:213, :273-276), and it never checks that POC_COMMIT_A differs from POC_COMMIT.

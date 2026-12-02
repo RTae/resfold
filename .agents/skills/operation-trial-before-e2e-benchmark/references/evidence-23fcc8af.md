@@ -1,0 +1,2 @@
+The 7.75 GiB request is 1 byte per grid element (8064²×128). That fits a bool from `torch.equal` or `isfinite` (:749). 71.27 GiB was already allocated.
+**Fix:** keep two grids on the card, for example by comparing with a host copy or in row chunks. Then rerun only `--shapes 8064 --level operation`, both head sizes, for ours and CuTe.

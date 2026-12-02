@@ -1,0 +1,1 @@
+A new run of the Tier 3 collection with the fixed collector writes 'kept its seeds' in those two cells, so a byte-identical rebuild of the committed file now fails. The builder listed this as open and left the file unchanged.

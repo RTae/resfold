@@ -1,0 +1,1 @@
+First, a disclosure. The fuse1 line check ran one recursive grep on fuse0. I had allowed recursive greps in its brief, but this one read a large run folder without a filter

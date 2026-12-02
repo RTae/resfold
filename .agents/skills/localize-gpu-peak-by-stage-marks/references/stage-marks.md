@@ -1,0 +1,18 @@
+# Stage marks: localize the GPU peak
+
+- A per-sample list of pair tensors grows with sample count times `N^2`. A joined copy made while that list is alive doubles it. Check this first.
+- Before a prediction counts a change's saving, check that the changed stage sets the call peak at the measured length. Cutting a cache in half once gave a smaller peak drop than predicted, because the call peak sat in another stage.
+- Fix only the binding stage, then re-mark. A fix that moves the peak to a later stage gains little. Name the new binding stage.
+- Confirm on the card with a fresh run. A prediction is refuted when the same stage still sets the peak. Say so in one clause in the note.
+- Keep the per-stage marks in the job log and the data file, and cite them from the note.
+- An out-of-memory error does not prove the card is full. Fragmentation can refuse a large request while reserved memory sits unused. Read the failing request's size and the allocator line first. Compare with and without expandable segments under one allocator before a note states a bound.
+- Name the window of each counter before you read two peaks side by side. A counter that resets after each stage reports only the last stage it covers. Compare two counters only when they share one window.
+- A run-level summary can take the largest peak over all phases and label it with the phase that failed. Read each phase's own allocated and reserved peak before you name the phase.
+- When the binding stage is the confidence or heads phase, check the per-sample output logits kept on the card. Move each sample's logits to the host as it finishes, and free the card copy early. Confirm the outputs stay bit-identical against the old code at both lengths. Boltz-2 at 2048 tokens fell from 30.06 to 19.71 GiB allocated this way, and the diffusion phase then bound.
+- Read each phase's peak from its own `run.log` line: phase name, peak allocated GiB, peak reserved GiB and seconds. At 8,704 tokens, moving the diffusion pair logits to host memory cut the diffusion allocated peak from 75.80 to 22.65 GiB. Confidence (26.24 GiB) then bound.
+- A reset that runs before the previous phase's cache empties leaves the earlier phase's reserved memory in the later phase's reserved peak. Gate such a fix on allocated peaks: every phase outside the changed one keeps its allocated peak.
+- Before you plan a trace of one phase, read the trace flag's allowed phases in the run driver. A phase with no trace option needs a small code change first. An "all phases" trace shows the run's highest point, not one phase's peak.
+- Record `torch.cuda.mem_get_info` at each mark. Memory outside PyTorch's counters, such as the CUDA context and the cuBLAS or cuSOLVER handles, can add several GiB to a phase. Count it before you predict a length ceiling.
+- A trace replay must count a free when the allocated counter drops, as `max_memory_allocated` does. Check each replayed stage against its own allocated mark. A stage with no allocations still has a mark, so report that mark's allocated bytes.
+- Round each replayed block up to 512 bytes, as PyTorch's caching allocator does, unless `roundup_power2_divisions` is set. Test the rounding with block sizes that are not multiples of 512.
+- A Python loop variable that holds a tensor keeps it alive until the function returns. Before a fix at the binding stage, list the tensors that the stage's leftover names hold. `del` each name after its last use, or narrow its scope. Test on CPU: a weak reference to the buffer must be dead when the next phase starts. Claim only the bytes the list shows, then measure the peak again on the card.

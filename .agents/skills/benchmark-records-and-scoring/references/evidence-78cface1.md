@@ -1,0 +1,1 @@
+provenance.tsv row: "scontrol_19825.txt  none  19825 ... the snapshot reads JobState=FAILED; run_core/logs holds no log of this job" ; read-back: "JobState=FAILED / Reason=RaisedSignal:53(Real-time_signal_19) / ExitCode=0:53 / RunTime=00:00:01 / TimeLimit=00:45:00"

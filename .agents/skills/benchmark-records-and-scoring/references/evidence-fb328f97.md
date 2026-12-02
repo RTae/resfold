@@ -1,0 +1,1 @@
+Builder hand-back, verbatim: "`step_score` always writes `$ROOT/accuracy.csv` (`:452-453`), so scoring L1 and then L2 overwrites the first file. Use separate `--csv` paths, or one TSV that holds both targets." The lead then recorded: "Scoring note: accuracy_gate.sh:452-453 overwrites $ROOT/accuracy.csv -> separate --csv per target."

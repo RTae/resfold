@@ -1,0 +1,1 @@
+If the collector leaves L1 out, the verdict still passes. Take L1's category from kit_accuracy_targets.csv so a missing L1 reads unresolved, not passed. Add a test that fails without this fix, and prove it with a mutant.

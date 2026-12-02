@@ -1,0 +1,1 @@
+user: "here openDDE repro https://github.com/aurekaresearch/OpenDDE and lates repro us 1.2.0" and "for 90 let's focus on latest version you need to check again from openfold3 repro". The assistant then told the planner: "Pin the exact commit of the 1.2.0 tag (or release), and say whether it equals the default branch's head."

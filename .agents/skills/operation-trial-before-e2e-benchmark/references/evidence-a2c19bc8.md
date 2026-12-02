@@ -1,0 +1,2 @@
+- **On a whole fold at 8,192 tokens:** about 16–19% faster. That is a desk estimate: our attention kernel is 57–68% of the whole run there, and CuTe cuts that part by about a quarter. Nothing has measured it inside StreamFold yet. Row 12's runs will.
+- **In the offload modes: no gain yet.** Those modes reach the longest lengths, and they use the host path, which refuses CuTe today. Wiring CuTe into that path would be extra work.

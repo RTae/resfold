@@ -1,0 +1,1 @@
+benchmarks/collect.py 147: `triton` names today's launch in earlier records and the grouped launch now (`benchmarks/run/attention_kernel.py:26`), both with empty options (`benchmarks/run/streamfold_run.py:445`). The collector cannot tell them apart. This breaks the gate's 'each name keeps one meaning'

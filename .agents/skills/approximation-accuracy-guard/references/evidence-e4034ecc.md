@@ -1,0 +1,1 @@
+**Caveat:** these cases are only 512 and 1,001 tokens long, so the refresh rates will not carry over to 4,096 or 8,064. ... The screen is one random seed at 512 and 1,001 tokens; seeds 1 and 2 are still running, and refresh rates at 4,096 and 8,064 will differ.

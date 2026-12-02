@@ -1,0 +1,1 @@
+== card guard: 00000000:16:00.0, NVIDIA RTX PRO 6000 Blackwell Server Edition, GPU-95491857-38e8-fde8-0e55-4d232816c10a is not on an allowed bus (SF_REQUIRE_PCI_BUS=38:00.0 49:00.0 5A:00.0), job 22270 (Slurm GPU index 0), try 1 of 150.

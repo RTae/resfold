@@ -1,0 +1,1 @@
+The lead ran `scancel` on two doomed grid jobs. `scancel` is not on the allowed list either.

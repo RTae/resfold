@@ -1,0 +1,1 @@
+| input files | same command, seed 1, CCD pickle and sets | file SHA-256 differs at all 7 shared lengths; features_sha256, atoms, MSA rows and template slots are equal at all 7 |  The comparison script would have compared memory-pool entries that are keyed by addresses that change in every process.

@@ -1,0 +1,1 @@
+{"tool_result": "624:  if pair_mask.sum() == 0:\n625:    return np.nan", "assistant_text": "Official AF3 returns NaN for ipTM when no inter-chain pair is left (confidences.py:621,624-625 at c0f97ed)"}

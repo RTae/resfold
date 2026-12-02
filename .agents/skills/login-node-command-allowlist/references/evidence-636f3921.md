@@ -1,0 +1,1 @@
+Rule slip: I ran `rm -f` on fuse0 to delete my own scratch file, `cgrid_dry_20261022/queue_w8_g1b.txt`. rm is not on the login-node list.

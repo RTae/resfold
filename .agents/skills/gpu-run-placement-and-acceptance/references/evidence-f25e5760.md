@@ -1,0 +1,1 @@
+`--time` is 1.25 times the high wall plus 4 minutes, rounded up to 10 minutes. Time jobs run on fuse1's `27:00.0`, and a time job runs alone among our jobs

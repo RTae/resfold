@@ -1,0 +1,2 @@
+{"type":"user","message":{"role":"user","content":"btw you can run a command that you send to me no need me to run it and also if the task finish early let's schedule a task to use 2 h100 in both 2 fuse or is slow fuse can use use that too and don't forget after 7:00 do not use it"}}
+<bash-input> ssh fuse 'bash -s' < /Users/rtae/.claude/jobs/2f824e0a/tmp/fuse2_tonight/move_to_fuse2.sh</bash-input>

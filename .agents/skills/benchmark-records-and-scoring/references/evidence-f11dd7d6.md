@@ -1,0 +1,1 @@
+The probe checks printed "null" for unprobed_identical, probed_identical and reference_self_zero: say whether that is planned or a missing check.

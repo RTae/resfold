@@ -1,0 +1,2 @@
+WARNING: recompute+offload-diffusion needs 82.32 GiB plus the 6.12 GiB margin, and the device headroom is 77.17 GiB
+forward 10541.2 s  peak allocated 71.1827 GiB  peak reserved 73.9531 GiB  positions finite True

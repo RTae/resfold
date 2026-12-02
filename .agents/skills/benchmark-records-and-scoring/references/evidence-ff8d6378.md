@@ -1,0 +1,1 @@
+The final check's finding: "The length-ceiling path of the AF3 offload arms reads no switch. A rerun of an offload length search would put design-2 brackets under the old arm IDs, with no flag." The builder's hand-off stated that the collectors and the verdict reject such runs, which the check showed was true for time rows only.

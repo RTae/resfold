@@ -1,0 +1,1 @@
+CPU rerun log line, quoted in the data-auditor brief: "round 1 binding near (membind=0) on 30 CPUs (0-29), 30 threads; this thread's affinity 0; team 59 threads on 30 CPUs (0-29)". Lead's brief: "This job's grant includes CPU 4, so near and socket ran 30 threads, not the 29 the plan expected."

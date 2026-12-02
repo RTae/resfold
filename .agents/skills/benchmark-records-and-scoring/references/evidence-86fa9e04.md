@@ -1,0 +1,1 @@
+Verifier-facing hand-back for band B3 (cluster-operator): "The scorer skips a target that has no ranking CSV (score_structures.py:405-409,484-488). Today only the three B3 targets have one." / "Open for you: plan S9 names one CSV per target. The file also gives the per-target form, but three jobs would make 11 of ours."

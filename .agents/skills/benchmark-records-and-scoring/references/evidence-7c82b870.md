@@ -1,0 +1,1 @@
+subagent hand-back: "6. Two items block S5, not this acceptance: How-to:1854 runs the collection on the login node, which breaks CLAUDE.md:548. Fix: run R2b, require its files to equal R byte for byte, and point the how-to blocks at 407ef1a8's port_accuracy_collect.sh before or with S5."

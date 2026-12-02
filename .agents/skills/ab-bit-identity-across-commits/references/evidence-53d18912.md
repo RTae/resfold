@@ -1,0 +1,1 @@
+"NOT exempted (owner's call): chain_pair_iptm is also NaN by design for ions and ligands with colinear atoms (official confidences.py:623-625 via :664-670; port heads.py:768-770,791-794); a CPU call with a protein plus one ion gives chain_pair_iptm[1,1] = NaN, so any target with such a chain fails the bits checks."

@@ -1,0 +1,3 @@
+==ERROR== Failed to open/create lock file /tmp/nsight-compute-lock. Please check that this process has write permissions on this file. See https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#faq for more
+(from the grep of slurm-23081.out, with the lock line: TMPDIR /tmp; lock file /tmp/nsight-compute-lock: -rw-rw-rw- 1 huangminxing huangminxing 0 Nov  7 22:56 /tmp/nsight-compute-lock)
+Subagent report: "the query (triattn_job.sh:523) runs before the private TMPDIR (:551-552). Where another user owns /tmp/nsight-compute-lock, as on fuse1 (23081), ncu exits 2."

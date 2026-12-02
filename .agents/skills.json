@@ -1,0 +1,15 @@
+{
+  "entries": [
+    {
+      "path": "~/.claude/skills",
+      "include_only": [
+        "unslop",
+        "paper-figures",
+        "excalidraw-slide-pictures",
+        "owner-approval-gates",
+        "slurm-shared-node-scheduling",
+        "gpu-ab-kernel-timing"
+      ]
+    }
+  ]
+}

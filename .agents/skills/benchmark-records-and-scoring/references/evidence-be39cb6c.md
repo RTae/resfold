@@ -1,0 +1,1 @@
+o0's record never names its tile. It is absent from the configuration, options, status and command, because the default writes no field. o1 does write the tile, identical_arrays and max_abs_diff, and the collector picks them up. Fix: official_model.py writes attention_tile into its status for every run, the default included.

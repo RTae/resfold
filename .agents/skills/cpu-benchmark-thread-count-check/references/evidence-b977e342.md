@@ -1,0 +1,2 @@
+**Item 6:** the failure is unrelated to C2. The check counts every thread of the process, and the test starts 9 threads against a bound of 8.
+Status line: Flaky test_cpu_band_rate: counts all process threads, 9 vs bound 8 - unrelated to C2, a test bug on main (queue a fix).

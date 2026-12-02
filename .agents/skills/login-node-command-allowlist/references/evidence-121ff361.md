@@ -1,0 +1,1 @@
+Lead asked: "47 | Login node rule | a) also allow read-only file readers on the login nodes (cat, head, tail, grep, wc, df), but never writes, Python or scripts; b) keep the strict list, so agents copy files to the Mac to read them". Owner replied: "46 a, 47 a".

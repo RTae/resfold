@@ -1,0 +1,1 @@
+Verifier, offload plan re-check, N2: "\"C4 is the abstraction's only length lever with 1-D bands\" ... is a design choice, not a finding. It follows from the plan's single global `CopyPlan`... Prefetch depth 0 on only the 8 MSA triangle-multiplication passes gives row 6's +1.8 steps at about 0.5% of the trunk time (desk). The global setting costs +25%."

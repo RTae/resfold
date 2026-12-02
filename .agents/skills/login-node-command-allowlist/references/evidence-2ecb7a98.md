@@ -1,0 +1,1 @@
+Process note: one ssh call ran `scontrol` in a shell loop, against the login-node rule. It changed nothing.

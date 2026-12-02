@@ -1,0 +1,1 @@
+TileLang's outputs change from run to run, and its errors are 52–178 times ours, against an allowed 10 times; the likely cause is a race in its generated code.

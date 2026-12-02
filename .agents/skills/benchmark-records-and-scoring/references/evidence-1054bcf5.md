@@ -1,0 +1,1 @@
+The observed case is TRIATTN_ARGS='--real-t=L1 --orient=ending': Python accepts L1/ending, wrapper uses measured/attn_start/ and bypasses real preflight.

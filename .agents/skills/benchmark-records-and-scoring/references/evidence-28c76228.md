@@ -1,0 +1,3 @@
+The first scratch audit exited **1** on an insufficient synthetic-clock discriminator. The corrected control passes and demonstrates that timestamp overhead can change stretch coverage. Both logs are retained.
+  
+  **Limits:** Real-job replay remains unverified: no saved step-real rows. No GPU timing, settling, calibrated stability or launch certification. Equal-median oscillation remains a documented limitation.
