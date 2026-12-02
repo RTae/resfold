@@ -1,0 +1,120 @@
+"""The OpenFold3 inference forward on StreamFold: input embedder, trunk, diffusion sampler and heads
+(``OpenFold3.forward`` and ``_rollout``, ``benchmarks-models/openfold3/openfold3/projects/of3_all_atom/model.py:175-441,515-560``).
+
+``fold`` takes one featurized native batch without its batch axis (``trunk.unbatch``). The trunk stacks run with
+the ``FastPolicy`` given: float32 on the reference backend for parity, or the fused GPU kernels with row bands. The
+diffusion module and the heads run in float32. Every matrix product over the pair grid runs in bands of
+``policy.band_rows`` rows (``bands``). ``mode`` keeps the token transformer's pair input as the diffusion
+module's ``"store"`` or ``"recompute"`` mode. ``offload``, an offload list (``src/runtime/offload_list.py``), moves
+the pair grid to host memory and changes no value (``offload.residency_from_offload``).
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import torch
+
+from src.models.openfold3.atom_attention import atom_encoder
+from src.models.openfold3.config import OpenFold3Config
+from src.models.openfold3.diffusion import DiffusionCache, sample
+from src.models.openfold3.heads import check_supported, confidence_heads
+from src.models.openfold3.offload import PLANS, STAGES, residency_from_offload, to_host_grid
+from src.models.openfold3.trunk import FLOAT32_POLICY, Draws, s_input_features, trunk
+from src.models.openfold3.weights import OpenFold3Params
+from src.runtime.host_grid import HostGrid
+from src.runtime.memory import release_cached_blocks
+from src.runtime.offload_list import Offload
+from src.runtime.policy import FastPolicy
+from src.runtime.residency import CopyPlan, Residency
+
+__all__ = ["REFUSED_BATCH_KEYS", "fold", "input_embedding"]
+
+# Batch features that the port does not implement: pocket sampling (benchmarks-models/openfold3/openfold3/core/model/structure/
+# diffusion_module.py:424-480). A true cyclic_mask is refused in trunk.relative_encoding.
+REFUSED_BATCH_KEYS = ("pocket_sampling_ligand_atom_mask", "pocket_sampling_start_frac",
+                      "pocket_sampling_ligand_jitter")
+
+
+def input_embedding(params: OpenFold3Params, batch: dict, config: OpenFold3Config = OpenFold3Config()):
+    """``s_input`` ``[N, 449]`` of ``InputEmbedderAllAtom`` (``input_embedders.py:107-150``)."""
+    ai = atom_encoder(params.scope("input_embedder.atom_attn_enc"), batch)[0]
+    return s_input_features(ai, batch)
+
+
+# The switches of a fold, named as AF3's phases (offload.py's docstring)
+SWITCHES = ("diffusion", "confidence", "template", "trunk", "chained")
+
+
+def _switches(residency: Residency) -> tuple[str, ...]:
+    """The switches of :data:`SWITCHES` that a fold with ``residency`` runs: the sampler in bands, the pair in
+    page-locked host memory in the confidence, template and trunk phases, and the chain."""
+    on = {"diffusion": "sampler" in residency.banded, "confidence": residency.pinned("pair", "confidence"),
+          "template": residency.pinned("pair", "template"), "trunk": residency.pinned("pair", "trunk"),
+          "chained": residency.chain == "all"}
+    return tuple(name for name in SWITCHES if on[name])
+
+
+@torch.no_grad()
+def fold(params: OpenFold3Params, batch: dict, *, policy: FastPolicy = FLOAT32_POLICY, mode: str = "store",
+         num_recycles: int | None = None, num_samples: int | None = None, steps: int | None = None,
+         draws: Draws | None = None, config: OpenFold3Config = OpenFold3Config(), heads: bool = True,
+         on_phase=None, confidence_probe=None, offload: Offload = Offload(),
+         copy_plan: CopyPlan = CopyPlan()) -> dict:
+    """One inference forward. Returns the native output names: ``si_trunk``, ``zij_trunk``,
+    ``atom_positions_predicted`` and, with ``heads``, the head logits. ``on_phase(name)`` marks each phase's end, and
+    ``confidence_probe`` each stage of the heads (``heads.confidence_heads``).
+
+    ``offload`` is the offload list, which the fold reads as the switches of :func:`_switches`. With ``"confidence"``
+    the trunk pair moves to a ``HostGrid`` after the trunk, ``zij_trunk`` and the distogram come back in host memory,
+    and the grid is closed before ``fold`` returns. With ``"diffusion"`` the diffusion cache of store mode never holds the whole
+    conditioned pair. Recompute mode still keeps it on the device as the token transformer's pair input,
+    ``[N, N, 128]`` float32, 512 bytes per token pair.
+    ``"template"``, ``"trunk"`` and ``"chained"`` keep the pair in host memory in the trunk too (``trunk.trunk``),
+    and ``"trunk"`` runs the confidence pairformer there. The trunk phase needs a float32 pair and triangle
+    multiplication in bands (``policy.trimul_band_rows``): one band would copy the whole grid to the device.
+    ``copy_plan`` sets the bands that each pair stream loads ahead, per stage of ``offload.STAGES``
+    (``src/runtime/residency.py``); every depth keeps every bit.
+    """
+    refused = [key for key in REFUSED_BATCH_KEYS if key in batch]
+    if refused:
+        raise NotImplementedError(f"the port does not implement pocket sampling: {refused}")
+    residency = residency_from_offload(offload)
+    replace(residency, copy=copy_plan).check(PLANS, banded=("sampler",), stages=STAGES)   # the copy plan's stages
+    on = _switches(residency)
+    if "trunk" in on and policy.trimul_band_rows is None:
+        raise ValueError("the trunk phase streams triangle multiplication in bands: set FastPolicy.trimul_band_rows")
+    if heads:
+        check_supported(params.release, batch)  # before the trunk and the sampler spend the run's GPU time
+    draws = draws or Draws()
+    num_recycles = config.num_recycles if num_recycles is None else num_recycles
+    s_input = input_embedding(params, batch, config)
+    s, z = trunk(params, batch, s_input, num_passes=num_recycles + 1, draws=draws, policy=policy, config=config,
+                 offload=on, prefetch_depth=copy_plan.depth("trunk"))
+    if on_phase:
+        on_phase("trunk")
+    host = z if isinstance(z, HostGrid) else None  # the trunk phase's grid
+    try:
+        if "confidence" in on and host is None:
+            host = to_host_grid(z)
+            z = host
+            release_cached_blocks(s.device)  # the trunk pair's blocks, so the sampler can reserve them
+        cache = DiffusionCache(params, batch, s_input, s, z, mode=mode, config=config, band_rows=policy.band_rows,
+                               in_bands="diffusion" in on)
+        x = sample(cache, num_samples=num_samples, steps=steps, draws=draws)
+        del cache
+        if on_phase:
+            on_phase("diffusion")
+        head_out = {}
+        if heads:
+            head_out = confidence_heads(params, batch, s_input, s, z, x, policy=policy, probe=confidence_probe,
+                                        stream_pairformer="trunk" in on, chained="chained" in on,
+                                        prefetch_depth=copy_plan.depth("confidence"))
+            if on_phase:
+                on_phase("heads")
+        if host is not None:
+            z = host.release()  # the pair output, as a CPU tensor
+    finally:
+        if host is not None:
+            host.close()
+    return {"si_trunk": s, "zij_trunk": z, "atom_positions_predicted": x, **head_out}

@@ -1,0 +1,726 @@
+"""Packed low-bit pair bias containers, row-band packers, and fused FlashAttention.
+
+Implements the Layer 1 primitives of Gate 54 / Gate 54b for AlphaFold 3's diffusion attention:
+  - ``PackedInt4Bias``: signed symmetric ``INT4 (1x32)`` pair bias (2 codes/byte, biased +7, FP16 scale).
+  - ``PackedU2MaxBias``: peak-anchored ``u2_max (1x32)`` pair bias (4 codes/byte, BF16 ``hi`` and ``step``).
+  - ``SparseResidualTiles``: active ``16x16`` 4-bit INT4 residual tiles staged with O(1) lookup tables
+    (``slot_map`` and ``64x64`` fast-skip ``blk_has_res``).
+  - ``PackedBlockBias``: frozen wrapper pairing a packed base bias with optional sparse residual tiles.
+
+Both ``pack_int4_bias_rows`` and ``pack_u2max_and_residual_rows`` provide an exact PyTorch reference
+and a fused single-pass Triton GPU kernel (no dense FP32 residual tensor materialized). ``packed_bias_attention``
+unpacks directly into attention score registers on Triton and delegates to ``reference_attention`` on PyTorch.
+No backend falls back silently.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+from src.kernels._triton_common import triton_launcher
+from src.kernels.constants import (
+    ADDITIVE_MASK_VALUE,
+    PACKED_BIAS_BLOCK_K,
+    PACKED_BIAS_FP16_MAX,
+    PACKED_BIAS_GROUP,
+    PACKED_BIAS_INT4_BIAS,
+    PACKED_BIAS_ROWS,
+    PACKED_BIAS_SCALE_FLOOR,
+    PACKED_BIAS_TILE,
+)
+from src.kernels.flash_attention import reference_attention
+
+__all__ = [
+    "PackedBlockBias",
+    "PackedInt4Bias",
+    "PackedU2MaxBias",
+    "SparseResidualTiles",
+    "pack_int4_bias",
+    "pack_int4_bias_rows",
+    "pack_u2max_and_residual_rows",
+    "pack_u2max_and_residuals",
+    "packed_bias_attention",
+    "padded_size",
+    "unpack_int4_bias",
+    "unpack_sparse_residual",
+    "unpack_u2max_bias",
+]
+
+
+def _check_pos_int(value: int, name: str, *, allow_zero: bool = False) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    minimum = 0 if allow_zero else 1
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value!r}")
+
+
+def padded_size(n: int, multiple: int = PACKED_BIAS_GROUP) -> int:
+    """Smallest positive multiple of ``multiple`` that is at least ``n``."""
+    _check_pos_int(n, "n")
+    _check_pos_int(multiple, "multiple")
+    return ((n + multiple - 1) // multiple) * multiple
+
+
+@dataclass(frozen=True)
+class PackedInt4Bias:
+    """Bit-packed 4-bit signed symmetric ``INT4 (1x32)`` pair bias for ``[H, N, N]``."""
+
+    codes: torch.Tensor  # [H, N_pad, N_pad // 2] uint8 (2 x 4-bit codes per byte, biased +7 in 0..14)
+    scale: torch.Tensor  # [H, N_pad, N_pad // 32] float16
+    n: int
+
+    def __post_init__(self) -> None:
+        _check_pos_int(self.n, "n")
+        if self.codes.ndim != 3 or self.codes.dtype != torch.uint8:
+            raise ValueError(f"codes must be 3D uint8, got {tuple(self.codes.shape)} {self.codes.dtype}")
+        if self.scale.ndim != 3 or self.scale.dtype != torch.float16:
+            raise ValueError(f"scale must be 3D float16, got {tuple(self.scale.shape)} {self.scale.dtype}")
+        if self.codes.device != self.scale.device:
+            raise ValueError(f"codes ({self.codes.device}) and scale ({self.scale.device}) must share a device")
+        h, n_pad, n_half = self.codes.shape
+        if n_pad < self.n or n_pad % PACKED_BIAS_GROUP != 0:
+            raise ValueError(f"codes N_pad={n_pad} must be a multiple of {PACKED_BIAS_GROUP} and >= n={self.n}")
+        if n_half != n_pad // 2:
+            raise ValueError(f"codes shape must be ({h}, {n_pad}, {n_pad // 2}), got {tuple(self.codes.shape)}")
+        expected_scale = (h, n_pad, n_pad // PACKED_BIAS_GROUP)
+        if tuple(self.scale.shape) != expected_scale:
+            raise ValueError(f"scale shape must be {expected_scale}, got {tuple(self.scale.shape)}")
+
+    @property
+    def num_heads(self) -> int:
+        return int(self.codes.shape[0])
+
+    @property
+    def n_pad(self) -> int:
+        return int(self.codes.shape[1])
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.codes.nbytes + self.scale.nbytes)
+
+
+@dataclass(frozen=True)
+class PackedU2MaxBias:
+    """Bit-packed 2-bit peak-anchored ``u2_max (1x32)`` pair bias for ``[H, N, N]``."""
+
+    codes: torch.Tensor  # [H, N_pad, N_pad // 4] uint8 (4 x 2-bit codes per byte in 0..3)
+    hi: torch.Tensor  # [H, N_pad, N_pad // 32] bfloat16
+    step: torch.Tensor  # [H, N_pad, N_pad // 32] bfloat16
+    n: int
+
+    def __post_init__(self) -> None:
+        _check_pos_int(self.n, "n")
+        if self.codes.ndim != 3 or self.codes.dtype != torch.uint8:
+            raise ValueError(f"codes must be 3D uint8, got {tuple(self.codes.shape)} {self.codes.dtype}")
+        if self.hi.ndim != 3 or self.hi.dtype != torch.bfloat16:
+            raise ValueError(f"hi must be 3D bfloat16, got {tuple(self.hi.shape)} {self.hi.dtype}")
+        if self.step.ndim != 3 or self.step.dtype != torch.bfloat16:
+            raise ValueError(f"step must be 3D bfloat16, got {tuple(self.step.shape)} {self.step.dtype}")
+        if not (self.codes.device == self.hi.device == self.step.device):
+            raise ValueError("codes, hi and step must share a device")
+        h, n_pad, n_quarter = self.codes.shape
+        if n_pad < self.n or n_pad % PACKED_BIAS_GROUP != 0:
+            raise ValueError(f"codes N_pad={n_pad} must be a multiple of {PACKED_BIAS_GROUP} and >= n={self.n}")
+        if n_quarter != n_pad // 4:
+            raise ValueError(f"codes shape must be ({h}, {n_pad}, {n_pad // 4}), got {tuple(self.codes.shape)}")
+        expected_stat = (h, n_pad, n_pad // PACKED_BIAS_GROUP)
+        if tuple(self.hi.shape) != expected_stat:
+            raise ValueError(f"hi shape must be {expected_stat}, got {tuple(self.hi.shape)}")
+        if tuple(self.step.shape) != expected_stat:
+            raise ValueError(f"step shape must be {expected_stat}, got {tuple(self.step.shape)}")
+
+    @property
+    def num_heads(self) -> int:
+        return int(self.codes.shape[0])
+
+    @property
+    def n_pad(self) -> int:
+        return int(self.codes.shape[1])
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.codes.nbytes + self.hi.nbytes + self.step.nbytes)
+
+
+@dataclass(frozen=True)
+class SparseResidualTiles:
+    """Active ``K`` ``16x16`` 4-bit INT4 residual tiles staged with O(1) lookup tables."""
+
+    codes: torch.Tensor  # [max(K, 1), H, 16, 8] uint8 (biased +7)
+    scales: torch.Tensor  # [max(K, 1), H, 16] float16
+    slot_map: torch.Tensor  # [NT, NT] int32 (-1 if inactive, else 0..K-1)
+    blk_has_res: torch.Tensor  # [ceil(N_pad / 64), ceil(N_pad / 64)] uint8 (0 or 1)
+    k_active: int
+    nt: int
+
+    def __post_init__(self) -> None:
+        _check_pos_int(self.k_active, "k_active", allow_zero=True)
+        _check_pos_int(self.nt, "nt")
+        if self.codes.ndim != 4 or self.codes.dtype != torch.uint8:
+            raise ValueError(f"codes must be 4D uint8, got {tuple(self.codes.shape)} {self.codes.dtype}")
+        if self.codes.shape[2:] != (PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2):
+            raise ValueError(
+                f"codes trailing shape must be ({PACKED_BIAS_TILE}, {PACKED_BIAS_TILE // 2}), "
+                f"got {tuple(self.codes.shape[2:])}"
+            )
+        if self.codes.shape[0] < max(self.k_active, 1):
+            raise ValueError(f"codes capacity {self.codes.shape[0]} < max(k_active, 1)={max(self.k_active, 1)}")
+        expected_scales = (self.codes.shape[0], self.codes.shape[1], PACKED_BIAS_TILE)
+        if self.scales.dtype != torch.float16 or tuple(self.scales.shape) != expected_scales:
+            raise ValueError(f"scales must be float16 {expected_scales}, got {tuple(self.scales.shape)} {self.scales.dtype}")
+        if self.slot_map.dtype != torch.int32 or tuple(self.slot_map.shape) != (self.nt, self.nt):
+            raise ValueError(
+                f"slot_map must be int32 ({self.nt}, {self.nt}), got {tuple(self.slot_map.shape)} {self.slot_map.dtype}"
+            )
+        n_blk = math.ceil(self.nt / (PACKED_BIAS_BLOCK_K // PACKED_BIAS_TILE))
+        if self.blk_has_res.dtype != torch.uint8 or tuple(self.blk_has_res.shape) != (n_blk, n_blk):
+            raise ValueError(
+                f"blk_has_res must be uint8 ({n_blk}, {n_blk}), got {tuple(self.blk_has_res.shape)} {self.blk_has_res.dtype}"
+            )
+        dev = self.codes.device
+        if not (self.scales.device == dev and self.slot_map.device == dev and self.blk_has_res.device == dev):
+            raise ValueError("codes, scales, slot_map and blk_has_res must share a device")
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.codes.nbytes + self.scales.nbytes + self.slot_map.nbytes + self.blk_has_res.nbytes)
+
+
+@dataclass(frozen=True)
+class PackedBlockBias:
+    """Packed low-bit base pair bias with optional sparse ``16x16`` residual tiles."""
+
+    base: PackedInt4Bias | PackedU2MaxBias
+    sparse_res: SparseResidualTiles | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.base, (PackedInt4Bias, PackedU2MaxBias)):
+            raise TypeError(f"base must be PackedInt4Bias or PackedU2MaxBias, got {type(self.base).__name__}")
+        if self.sparse_res is not None:
+            if not isinstance(self.sparse_res, SparseResidualTiles):
+                raise TypeError(f"sparse_res must be SparseResidualTiles or None, got {type(self.sparse_res).__name__}")
+            if self.sparse_res.codes.device != self.base.codes.device:
+                raise ValueError("base and sparse_res must share a device")
+            if self.sparse_res.codes.shape[1] != self.base.num_heads:
+                raise ValueError(
+                    f"sparse_res heads {self.sparse_res.codes.shape[1]} != base heads {self.base.num_heads}"
+                )
+            expected_nt = math.ceil(self.base.n / PACKED_BIAS_TILE)
+            if self.sparse_res.nt != expected_nt:
+                raise ValueError(f"sparse_res nt={self.sparse_res.nt} != ceil({self.base.n} / 16)={expected_nt}")
+
+    @property
+    def n(self) -> int:
+        return self.base.n
+
+    @property
+    def nbytes(self) -> int:
+        return self.base.nbytes + (self.sparse_res.nbytes if self.sparse_res is not None else 0)
+
+
+# ------------------------------------------------------------------ Exact Quantization Helpers
+
+
+def _ieee_div_const(x: torch.Tensor, divisor: float) -> torch.Tensor:
+    """IEEE division by a constant on ``x.device`` (avoids ATen CUDA's scalar reciprocal multiply)."""
+    return torch.div(x, torch.full((1,), divisor, device=x.device, dtype=x.dtype))
+
+
+def _bf16_ceil(x: torch.Tensor) -> torch.Tensor:
+    """Smallest BF16 value >= x (exact directed rounding in FP32, matching Gate 49/54)."""
+    xf = x.to(torch.float32)
+    b = xf.to(torch.bfloat16)
+    bf = b.to(torch.float32)
+    up = torch.nextafter(b, torch.full_like(b, math.inf)).to(torch.float32)
+    return torch.where(bf < xf, up, bf)
+
+
+def _check_bias_rows(bias_rows: torch.Tensor, valid_k: torch.Tensor | None) -> tuple[int, int, int]:
+    if bias_rows.ndim != 3:
+        raise ValueError(f"bias_rows must be [H, R, N], got {tuple(bias_rows.shape)}")
+    if bias_rows.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        raise TypeError(f"bias_rows must be float32, bfloat16 or float16, got {bias_rows.dtype}")
+    h, r, n = bias_rows.shape
+    if h < 1 or n < 1:
+        raise ValueError(f"bias_rows H and N must be positive, got {tuple(bias_rows.shape)}")
+    if valid_k is not None:
+        if valid_k.ndim != 1 or valid_k.shape[0] != n:
+            raise ValueError(f"valid_k must have shape ({n},), got {tuple(valid_k.shape)}")
+    return h, r, n
+
+
+def _effective_valid_k(n: int, n_pad: int, valid_k: torch.Tensor | None, device: torch.device) -> torch.Tensor:
+    """Boolean ``[n_pad]`` validity mask: True only for keys ``k < n`` allowed by ``valid_k``."""
+    pad_k = n_pad - n
+    if valid_k is not None:
+        vk = valid_k.to(device=device, dtype=torch.bool)
+        if pad_k:
+            vk = F.pad(vk, (0, pad_k), value=False)
+        return vk
+    if pad_k:
+        return torch.arange(n_pad, device=device) < n
+    return torch.ones((n_pad,), dtype=torch.bool, device=device)
+
+
+# ------------------------------------------------------------------ INT4 (1x32) Pack / Unpack
+
+
+def pack_int4_bias_rows(
+    bias_rows: torch.Tensor,
+    out_codes: torch.Tensor,
+    out_scale: torch.Tensor,
+    row_start: int,
+    *,
+    valid_k: torch.Tensor | None = None,
+    backend: str = "torch",
+) -> None:
+    """Pack a row band ``bias_rows [H, R, N]`` into ``out_codes[:, row_start:row_stop]`` & ``out_scale``."""
+    h, r, n = _check_bias_rows(bias_rows, valid_k)
+    _check_pos_int(row_start, "row_start", allow_zero=True)
+    row_stop = row_start + r
+    if row_stop > n:
+        raise ValueError(f"row_start + R ({row_stop}) exceeds N ({n})")
+    if out_codes.ndim != 3 or out_codes.dtype != torch.uint8:
+        raise ValueError(f"out_codes must be 3D uint8, got {tuple(out_codes.shape)} {out_codes.dtype}")
+    if out_scale.ndim != 3 or out_scale.dtype != torch.float16:
+        raise ValueError(f"out_scale must be 3D float16, got {tuple(out_scale.shape)} {out_scale.dtype}")
+    n_pad = out_codes.shape[1]
+    if n_pad < n or n_pad % PACKED_BIAS_GROUP != 0:
+        raise ValueError(f"out_codes N_pad={n_pad} must be a multiple of {PACKED_BIAS_GROUP} and >= N={n}")
+    if tuple(out_codes.shape) != (h, n_pad, n_pad // 2):
+        raise ValueError(f"out_codes must be ({h}, {n_pad}, {n_pad // 2}), got {tuple(out_codes.shape)}")
+    if tuple(out_scale.shape) != (h, n_pad, n_pad // PACKED_BIAS_GROUP):
+        raise ValueError(
+            f"out_scale must be ({h}, {n_pad}, {n_pad // PACKED_BIAS_GROUP}), got {tuple(out_scale.shape)}"
+        )
+    if not (bias_rows.device == out_codes.device == out_scale.device):
+        raise ValueError("bias_rows, out_codes and out_scale must share a device")
+    if backend not in ("torch", "triton"):
+        raise ValueError(f"backend must be 'torch' or 'triton', got {backend!r}")
+
+    if backend == "triton":
+        kernels = triton_launcher("_packed_bias_triton", bias_rows)
+        if r == 0:
+            return
+        kernels.launch_pack_int4_rows(bias_rows, out_codes, out_scale, row_start, valid_k)
+        return
+
+    if r == 0:
+        return
+    pad_k = n_pad - n
+    ng = n_pad // PACKED_BIAS_GROUP
+    xf = bias_rows.to(torch.bfloat16).to(torch.float32)
+    if pad_k:
+        xf = F.pad(xf, (0, pad_k), value=0.0)
+    g = xf.reshape(h, r, ng, PACKED_BIAS_GROUP)
+    vk = _effective_valid_k(n, n_pad, valid_k, bias_rows.device).reshape(1, 1, ng, PACKED_BIAS_GROUP)
+    clean = torch.where(vk, g, torch.zeros_like(g))
+    amax = clean.abs().amax(dim=-1, keepdim=True)
+    nz = amax > 0.0
+    raw_scale = torch.where(
+        nz,
+        _ieee_div_const(amax, float(PACKED_BIAS_INT4_BIAS)).clamp_max(PACKED_BIAS_FP16_MAX),
+        torch.ones_like(amax),
+    )
+    sc_f16 = raw_scale.to(torch.float16).float()
+    scale = torch.where(
+        nz,
+        torch.where(sc_f16 > 0.0, sc_f16, raw_scale.clamp_min(PACKED_BIAS_SCALE_FLOOR)),
+        torch.ones_like(amax),
+    )
+    q_signed = torch.where(
+        nz,
+        torch.clamp(torch.round(clean / scale), -float(PACKED_BIAS_INT4_BIAS), float(PACKED_BIAS_INT4_BIAS)),
+        torch.zeros_like(clean),
+    )
+    q_u4 = (q_signed + float(PACKED_BIAS_INT4_BIAS)).to(torch.uint8).reshape(h, r, n_pad // 2, 2)
+    packed = q_u4[..., 0] | (q_u4[..., 1] << 4)
+    sc_out = torch.where(nz, scale, torch.zeros_like(scale)).squeeze(-1).to(torch.float16)
+    out_codes[:, row_start:row_stop, :].copy_(packed)
+    out_scale[:, row_start:row_stop, :].copy_(sc_out)
+
+
+def pack_int4_bias(
+    bias: torch.Tensor,
+    *,
+    valid_k: torch.Tensor | None = None,
+    backend: str = "torch",
+) -> PackedInt4Bias:
+    """Bit-pack ``bias [H, N, N]`` into signed symmetric ``INT4 (1x32)``."""
+    if bias.ndim != 3 or bias.shape[1] != bias.shape[2]:
+        raise ValueError(f"expected [H, N, N] bias, got {tuple(bias.shape)}")
+    h, n, _ = bias.shape
+    n_pad = padded_size(n, PACKED_BIAS_GROUP)
+    out_codes = torch.zeros((h, n_pad, n_pad // 2), dtype=torch.uint8, device=bias.device)
+    out_scale = torch.zeros((h, n_pad, n_pad // PACKED_BIAS_GROUP), dtype=torch.float16, device=bias.device)
+    pack_int4_bias_rows(bias, out_codes, out_scale, 0, valid_k=valid_k, backend=backend)
+    return PackedInt4Bias(codes=out_codes, scale=out_scale, n=n)
+
+
+def unpack_int4_bias(packed: PackedInt4Bias) -> torch.Tensor:
+    """Reference FP32 unpack of :class:`PackedInt4Bias` to ``[H, N, N]``."""
+    if not isinstance(packed, PackedInt4Bias):
+        raise TypeError(f"expected PackedInt4Bias, got {type(packed).__name__}")
+    h, n_pad, n2 = packed.codes.shape
+    c0 = (packed.codes & 15).to(torch.float32) - float(PACKED_BIAS_INT4_BIAS)
+    c1 = ((packed.codes >> 4) & 15).to(torch.float32) - float(PACKED_BIAS_INT4_BIAS)
+    q = torch.stack([c0, c1], dim=-1).reshape(h, n_pad, (n2 * 2) // PACKED_BIAS_GROUP, PACKED_BIAS_GROUP)
+    rec = q * packed.scale.float().unsqueeze(-1)
+    return rec.reshape(h, n_pad, n_pad)[:, : packed.n, : packed.n].contiguous()
+
+
+# ------------------------------------------------------------------ u2_max (1x32) + 16x16 Residual Pack / Unpack
+
+
+def pack_u2max_and_residual_rows(
+    bias_rows: torch.Tensor,
+    out_codes: torch.Tensor,
+    out_hi: torch.Tensor,
+    out_step: torch.Tensor,
+    out_res_codes: torch.Tensor,
+    out_res_scales: torch.Tensor,
+    row_start: int,
+    *,
+    valid_k: torch.Tensor | None = None,
+    backend: str = "torch",
+) -> None:
+    """Pack a row band ``bias_rows [H, R, N]`` into ``u2_max (1x32)`` base + ``16x16`` INT4 residual tiles.
+
+    Requires ``row_start % 16 == 0`` and ``(row_stop % 16 == 0 or row_stop == N)``. Writes
+    ``out_codes/out_hi/out_step[:, row_start:row_stop]`` and populates ``out_res_codes``
+    (``[n_row_tiles * NT, H, 16, 8]``) and ``out_res_scales`` (``[n_row_tiles * NT, H, 16]``) in
+    row-major ``(ti, tj)`` tile order. On ``backend="triton"``, computes ``rem = bias - dequant(u2)``
+    in registers in one fused pass without materializing a dense FP32 residual tensor.
+    """
+    h, r, n = _check_bias_rows(bias_rows, valid_k)
+    _check_pos_int(row_start, "row_start", allow_zero=True)
+    row_stop = row_start + r
+    if row_stop > n:
+        raise ValueError(f"row_start + R ({row_stop}) exceeds N ({n})")
+    if row_start % PACKED_BIAS_TILE != 0:
+        raise ValueError(f"row_start must be a multiple of {PACKED_BIAS_TILE}, got {row_start}")
+    if row_stop % PACKED_BIAS_TILE != 0 and row_stop != n:
+        raise ValueError(
+            f"row_stop ({row_stop}) must be a multiple of {PACKED_BIAS_TILE} or equal to N ({n})"
+        )
+
+    if out_codes.ndim != 3 or out_codes.dtype != torch.uint8:
+        raise ValueError(f"out_codes must be 3D uint8, got {tuple(out_codes.shape)} {out_codes.dtype}")
+    if out_hi.ndim != 3 or out_hi.dtype != torch.bfloat16:
+        raise ValueError(f"out_hi must be 3D bfloat16, got {tuple(out_hi.shape)} {out_hi.dtype}")
+    if out_step.ndim != 3 or out_step.dtype != torch.bfloat16:
+        raise ValueError(f"out_step must be 3D bfloat16, got {tuple(out_step.shape)} {out_step.dtype}")
+    n_pad = out_codes.shape[1]
+    if n_pad < n or n_pad % PACKED_BIAS_GROUP != 0:
+        raise ValueError(f"out_codes N_pad={n_pad} must be a multiple of {PACKED_BIAS_GROUP} and >= N={n}")
+    if tuple(out_codes.shape) != (h, n_pad, n_pad // 4):
+        raise ValueError(f"out_codes must be ({h}, {n_pad}, {n_pad // 4}), got {tuple(out_codes.shape)}")
+    expected_stat = (h, n_pad, n_pad // PACKED_BIAS_GROUP)
+    if tuple(out_hi.shape) != expected_stat:
+        raise ValueError(f"out_hi must be {expected_stat}, got {tuple(out_hi.shape)}")
+    if tuple(out_step.shape) != expected_stat:
+        raise ValueError(f"out_step must be {expected_stat}, got {tuple(out_step.shape)}")
+
+    nt = math.ceil(n / PACKED_BIAS_TILE)
+    n_row_tiles = math.ceil(r / PACKED_BIAS_TILE)
+    expected_res_codes = (n_row_tiles * nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2)
+    expected_res_scales = (n_row_tiles * nt, h, PACKED_BIAS_TILE)
+    if out_res_codes.dtype != torch.uint8 or tuple(out_res_codes.shape) != expected_res_codes:
+        raise ValueError(
+            f"out_res_codes must be uint8 {expected_res_codes}, got {tuple(out_res_codes.shape)} {out_res_codes.dtype}"
+        )
+    if out_res_scales.dtype != torch.float16 or tuple(out_res_scales.shape) != expected_res_scales:
+        raise ValueError(
+            f"out_res_scales must be float16 {expected_res_scales}, "
+            f"got {tuple(out_res_scales.shape)} {out_res_scales.dtype}"
+        )
+    dev = bias_rows.device
+    if not (
+        out_codes.device == dev
+        and out_hi.device == dev
+        and out_step.device == dev
+        and out_res_codes.device == dev
+        and out_res_scales.device == dev
+    ):
+        raise ValueError("bias_rows and all output tensors must share a device")
+    if backend not in ("torch", "triton"):
+        raise ValueError(f"backend must be 'torch' or 'triton', got {backend!r}")
+
+    if backend == "triton":
+        kernels = triton_launcher("_packed_bias_triton", bias_rows)
+        if r == 0:
+            return
+        kernels.launch_pack_u2max_and_residual_rows(
+            bias_rows, out_codes, out_hi, out_step, out_res_codes, out_res_scales, row_start, valid_k
+        )
+        return
+
+    if r == 0:
+        return
+    pad_k = n_pad - n
+    ng = n_pad // PACKED_BIAS_GROUP
+    xf = bias_rows.to(torch.float32)
+    bf = xf.to(torch.bfloat16).to(torch.float32)
+    if pad_k:
+        xf = F.pad(xf, (0, pad_k), value=0.0)
+        bf = F.pad(bf, (0, pad_k), value=0.0)
+    g = bf.reshape(h, r, ng, PACKED_BIAS_GROUP)
+
+    vk = _effective_valid_k(n, n_pad, valid_k, dev)
+    vk_g = vk.reshape(1, 1, ng, PACKED_BIAS_GROUP)
+    has_valid = vk_g.any(dim=-1, keepdim=True)
+    hi = g.masked_fill(~vk_g, -math.inf).amax(dim=-1, keepdim=True)
+    lo = g.masked_fill(~vk_g, math.inf).amin(dim=-1, keepdim=True)
+    hi = torch.where(has_valid, hi, torch.zeros_like(hi))
+    lo = torch.where(has_valid, lo, torch.zeros_like(lo))
+
+    step = _bf16_ceil(_ieee_div_const(hi - lo, 3.0).clamp_min(PACKED_BIAS_SCALE_FLOOR))
+    for _ in range(4):
+        short = (hi - 3.0 * step) > lo
+        if not bool(short.any()):
+            break
+        step = torch.where(short, _bf16_ceil(step * (1.0 + 2.0**-8)), step)
+
+    q_f = torch.where(vk_g, torch.clamp(torch.round((hi - g) / step), 0.0, 3.0), torch.zeros_like(g))
+    q_u2 = q_f.to(torch.uint8).reshape(h, r, n_pad // 4, 4)
+    packed = q_u2[..., 0] | (q_u2[..., 1] << 2) | (q_u2[..., 2] << 4) | (q_u2[..., 3] << 6)
+    out_codes[:, row_start:row_stop, :].copy_(packed)
+    out_hi[:, row_start:row_stop, :].copy_(hi.squeeze(-1).to(torch.bfloat16))
+    out_step[:, row_start:row_stop, :].copy_(step.squeeze(-1).to(torch.bfloat16))
+
+    u2_rec = (hi - q_f * step).reshape(h, r, n_pad)
+    rem = torch.where(vk.reshape(1, 1, n_pad), xf - u2_rec, torch.zeros_like(xf))
+    rem_tiles_w = rem[:, :, : nt * PACKED_BIAS_TILE]
+    pad_r = n_row_tiles * PACKED_BIAS_TILE - r
+    if pad_r:
+        rem_tiles_w = F.pad(rem_tiles_w, (0, 0, 0, pad_r), value=0.0)
+    tiles = (
+        rem_tiles_w.reshape(h, n_row_tiles, PACKED_BIAS_TILE, nt, PACKED_BIAS_TILE)
+        .permute(1, 3, 0, 2, 4)
+        .reshape(n_row_tiles * nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE)
+    )
+    amax = tiles.abs().amax(dim=-1, keepdim=True)
+    nz = amax > 0.0
+    raw_sc = torch.where(
+        nz,
+        _ieee_div_const(amax, float(PACKED_BIAS_INT4_BIAS)).clamp_max(PACKED_BIAS_FP16_MAX),
+        torch.ones_like(amax),
+    )
+    sc_f16 = raw_sc.to(torch.float16).float()
+    scale = torch.where(
+        nz,
+        torch.where(sc_f16 > 0.0, sc_f16, raw_sc.clamp_min(PACKED_BIAS_SCALE_FLOOR)),
+        torch.ones_like(amax),
+    )
+    q_s = torch.where(
+        nz,
+        torch.clamp(torch.round(tiles / scale), -float(PACKED_BIAS_INT4_BIAS), float(PACKED_BIAS_INT4_BIAS)),
+        torch.zeros_like(tiles),
+    )
+    q_u4 = (q_s + float(PACKED_BIAS_INT4_BIAS)).to(torch.uint8).reshape(
+        n_row_tiles * nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2, 2
+    )
+    res_codes = q_u4[..., 0] | (q_u4[..., 1] << 4)
+    res_scales = torch.where(nz, scale, torch.zeros_like(scale)).squeeze(-1).to(torch.float16)
+    out_res_codes.copy_(res_codes)
+    out_res_scales.copy_(res_scales)
+
+
+def pack_u2max_and_residuals(
+    bias: torch.Tensor,
+    *,
+    valid_k: torch.Tensor | None = None,
+    backend: str = "torch",
+) -> tuple[PackedU2MaxBias, torch.Tensor, torch.Tensor]:
+    """Bit-pack ``bias [H, N, N]`` into ``PackedU2MaxBias`` plus all ``[NT*NT, H, 16, 8]`` INT4 residual tiles."""
+    if bias.ndim != 3 or bias.shape[1] != bias.shape[2]:
+        raise ValueError(f"expected [H, N, N] bias, got {tuple(bias.shape)}")
+    h, n, _ = bias.shape
+    n_pad = padded_size(n, PACKED_BIAS_GROUP)
+    nt = math.ceil(n / PACKED_BIAS_TILE)
+    out_codes = torch.zeros((h, n_pad, n_pad // 4), dtype=torch.uint8, device=bias.device)
+    out_hi = torch.zeros((h, n_pad, n_pad // PACKED_BIAS_GROUP), dtype=torch.bfloat16, device=bias.device)
+    out_step = torch.zeros((h, n_pad, n_pad // PACKED_BIAS_GROUP), dtype=torch.bfloat16, device=bias.device)
+    out_res_codes = torch.empty((nt * nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2), dtype=torch.uint8, device=bias.device)
+    out_res_scales = torch.empty((nt * nt, h, PACKED_BIAS_TILE), dtype=torch.float16, device=bias.device)
+    pack_u2max_and_residual_rows(
+        bias, out_codes, out_hi, out_step, out_res_codes, out_res_scales, 0, valid_k=valid_k, backend=backend
+    )
+    return PackedU2MaxBias(codes=out_codes, hi=out_hi, step=out_step, n=n), out_res_codes, out_res_scales
+
+
+def unpack_sparse_residual(sparse_res: SparseResidualTiles, n: int) -> torch.Tensor:
+    """Reference FP32 dense reconstruction of active sparse ``16x16`` residual tiles to ``[H, N, N]``."""
+    if not isinstance(sparse_res, SparseResidualTiles):
+        raise TypeError(f"expected SparseResidualTiles, got {type(sparse_res).__name__}")
+    _check_pos_int(n, "n")
+    expected_nt = math.ceil(n / PACKED_BIAS_TILE)
+    if sparse_res.nt != expected_nt:
+        raise ValueError(f"sparse_res nt={sparse_res.nt} != ceil({n} / {PACKED_BIAS_TILE})={expected_nt}")
+    h = sparse_res.codes.shape[1]
+    nt = sparse_res.nt
+    device = sparse_res.codes.device
+    if sparse_res.k_active == 0:
+        return torch.zeros((h, n, n), dtype=torch.float32, device=device)
+    k = sparse_res.k_active
+    c = sparse_res.codes[:k]
+    s = sparse_res.scales[:k].float()
+    c0 = (c & 15).to(torch.float32) - float(PACKED_BIAS_INT4_BIAS)
+    c1 = ((c >> 4) & 15).to(torch.float32) - float(PACKED_BIAS_INT4_BIAS)
+    q = torch.stack([c0, c1], dim=-1).reshape(k, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE)
+    tiles = q * s.unsqueeze(-1)
+    grid = torch.zeros((nt * nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE), dtype=torch.float32, device=device)
+    slot_flat = sparse_res.slot_map.reshape(-1)
+    active_pos = torch.nonzero(slot_flat >= 0, as_tuple=False).squeeze(-1)
+    if active_pos.numel() > 0:
+        slot_idx = slot_flat[active_pos].to(torch.long)
+        grid[active_pos] = tiles[slot_idx]
+    dense = grid.reshape(nt, nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE).permute(2, 0, 3, 1, 4)
+    return dense.reshape(h, nt * PACKED_BIAS_TILE, nt * PACKED_BIAS_TILE)[:, :n, :n].contiguous()
+
+
+def unpack_u2max_bias(
+    packed: PackedU2MaxBias,
+    sparse_res: SparseResidualTiles | None = None,
+) -> torch.Tensor:
+    """Reference FP32 unpack of :class:`PackedU2MaxBias` (plus optional sparse residuals) to ``[H, N, N]``."""
+    if not isinstance(packed, PackedU2MaxBias):
+        raise TypeError(f"expected PackedU2MaxBias, got {type(packed).__name__}")
+    h, n_pad, n4 = packed.codes.shape
+    c0 = (packed.codes & 3).to(torch.float32)
+    c1 = ((packed.codes >> 2) & 3).to(torch.float32)
+    c2 = ((packed.codes >> 4) & 3).to(torch.float32)
+    c3 = ((packed.codes >> 6) & 3).to(torch.float32)
+    q = torch.stack([c0, c1, c2, c3], dim=-1).reshape(h, n_pad, (n4 * 4) // PACKED_BIAS_GROUP, PACKED_BIAS_GROUP)
+    rec = (packed.hi.float().unsqueeze(-1) - q * packed.step.float().unsqueeze(-1)).reshape(h, n_pad, n_pad)
+    out = rec[:, : packed.n, : packed.n].contiguous()
+    if sparse_res is not None:
+        if sparse_res.codes.device != packed.codes.device:
+            raise ValueError("packed and sparse_res must share a device")
+        if sparse_res.codes.shape[1] != h:
+            raise ValueError(f"sparse_res heads {sparse_res.codes.shape[1]} != packed heads {h}")
+        if sparse_res.k_active > 0:
+            out = out + unpack_sparse_residual(sparse_res, packed.n)
+    return out
+
+
+# ------------------------------------------------------------------ Fused Packed-Bias FlashAttention
+
+
+def _unwrap_packed_bias(
+    packed_bias: PackedInt4Bias | PackedU2MaxBias | PackedBlockBias,
+) -> tuple[PackedInt4Bias | PackedU2MaxBias, SparseResidualTiles | None]:
+    if isinstance(packed_bias, PackedBlockBias):
+        return packed_bias.base, packed_bias.sparse_res
+    if isinstance(packed_bias, (PackedInt4Bias, PackedU2MaxBias)):
+        return packed_bias, None
+    raise TypeError(
+        f"packed_bias must be PackedInt4Bias, PackedU2MaxBias or PackedBlockBias, got {type(packed_bias).__name__}"
+    )
+
+
+def packed_bias_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    packed_bias: PackedInt4Bias | PackedU2MaxBias | PackedBlockBias,
+    key_mask: torch.Tensor | None = None,
+    *,
+    mask_mode: str,
+    scale: float | None = None,
+    mask_value: float = ADDITIVE_MASK_VALUE,
+    allow_tf32: bool = False,
+    rows: int = 1,
+    backend: str = "torch",
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """FlashAttention on ``[B, H, N, D]`` reading a packed ``INT4`` or ``u2_max`` (+ sparse residual) bias.
+
+    ``mask_mode`` is required and only ``"additive"`` (AF3's diffusion additive ``1e9`` mask) is implemented.
+    ``rows`` in ``(1, 2, 3)`` serves ``rows`` samples per Triton CTA sharing one bias unpack; ``float32``
+    requires ``rows=1`` so shared memory fits ``RTX_4090_SHARED_MEMORY``. ``backend="torch"`` unpacks in FP32
+    and delegates to ``reference_attention``. ``backend="triton"`` requires CUDA (or ``TRITON_INTERPRET=1``)
+    and never falls back silently.
+    """
+    if mask_mode != "additive":
+        raise NotImplementedError(
+            f"packed_bias_attention only implements mask_mode='additive', got {mask_mode!r}"
+        )
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows not in PACKED_BIAS_ROWS:
+        raise ValueError(f"rows must be one of {PACKED_BIAS_ROWS}, got {rows!r}")
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError("q, k, v must be [B, H, N, D]")
+    if k.shape != q.shape or v.shape != q.shape:
+        raise ValueError(f"q, k, v must share shape [B, H, N, D], got {tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}")
+    if not (q.dtype == k.dtype == v.dtype) or q.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        raise TypeError("q, k, v must share a float32, bfloat16 or float16 dtype")
+    if q.dtype == torch.float32 and rows > 1:
+        raise ValueError(f"float32 packed_bias_attention requires rows=1, got rows={rows}")
+    if not (q.device == k.device == v.device):
+        raise ValueError("q, k, v must share a device")
+
+    b, h, n, d = q.shape
+    base, sparse_res = _unwrap_packed_bias(packed_bias)
+    if base.n != n or base.num_heads != h:
+        raise ValueError(
+            f"packed_bias has (H={base.num_heads}, N={base.n}), incompatible with q {tuple(q.shape)}"
+        )
+    if base.codes.device != q.device:
+        raise ValueError(f"packed_bias ({base.codes.device}) and q ({q.device}) must share a device")
+    if sparse_res is not None:
+        if sparse_res.codes.device != q.device:
+            raise ValueError("sparse_res and q must share a device")
+        if sparse_res.codes.shape[1] != h or sparse_res.nt != math.ceil(n / PACKED_BIAS_TILE):
+            raise ValueError("sparse_res dimensions are incompatible with q")
+    if key_mask is not None:
+        if key_mask.shape != (b, n):
+            raise ValueError(f"key_mask must be ({b}, {n}), got {tuple(key_mask.shape)}")
+        if key_mask.device != q.device:
+            raise ValueError("key_mask and q must share a device")
+    if out is not None:
+        if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
+            raise ValueError(f"out must match q shape/dtype/device, got {tuple(out.shape)} {out.dtype} {out.device}")
+
+    if backend == "torch":
+        if isinstance(base, PackedU2MaxBias):
+            bias = unpack_u2max_bias(base, sparse_res)
+        else:
+            bias = unpack_int4_bias(base)
+            if sparse_res is not None and sparse_res.k_active > 0:
+                bias = bias + unpack_sparse_residual(sparse_res, n)
+        result = reference_attention(
+            q,
+            k,
+            v,
+            bias=bias[None].expand(b, h, n, n),
+            key_mask=key_mask,
+            scale=scale,
+            mask_mode="additive",
+            mask_value=mask_value,
+        )
+        return result if out is None else out.copy_(result)
+
+    if backend != "triton":
+        raise ValueError(f"backend must be 'torch' or 'triton', got {backend!r}")
+
+    kernels = triton_launcher("_packed_bias_triton", q)
+    eff_scale = 1.0 / math.sqrt(d) if scale is None else float(scale)
+    return kernels.launch_attention(
+        q,
+        k,
+        v,
+        base,
+        sparse_res,
+        key_mask,
+        eff_scale,
+        float(mask_value),
+        is_u2max=isinstance(base, PackedU2MaxBias),
+        allow_tf32=allow_tf32,
+        rows=rows,
+        out=out,
+    )
