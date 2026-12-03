@@ -374,7 +374,7 @@ def confidence(params, s_inputs, s, z, x_pred, feats, pred_distogram_logits, pai
         if getattr(pairformer, "streamed", False):
             # One host grid holds every sample's confidence pair in turn, so its pages are locked once.
             grid = HostGrid(n, bands.channels(z), pairformer.dtype, pin=s.device.type == "cuda")
-            if trimul_tiles and getattr(pairformer, "backend", "triton") == "triton":
+            if trimul_tiles and getattr(pairformer, "backend", "triton") in ("triton", "cute"):
                 slabs = HostSlabs(n, bands.channels(z), pairformer.dtype, pin=s.device.type == "cuda")
         for sample in range(samples):
             x = x_pred[sample:sample + 1]

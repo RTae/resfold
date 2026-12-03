@@ -63,8 +63,8 @@ def _resolve_cute_fp16(spec, *, dtype, dim: int, backend: str, mask_mode: str, b
     if dim != triattn_cute.DIMS:
         # AF3's template pair stack uses head_dim=16; keep it on flash_attention while Pairformer (dim=32) uses SM90 CuTe.
         return None
-    if backend != "triton":
-        raise NotImplementedError(f"attention_cute_fp16 requires backend='triton', got {backend!r}")
+    if backend not in ("triton", "cute"):
+        raise NotImplementedError(f"attention_cute_fp16 requires backend 'triton' or 'cute', got {backend!r}")
     if dtype not in (torch.bfloat16, torch.float16):
         raise NotImplementedError(f"attention_cute_fp16 requires bfloat16 or float16 inputs, got {dtype}")
     if mask_mode != "where" or not bias_from_untransposed:
@@ -197,7 +197,7 @@ class TriangleAttentionBands:
         if self._cute_fp16 is None:
             return bias
         self._cute_staged = triattn_cute.stage_call_fp16(
-            bias, self.dim ** -0.5, self._cute_key_mask_bool, backend="triton",
+            bias, self.dim ** -0.5, self._cute_key_mask_bool, backend=self.backend,
         )
         self._cute_all_bits = triattn_cute.row_flags(self._cute_key_mask_bool)
         return self._cute_staged

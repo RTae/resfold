@@ -499,7 +499,7 @@ def resfold_fold(
     )
     fast = cfg.fast_policy(dtype=torch.bfloat16, device=device, plan=plan)
     policy = replace(fast, single_dtype=torch.float32)
-    use_trimul_tiles = plan.trimul_tiles and policy.backend == "triton"
+    use_trimul_tiles = plan.trimul_tiles and policy.backend in ("triton", "cute")
     return _fold_body(
         params,
         feats,

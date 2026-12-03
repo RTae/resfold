@@ -65,6 +65,7 @@ def test_resfold_config_validation_and_cute_refusal():
 
 def test_cute_device_check_and_fast_policy_mocked_capabilities(monkeypatch):
     cute_cfg = ResFoldConfig(backend="cute")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (8, 9))
     with pytest.raises(RuntimeError, match="SM90"):
         cute_cfg.check_cute_device("cuda:0")
@@ -73,10 +74,16 @@ def test_cute_device_check_and_fast_policy_mocked_capabilities(monkeypatch):
     assert cute_cfg.check_cute_device("cuda:0") == CHAMPION_PRESET
     plan = cute_cfg.resolve_plan(32768, "cpu")
     policy = cute_cfg.fast_policy(device="cuda:0", plan=plan)
-    assert policy.backend == "triton"
+    assert policy.backend == "cute"
     assert policy.triangle_attention_cute == CHAMPION_PRESET
     assert policy.stream_pair_logits is True
     assert policy.trimul_tile_a_budget_gib == 12.0
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 0))
+    assert cute_cfg.check_cute_device("cuda:0") is None
+    sm120_policy = cute_cfg.fast_policy(device="cuda:0", plan=plan)
+    assert sm120_policy.backend == "cute"
+    assert sm120_policy.triangle_attention_cute is None
 
 
 def test_resolve_plan_auto_thresholds_and_overrides():
@@ -318,3 +325,25 @@ def test_resfold_fold_host_mode_parity_all_models_cpu(random_af3_params):
     finally:
         emb_want["pair"].close()
         emb_got["pair"].close()
+
+
+def test_resfold_config_cute_device_check_and_policy_dispatch(monkeypatch):
+    from src.kernels.triattn_cute import CHAMPION_PRESET
+
+    cfg = ResFoldConfig(backend="cute")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 9))
+    with pytest.raises(RuntimeError, match="SM90"):
+        cfg.check_cute_device("cuda:0")
+    with pytest.raises(RuntimeError, match="SM90"):
+        cfg.fast_policy(device="cuda:0")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (9, 0))
+    assert cfg.check_cute_device("cuda:0") == CHAMPION_PRESET
+    p_sm90 = cfg.fast_policy(device="cuda:0")
+    assert p_sm90.backend == "cute" and p_sm90.triangle_attention_cute == CHAMPION_PRESET
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (12, 0))
+    assert cfg.check_cute_device("cuda:0") is None
+    p_sm120 = cfg.fast_policy(device="cuda:0")
+    assert p_sm120.backend == "cute" and p_sm120.triangle_attention_cute is None

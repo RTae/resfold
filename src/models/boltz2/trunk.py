@@ -248,7 +248,7 @@ def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_
     slabs = None
     msa_placement = "pinned" if (trimul_tiles and pin) else "device"
     try:
-        if trimul_tiles and policy.backend == "triton":
+        if trimul_tiles and policy.backend in ("triton", "cute"):
             slabs = HostSlabs(n, config.token_z, policy.dtype, pin=pin)
         if residual_pair_format is not None:
             stream = ResidualPairStream(

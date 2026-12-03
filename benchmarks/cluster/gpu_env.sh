@@ -22,9 +22,13 @@ else                                    # ja: the torch wheel brings its own CUD
   SF_INPUTS=$SF_DATA/inputs
 fi
 export SF_REPO=${SF_REPO:-/home/tae/resfold}
-# Reuse the preinstalled CUDA/Triton environment on the cluster unless PY is set,
-# and import resfold strictly from SF_REPO below.
-export PY=${PY:-/home/tae/boltz-cp/.venv/bin/python}
+# Use the CuTe DSL 4.5.2 / CUDA 13 environment when BACKEND=cute on fuse;
+# otherwise reuse the preinstalled CUDA/Triton environment on the cluster unless PY is set.
+if [[ -d /mnt/fuse4_data/tae ]] && [[ "${BACKEND:-}" == "cute" || "${RESFOLD_BACKEND:-}" == "cute" ]]; then
+  export PY=${PY:-/mnt/fuse4_data/tae/venvs/streamfold-cute020-py312-20261028/bin/python}
+else
+  export PY=${PY:-/home/tae/boltz-cp/.venv/bin/python}
+fi
 export TRITON_CACHE_DIR=$SF_DATA/cache/triton-resfold
 export STREAMFOLD_AF3_REFERENCE_DIR=$SF_DATA/streamfold-reference
 # The venv installs streamfold in editable mode from /home. Import the package from SF_REPO

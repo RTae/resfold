@@ -23,6 +23,7 @@ import math
 
 import torch
 
+from src.kernels._cute_common import cute_launcher
 from src.kernels._triton_common import triton_launcher
 from src.kernels.constants import (
     ADDITIVE_MASK_VALUE,
@@ -100,9 +101,9 @@ def flash_attention(q, k, v, *, bias=None, key_mask=None, scale=None, mask_mode,
         result = reference_attention(q, k, v, bias=bias, key_mask=key_mask, scale=scale, mask_mode=mask_mode,
                                      mask_value=mask_value)
         return result if out is None else out.copy_(result)
-    if backend != "triton":
-        raise ValueError("backend must be 'torch' or 'triton'")
-    kernels = triton_launcher("_flash_triton", q)
+    if backend not in ("triton", "cute"):
+        raise ValueError("backend must be 'torch', 'triton', or 'cute'")
+    kernels = cute_launcher("_flash_cute", q) if backend == "cute" else triton_launcher("_flash_triton", q)
     scale = 1.0 / math.sqrt(q.shape[-1]) if scale is None else float(scale)
     # The default tile was measured inside the real triangle attention (constants.py, QUERY_BLOCK_ROWS).
     block_q, block_k = block_q or QUERY_BLOCK_ROWS, block_k or FLASH_BLOCK_K

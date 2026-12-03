@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import torch
 
+from src.kernels._cute_common import cute_launcher
 from src.kernels._triton_common import triton_launcher
 from src.kernels.constants import LAYER_NORM_EPS
 from src.kernels.primitives import layer_norm, linear
@@ -51,9 +52,9 @@ def layer_norm_linear(x, scale, offset, weight, *, bias=None, out=None, eps=LAYE
     if backend == "torch":
         y = linear(layer_norm(x, scale, offset, eps=eps, fast_variance=fast_variance), weight, bias)
         return y if out is None else out.copy_(y)
-    if backend != "triton":
-        raise ValueError("backend must be 'torch' or 'triton'")
-    kernels = triton_launcher("_linear_triton", x)
+    if backend not in ("triton", "cute"):
+        raise ValueError("backend must be 'torch', 'triton', or 'cute'")
+    kernels = cute_launcher("_linear_cute", x) if backend == "cute" else triton_launcher("_linear_triton", x)
     if out is None:
         out = torch.empty(shape, device=x.device, dtype=x.dtype)
     kernels.ln_linear(_as_3d(x, "x"), scale, offset, weight.to(x.dtype),
@@ -83,9 +84,9 @@ def gated_projection(o, gate, weight, *, residual=None, out=None, backend="torch
         if residual is not None:
             y = residual + y
         return y if out is None else out.copy_(y)
-    if backend != "triton":
-        raise ValueError("backend must be 'torch' or 'triton'")
-    kernels = triton_launcher("_linear_triton", o)
+    if backend not in ("triton", "cute"):
+        raise ValueError("backend must be 'torch', 'triton', or 'cute'")
+    kernels = cute_launcher("_linear_cute", o) if backend == "cute" else triton_launcher("_linear_triton", o)
     if out is None:
         out = torch.empty(shape, device=o.device, dtype=o.dtype)
     kernels.gated_projection(o.view(-1, k), gate.view(-1, k) if gate is not None else None, weight.to(o.dtype),

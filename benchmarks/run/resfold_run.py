@@ -897,13 +897,9 @@ def main(argv: list[str] | None = None) -> int:
     if backend in ("triton", "cute") and device.type != "cuda":
         raise RuntimeError(f"--backend {backend} requires CUDA")
     if backend == "cute":
-        if args.model != "af3" or args.arm == "control_bf16":
-            raise RuntimeError(
-                f"--backend cute supports only af3 with resfold arms (got {args.model}/{args.arm})"
-            )
-        cap = torch.cuda.get_device_capability(device)
-        if cap != (9, 0):
-            raise RuntimeError(f"--backend cute requires a Hopper SM90 CUDA device, got SM{cap[0]}{cap[1]}")
+        from src.kernels._cute_common import check_cute_device
+
+        check_cute_device(device)
     args.backend = backend
 
     arm = e2e_driver.ARM_SPECS[args.arm]

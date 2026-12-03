@@ -434,12 +434,12 @@ def _token_bias_projection(token_bias_projection: str | None, attention_backend:
     """The checked product of :data:`TOKEN_BIAS_PROJECTIONS`. ``None`` follows ``attention_backend``: the fixed-tile
     ``"triton"`` product on a flash attention backend, ``"torch"`` or ``"triton"``, and ``"cublas"`` without one."""
     if token_bias_projection is None:
-        token_bias_projection = "triton" if attention_backend in ("torch", "triton") else "cublas"
+        token_bias_projection = "triton" if attention_backend in ("torch", "triton", "cute") else "cublas"
     if token_bias_projection not in TOKEN_BIAS_PROJECTIONS:
         raise ValueError(f"token_bias_projection must be one of {TOKEN_BIAS_PROJECTIONS}, got {token_bias_projection!r}")
-    if token_bias_projection == "triton" and attention_backend not in ("torch", "triton"):
+    if token_bias_projection == "triton" and attention_backend not in ("torch", "triton", "cute"):
         raise ValueError("token_bias_projection='triton' runs on the flash attention backend: pass "
-                         "attention_backend 'triton', or 'torch' for its reference")
+                         "attention_backend 'triton', 'cute', or 'torch' for its reference")
     return token_bias_projection
 
 
@@ -561,9 +561,9 @@ def diffusion_transformer(p: ParamScope, act, mask, single_cond, pair_cond, *, n
         if not (pair_logits is None and pair_act is None and query_band_rows is None):
             raise ValueError("packed_logit_blocks gives every block's logits: it takes no pair_logits, pair_act or "
                              "query_band_rows")
-        if attention_backend not in ("torch", "triton"):
+        if attention_backend not in ("torch", "triton", "cute"):
             raise ValueError("packed_logit_blocks runs on the flash attention backend: pass attention_backend "
-                             "'triton' or 'torch'")
+                             "'triton', 'cute', or 'torch'")
     token_bias_projection = _token_bias_projection(token_bias_projection, attention_backend)
     if query_band_rows is not None:
         if token_bias_projection != "triton":
@@ -728,9 +728,9 @@ def diffusion_static(p, batch: Mapping, embeddings: Mapping, *, use_conditioning
             raise ValueError("packed_cache cannot be combined with host_logits")
         if cache_dtype != torch.float32:
             raise ValueError("packed_cache cannot be combined with cache_dtype")
-        if attention_backend not in ("torch", "triton"):
-            raise ValueError("packed_cache runs on the flash attention backend: pass attention_backend 'triton' "
-                             "or 'torch'")
+        if attention_backend not in ("torch", "triton", "cute"):
+            raise ValueError("packed_cache runs on the flash attention backend: pass attention_backend 'triton', "
+                             "'cute', or 'torch'")
         if token_bias_projection != "triton":
             raise ValueError("packed_cache projects pair logits on the fixed-tile product: token_bias_projection "
                              "must be 'triton'")
@@ -1336,9 +1336,9 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
         raise ValueError("offload_pair needs cache_pair_cond: without it every denoiser call reads the pair")
     if host_pair and not cache_pair_cond:
         raise ValueError("host_pair needs cache_pair_cond: without it every denoiser call reads the pair")
-    if offload_whole and attention_backend not in ("torch", "triton"):
-        raise ValueError("offload_whole runs on the flash attention backend: pass attention_backend 'triton', or "
-                         "'torch' for its reference")
+    if offload_whole and attention_backend not in ("torch", "triton", "cute"):
+        raise ValueError("offload_whole runs on the flash attention backend: pass attention_backend 'triton', "
+                         "'cute', or 'torch' for its reference")
     token_bias_projection = _token_bias_projection(token_bias_projection, attention_backend)
     if offload_whole:
         if token_bias_projection != "triton":
@@ -1349,14 +1349,14 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
                              "cache_static")
         if band_rows is None or band_rows < 1:
             raise ValueError("offload_whole needs band_rows, the rows of one band")
-        if attention_backend == "triton" and band_rows % QUERY_BLOCK_ROWS:
-            raise ValueError("with the Triton backend, offload_whole needs band_rows that are a multiple of the flash "
+        if attention_backend in ("triton", "cute") and band_rows % QUERY_BLOCK_ROWS:
+            raise ValueError("with the Triton/CuTe backend, offload_whole needs band_rows that are a multiple of the flash "
                              f"kernel's query block of {QUERY_BLOCK_ROWS} rows, which is also the row tile of the "
                              f"fixed-tile projection, got {band_rows}")
     if cache_dtype == torch.bfloat16:
-        if attention_backend not in ("torch", "triton"):
+        if attention_backend not in ("torch", "triton", "cute"):
             raise ValueError("the BF16 cache runs on the flash attention backend: pass attention_backend 'triton', "
-                             "or 'torch' for its reference")
+                             "'cute', or 'torch' for its reference")
         if not (cache_pair_cond and cache_static):
             raise ValueError("the BF16 cache is part of the static build: it needs cache_pair_cond and cache_static")
         if band_rows is None or band_rows < 1:
@@ -1374,9 +1374,9 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
             raise ValueError("packed_cache caches packed pair logits in store mode: it needs cache_pair_logits")
         if cache_dtype != torch.float32:
             raise ValueError("packed_cache cannot be combined with cache_dtype")
-        if attention_backend not in ("torch", "triton"):
+        if attention_backend not in ("torch", "triton", "cute"):
             raise ValueError("packed_cache runs on the flash attention backend: pass attention_backend 'triton', "
-                             "or 'torch' for its reference")
+                             "'cute', or 'torch' for its reference")
         if token_bias_projection != "triton":
             raise ValueError("packed_cache projects pair logits on the fixed-tile product: token_bias_projection "
                              "must be 'triton'")

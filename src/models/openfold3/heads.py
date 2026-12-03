@@ -210,7 +210,7 @@ def confidence_heads(params: OpenFold3Params, batch: dict, s_input, s_trunk, z_t
     grid = HostGrid(n, z_trunk.channels, policy.dtype, pin=device.type == "cuda") if stream_pairformer else None
     slabs = (
         HostSlabs(n, z_trunk.channels, policy.dtype, pin=device.type == "cuda")
-        if stream_pairformer and trimul_tiles and policy.backend == "triton"
+        if stream_pairformer and trimul_tiles and policy.backend in ("triton", "cute")
         else None
     )
     try:

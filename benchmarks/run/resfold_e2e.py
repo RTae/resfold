@@ -787,7 +787,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--trimul-band", type=int, default=256, help="Triangle-multiplication band size")
     p.add_argument("--seed", type=int, default=42, help="Shared PRNG seed across arms")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu", help="Target torch device")
-    p.add_argument("--backend", default="auto", choices=("auto", "torch", "triton"), help="Attention & kernel backend")
+    p.add_argument("--backend", default="auto", choices=("auto", "torch", "triton", "cute"), help="Attention & kernel backend")
     p.add_argument("--r-cut", type=float, default=DEFAULT_CONTACT_RADIUS, help="3D contact radius in Angstrom")
     p.add_argument("--sigma-cut", type=float, default=DEFAULT_SIGMA_CUT, help="Noise threshold for sparse residuals")
     p.add_argument(
@@ -938,8 +938,8 @@ def main(argv: list[str] | None = None) -> int:
     if device.type == "cuda" and not torch.cuda.is_available():
         parser.error("--device cuda requested, but CUDA is unavailable")
     backend = ("triton" if device.type == "cuda" else "torch") if args.backend == "auto" else args.backend
-    if backend == "triton" and device.type != "cuda":
-        parser.error("--backend triton requires a CUDA device")
+    if backend in ("triton", "cute") and device.type != "cuda":
+        parser.error(f"--backend {backend} requires a CUDA device")
     if args.recycles < 0 or args.steps < 2 or args.samples < 1:
         parser.error("--recycles must be >= 0, --steps >= 2, and --samples >= 1")
 

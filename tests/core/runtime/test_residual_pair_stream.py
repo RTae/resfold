@@ -326,6 +326,7 @@ def test_stream_host_hi_placement_and_cute_device_check_on_cpu(monkeypatch):
 
     with pytest.raises(RuntimeError, match="SM90"):
         ResidualPairStream(n, "cpu", band, backend="cute")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (8, 9))
     with pytest.raises(RuntimeError, match="SM90"):
         ResidualPairStream(n, "cuda:0", band, backend="cute")

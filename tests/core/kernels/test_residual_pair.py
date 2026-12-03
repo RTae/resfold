@@ -165,13 +165,13 @@ def test_residual_pair_validation_and_no_silent_triton_fallback(monkeypatch):
     with pytest.raises(ValueError, match="z_lo_band"):
         pack_residual_pair_band(band, z_hi, z_lo.transpose(0, 1), fmt="mxfp8_i4lo", backend="torch")
 
-    with pytest.raises(NotImplementedError, match="CUTLASS CuTe"):
+    with pytest.raises(RuntimeError, match="SM90"):
         pack_residual_pair_band(band, z_hi, z_lo, fmt="mxfp8_i4lo", backend="cute")
-    with pytest.raises(NotImplementedError, match="CUTLASS CuTe"):
+    with pytest.raises(RuntimeError, match="SM90"):
         pack_residual_pair_add_band(band, band, z_hi, z_lo, fmt="mxfp8_i4lo", backend="cute")
-    with pytest.raises(NotImplementedError, match="CUTLASS CuTe"):
+    with pytest.raises(RuntimeError, match="SM90"):
         unpack_residual_pair_band(z_hi, z_lo, out=torch.empty_like(band), fmt="mxfp8_i4lo", backend="cute")
-    with pytest.raises(NotImplementedError, match="CUTLASS CuTe"):
+    with pytest.raises(RuntimeError, match="SM90"):
         unpack_residual_pair_hi_band(z_hi, out=torch.empty_like(band), fmt="mxfp8_i4lo", backend="cute")
 
     monkeypatch.delenv("TRITON_INTERPRET", raising=False)

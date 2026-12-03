@@ -236,8 +236,8 @@ def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding,
         if mode != "store":
             raise ValueError(f"packed_cache={packed_cache!r} stores packed pair logits and requires mode='store', "
                              f"got {mode!r}")
-        if backend not in ("torch", "triton"):
-            raise ValueError(f"packed_cache requires backend 'triton' or 'torch', got {backend!r}")
+        if backend not in ("torch", "triton", "cute"):
+            raise ValueError(f"packed_cache requires backend 'triton', 'cute', or 'torch', got {backend!r}")
         writer_band_rows = band_rows if band_rows is not None else n
         if writer_band_rows < 1:
             raise ValueError(f"band_rows must be positive, got {writer_band_rows}")

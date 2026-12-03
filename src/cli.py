@@ -29,6 +29,7 @@ def _doctor():
         "resfold": __version__, "torch": torch.__version__,
         "cuda_available": torch.cuda.is_available(), "cuda_runtime": torch.version.cuda,
         "triton_installed": importlib.util.find_spec("triton") is not None,
+        "cute_dsl_installed": importlib.util.find_spec("cutlass") is not None,
         "gpus": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],
     }
 

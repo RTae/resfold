@@ -1018,8 +1018,12 @@ def _run_worker(args) -> int:
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable for --device cuda")
     backend = ("triton" if device.type == "cuda" else "torch") if args.backend == "auto" else args.backend
-    if backend == "triton" and device.type != "cuda":
-        raise RuntimeError("--backend triton requires CUDA")
+    if backend in ("triton", "cute") and device.type != "cuda":
+        raise RuntimeError(f"--backend {backend} requires CUDA")
+    if backend == "cute":
+        from src.kernels._cute_common import check_cute_device
+
+        check_cute_device(device)
     args.backend = backend
 
     cell_dir = Path(args.worker_cell_dir)

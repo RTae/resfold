@@ -11,6 +11,7 @@ from functools import cache
 
 import torch
 
+from src.kernels._cute_common import cute_launcher
 from src.kernels.constants import (
     SM90_BLOCKS,
     SM90_KEY_TILE,
@@ -275,6 +276,12 @@ def stage_bias_fp16(
     n_qt, n_kt = -(-n // SM90_QUERY_TILE), -(-n // SM90_KEY_TILE)
     inv_scale = float(1.0 / scale)
 
+    if backend == "cute":
+        kernels = cute_launcher("_flash_cute", bias)
+        staged = torch.empty((heads, n_qt, n_kt, 4, 2, 2, 128, 4), dtype=torch.int32, device=bias.device)
+        kernels.stage_bias_fp16(bias, inv_scale, key_valid, staged)
+        return staged
+
     use_triton = (backend == "triton") or (backend == "auto" and bias.is_cuda)
     if use_triton:
         if not bias.is_cuda:
@@ -302,7 +309,7 @@ def stage_bias_fp16(
         )
         return staged
 
-    if backend not in ("auto", "torch"):
+    if backend not in ("auto", "torch", "cute"):
         raise ValueError(f"unsupported backend {backend!r}")
     dev = bias.device
     staged = torch.empty((heads, n_qt, n_kt, 4, 2, 2, 128, 4), dtype=torch.int32, device=dev)

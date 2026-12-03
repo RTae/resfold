@@ -73,11 +73,10 @@ class ResidualPairStream(BandStream):
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
         if backend == "cute":
-            if dev.type != "cuda" or torch.cuda.get_device_capability(dev) != (9, 0):
-                raise RuntimeError(
-                    f"ResidualPairStream(backend='cute') requires a CUDA SM90 (9, 0) device, got {dev}; no fallback"
-                )
-            kernel_backend = "triton"
+            from src.kernels._cute_common import check_cute_device
+
+            check_cute_device(dev)
+            kernel_backend = "cute"
         else:
             kernel_backend = backend
         if kernel_backend == "triton" and dev.type != "cuda" and os.environ.get("TRITON_INTERPRET") != "1":

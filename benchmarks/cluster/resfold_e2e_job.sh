@@ -9,6 +9,7 @@
 #
 # Optional environment overrides:
 #   RESFOLD_MODEL=af3|boltz2|openfold3|all   (default: all)
+#   RESFOLD_BACKEND=triton|cute|torch        (default: triton)
 #   RESFOLD_ARMS=control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered
 #   RESFOLD_SYNTHETIC=0|1                   (default: 0; uses real prepared batches when present)
 #   RESFOLD_DATA_DIR=...                    (default: /home/tae/protein-sequence-input-data)
@@ -26,6 +27,7 @@
 set -euo pipefail
 
 REPO="${SF_REPO:-/home/tae/resfold}"
+export RESFOLD_BACKEND="${RESFOLD_BACKEND:-triton}"
 # Sources card_guard.sh (enforces PCI bus / requeues wrong cards), loads cuda@12.9.0,
 # sets SF_DATA=/mnt/fuse4_data/tae, TRITON_CACHE_DIR, SF_REPO=/home/tae/resfold, PY, PYTHONPATH.
 source "$REPO/benchmarks/cluster/gpu_env.sh"
@@ -144,7 +146,7 @@ run_one_model() {
     --band-rows "$RESFOLD_BAND_ROWS"
     --trimul-band "$RESFOLD_TRIMUL_BAND"
     --device cuda
-    --backend triton
+    --backend "$RESFOLD_BACKEND"
     --out "$out_json"
   )
   if [[ -n "$explicit_input" && -e "$explicit_input" ]]; then

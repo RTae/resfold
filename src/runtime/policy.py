@@ -30,7 +30,7 @@ class FastPolicy:
     (``pairformer.py:105-111`` at v2.2.1). ``transition_band_rows`` runs each transition in bands of that many
     rows of its first axis (``ops.transition``), as OpenDDE's 384 channels need, and ``None`` in one call."""
 
-    backend: Literal["torch", "triton"] = "triton"
+    backend: Literal["torch", "triton", "cute"] = "triton"
     dtype: torch.dtype = torch.bfloat16
     band_rows: int = DEFAULT_BAND_ROWS
     trimul_band_rows: int | None = None
@@ -42,8 +42,8 @@ class FastPolicy:
     trimul_tile_a_budget_gib: float | None = None
 
     def __post_init__(self):
-        if self.backend not in ("torch", "triton"):
-            raise ValueError("backend must be 'torch' or 'triton'")
+        if self.backend not in ("torch", "triton", "cute"):
+            raise ValueError("backend must be 'torch', 'triton', or 'cute'")
         if self.triangle_attention_cute is not None and not isinstance(
             self.triangle_attention_cute, (str, dict)
         ):
@@ -61,9 +61,9 @@ class FastPolicy:
             raise ValueError("band sizes must be positive")
         if self.trimul_contraction not in ("cublas", "triton"):
             raise ValueError("trimul_contraction must be 'cublas' or 'triton'")
-        if (self.backend == "triton" and self.trimul_contraction == "triton" and self.trimul_band_rows is not None
+        if (self.backend in ("triton", "cute") and self.trimul_contraction == "triton" and self.trimul_band_rows is not None
                 and self.trimul_band_rows % TRITON_DIVISIBILITY):
-            raise ValueError(f"with the Triton contraction, trimul_band_rows must be a multiple of "
+            raise ValueError(f"with the Triton/CuTe contraction, trimul_band_rows must be a multiple of "
                              f"{TRITON_DIVISIBILITY}")
 
     @property

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import torch
 
+from src.kernels._cute_common import cute_launcher
 from src.kernels._triton_common import triton_launcher
 from src.kernels.constants import PROJECTION_TILE as TILE
 from src.kernels.primitives import linear
@@ -67,11 +68,11 @@ def fixed_tile_projection(x, weight, *, out=None, backend="torch", allow_tf32=Fa
         # A BF16 x is multiplied as its float32 copy, as the kernel does, and the result rounds to BF16.
         y = reference_projection(x.float() if x.dtype == torch.bfloat16 else x, weight)
         return y.to(x.dtype) if out is None else out.copy_(y)
-    if backend != "triton":
-        raise ValueError("backend must be 'torch' or 'triton'")
+    if backend not in ("triton", "cute"):
+        raise ValueError("backend must be 'torch', 'triton', or 'cute'")
     if x.dtype not in (torch.float32, torch.bfloat16):
         raise TypeError(f"the fixed-tile projection runs float32 or bfloat16, got {x.dtype}")
-    kernels = triton_launcher("_projection_triton", x)
+    kernels = cute_launcher("_projection_cute", x) if backend == "cute" else triton_launcher("_projection_triton", x)
     if out is None:
         out = torch.empty(shape, device=x.device, dtype=x.dtype)
     kernels.project(_as_3d(x, "x"), weight.to(torch.float32), _as_3d(out, "out"), bool(allow_tf32), TILE)

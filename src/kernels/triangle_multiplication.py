@@ -33,6 +33,7 @@ from dataclasses import dataclass
 
 import torch
 
+from src.kernels._cute_common import cute_launcher
 from src.kernels._triton_common import trimul_chunked, triton_launcher
 from src.kernels.constants import TRITON_DIVISIBILITY
 from src.kernels.primitives import gated_linear_unit, layer_norm, linear
@@ -109,28 +110,28 @@ def triangle_multiplication(act, mask, w: TriangleMultiplicationWeights, *, outg
         raise ValueError("band_rows must be positive")
     if contraction not in ("cublas", "triton"):
         raise ValueError("contraction must be 'cublas' or 'triton'")
-    if (backend == "triton" and contraction == "triton" and band_rows is not None
+    if (backend in ("triton", "cute") and contraction == "triton" and band_rows is not None
             and band_rows % TRITON_DIVISIBILITY):
-        raise ValueError(f"with the Triton contraction, band_rows must be a multiple of "
+        raise ValueError(f"with the Triton/CuTe contraction, band_rows must be a multiple of "
                          f"{TRITON_DIVISIBILITY}")
     if backend == "torch":
         update = reference_triangle_multiplication(act, mask, w, outgoing=outgoing, fast_variance=fast_variance)
         return act.add_(update) if residual else update
-    if backend != "triton":
-        raise ValueError("backend must be 'torch' or 'triton'")
+    if backend not in ("triton", "cute"):
+        raise ValueError("backend must be 'torch', 'triton', or 'cute'")
     return _triton_update(act, mask, w, outgoing=outgoing, residual=residual, band_rows=band_rows,
-                          contraction=contraction, fast_variance=fast_variance)
+                          contraction=contraction, fast_variance=fast_variance, backend=backend)
 
 
-def _triton_update(act, mask, w, *, outgoing, residual, band_rows, contraction, fast_variance):
-    """The Triton path of ``triangle_multiplication`` after its argument checks.
+def _triton_update(act, mask, w, *, outgoing, residual, band_rows, contraction, fast_variance, backend="triton"):
+    """The Triton/CuTe path of ``triangle_multiplication`` after its argument checks.
 
     It takes any positive ``band_rows``, so ``benchmarks/kernels/trimul_contraction.py bands`` can also run the
-    bands that ``triangle_multiplication`` rejects with the Triton contraction.
+    bands that ``triangle_multiplication`` rejects with the Triton/CuTe contraction.
     """
     n, _, c = act.shape
     band = n if band_rows is None else min(band_rows, n)
-    stages = TriangleMultiplicationStages(w, act, contraction=contraction, fast_variance=fast_variance)
+    stages = TriangleMultiplicationStages(w, act, contraction=contraction, fast_variance=fast_variance, backend=backend)
     mask = mask.to(act.dtype)
     b = stages.operand(act, mask).view(c, n, n)
     out = act if residual else torch.empty_like(act)
@@ -160,13 +161,15 @@ class TriangleMultiplicationStages:
     """
 
     def __init__(self, w: TriangleMultiplicationWeights, like: torch.Tensor, *, contraction: str = "triton",
-                 fast_variance: bool):
+                 fast_variance: bool, backend: str = "triton"):
         if contraction not in ("cublas", "triton"):
             raise ValueError("contraction must be 'cublas' or 'triton'")
+        if backend not in ("triton", "cute"):
+            raise ValueError("backend must be 'triton' or 'cute'")
         _check_fast_variance(fast_variance)
         trimul_chunked(w.ln_scale.shape[0])  # refuses a C that the kernels do not run
-        self.w, self.fast_variance, self.contraction = w, fast_variance, contraction
-        self.tt = triton_launcher("_trimul_triton", like)
+        self.w, self.fast_variance, self.contraction, self.backend = w, fast_variance, contraction, backend
+        self.tt = cute_launcher("_trimul_cute", like) if backend == "cute" else triton_launcher("_trimul_triton", like)
         dt = like.dtype
         # De-interleave once: channel 2c+0 feeds a, channel 2c+1 feeds b.
         self.glu_a = torch.stack([w.w_gate[:, 0::2], w.w_projection[:, 0::2]], dim=1).to(dt).contiguous()

@@ -494,7 +494,7 @@ def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.T
     try:
         held.append(HostGrid(n, template_channels, policy.dtype, pin=pin))  # one slot's activations
         held.append(HostGrid(n, template_channels, torch.float32, pin=pin))  # the slots' sum
-        if trimul_tiles and policy.backend == "triton":
+        if trimul_tiles and policy.backend in ("triton", "cute"):
             trunk_slabs = HostSlabs(n, channels, policy.dtype, pin=pin)
             tmpl_slabs = HostSlabs(n, template_channels, policy.dtype, pin=pin)
         if residual_pair_format is not None:

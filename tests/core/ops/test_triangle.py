@@ -344,7 +344,7 @@ def test_cute_fp16_switch_validation_and_template_head_passthrough(monkeypatch):
     w32 = _weights_dim32(42)
     act32 = torch.randn(8, 8, 32, dtype=torch.bfloat16)
     mask32 = torch.ones(8, 8)
-    with pytest.raises(NotImplementedError, match="backend='triton'"):
+    with pytest.raises(NotImplementedError, match="requires backend"):
         triangle_ops.triangle_attention(act32, mask32, w32, transpose=False, band_rows=4, backend="torch",
                                         fast_variance=True, key_mask_swapped=True, bias_from_untransposed=True,
                                         mask_mode="where")

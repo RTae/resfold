@@ -271,7 +271,7 @@ def resfold_fold(
     device = batch["token_mask"].device
     plan = cfg.resolve_plan(n, device, channels=config.c_z, diffusion_blocks=24, diffusion_heads=16)
     policy = cfg.fast_policy(dtype=torch.bfloat16, device=device, plan=plan)
-    use_trimul_tiles = plan.trimul_tiles and policy.backend == "triton"
+    use_trimul_tiles = plan.trimul_tiles and policy.backend in ("triton", "cute")
     return _fold_body(
         params,
         batch,

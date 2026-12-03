@@ -14,6 +14,7 @@ from __future__ import annotations
 import torch
 
 from src.kernels import constants
+from src.kernels._cute_common import cute_launcher
 from src.kernels._triton_common import triton_launcher
 
 __all__ = [
@@ -44,10 +45,6 @@ def _check_format(fmt: str) -> tuple[int, int]:
 def _check_backend(backend: str) -> None:
     if backend not in ("torch", "triton", "cute"):
         raise ValueError(f"backend must be 'torch', 'triton', or 'cute', got {backend!r}")
-    if backend == "cute":
-        raise NotImplementedError(
-            "CUTLASS CuTe backend for residual_pair is not yet implemented; use backend='triton' on CUDA or 'torch' on CPU"
-        )
 
 
 def _check_bf16_band(band: torch.Tensor, name: str = "band") -> tuple[int, int]:
@@ -222,8 +219,11 @@ def pack_residual_pair_band(
     if backend == "torch":
         _pack_z_tensor_torch(band.to(torch.float32), z_hi_slice, z_lo_band, fmt)
         return
-    launcher = triton_launcher("_residual_pair_triton", band)
-    launcher.pack_residual_pair_band_triton(band, z_hi_slice, z_lo_band, fmt=fmt)
+    if backend == "cute":
+        cute_launcher("_residual_pair_cute", band).pack_residual_pair_band_cute(band, z_hi_slice, z_lo_band, fmt=fmt)
+    else:
+        launcher = triton_launcher("_residual_pair_triton", band)
+        launcher.pack_residual_pair_band_triton(band, z_hi_slice, z_lo_band, fmt=fmt)
 
 
 @torch.no_grad()
@@ -247,8 +247,13 @@ def pack_residual_pair_add_band(
     if backend == "torch":
         _pack_z_tensor_torch(base_band.to(torch.float32) + delta_band.to(torch.float32), z_hi_slice, z_lo_band, fmt)
         return
-    launcher = triton_launcher("_residual_pair_triton", base_band)
-    launcher.pack_residual_pair_band_triton(base_band, z_hi_slice, z_lo_band, fmt=fmt, delta_band=delta_band)
+    if backend == "cute":
+        cute_launcher("_residual_pair_cute", base_band).pack_residual_pair_band_cute(
+            base_band, z_hi_slice, z_lo_band, fmt=fmt, delta_band=delta_band
+        )
+    else:
+        launcher = triton_launcher("_residual_pair_triton", base_band)
+        launcher.pack_residual_pair_band_triton(base_band, z_hi_slice, z_lo_band, fmt=fmt, delta_band=delta_band)
 
 
 @torch.no_grad()
@@ -265,6 +270,10 @@ def unpack_residual_pair_band(
     _check_backend(backend)
     if backend == "torch":
         return _unpack_z_band_torch(z_hi_slice, z_lo_band, out, fmt)
+    if backend == "cute":
+        return cute_launcher("_residual_pair_cute", out).unpack_residual_pair_band_cute(
+            z_hi_slice, z_lo_band, out=out, fmt=fmt
+        )
     launcher = triton_launcher("_residual_pair_triton", out)
     return launcher.unpack_residual_pair_band_triton(z_hi_slice, z_lo_band, out=out, fmt=fmt)
 
@@ -282,5 +291,9 @@ def unpack_residual_pair_hi_band(
     _check_backend(backend)
     if backend == "torch":
         return _unpack_z_band_torch(z_hi_slice, None, out, fmt)
+    if backend == "cute":
+        return cute_launcher("_residual_pair_cute", out).unpack_residual_pair_band_cute(
+            z_hi_slice, None, out=out, fmt=fmt
+        )
     launcher = triton_launcher("_residual_pair_triton", out)
     return launcher.unpack_residual_pair_band_triton(z_hi_slice, None, out=out, fmt=fmt)

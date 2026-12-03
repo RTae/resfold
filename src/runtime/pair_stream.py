@@ -279,12 +279,12 @@ def triangle_multiplication(stream: PairStream, pair_mask, w: TriangleMultiplica
         return _in_place_on_whole(stream, lambda act: triangle_ops.triangle_multiplication(
             act, pair_mask, w, outgoing=outgoing, band_rows=band_rows, contraction=contraction, backend=backend,
             fast_variance=fast_variance), after_band)
-    if backend != "triton":
-        raise ValueError("backend must be 'torch' or 'triton'")
+    if backend not in ("triton", "cute"):
+        raise ValueError("backend must be 'torch', 'triton', or 'cute'")
     if contraction == "triton" and band_rows is not None and band_rows % TRITON_DIVISIBILITY:
-        raise ValueError(f"with the Triton contraction, band_rows must be a multiple of "
+        raise ValueError(f"with the Triton/CuTe contraction, band_rows must be a multiple of "
                          f"{TRITON_DIVISIBILITY}")
-    stages = _stages(stream, w, contraction, fast_variance)
+    stages = _stages(stream, w, contraction, fast_variance, backend)
     mask = pair_mask.to(stream.dtype)
     if slabs is not None:
         return _tiles(stream, mask, slabs, stages, outgoing=outgoing, tile_parts=tile_parts)
@@ -388,9 +388,9 @@ def _tiles(stream: PairStream, mask, slabs: HostSlabs, stages: TriangleMultiplic
 
 
 def _stages(stream: PairStream, w: TriangleMultiplicationWeights, contraction: str,
-            fast_variance: bool) -> TriangleMultiplicationStages:
+            fast_variance: bool, backend: str = "triton") -> TriangleMultiplicationStages:
     return TriangleMultiplicationStages(w, torch.empty(0, dtype=stream.dtype, device=stream.device),
-                                        contraction=contraction, fast_variance=fast_variance)
+                                        contraction=contraction, fast_variance=fast_variance, backend=backend)
 
 
 def triangle_attention(stream: PairStream, pair_mask, w: TriangleAttentionWeights, *, transpose: bool,
@@ -559,8 +559,8 @@ class WholeFromBands:
     """
 
     def __init__(self, stream: PairStream, backend: str):
-        if backend not in ("torch", "triton"):
-            raise ValueError("backend must be 'torch' or 'triton'")
+        if backend not in ("torch", "triton", "cute"):
+            raise ValueError("backend must be 'torch', 'triton', or 'cute'")
         self.stream, self.backend = stream, backend
         self._gathered: torch.Tensor | None = None
         self._pairs = 0
@@ -607,8 +607,8 @@ class TriangleOperand(WholeFromBands):
                  backend: str, fast_variance: bool):
         super().__init__(stream, backend)
         self.b = None
-        if backend == "triton":
-            self.stages = _stages(stream, w, contraction, fast_variance)
+        if backend in ("triton", "cute"):
+            self.stages = _stages(stream, w, contraction, fast_variance, backend)
             self.mask = pair_mask.to(stream.dtype)
 
     def add(self, start, stop, band, axis):

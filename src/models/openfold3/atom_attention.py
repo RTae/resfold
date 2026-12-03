@@ -311,8 +311,8 @@ def pack_token_pair_biases(
     """Pack token-transformer pair biases row-band by row-band into :class:`PackedLogitCache`."""
     if fmt not in PACKED_LOGIT_FORMATS:
         raise ValueError(f"packed_cache must be one of {PACKED_LOGIT_FORMATS}, got {fmt!r}")
-    if backend not in ("torch", "triton"):
-        raise ValueError(f"packed_cache requires attention_backend 'triton' or 'torch', got {backend!r}")
+    if backend not in ("torch", "triton", "cute"):
+        raise ValueError(f"packed_cache requires attention_backend 'triton', 'cute', or 'torch', got {backend!r}")
     writer_band_rows = band_rows if band_rows is not None else n
     if writer_band_rows < 1:
         raise ValueError(f"band_rows must be positive, got {writer_band_rows}")

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from src.kernels._cute_common import cute_launcher
 from src.kernels._triton_common import triton_launcher
 from src.kernels.constants import (
     ADDITIVE_MASK_VALUE,
@@ -477,16 +478,15 @@ def pack_int4_bias_rows(
         )
     if not (bias_rows.device == out_codes.device == out_scale.device):
         raise ValueError("bias_rows, out_codes and out_scale must share a device")
-    if backend == "cute":
-        raise NotImplementedError(
-            "CUTLASS CuTe backend for packed_bias_attention is not yet implemented; "
-            "use backend='triton' on CUDA or 'torch' on CPU"
-        )
-    if backend not in ("torch", "triton"):
+    if backend not in ("torch", "triton", "cute"):
         raise ValueError(f"backend must be 'torch', 'triton', or 'cute', got {backend!r}")
 
-    if backend == "triton":
-        kernels = triton_launcher("_packed_bias_triton", bias_rows)
+    if backend in ("triton", "cute"):
+        kernels = (
+            cute_launcher("_packed_bias_cute", bias_rows)
+            if backend == "cute"
+            else triton_launcher("_packed_bias_triton", bias_rows)
+        )
         if r == 0:
             return
         kernels.launch_pack_int4_rows(bias_rows, out_codes, out_scale, row_start, valid_k)
@@ -635,16 +635,15 @@ def pack_u2max_and_residual_rows(
         and out_res_scales.device == dev
     ):
         raise ValueError("bias_rows and all output tensors must share a device")
-    if backend == "cute":
-        raise NotImplementedError(
-            "CUTLASS CuTe backend for packed_bias_attention is not yet implemented; "
-            "use backend='triton' on CUDA or 'torch' on CPU"
-        )
-    if backend not in ("torch", "triton"):
+    if backend not in ("torch", "triton", "cute"):
         raise ValueError(f"backend must be 'torch', 'triton', or 'cute', got {backend!r}")
 
-    if backend == "triton":
-        kernels = triton_launcher("_packed_bias_triton", bias_rows)
+    if backend in ("triton", "cute"):
+        kernels = (
+            cute_launcher("_packed_bias_cute", bias_rows)
+            if backend == "cute"
+            else triton_launcher("_packed_bias_triton", bias_rows)
+        )
         if r == 0:
             return
         kernels.launch_pack_u2max_and_residual_rows(
@@ -956,15 +955,14 @@ def packed_bias_attention(
         )
         return result if out is None else out.copy_(result)
 
-    if backend == "cute":
-        raise NotImplementedError(
-            "CUTLASS CuTe backend for packed_bias_attention is not yet implemented; "
-            "use backend='triton' on CUDA or 'torch' on CPU"
-        )
-    if backend != "triton":
+    if backend not in ("triton", "cute"):
         raise ValueError(f"backend must be 'torch', 'triton', or 'cute', got {backend!r}")
 
-    kernels = triton_launcher("_packed_bias_triton", q)
+    kernels = (
+        cute_launcher("_packed_bias_cute", q)
+        if backend == "cute"
+        else triton_launcher("_packed_bias_triton", q)
+    )
     eff_scale = 1.0 / math.sqrt(d) if scale is None else float(scale)
     return kernels.launch_attention(
         q,

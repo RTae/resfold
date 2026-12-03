@@ -216,9 +216,9 @@ def fast_trunk_ops(policy: FastPolicy, *, offload_whole_template: bool = False, 
         if not offload_whole_trunk or chained_flag:
             raise ValueError("trimul_tiles runs the tile schedule on the pair streams of offload_whole_trunk with no "
                              "chained round trips: a chained round trip builds the next whole operand b on the device")
-        if policy.backend != "triton":
-            raise ValueError(f"trimul_tiles needs the Triton backend: the {policy.backend} backend computes each "
-                             "triangle multiplication on the whole grid, so the run would keep no operand b in host "
+        if policy.backend not in ("triton", "cute"):
+            raise ValueError(f"trimul_tiles needs the Triton or CuTe backend: the {policy.backend} backend computes "
+                             "each triangle multiplication on the whole grid, so the run would keep no operand b in host "
                              "memory")
         if policy.trimul_contraction != "triton" or policy.trimul_band_rows not in (None, TILE_SLAB_TOKENS):
             raise ValueError(f"trimul_tiles needs the Triton contraction and one band or bands of {TILE_SLAB_TOKENS} "

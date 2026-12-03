@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import torch
 
+from src.kernels._cute_common import check_cute_device as _check_cute_device
 from src.kernels.residual_pair import RESIDUAL_PAIR_FORMATS
 from src.kernels.triattn_cute import CHAMPION_PRESET
 from src.runtime.constants import DEFAULT_BAND_ROWS, GIB
@@ -197,20 +198,15 @@ class ResFoldConfig:
             )
 
     def check_cute_device(self, device) -> str | None:
-        """Verify that ``device`` supports SM90 CuTe execution when ``backend='cute'``."""
+        """Verify that ``device`` supports SM90+ CuTe execution when ``backend='cute'``.
+
+        Returns the Hopper SM90 attention preset when ``cap == (9, 0)``, or ``None`` on
+        Blackwell SM100/SM120+ (which runs pure CuTe DSL kernels directly).
+        """
         if self.backend != "cute":
             return None
-        dev = torch.device(device)
-        if dev.type != "cuda":
-            raise RuntimeError(
-                f"ResFold backend='cute' requires a CUDA device with Hopper SM90 (9, 0), got {dev}"
-            )
-        cap = torch.cuda.get_device_capability(dev)
-        if cap != (9, 0):
-            raise RuntimeError(
-                f"ResFold backend='cute' requires Hopper SM90 compute capability (9, 0), got {cap}"
-            )
-        return CHAMPION_PRESET
+        cap = _check_cute_device(device)
+        return CHAMPION_PRESET if cap == (9, 0) else None
 
     def resolve_plan(
         self,
@@ -302,11 +298,11 @@ class ResFoldConfig:
             if device is None:
                 if not torch.cuda.is_available():
                     raise RuntimeError(
-                        "ResFold backend='cute' requires a CUDA SM90 device (pass device='cuda' on H100)"
+                        "ResFold backend='cute' requires a CUDA SM90+ device (pass device='cuda' on H100/RTX PRO 6000)"
                     )
                 device = torch.device("cuda", torch.cuda.current_device())
             cute_preset = self.check_cute_device(device)
-            kernel_backend = "triton"
+            kernel_backend = "cute"
         if plan is None:
             stream_logits = bool(self.stream_pair_logits)
             tile_budget = (
