@@ -20,6 +20,7 @@ import argparse
 import csv
 import gc
 import json
+import math
 import re
 import resource
 import subprocess
@@ -550,8 +551,10 @@ def _extract_model_structure_payload(
         ranks_t = out.get("ranking_confidence")
         if ranks_t is not None:
             ranks = ranks_t.detach().cpu().float().numpy().reshape(-1)
+            ranking_metric = "ranking_confidence"
         else:
             ranks = plddt_all.mean(axis=1) / 100.0
+            ranking_metric = "mean_plddt_proxy"
         tok_idx = np.broadcast_to(np.arange(n_tok)[:, None], (n_tok, slots))[mask]
         atom_names = _decode_atom_names(batch["ref_atom_name_chars"].detach().cpu().numpy()[mask])
         elem_z = batch["ref_element"].detach().cpu().numpy()[mask].astype(np.int64)
@@ -560,6 +563,11 @@ def _extract_model_structure_payload(
         res_tok = batch["residue_index"].detach().cpu().numpy().astype(np.int64)
         aa_tok = batch["aatype"].detach().cpu().numpy().astype(np.int64)
         comp_tok = [STD_AA3_LIST[i] if 0 <= int(i) < 20 else "UNK" for i in aa_tok]
+        valid_tok_mask = (
+            batch["seq_mask"].detach().cpu().numpy().astype(bool).reshape(-1)
+            if "seq_mask" in batch
+            else np.ones(n_tok, dtype=bool)
+        )
     elif model_name == "boltz2":
         mask = batch["atom_pad_mask"][0].detach().cpu().numpy().astype(bool)  # [A]
         xyz_all = out["sample_atom_coords"].detach().cpu().float().numpy()[:, mask]
@@ -573,11 +581,12 @@ def _extract_model_structure_payload(
         else:
             plddt_all = np.full(xyz_all.shape[:2], 50.0, dtype=np.float32)
         ranks_t = out.get("confidence_score")
-        ranks = (
-            ranks_t.detach().cpu().float().numpy().reshape(-1)
-            if ranks_t is not None
-            else plddt_all.mean(axis=1) / 100.0
-        )
+        if ranks_t is not None:
+            ranks = ranks_t.detach().cpu().float().numpy().reshape(-1)
+            ranking_metric = "confidence_score"
+        else:
+            ranks = plddt_all.mean(axis=1) / 100.0
+            ranking_metric = "mean_plddt_proxy"
         chars_codes = batch["ref_atom_name_chars"][0].detach().cpu().numpy().argmax(-1)[mask]
         atom_names = _decode_atom_names(chars_codes)
         elem_z = batch["ref_element"][0].detach().cpu().numpy().argmax(-1)[mask].astype(np.int64)
@@ -586,6 +595,11 @@ def _extract_model_structure_payload(
         res_tok = batch["residue_index"][0].detach().cpu().numpy().astype(np.int64)
         aa_tok = batch["res_type"][0].detach().cpu().numpy().argmax(-1).astype(np.int64)
         comp_tok = [STD_AA3_LIST[i - 2] if 2 <= int(i) < 22 else "UNK" for i in aa_tok]
+        valid_tok_mask = (
+            batch["token_pad_mask"][0].detach().cpu().numpy().astype(bool).reshape(-1)
+            if "token_pad_mask" in batch
+            else np.ones(asym_tok.shape[0], dtype=bool)
+        )
     else:
         mask = batch["atom_mask"].detach().cpu().numpy().astype(bool)
         xyz_all = out["atom_positions_predicted"].detach().cpu().float().numpy()[:, mask]
@@ -599,6 +613,7 @@ def _extract_model_structure_payload(
         else:
             plddt_all = np.full(xyz_all.shape[:2], 50.0, dtype=np.float32)
         ranks = plddt_all.mean(axis=1) / 100.0
+        ranking_metric = "mean_plddt_proxy"
         chars_codes = batch["ref_atom_name_chars"].detach().cpu().numpy().argmax(-1)[mask]
         atom_names = _decode_atom_names(chars_codes)
         elem_z = batch["ref_element"].detach().cpu().numpy().argmax(-1)[mask].astype(np.int64)
@@ -607,11 +622,17 @@ def _extract_model_structure_payload(
         res_tok = batch["residue_index"].detach().cpu().numpy().astype(np.int64)
         aa_tok = batch["restype"].detach().cpu().numpy().argmax(-1).astype(np.int64)
         comp_tok = [STD_AA3_LIST[i] if 0 <= int(i) < 20 else "UNK" for i in aa_tok]
+        valid_tok_mask = (
+            batch["token_mask"].detach().cpu().numpy().astype(bool).reshape(-1)
+            if "token_mask" in batch
+            else np.ones(asym_tok.shape[0], dtype=bool)
+        )
 
     return {
         "xyz": xyz_all,
         "plddt": plddt_all,
         "ranks": ranks,
+        "ranking_metric": ranking_metric,
         "tok_idx": tok_idx,
         "atom_names": atom_names,
         "elem_z": elem_z,
@@ -619,6 +640,7 @@ def _extract_model_structure_payload(
         "ent_tok": ent_tok,
         "res_tok": res_tok,
         "comp_tok": comp_tok,
+        "valid_tok_mask": valid_tok_mask,
     }
 
 
@@ -630,6 +652,63 @@ def _chain_label_for_int(idx: int) -> str:
         chars.append(chr(n % 26 + ord("A")))
         n //= 26
     return "".join(reversed(chars))
+
+
+def resolve_token_metadata(
+    payload: Mapping[str, Any],
+    fold_input_path: Path | None,
+) -> tuple[list[tuple[str, str, str, str]], int]:
+    """Resolve per-token ``(asym_id, entity_id, seq_id, comp_id)`` and real token count across padded/0-based batches."""
+    n_tok = int(payload["asym_tok"].shape[0])
+    valid_mask = np.asarray(payload.get("valid_tok_mask", np.ones(n_tok, dtype=bool)), dtype=bool).reshape(-1)
+    if valid_mask.shape[0] != n_tok:
+        valid_mask = np.ones(n_tok, dtype=bool)
+    valid_indices = np.flatnonzero(valid_mask)
+    n_real = int(valid_indices.size) if valid_indices.size > 0 else n_tok
+
+    fi_meta = _expand_fold_input_tokens(fold_input_path)
+    if fi_meta is not None and len(fi_meta) == n_real:
+        tok_meta: list[tuple[str, str, str, str]] = [("A", "1", "1", "UNK")] * n_tok
+        iter_indices = valid_indices if valid_indices.size == n_real else np.arange(n_tok)
+        for k, idx in enumerate(iter_indices):
+            tok_meta[int(idx)] = fi_meta[k]
+        return tok_meta, n_real
+
+    asym_all = payload["asym_tok"]
+    ent_all = payload["ent_tok"]
+    res_all = payload["res_tok"]
+    sel = valid_indices if valid_indices.size > 0 else np.arange(n_tok)
+    zero_asym = sel.size > 0 and int(asym_all[sel].min()) == 0
+    zero_ent = sel.size > 0 and int(ent_all[sel].min()) == 0
+    zero_res_by_chain: dict[int, bool] = {}
+    for idx in sel:
+        aid_i = int(asym_all[idx])
+        r_i = int(res_all[idx])
+        if aid_i not in zero_res_by_chain:
+            zero_res_by_chain[aid_i] = r_i == 0
+        elif r_i == 0:
+            zero_res_by_chain[aid_i] = True
+
+    tok_meta = []
+    per_chain_counter: dict[int, int] = {}
+    last_res_raw: dict[int, int] = {}
+    for t in range(n_tok):
+        aid = int(asym_all[t])
+        eid = int(ent_all[t])
+        rraw = int(res_all[t])
+        chain_num = (aid + 1) if zero_asym else max(1, aid)
+        ent_num = (eid + 1) if zero_ent else max(1, eid)
+        if aid not in per_chain_counter:
+            per_chain_counter[aid] = 1
+        elif rraw != last_res_raw[aid]:
+            per_chain_counter[aid] += 1
+        last_res_raw[aid] = rraw
+        if zero_res_by_chain.get(aid, False):
+            res_num = rraw + 1
+        else:
+            res_num = rraw if rraw > 0 else per_chain_counter[aid]
+        tok_meta.append((_chain_label_for_int(chain_num), str(max(1, ent_num)), str(res_num), payload["comp_tok"][t]))
+    return tok_meta, n_real
 
 
 def write_predicted_structures(
@@ -652,23 +731,7 @@ def write_predicted_structures(
     raw_names = payload["atom_names"]
     elem_z = payload["elem_z"]
 
-    tok_meta = _expand_fold_input_tokens(fold_input_path)
-    n_tok = int(payload["asym_tok"].shape[0])
-    if tok_meta is None or len(tok_meta) != n_tok:
-        # 1-based residue index reset per asym chain when deriving from batch tensors alone.
-        tok_meta = []
-        per_chain_counter: dict[int, int] = {}
-        last_res_raw: dict[int, int] = {}
-        for t in range(n_tok):
-            aid = int(payload["asym_tok"][t])
-            eid = int(payload["ent_tok"][t])
-            rraw = int(payload["res_tok"][t])
-            if aid not in per_chain_counter:
-                per_chain_counter[aid] = 1
-            elif rraw != last_res_raw[aid]:
-                per_chain_counter[aid] += 1
-            last_res_raw[aid] = rraw
-            tok_meta.append((_chain_label_for_int(aid), str(max(1, eid)), str(rraw if rraw > 0 else per_chain_counter[aid]), payload["comp_tok"][t]))
+    tok_meta, n_real = resolve_token_metadata(payload, fold_input_path)
 
     # Track per-token atom offsets only for fallback names on synthetic batches.
     atom_names: list[str] = []
@@ -738,7 +801,8 @@ def write_predicted_structures(
         lines.append("#")
         cif_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         sample_cifs.append(str(cif_path))
-        r_score = float(ranks[s_idx]) if s_idx < len(ranks) else 0.0
+        raw_r = float(ranks[s_idx]) if s_idx < len(ranks) else 0.0
+        r_score = raw_r if math.isfinite(raw_r) else 0.0
         ranking_rows.append((seed, s_idx, r_score))
 
     csv_path = run_dir / f"{case_name}_ranking_scores.csv"
@@ -748,7 +812,15 @@ def write_predicted_structures(
         for s_v, smp_v, r_v in ranking_rows:
             writer.writerow([s_v, smp_v, f"{r_v:.6f}"])
 
-    top_idx = int(max(range(n_samples), key=lambda idx: ranking_rows[idx][2])) if n_samples else 0
+    if n_samples:
+        top_idx = int(
+            max(
+                range(n_samples),
+                key=lambda idx: float(ranks[idx]) if (idx < len(ranks) and math.isfinite(float(ranks[idx]))) else float("-inf"),
+            )
+        )
+    else:
+        top_idx = 0
     if top_coords_path is not None and n_samples > 0:
         top_coords_path.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(top_coords_path, coords=xyz_all[top_idx].astype(np.float32))
@@ -759,6 +831,8 @@ def write_predicted_structures(
         "sample_cifs": sample_cifs,
         "top_sample": top_idx,
         "ranking_score": ranking_rows[top_idx][2] if ranking_rows else None,
+        "ranking_metric": payload["ranking_metric"],
+        "real_tokens": n_real,
         "real_atoms": n_atoms,
     }
 

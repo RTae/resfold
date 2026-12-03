@@ -63,13 +63,16 @@ def native_env(pair, weights_dir, cache):
     raise ValueError(f"pair {pair!r} has no native tools")
 
 
-def command(pair, inputs, work, weights_dir):
+def command(pair, inputs, work, weights_dir, *, allow_dirty=False):
     """The featuriser's argument list and the environment it adds, for one pair."""
     inputs, work = Path(inputs), Path(work)
     script = REPO / "tools" / "parity" / pair / "target_batch.py"
     extra = native_env(pair, weights_dir, work / "cache")
     if pair == "openfold3":
-        return [sys.executable, str(script), str(inputs)], {"STREAMFOLD_OF3_REFERENCE_OUT": str(work), **extra}
+        argv = [sys.executable, str(script), str(inputs)]
+        if allow_dirty:
+            argv.append("--allow-dirty")
+        return argv, {"STREAMFOLD_OF3_REFERENCE_OUT": str(work), **extra}
     argv = [sys.executable, str(script), "--converted", str(inputs), "--out", str(work)]
     record = Path(weights_dir) / BOLTZ2_ASSETS
     if pair == "boltz2" and record.is_file():
@@ -104,16 +107,16 @@ def batch_record(pair, npz):
         return json.loads(str(data["meta"]))
 
 
-def make_batch(pair, inputs, weights_dir, out):
+def make_batch(pair, inputs, weights_dir, out, *, work_dir=None, allow_dirty=False):
     inputs, out = Path(inputs).resolve(), Path(out).resolve()
     if not (inputs / "metadata.json").is_file():
         raise ValueError(f"{inputs}: no metadata.json, so the folder holds no converted target")
     record = check_record(inputs)
     if record["program"] != contract.program_of(pair):
         raise ValueError(f"{inputs} holds the input of {record['program']}, not of the pair {pair}")
-    work = inputs / WORK
+    work = Path(work_dir).resolve() if work_dir is not None else (inputs / WORK)
     shutil.rmtree(work, ignore_errors=True)   # a cut run leaves its files, and a featuriser never replaces one
-    argv, extra = command(pair, inputs, work, weights_dir)
+    argv, extra = command(pair, inputs, work, weights_dir, allow_dirty=allow_dirty)
     code, last = run(argv, child_env(extra), REPO)
     if code != 0:
         if last.startswith("ValueError: "):
@@ -128,8 +131,15 @@ def make_batch(pair, inputs, weights_dir, out):
             "npz_sha256": sha256(npz), **{key: value for key, value in found.items() if key != "npz_sha256"}}
     if info["tokens"] is None:
         raise RuntimeError(f"the record of {npz} holds no checks.tokens")
+    out.parent.mkdir(parents=True, exist_ok=True)
     (out.parent / "batch.json").write_text(json.dumps(info, indent=1, default=str) + "\n")
-    os.replace(npz, out)
+    tmp_out = out.parent / f".{out.name}.tmp.{os.getpid()}"
+    if work_dir is None:
+        os.replace(npz, out)
+    else:
+        # Copy then atomically rename so cross-filesystem scratch dirs (e.g. /tmp -> repo) never hit EXDEV.
+        shutil.copy2(npz, tmp_out)
+        os.replace(tmp_out, out)
     shutil.rmtree(work, ignore_errors=True)
     return info
 
@@ -140,8 +150,17 @@ def main(argv=None):
     parser.add_argument("--inputs", type=Path, required=True, help="the pair's converted input folder <inputs>")
     parser.add_argument("--weights-dir", type=Path, required=True, help="the pair's weights and assets, W")
     parser.add_argument("--out", type=Path, required=True, help="<inputs>/batch.npz")
+    parser.add_argument("--work-dir", type=Path, default=None, help="Optional scratch directory for native featurization")
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow dirty git tree when creating user batches")
     args = parser.parse_args(argv)
-    info = make_batch(args.pair, args.inputs, args.weights_dir, args.out)
+    info = make_batch(
+        args.pair,
+        args.inputs,
+        args.weights_dir,
+        args.out,
+        work_dir=args.work_dir,
+        allow_dirty=args.allow_dirty,
+    )
     print(f"{info['target']} {args.pair}: {info['tokens']} tokens, {info['chains']} chains -> {args.out}", flush=True)
     return 0
 

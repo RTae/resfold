@@ -63,6 +63,11 @@ def batch_facts(arrays: dict[str, np.ndarray], gap: int) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("converted", nargs="+", type=Path, help="the openfold3-p2 folders of converted targets")
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Allow dirty repo status when preparing batches for user inference rather than parity records",
+    )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     _common.select(RELEASE)
     _common.output_root()      # refuse /home and the repository before any work
@@ -72,7 +77,13 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(f"not {PROGRAM} inputs: {wrong}")
     threads = _common.cpu_settings()
     folders = _common.local_folders(_common.CACHE)
-    tools = _common.tools_identity()
+    if args.allow_dirty:
+        try:
+            tools = _common.tools_identity()
+        except RuntimeError:
+            tools = {"tools_dirty": True}
+    else:
+        tools = _common.tools_identity()
     asset = _common.checkpoint_identity()
     source, openfold3 = _common.import_native()
     from openfold3.core.data.resources.residues import STANDARD_RESIDUES_WITH_GAP_1
