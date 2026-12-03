@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
+import ssl
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from benchmarks.inputs import crop_input, fetch_pdb_assembly
@@ -119,6 +123,10 @@ def test_fetch_pdb_assembly_idempotent(tmp_path, monkeypatch):
 
     # Second run verifies cached files without issuing any HTTP request.
     assert fetch_pdb_assembly.main(["--pdb-id", "9XYZ", "--out", str(out_dir), "--min-tokens", "40"]) == 0
+    assert calls == {"entry": 1, "cif": 1}
+
+    # Smaller --min-tokens still reuses the verified cached assembly offline.
+    assert fetch_pdb_assembly.main(["--pdb-id", "9XYZ", "--out", str(out_dir), "--min-tokens", "20"]) == 0
     assert calls == {"entry": 1, "cif": 1}
 
 
@@ -281,7 +289,7 @@ def test_prepare_inputs_dry_run_pdb_and_multi_model(tmp_path):
         text=True,
         check=True,
     )
-    stdout = res.stdout
+    stdout = res.stdout.replace("\\,", ",")
     for expected in (
         "fetch_pdb_assembly.py",
         "colabfold_msa.py",
@@ -293,3 +301,169 @@ def test_prepare_inputs_dry_run_pdb_and_multi_model(tmp_path):
         "crop_input.py summary",
     ):
         assert expected in stdout, expected
+
+
+def test_whole_pdb_manifest_and_summary(tmp_path):
+    root = tmp_path / "whole_root"
+    cases_info = [
+        ("2k_30gd", "30GD", 2248, 6, 2, "2.9", "2026-05-13", True),
+        ("4k_10fd", "10FD", 3802, 8, 4, "3.09", "2026-03-25", False),
+    ]
+    for case_dir, pdb_id, tokens, n_chains, n_entities, res, rel_date, of3_ok in cases_info:
+        folder = root / case_dir
+        folder.mkdir(parents=True)
+        fold_path = folder / f"{pdb_id.lower()}.json"
+        fold_path.write_text('{"dialect": "alphafold3", "version": 4}\n')
+        (folder / "source_meta.json").write_text(
+            json.dumps({
+                "pdb_id": pdb_id,
+                "title": f"{pdb_id} complex",
+                "total_tokens": tokens,
+                "n_chains": n_chains,
+                "n_entities": n_entities,
+                "resolution": float(res),
+                "release_date": rel_date,
+                "cif_file": f"{pdb_id.lower()}-assembly1.cif",
+            }) + "\n"
+        )
+        af3_desc = folder / "af3_batch.txt"
+        af3_desc.write_text(f"num_tokens {tokens}\nseq_len {tokens}\nfile_sha256 aaa\nfeatures_sha256 bbb\n")
+        b2_dir = folder / "boltz2"
+        b2_dir.mkdir()
+        b2_json = b2_dir / "batch.json"
+        b2_json.write_text(json.dumps({"tokens": tokens, "chains": n_chains, "npz_sha256": "ccc"}))
+        (b2_dir / "batch.npz").write_bytes(b"npz")
+        of3_dir = folder / "openfold3"
+        of3_dir.mkdir()
+        args = [
+            "manifest",
+            "--folder", str(folder),
+            "--fold-input", str(fold_path),
+            "--af3-describe", str(af3_desc),
+            "--boltz2-batch-json", str(b2_json),
+        ]
+        if of3_ok:
+            of3_json = of3_dir / "batch.json"
+            of3_json.write_text(json.dumps({"tokens": tokens, "chains": n_chains, "npz_sha256": "ddd"}))
+            (of3_dir / "batch.npz").write_bytes(b"of3npz")
+            args.extend(["--openfold3-batch-json", str(of3_json)])
+        else:
+            of3_status = of3_dir / "status.json"
+            of3_status.write_text(json.dumps({"status": "oom", "exit_code": 137, "tokens": None}))
+            args.extend(["--openfold3-status", str(of3_status)])
+        assert crop_input.main(args) == 0
+
+    # Token mismatch against whole-assembly source_meta is rejected cleanly.
+    bad_folder = root / "2k_30gd"
+    bad_b2 = bad_folder / "boltz2" / "bad_batch.json"
+    bad_b2.write_text(json.dumps({"tokens": 999, "chains": 6, "npz_sha256": "bad"}))
+    assert (
+        crop_input.main([
+            "manifest",
+            "--folder", str(bad_folder),
+            "--fold-input", str(bad_folder / "30gd.json"),
+            "--boltz2-batch-json", str(bad_b2),
+        ])
+        == 3
+    )
+
+    summary_path = root / "manifest.json"
+    assert (
+        crop_input.main(["summary", "--root", str(root), "--cases", "2k_30gd,4k_10fd", "--out", str(summary_path)])
+        == 0
+    )
+    summary_doc = json.loads(summary_path.read_text())
+    assert summary_doc["mode"] == "whole_pdb_assemblies"
+    assert summary_doc["case_names"] == ["2k_30gd", "4k_10fd"]
+    assert len(summary_doc["cases"]) == 2
+    first, second = summary_doc["cases"]
+    assert first["dir"] == "2k_30gd" and first["pdb_id"] == "30GD" and first["tokens"] == 2248
+    assert first["cif_file"] == "2k_30gd/30gd-assembly1.cif"
+    assert first["models"]["openfold3"]["path"] == "openfold3/batch.npz"
+    assert second["dir"] == "4k_10fd" and second["pdb_id"] == "10FD" and second["tokens"] == 3802
+    assert second["models"]["openfold3"]["status"] == "oom"
+
+
+def test_prepare_inputs_dry_run_pdb_list(tmp_path):
+    script = Path(REPO) / "benchmarks" / "inputs" / "prepare_inputs.sh"
+    out = tmp_path / "whole_pdbs"
+    res = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--pdb-list",
+            "2k:30GD,4k:10FD,8k:8VB4",
+            "--models",
+            "af3,openfold3,boltz2",
+            "--out",
+            str(out),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    stdout = res.stdout.replace("\\,", ",")
+    for expected in (
+        "fetch_pdb_assembly.py --pdb-id 30GD --min-tokens 1000",
+        "fetch_pdb_assembly.py --pdb-id 10FD --min-tokens 1000",
+        "fetch_pdb_assembly.py --pdb-id 8VB4 --min-tokens 1000",
+        "colabfold_msa.py",
+        "fold_input.json",
+        "prep_target.py",
+        "convert.py",
+        "batch.py",
+        "2k_30gd",
+        "4k_10fd",
+        "8k_8vb4",
+        "crop_input.py summary --root",
+        "--cases 2k_30gd,4k_10fd,8k_8vb4",
+    ):
+        assert expected in stdout, expected
+
+
+def test_urlopen_bytes_retries_transient_and_fails_fast_on_404(monkeypatch):
+    class _FakeResp:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return self._payload
+
+    calls = 0
+
+    def flaky_open(req, timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ssl.SSLEOFError("EOF occurred in violation of protocol")
+        if calls == 2:
+            raise urllib.error.URLError("temporary reset")
+        return _FakeResp(b"ok-payload")
+
+    monkeypatch.setattr(urllib.request, "urlopen", flaky_open)
+    req = urllib.request.Request("https://example.org/test")
+    assert fetch_pdb_assembly._urlopen_bytes(req, timeout=1.0, retries=5, backoff=0.0) == b"ok-payload"
+    assert calls == 3
+
+    calls_404 = 0
+
+    def permanent_404(req, timeout=None):
+        nonlocal calls_404
+        calls_404 += 1
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "urlopen", permanent_404)
+    try:
+        fetch_pdb_assembly._urlopen_bytes(req, timeout=1.0, retries=5, backoff=0.0)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 404
+    else:
+        raise AssertionError("expected HTTPError 404")
+    assert calls_404 == 1

@@ -155,8 +155,20 @@ def _write_atomic(path: Path, text: str) -> None:
 
 
 def manifest(args):
+    src_meta_path = args.folder / "source_meta.json"
+    src_meta = json.loads(src_meta_path.read_text()) if src_meta_path.is_file() else None
     found = {"crop": args.crop, "fold_input_sha256": sha256(args.fold_input),
              "ccd_sha256": sha256(args.ccd) if args.ccd else None}
+    if src_meta is not None:
+        found.update({
+            "pdb_id": src_meta.get("pdb_id"),
+            "tokens": src_meta.get("total_tokens"),
+            "n_chains": src_meta.get("n_chains"),
+            "n_entities": src_meta.get("n_entities"),
+            "resolution": src_meta.get("resolution"),
+            "release_date": src_meta.get("release_date"),
+            "cif_file": src_meta.get("cif_file"),
+        })
     if args.af3_describe:
         af3 = describe_fields(args.af3_describe.read_text())
         found["af3"] = {"status": "ok", "tokens": number(af3.get("num_tokens")), "run_bucket": number(af3.get("seq_len")),
@@ -178,12 +190,14 @@ def manifest(args):
     elif args.openfold3_status:
         found["openfold3"] = _read_status(args.openfold3_status)
 
-    if args.crop is not None:
+    expected_tokens = args.crop if args.crop is not None else (src_meta.get("total_tokens") if src_meta else None)
+    if expected_tokens is not None:
         mismatches = [f"{name}={found[name].get('tokens')}" for name in ("af3", "boltz2", "openfold3")
                       if isinstance(found.get(name), dict) and found[name].get("status") == "ok"
-                      and found[name].get("tokens") != args.crop]
+                      and found[name].get("tokens") != expected_tokens]
         if mismatches:
-            print(f"crop_input.py: crop of {args.crop} tokens mismatched model counts ({', '.join(mismatches)})",
+            label = f"crop of {args.crop}" if args.crop is not None else f"assembly ({expected_tokens})"
+            print(f"crop_input.py: {label} tokens mismatched model counts ({', '.join(mismatches)})",
                   file=sys.stderr)
             return 3
     path = args.folder / "manifest.json"
@@ -201,12 +215,13 @@ def _file_entry(root: Path, rel_path: str, info: dict) -> dict:
     return entry
 
 
-def summary(args):
-    root = args.root.resolve()
+_BATCH_FILES = {"af3": "af3_batch.pkl.zst", "boltz2": "boltz2/batch.npz", "openfold3": "openfold3/batch.npz"}
+
+
+def _summary_for_lengths(args, root: Path) -> int:
     lengths = [int(part.strip()) for part in args.lengths.split(",") if part.strip()]
     source = json.loads(args.source_meta.read_text()) if args.source_meta and args.source_meta.is_file() else None
     cases = []
-    batch_files = {"af3": "af3_batch.pkl.zst", "boltz2": "boltz2/batch.npz", "openfold3": "openfold3/batch.npz"}
     for n in lengths:
         folder = root / f"n{n}"
         manifest_path = folder / "manifest.json"
@@ -214,7 +229,7 @@ def summary(args):
             raise SystemExit(f"crop_input.py summary: missing {manifest_path}")
         case_manifest = json.loads(manifest_path.read_text())
         models = {model: _file_entry(folder, rel, case_manifest[model])
-                  for model, rel in batch_files.items() if isinstance(case_manifest.get(model), dict)}
+                  for model, rel in _BATCH_FILES.items() if isinstance(case_manifest.get(model), dict)}
         cases.append({
             "tokens": n,
             "dir": f"n{n}",
@@ -227,6 +242,56 @@ def summary(args):
     _write_atomic(args.out, json.dumps(doc, indent=2, sort_keys=True) + "\n")
     print(f"summary {args.out}: {len(cases)} length(s)")
     return 0
+
+
+def _summary_for_cases(args, root: Path) -> int:
+    case_names = [part.strip() for part in args.cases.split(",") if part.strip()]
+    if not case_names:
+        raise SystemExit("crop_input.py summary: --cases must name at least one folder")
+    cases = []
+    for case_name in case_names:
+        folder = root / case_name
+        manifest_path = folder / "manifest.json"
+        if not manifest_path.is_file():
+            raise SystemExit(f"crop_input.py summary: missing {manifest_path}")
+        case_manifest = json.loads(manifest_path.read_text())
+        src_path = folder / "source_meta.json"
+        src_meta = json.loads(src_path.read_text()) if src_path.is_file() else {}
+        models = {model: _file_entry(folder, rel, case_manifest[model])
+                  for model, rel in _BATCH_FILES.items() if isinstance(case_manifest.get(model), dict)}
+        tokens = src_meta.get("total_tokens") or case_manifest.get("tokens")
+        if tokens is None:
+            tokens = next(
+                (m.get("tokens") for m in models.values() if m.get("status") == "ok" and m.get("tokens") is not None),
+                None,
+            )
+        cif_file = src_meta.get("cif_file") or case_manifest.get("cif_file")
+        cases.append({
+            "dir": case_name,
+            "pdb_id": src_meta.get("pdb_id") or case_manifest.get("pdb_id"),
+            "tokens": tokens,
+            "n_chains": src_meta.get("n_chains") or case_manifest.get("n_chains"),
+            "n_entities": src_meta.get("n_entities") or case_manifest.get("n_entities"),
+            "resolution": src_meta.get("resolution") if "resolution" in src_meta else case_manifest.get("resolution"),
+            "release_date": src_meta.get("release_date") or case_manifest.get("release_date"),
+            "title": src_meta.get("title"),
+            "cif_file": f"{case_name}/{cif_file}" if cif_file else None,
+            "fold_input": f"{case_name}/fold_input.json",
+            "fold_input_sha256": case_manifest.get("fold_input_sha256"),
+            "manifest": f"{case_name}/manifest.json",
+            "models": models,
+        })
+    doc = {"root": str(root), "mode": "whole_pdb_assemblies", "case_names": case_names, "cases": cases}
+    _write_atomic(args.out, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    print(f"summary {args.out}: {len(cases)} case(s)")
+    return 0
+
+
+def summary(args):
+    root = args.root.resolve()
+    if args.lengths is not None:
+        return _summary_for_lengths(args, root)
+    return _summary_for_cases(args, root)
 
 
 def main(argv=None):
@@ -247,9 +312,11 @@ def main(argv=None):
     two.add_argument("--openfold3-status", type=Path, help="status JSON if OpenFold3 batch failed/skipped")
     two.add_argument("--crop", type=int)
     two.add_argument("--ccd", type=Path, help="the pinned CCD file of the AF3 featurizer")
-    three = sub.add_parser("summary", help="write top-level manifest.json across lengths")
+    three = sub.add_parser("summary", help="write top-level manifest.json across lengths or cases")
     three.add_argument("--root", type=Path, required=True)
-    three.add_argument("--lengths", required=True, help="comma-separated token lengths")
+    grp = three.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--lengths", help="comma-separated token lengths")
+    grp.add_argument("--cases", help="comma-separated case folder names")
     three.add_argument("--out", type=Path, required=True)
     three.add_argument("--source-meta", type=Path, help="source_meta.json from fetch_pdb_assembly.py")
     args = parser.parse_args(argv)

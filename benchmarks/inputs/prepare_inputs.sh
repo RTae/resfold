@@ -34,12 +34,14 @@ CROP=$REPO/benchmarks/inputs/crop_input.py
 CONVERT=$REPO/tools/port_accuracy/convert.py
 BATCH=$REPO/tools/port_accuracy/batch.py
 
-FOLD_INPUTS="" COMPLEXES="" PDB_ID="" SOURCE="" CROPS="" B2_CROPS="" MODELS="" LAYOUT="" OUT="" DRY_RUN=0
+FOLD_INPUTS="" COMPLEXES="" PDB_ID="" PDB_LIST="" MIN_TOKENS="" SOURCE="" CROPS="" B2_CROPS="" MODELS="" LAYOUT="" OUT="" DRY_RUN=0
 
 usage() {
   printf '%s\n' \
-    'Usage: prepare_inputs.sh --out DIR [--pdb-id ID | --fold-inputs DIR] [options]' \
-    'Options: --complexes IDS --crop-source ID' \
+    'Usage: prepare_inputs.sh --out DIR [--pdb-list SPEC | --pdb-id ID | --fold-inputs DIR] [options]' \
+    'Options: --pdb-list SPEC (comma list of LABEL:PDB_ID or PDB_ID)' \
+    '         --min-tokens N (minimum assembly tokens for --pdb-list, default 1000)' \
+    '         --complexes IDS --crop-source ID' \
     '         --crops SPEC (comma list or START:END:STEP)' \
     '         --models LIST (comma subset of af3,openfold3,boltz2)' \
     '         --boltz2-crops SPEC --layout flat|nested --dry-run' \
@@ -51,6 +53,8 @@ need() { (($# >= 2)) || fail "$1 needs a value"; }
 while (($#)); do
   case $1 in
     --pdb-id) need "$@"; PDB_ID=$2; shift 2 ;;
+    --pdb-list) need "$@"; PDB_LIST=$2; shift 2 ;;
+    --min-tokens) need "$@"; MIN_TOKENS=$2; shift 2 ;;
     --fold-inputs) need "$@"; FOLD_INPUTS=$2; shift 2 ;;
     --complexes) need "$@"; COMPLEXES=$2; shift 2 ;;
     --crop-source) need "$@"; SOURCE=$2; shift 2 ;;
@@ -66,13 +70,22 @@ while (($#)); do
 done
 
 [[ -n $OUT ]] || fail "--out is required"
-if [[ -n $PDB_ID ]]; then
+COLABFOLD_CACHE_DIR="${COLABFOLD_CACHE_DIR:-$OUT/colabfold_cache}"
+if [[ -n $PDB_LIST ]]; then
+  [[ -z $PDB_ID ]] || fail "--pdb-list cannot be combined with --pdb-id"
+  [[ -z $FOLD_INPUTS ]] || fail "--pdb-list cannot be combined with --fold-inputs"
+  [[ -z $SOURCE ]] || fail "--pdb-list cannot be combined with --crop-source"
+  [[ -z $CROPS ]] || fail "--pdb-list cannot be combined with --crops"
+  [[ -z $B2_CROPS ]] || fail "--pdb-list cannot be combined with --boltz2-crops"
+  MIN_TOKENS=${MIN_TOKENS:-1000}
+  LAYOUT=${LAYOUT:-flat}
+elif [[ -n $PDB_ID ]]; then
   [[ -z $FOLD_INPUTS ]] || fail "--pdb-id cannot be combined with --fold-inputs"
   [[ -z $SOURCE ]] || fail "--pdb-id cannot be combined with --crop-source"
   [[ -n $CROPS ]] || fail "--pdb-id requires --crops"
   LAYOUT=${LAYOUT:-flat}
 else
-  [[ -n $FOLD_INPUTS ]] || fail "--fold-inputs or --pdb-id is required"
+  [[ -n $FOLD_INPUTS ]] || fail "--fold-inputs, --pdb-id, or --pdb-list is required"
   [[ -z $CROPS || -n $SOURCE ]] || fail "--crops needs --crop-source"
   LAYOUT=${LAYOUT:-nested}
 fi
@@ -154,7 +167,7 @@ if [[ -n $PDB_ID ]]; then
   PDB_LOWER=$(printf '%s' "$PDB_ID" | tr '[:upper:]' '[:lower:]')
   SRC_DIR="$OUT/source/$PDB_LOWER"
   run "$SF_PY" "$FETCH" --pdb-id "$PDB_UPPER" --out "$SRC_DIR"
-  run "$SF_PY" "$MSA" --out-dir "$SRC_DIR" "$SRC_DIR/raw/$PDB_LOWER.json"
+  run "$SF_PY" "$MSA" --out-dir "$SRC_DIR" --cache-dir "$COLABFOLD_CACHE_DIR" "$SRC_DIR/raw/$PDB_LOWER.json"
   SOURCE=$PDB_LOWER
   FOLD_INPUTS=$SRC_DIR
 fi
@@ -166,6 +179,37 @@ CASE_CROPS=()
 CASE_B2=()
 CASE_FOLD_JSON=()
 CROP_LENGTHS=()
+WHOLE_CASE_DIRS=()
+
+if [[ -n $PDB_LIST ]]; then
+  IFS=, read -r -a PDB_ENTRIES <<< "$PDB_LIST"
+  for item in ${PDB_ENTRIES[@]+"${PDB_ENTRIES[@]}"}; do
+    item=${item//[[:space:]]/}
+    [[ -n $item ]] || continue
+    if [[ $item == *:* ]]; then
+      label=${item%%:*}
+      pdb_raw=${item#*:}
+      pdb_upper=$(printf '%s' "$pdb_raw" | tr '[:lower:]' '[:upper:]')
+      pdb_lower=$(printf '%s' "$pdb_raw" | tr '[:upper:]' '[:lower:]')
+      case_dir_name="${label}_${pdb_lower}"
+    else
+      pdb_upper=$(printf '%s' "$item" | tr '[:lower:]' '[:upper:]')
+      pdb_lower=$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]')
+      case_dir_name="$pdb_lower"
+    fi
+    [[ -n $pdb_upper ]] || fail "empty PDB ID in --pdb-list entry '$item'"
+    dest="$OUT/$case_dir_name"
+    run mkdir -p "$dest"
+    run "$SF_PY" "$FETCH" --pdb-id "$pdb_upper" --min-tokens "$MIN_TOKENS" --out "$dest"
+    run "$SF_PY" "$MSA" --out-dir "$dest" --cache-dir "$COLABFOLD_CACHE_DIR" "$dest/raw/$pdb_lower.json"
+    CASE_NAMES+=("$pdb_lower")
+    CASE_SRC+=("$dest/$pdb_lower.json")
+    CASE_DESTS+=("$dest")
+    CASE_CROPS+=("")
+    CASE_B2+=("$USE_B2")
+    WHOLE_CASE_DIRS+=("$case_dir_name")
+  done
+fi
 
 IFS=, read -r -a IDS <<< "$COMPLEXES"
 for id in ${IDS[@]+"${IDS[@]}"}; do
@@ -220,6 +264,7 @@ for i in "${!CASE_NAMES[@]}"; do
     run ln -sf "${name}.json" "$dest/fold_input.json"
     CASE_FOLD_JSON+=("$cropped")
   else
+    [[ -z $PDB_LIST ]] || run ln -sf "$(basename "$src")" "$dest/fold_input.json"
     CASE_FOLD_JSON+=("$src")
   fi
 done
@@ -356,7 +401,10 @@ for i in "${!CASE_NAMES[@]}"; do
   run "$SF_PY" "$CROP" manifest ${manifest_args[@]+"${manifest_args[@]}"} || exit 3
 done
 
-if [[ $LAYOUT == flat ]] && ((${#CROP_LENGTHS[@]} > 0)); then
+if [[ $LAYOUT == flat ]] && ((${#WHOLE_CASE_DIRS[@]} > 0)); then
+  cases_csv=$(IFS=,; echo "${WHOLE_CASE_DIRS[*]}")
+  run "$SF_PY" "$CROP" summary --root "$OUT" --cases "$cases_csv" --out "$OUT/manifest.json" || exit 3
+elif [[ $LAYOUT == flat ]] && ((${#CROP_LENGTHS[@]} > 0)); then
   lengths_csv=$(IFS=,; echo "${CROP_LENGTHS[*]}")
   summary_args=(--root "$OUT" --lengths "$lengths_csv" --out "$OUT/manifest.json")
   [[ -z $PDB_ID ]] || summary_args+=(--source-meta "$SRC_DIR/source_meta.json")

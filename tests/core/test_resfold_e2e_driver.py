@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from src import cli
@@ -32,6 +33,11 @@ def test_resfold_e2e_cli_help_and_validation():
     for bad in ("", "0", "-4", "abc", "2048,0"):
         with pytest.raises(ValueError):
             mod.parse_tokens(bad)
+
+    assert mod.parse_inputs("/tmp/a.npz, /tmp/b.npz") == [Path("/tmp/a.npz"), Path("/tmp/b.npz")]
+    for bad in ("", " , "):
+        with pytest.raises(ValueError):
+            mod.parse_inputs(bad)
 
     with pytest.raises(SystemExit) as exc:
         cli.main(["e2e", "--help"])
@@ -80,3 +86,50 @@ def test_resfold_e2e_driver_multi_length_boltz2_and_openfold3(tmp_path):
             assert length_entry["arms"]["resfold_mxfp8_tiered"]["drift_vs_control_bf16"] is not None
             assert length_entry["arms"]["resfold_mxfp8_tiered"]["diffusion_telemetry"]["fmt"] == "u2max-3d-tiered"
             assert length_entry["arms"]["resfold_mxfp8_res"]["diffusion_telemetry"]["fmt"] == "u2max-3d-res"
+
+
+def test_resfold_e2e_driver_explicit_inputs_openfold3(tmp_path, monkeypatch):
+    mod = _load_driver()
+    rel = mod.OF3_RELEASES[mod.OF3_DEFAULT_RELEASE.name]
+    paths = []
+    for tokens in (16, 24):
+        batch = mod._synthetic_of3_batch(tokens, seed=7)
+        arrays = {k: (v.numpy()[None] if v.ndim >= 1 else v.numpy()) for k, v in batch.items()}
+        path = tmp_path / f"case_{tokens}" / "batch.npz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, **arrays)
+        paths.append(path)
+
+    monkeypatch.setattr(mod, "_resolve_weights_path", lambda model, explicit, synthetic=False: tmp_path / "dummy.pt")
+    monkeypatch.setattr(
+        mod,
+        "_load_model_params",
+        lambda args, device, weights_path: (
+            mod._of3_reduced_params(rel, seed=args.seed, blocks=2).to(device=device),
+            mod.OpenFold3Config(release=rel),
+        ),
+    )
+
+    out_path = tmp_path / "openfold3_inputs_e2e.json"
+    rc = mod.main([
+        "--model", "openfold3",
+        "--inputs", ",".join(str(p) for p in paths),
+        "--arms", "control_bf16,resfold_mxfp8_tiered",
+        "--recycles", "0",
+        "--steps", "3",
+        "--samples", "1",
+        "--band-rows", "16",
+        "--trimul-band", "16",
+        "--device", "cpu",
+        "--backend", "torch",
+        "--out", str(out_path),
+    ])
+    assert rc == 0
+    payload = json.loads(out_path.read_text())
+    assert payload["all_passed"] is True
+    assert payload["provenance"]["inputs"] == [str(p) for p in paths]
+    assert set(payload["lengths"]) == {"16", "24"}
+    assert payload["lengths"]["16"]["input"] == str(paths[0])
+    assert payload["lengths"]["24"]["input"] == str(paths[1])
+    assert payload["lengths"]["16"]["arms"]["resfold_mxfp8_tiered"]["passed"] is True
+    assert payload["lengths"]["24"]["arms"]["resfold_mxfp8_tiered"]["passed"] is True

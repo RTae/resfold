@@ -10,15 +10,15 @@ For AlphaFold 3 featurization (`prep_target.py`) and structure writing (`write_m
 
 ## How to run
 
-### Fetch a single mega-assembly and prepare multi-model length crops
+### Prepare 9 real whole-PDB assemblies across 2k to 32k
 
-Fetch a clean protein-only experimental assembly from RCSB, attach ColabFold MSAs, crop exact token lengths, and build AF3, OpenFold3, and Boltz-2 batches into one organized root with [prepare_inputs.sh](prepare_inputs.sh):
+Fetch clean protein-only experimental biological assemblies from RCSB, attach ColabFold MSAs, and build AF3, OpenFold3, and Boltz-2 batches into one organized root with [prepare_inputs.sh](prepare_inputs.sh):
 
 ```bash
-bash benchmarks/inputs/prepare_inputs.sh --pdb-id 8TU1 --crops 2048,4096,8192,12288,16384,20480,24576,28672,32768 --models af3,openfold3,boltz2 --layout flat --out OUT_DIR --dry-run
+bash benchmarks/inputs/prepare_inputs.sh --pdb-list 2k:30GD,4k:10FD,8k:8VB4,12k:9R9H,16k:8WHT,20k:31LI,24k:9K09,28k:9CBA,32k:9E7Z --models af3,openfold3,boltz2 --out /home/tae/protein-sequence-input-data --dry-run
 ```
 
-On `fuse`, submit [../cluster/prep_real_inputs_job.sh](../cluster/prep_real_inputs_job.sh) after owner approval to populate `/home/tae/protein-sequence-input-data` on a CPU allocation without touching any GPU.
+On `fuse`, submit [../cluster/prep_real_inputs_job.sh](../cluster/prep_real_inputs_job.sh) after owner approval to populate `/home/tae/protein-sequence-input-data` on a CPU allocation without touching any GPU. Exact token-length crops from a single source remain supported via `--pdb-id` and `--crops`.
 
 ### Select stratified PDB targets and query MSAs
 

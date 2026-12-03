@@ -7,11 +7,15 @@ import argparse
 import datetime as dt
 import gzip
 import hashlib
+import http.client
 import itertools
 import json
 import os
 import re
+import ssl
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -112,6 +116,38 @@ def expand_oper_expression(expr: str) -> list[tuple[str, ...]]:
     return list(itertools.product(*expanded))
 
 
+def _urlopen_bytes(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    retries: int = 5,
+    backoff: float = 2.0,
+) -> bytes:
+    """Fetch URL bytes with exponential backoff on transient SSL/HTTP/socket errors."""
+    last_exc: Exception | None = None
+    url = req.full_url
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError, http.client.HTTPException, OSError) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code is not None:
+                if 400 <= exc.code < 500 and exc.code not in (408, 429):
+                    raise
+            last_exc = exc
+            if attempt + 1 >= retries:
+                break
+            delay = backoff * (2**attempt)
+            print(
+                f"warning: request to {url} failed ({exc}); retrying in {delay:.1f}s ({attempt + 1}/{retries - 1})",
+                file=sys.stderr,
+            )
+            if delay > 0:
+                time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
 def _fetch_entry(pdb_id: str, timeout: float = 60.0) -> dict[str, Any]:
     payload = json.dumps({"query": GRAPHQL_QUERY, "variables": {"ids": [pdb_id]}}).encode()
     req = urllib.request.Request(
@@ -119,8 +155,7 @@ def _fetch_entry(pdb_id: str, timeout: float = 60.0) -> dict[str, Any]:
         data=payload,
         headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read())
+    data = json.loads(_urlopen_bytes(req, timeout=timeout))
     entries = (data.get("data") or {}).get("entries") or []
     if not entries or entries[0] is None:
         raise ValueError(f"{pdb_id}: not found in RCSB Data API")
@@ -130,8 +165,7 @@ def _fetch_entry(pdb_id: str, timeout: float = 60.0) -> dict[str, Any]:
 def _fetch_assembly_cif(pdb_id: str, timeout: float = 180.0) -> bytes:
     url = ASSEMBLY_URL.format(mid=pdb_id[1:3].lower(), pdb_id=pdb_id.lower())
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return gzip.decompress(resp.read())
+    return gzip.decompress(_urlopen_bytes(req, timeout=timeout))
 
 
 def build_protein_assembly_fold_input(
@@ -276,7 +310,8 @@ def _existing_matches(
     if not skip_cif and not cif_path.is_file():
         return None
     meta = json.loads(meta_path.read_text())
-    if meta.get("pdb_id") != pdb_id or meta.get("min_tokens") != min_tokens or meta.get("seeds") != seeds:
+    total_tokens = meta.get("total_tokens")
+    if meta.get("pdb_id") != pdb_id or total_tokens is None or int(total_tokens) < min_tokens or meta.get("seeds") != seeds:
         return None
     if meta.get("raw_json_sha256") != sha256_file(raw_json_path):
         return None

@@ -12,8 +12,9 @@
 #   RESFOLD_ARMS=control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered
 #   RESFOLD_SYNTHETIC=0|1                   (default: 0; uses real prepared batches when present)
 #   RESFOLD_DATA_DIR=...                    (default: /home/tae/protein-sequence-input-data)
+#   RESFOLD_CASES=2k_30gd:4k_10fd:8k_8vb4   (colon-separated real whole-PDB case dirs under RESFOLD_DATA_DIR)
 #   RESFOLD_INPUT_TEMPLATE=...              (optional override containing {tokens})
-#   RESFOLD_TOKENS=2048,4096,8192           (comma-separated token lengths to test)
+#   RESFOLD_TOKENS=2048,4096,8192           (comma-separated token lengths for template/synthetic fallback)
 #   RESFOLD_RECYCLES=0                      (default: 0 => 1 trunk pass)
 #   RESFOLD_STEPS=3                         (default: 3 diffusion steps for E2E functional check)
 #   RESFOLD_SAMPLES=1                       (default: 1)
@@ -38,6 +39,7 @@ mkdir -p "$OUT_DIR"
 RESFOLD_MODEL="${RESFOLD_MODEL:-all}"
 RESFOLD_ARMS="${RESFOLD_ARMS:-control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered}"
 RESFOLD_DATA_DIR="${RESFOLD_DATA_DIR:-/home/tae/protein-sequence-input-data}"
+RESFOLD_CASES="${RESFOLD_CASES:-2k_30gd:4k_10fd:8k_8vb4}"
 RESFOLD_INPUT_TEMPLATE="${RESFOLD_INPUT_TEMPLATE:-}"
 RESFOLD_TOKENS="${RESFOLD_TOKENS:-2048,4096,8192}"
 RESFOLD_RECYCLES="${RESFOLD_RECYCLES:-0}"
@@ -50,7 +52,7 @@ echo "=== ResFold E2E Verification ($RUN_TAG) ==="
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  Job: ${SLURM_JOB_ID:-local}"
 echo "Commit: $(git -C "$SF_REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 echo "Card bus: ${SF_CARD_BUS:-unset}  CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-unset}"
-echo "Tokens: $RESFOLD_TOKENS  Output dir: $OUT_DIR"
+echo "Cases: $RESFOLD_CASES  Tokens: $RESFOLD_TOKENS  Output dir: $OUT_DIR"
 if [[ -n "${SF_CARD_BUS:-}" ]]; then
   nvidia-smi -i "$SF_CARD_BUS" --query-gpu=name,pci.bus_id,pcie.link.gen.current,pcie.link.width.current,memory.total,driver_version --format=csv,noheader || true
 else
@@ -104,14 +106,34 @@ default_template_for_model() {
   esac
 }
 
+resolve_case_inputs() {
+  local model="$1" rel="" item="" p=""
+  local -a raw=() paths=()
+  [[ -n "${RESFOLD_CASES:-}" ]] || return 1
+  case "$model" in
+    af3) rel="af3_batch.pkl.zst" ;;
+    boltz2) rel="boltz2/batch.npz" ;;
+    openfold3) rel="openfold3/batch.npz" ;;
+    *) return 1 ;;
+  esac
+  IFS=:, read -r -a raw <<< "$RESFOLD_CASES"
+  for item in "${raw[@]}"; do
+    item=${item//[[:space:]]/}
+    [[ -n "$item" ]] || continue
+    p="$RESFOLD_DATA_DIR/$item/$rel"
+    [[ -e "$p" ]] || return 1
+    paths+=("$p")
+  done
+  ((${#paths[@]} > 0)) || return 1
+  local IFS=,
+  printf '%s\n' "${paths[*]}"
+}
+
 run_one_model() {
   local model="$1"
   local explicit_input="$2"
   local out_json="$OUT_DIR/${model}_e2e.json"
-  local tmpl="$RESFOLD_INPUT_TEMPLATE"
-  if [[ -z $tmpl ]]; then
-    tmpl=$(default_template_for_model "$model")
-  fi
+  local case_paths="" tmpl="$RESFOLD_INPUT_TEMPLATE"
   local -a cmd=(
     "$PY" benchmarks/run/resfold_e2e.py
     --model "$model"
@@ -127,12 +149,21 @@ run_one_model() {
   )
   if [[ -n "$explicit_input" && -e "$explicit_input" ]]; then
     cmd+=(--input "$explicit_input")
-  elif [[ "${RESFOLD_SYNTHETIC:-0}" != "1" ]] && template_inputs_exist "$tmpl" "$RESFOLD_TOKENS"; then
+  elif [[ "${RESFOLD_SYNTHETIC:-0}" != "1" ]] && [[ -n "$tmpl" ]] && template_inputs_exist "$tmpl" "$RESFOLD_TOKENS"; then
     cmd+=(--input-template "$tmpl" --tokens "$RESFOLD_TOKENS")
+  elif [[ "${RESFOLD_SYNTHETIC:-0}" != "1" ]] && case_paths=$(resolve_case_inputs "$model"); then
+    cmd+=(--inputs "$case_paths")
   else
-    cmd+=(--synthetic --tokens "$RESFOLD_TOKENS")
+    if [[ -z $tmpl ]]; then
+      tmpl=$(default_template_for_model "$model")
+    fi
+    if [[ "${RESFOLD_SYNTHETIC:-0}" != "1" ]] && template_inputs_exist "$tmpl" "$RESFOLD_TOKENS"; then
+      cmd+=(--input-template "$tmpl" --tokens "$RESFOLD_TOKENS")
+    else
+      cmd+=(--synthetic --tokens "$RESFOLD_TOKENS")
+    fi
   fi
-  echo "=== Verifying model=$model tokens=$RESFOLD_TOKENS -> $out_json ==="
+  echo "=== Verifying model=$model cases=$RESFOLD_CASES tokens=$RESFOLD_TOKENS -> $out_json ==="
   "${cmd[@]}"
 }
 

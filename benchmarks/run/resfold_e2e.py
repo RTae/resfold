@@ -735,6 +735,14 @@ def parse_tokens(text: str) -> list[int]:
     return out
 
 
+def parse_inputs(text: str) -> list[Path]:
+    """Parse a comma-separated list of explicit input batch paths."""
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    if not parts:
+        raise ValueError("--inputs must name at least one path")
+    return [Path(part) for part in parts]
+
+
 def parse_arms(text: str) -> list[ArmSpec]:
     names = [part.strip() for part in text.split(",") if part.strip()]
     if not names:
@@ -758,6 +766,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     src_group = p.add_mutually_exclusive_group(required=True)
     src_group.add_argument("--input", type=Path, help="Single input batch (.pkl.zst for af3, .npz for boltz2/openfold3)")
+    src_group.add_argument("--inputs", type=str, help="Comma-separated list of explicit input batch paths")
     src_group.add_argument(
         "--input-template",
         type=str,
@@ -832,33 +841,29 @@ def _batch_tokens(model: str, batch: dict[str, torch.Tensor]) -> int:
     return int(batch["token_mask"].shape[0])
 
 
+def _load_batch_from_path(model: str, path: Path, device: torch.device) -> tuple[dict[str, torch.Tensor], int, str]:
+    if model == "af3":
+        batch = _load_af3_input(path, device)
+    elif model == "boltz2":
+        batch = _load_boltz2_input(path, device)
+    else:
+        batch = _load_of3_input(path, device)
+    batch = _place_batch(model, batch, device)
+    return batch, _batch_tokens(model, batch), str(path)
+
+
 def _load_batch_for_case(
     args,
     n_tokens: int | None,
+    explicit_path: Path | None,
     device: torch.device,
 ) -> tuple[dict[str, torch.Tensor], int, str]:
-    if args.input is not None:
-        path = args.input
-        if args.model == "af3":
-            batch = _load_af3_input(path, device)
-        elif args.model == "boltz2":
-            batch = _load_boltz2_input(path, device)
-        else:
-            batch = _load_of3_input(path, device)
-        batch = _place_batch(args.model, batch, device)
-        return batch, _batch_tokens(args.model, batch), str(path)
+    if explicit_path is not None:
+        return _load_batch_from_path(args.model, explicit_path, device)
 
     assert n_tokens is not None
     if args.input_template is not None:
-        path = Path(args.input_template.format(tokens=n_tokens))
-        if args.model == "af3":
-            batch = _load_af3_input(path, device)
-        elif args.model == "boltz2":
-            batch = _load_boltz2_input(path, device)
-        else:
-            batch = _load_of3_input(path, device)
-        batch = _place_batch(args.model, batch, device)
-        return batch, _batch_tokens(args.model, batch), str(path)
+        return _load_batch_from_path(args.model, Path(args.input_template.format(tokens=n_tokens)), device)
 
     if args.model == "af3":
         batch = _synthetic_af3_batch(n_tokens, seed=args.seed)
@@ -906,13 +911,21 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    if args.input is None:
+    explicit_paths: list[Path] | None = None
+    if args.input is not None:
+        cases: list[tuple[int | None, Path | None]] = [(None, args.input)]
+    elif args.inputs is not None:
+        try:
+            explicit_paths = parse_inputs(args.inputs)
+        except ValueError as exc:
+            parser.error(str(exc))
+        cases = [(None, p) for p in explicit_paths]
+    else:
         try:
             token_list = parse_tokens(args.tokens)
         except ValueError as exc:
             parser.error(str(exc))
-    else:
-        token_list = [None]
+        cases = [(n, None) for n in token_list]
 
     if args.input_template is not None and "{tokens}" not in args.input_template:
         parser.error("--input-template must contain '{tokens}' placeholder")
@@ -968,8 +981,8 @@ def main(argv: list[str] | None = None) -> int:
     lengths_report: dict[str, dict[str, Any]] = {}
     actual_tokens: list[int] = []
 
-    for req_tokens in token_list:
-        batch, tokens, input_desc = _load_batch_for_case(args, req_tokens, device)
+    for req_tokens, explicit_path in cases:
+        batch, tokens, input_desc = _load_batch_for_case(args, req_tokens, explicit_path, device)
         actual_tokens.append(tokens)
         mask = _coord_mask(args.model, batch, args.samples)
         ctrl_coords: torch.Tensor | None = None
@@ -1001,7 +1014,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 entry["drift_vs_control_bf16"] = None
 
-        lengths_report[str(tokens)] = {
+        report_key = str(tokens) if str(tokens) not in lengths_report else f"{tokens}_{len(lengths_report)}"
+        lengths_report[report_key] = {
             "tokens": tokens,
             "input": input_desc,
             "all_passed": all(entry["passed"] for entry in arm_results.values()),
@@ -1022,6 +1036,7 @@ def main(argv: list[str] | None = None) -> int:
             "release": args.release if args.model == "openfold3" else None,
             "synthetic": bool(args.synthetic),
             "input": None if args.input is None else str(args.input),
+            "inputs": None if explicit_paths is None else [str(p) for p in explicit_paths],
             "input_template": args.input_template,
             "weights": None if weights_path is None else str(weights_path),
             "device": str(device),
