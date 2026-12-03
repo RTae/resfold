@@ -2,7 +2,7 @@
 # Slurm job to build a Blackwell sm_120 Boltz-2 runtime venv on scratch and verify Boltz-2 + OpenFold3 on sm_120.
 #
 # Submit after owner approval on fuse3 (logs, uv caches, and venv stay under /mnt/fuse4_data/tae):
-#   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=128G --open-mode=append -t 01:00:00 -J setup-boltz2-sm120 -o /mnt/fuse4_data/tae/logs/setup-boltz2-sm120-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-one /home/tae/resfold/benchmarks/cluster/setup_official_boltz2_venv_job.sh'
+#   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=128G --open-mode=append -t 01:00:00 -J setup-boltz2-sm120 -o /mnt/fuse4_data/tae/logs/setup-boltz2-sm120-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000 /home/tae/resfold/benchmarks/cluster/setup_official_boltz2_venv_job.sh'
 
 set -euo pipefail
 
@@ -11,6 +11,7 @@ B2_REPO="${B2_REPO:-$REPO/benchmarks-models/boltz2}"
 OF3_REPO="${OF3_REPO:-$REPO/benchmarks-models/openfold3}"
 EXPECTED_B2_COMMIT="cb04aeccdd480fd4db707f0bbafde538397fa2ac"
 CHECK_OF3="${CHECK_OF3:-1}"
+SKIP_INSTALL="${SKIP_INSTALL:-0}"
 
 [[ -e "$B2_REPO/.git" ]] || {
   echo "ERROR: missing initialized Boltz-2 submodule at $B2_REPO (run git submodule update --init benchmarks-models/boltz2)" >&2
@@ -54,24 +55,34 @@ echo "Boltz-2 repo: $B2_REPO ($ACTUAL_COMMIT)"
 echo "Boltz-2 venv: $B2_VENV"
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,pci.bus_id,memory.total,driver_version --format=csv,noheader
 
-"$UV" venv --clear --python 3.12 "$B2_VENV"
-"$UV" pip install --python "$B2_VENV/bin/python" \
-  --extra-index-url https://download.pytorch.org/whl/cu129 \
-  --index-strategy unsafe-best-match \
-  "torch==2.12.1+cu129" \
-  -e "${B2_REPO}[cuda]"
+if [[ "$SKIP_INSTALL" != "1" ]]; then
+  "$UV" venv --clear --python 3.12 "$B2_VENV"
+  "$UV" pip install --python "$B2_VENV/bin/python" \
+    --extra-index-url https://download.pytorch.org/whl/cu129 \
+    --index-strategy unsafe-best-match \
+    "torch==2.12.1+cu129" \
+    -e "${B2_REPO}[cuda]"
+else
+  [[ -x "$B2_VENV/bin/python" ]] || {
+    echo "ERROR: SKIP_INSTALL=1 requires $B2_VENV/bin/python" >&2
+    exit 2
+  }
+  echo "SKIP_INSTALL=1: reusing existing venv at $B2_VENV"
+fi
 
 echo "=== Verify Boltz-2 sm_120 + cuEquivariance ==="
 PYTHONPATH="$B2_REPO/src" "$B2_VENV/bin/python" - "$B2_REPO" <<'PY'
+import importlib
 import inspect
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import boltz.main as bm
-import cuequivariance_ops_torch.triangle_attention as tri_ops
 import cuequivariance_torch.primitives.triangle as tri
 import torch
+
+tri_ops = importlib.import_module("cuequivariance_ops_torch.triangle_attention")
 
 b2_repo = Path(sys.argv[1]).resolve()
 main_file = Path(inspect.getfile(bm)).resolve()
@@ -125,15 +136,17 @@ if [[ "$CHECK_OF3" == "1" ]]; then
     exit 2
   }
   PYTHONPATH="$OF3_REPO" "$OF3_VENV/bin/python" - "$OF3_REPO" <<'PY'
+import importlib
 import inspect
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
-import cuequivariance_ops_torch.triangle_attention as tri_ops
 import cuequivariance_torch.primitives.triangle as tri
 import openfold3
 import torch
+
+tri_ops = importlib.import_module("cuequivariance_ops_torch.triangle_attention")
 
 of3_repo = Path(sys.argv[1]).resolve()
 of3_file = Path(inspect.getfile(openfold3)).resolve()
