@@ -1,6 +1,5 @@
 """The ``resfold`` CLI. ``doctor`` reports the environment and runs no model. ``e2e`` is
-``benchmarks/run/resfold_e2e.py``: it verifies ResFold arms end-to-end against BF16 offload across AF3, Boltz-2, and
-OpenFold3.
+``benchmarks/run/resfold_e2e.py`` and ``bench`` is ``benchmarks/run/resfold_benchmark.py``.
 """
 
 import argparse
@@ -12,6 +11,7 @@ from pathlib import Path
 from src import __version__
 
 E2E = Path(__file__).resolve().parents[1] / "benchmarks" / "run" / "resfold_e2e.py"
+BENCH = Path(__file__).resolve().parents[1] / "benchmarks" / "run" / "resfold_benchmark.py"
 
 
 def _emit(value):
@@ -32,6 +32,7 @@ def _doctor():
 def _script(path, name):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -40,18 +41,28 @@ def _e2e(argv):
     return _script(E2E, "resfold_e2e").main(argv)
 
 
+def _bench(argv):
+    return _script(BENCH, "resfold_benchmark").main(argv)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ["e2e"]:       # before argparse, which would read e2e's own options
         return _e2e(argv[1:])
+    if argv[:1] == ["bench"]:
+        return _bench(argv[1:])
     parser = argparse.ArgumentParser(
-        description="ResFold environment and end-to-end verification CLI. Use `resfold e2e --help`.")
+        description="ResFold environment and benchmark CLI. Use `resfold e2e --help` or `resfold bench --help`.")
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="Report the environment and hardware without running a model")
     sub.add_parser(
         "e2e",
         help="Verify ResFold arms end-to-end across token lengths (default 2048,4096,8192): resfold e2e --help",
+    )
+    sub.add_parser(
+        "bench",
+        help="Run multi-length peak memory, timing, and E2E accuracy benchmark: resfold bench --help",
     )
     parser.parse_args(argv)
     _emit(_doctor())

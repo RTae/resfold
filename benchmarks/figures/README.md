@@ -17,6 +17,12 @@ MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_split_mantissa
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_split_mantissa_section12.py --data-root DATA_DIR --out-dir OUT_DIR
 ```
 
+To render multi-length benchmark speed, peak memory, and E2E accuracy figures from [resfold_benchmark.py](../run/resfold_benchmark.py) (with optional [official_baseline](../accuracy/README.md) overlay) using [plot_resfold_benchmark.py](plot_resfold_benchmark.py):
+
+```bash
+MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_resfold_benchmark.py --summary OUT_DIR/summary/benchmark_summary.json --official-summary BASELINE_DIR/summary/baseline_summary.json --out-dir OUT_DIR/figures
+```
+
 To plot 2D pair-table and diffusion outlier maps with [plot_pair_zl_outlier.py](plot_pair_zl_outlier.py), pass explicit JSON inputs and `--option-a` or `--option-b`:
 
 ```bash

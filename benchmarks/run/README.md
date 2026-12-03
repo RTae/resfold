@@ -32,12 +32,28 @@ Inside a Slurm job on `fuse`, [../cluster/gpu_env.sh](../cluster/gpu_env.sh) set
 
 3. Submit the full-family (`af3`, `boltz2`, `openfold3`) verification job [../cluster/resfold_e2e_job.sh](../cluster/resfold_e2e_job.sh) on `fuse3` (`pro6000`) or `fuse1` (`h100`) after checking queues with `squeue -a` and receiving owner approval.
 
-Supported arms are `control_bf16`, `resfold_mxfp8_int4`, `resfold_mxfp8_u2max3d`, `resfold_mxfp8_res`, `resfold_mxfp8_tiered`, and `resfold_int4_tiered`. Every `resfold_*` arm runs through `ResFoldConfig` and each model's `resfold_fold` entrypoint, while `control_bf16` is isolated inside `_run_af3_legacy_control`, `_run_boltz2_legacy_control`, and `_run_of3_legacy_control` as the legacy BF16 comparison baseline.
+### Multi-length memory, timing, and E2E accuracy benchmark (`resfold bench`)
+
+`resfold bench` ([resfold_benchmark.py](resfold_benchmark.py)) runs each `(model, arm, case, seed)` cell in an isolated subprocess over all prepared complexes under `--prepared-dir` (or an explicit list passed via `--cases`, with optional `--stop-after-oom`), records per-phase trunk/diffusion/heads memory peaks (`max_memory_allocated` and `max_memory_reserved`) and cold/warm times, exports heavy-atom mmCIF structures, and scores TM-score, CA lDDT, and optional local geometry against experimental references.
+
+1. Run an offline CPU smoke benchmark:
+
+   ```bash
+   uv run resfold bench --synthetic --tokens 16,24,32 --models af3 --arms control_bf16,resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --recycles 0 --steps 2 --samples 1 --device cpu --backend torch --out runs/smoke_bench_af3
+   ```
+
+2. Submit the RTX PRO 6000 (`fuse3`) GPU benchmark + score + figure job [../cluster/resfold_benchmark_job.sh](../cluster/resfold_benchmark_job.sh) after owner approval (pass `BENCH_CASES` before `sbatch` to select a subset such as `2k_30gd,4k_10fd,8k_8vb4,12k_9r9h`, or omit it to run all prepared cases):
+
+   ```bash
+   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd,8k_8vb4,12k_9r9h sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G -t 08:00:00 -J resfold-bench -o /mnt/fuse4_data/tae/measure/logs/resfold-bench-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-bench-af3-pro6000 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+   ```
+
+Supported arms are `control_bf16`, `resfold_mxfp8_int4`, `resfold_mxfp8_u2max3d`, `resfold_mxfp8_res`, `resfold_mxfp8_tiered`, and `resfold_int4_tiered`. Every `resfold_*` arm runs through `ResFoldConfig` and each model's `resfold_fold` entrypoint, while `control_bf16` is isolated inside `resfold_e2e.py` / `resfold_benchmark.py` as the legacy BF16 comparison baseline.
 
 ## Test
 
-Run E2E driver, `ResFoldConfig`, and multi-model unit tests from the repository root:
+Run E2E driver, ceiling benchmark, `ResFoldConfig`, and multi-model unit tests from the repository root:
 
 ```bash
-uv run pytest tests/core/test_resfold_e2e_driver.py tests/core/runtime/test_resfold.py tests/core/models/test_resfold_e2e_all_models.py
+uv run pytest tests/core/test_resfold_benchmark.py tests/core/test_resfold_e2e_driver.py tests/core/runtime/test_resfold.py tests/core/models/test_resfold_e2e_all_models.py
 ```

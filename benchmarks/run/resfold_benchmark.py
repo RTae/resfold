@@ -1,0 +1,1796 @@
+#!/usr/bin/env python3
+"""Reproducible multi-length memory, timing, and E2E accuracy benchmark for ResFold.
+
+Runs each ``(model, arm, case, seed)`` cell inside its own isolated subprocess over an explicit or discovered list of
+prepared complexes (with optional ``--stop-after-oom``), records per-phase memory peaks and timing, writes heavy-atom
+mmCIF structures + ranking CSVs for fitted runs, and scores end-to-end structural accuracy (TM-score, CA lDDT, and
+optional local covalent geometry) against experimental reference structures.
+"""
+
+from __future__ import annotations
+
+import os
+
+from src.runtime.allocator import SCRIPT_DEFAULT, VARIABLES
+
+if not any(name in os.environ for name in VARIABLES):
+    os.environ[VARIABLES[0]] = SCRIPT_DEFAULT
+
+import argparse
+import csv
+import gc
+import json
+import re
+import resource
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from benchmarks.run import resfold_e2e as e2e_driver  # noqa: E402
+from src.models.af3.model import Model as AF3Model  # noqa: E402
+from src.models.af3.model import PrecisionPolicy as AF3PrecisionPolicy  # noqa: E402
+from src.models.af3.model import resfold_fold as af3_resfold_fold  # noqa: E402
+from src.models.boltz2 import diffusion as boltz2_dm  # noqa: E402
+from src.models.boltz2 import model as boltz2_model  # noqa: E402
+from src.models.boltz2.offload_rules import RULES as BOLTZ2_RULES  # noqa: E402
+from src.models.openfold3 import model as openfold3_model  # noqa: E402
+from src.models.openfold3.config import DEFAULT_RELEASE as OF3_DEFAULT_RELEASE  # noqa: E402
+from src.models.openfold3.config import RELEASES as OF3_RELEASES  # noqa: E402
+from src.models.openfold3.offload_rules import RULES as OF3_RULES  # noqa: E402
+from src.models.openfold3.trunk import Draws as OF3Draws  # noqa: E402
+from src.runtime.allocator import allocator_in_effect  # noqa: E402
+from src.runtime.legacy.offload_list import parse as parse_offload  # noqa: E402
+from src.runtime.memory import close_pair, restore_pair  # noqa: E402
+from src.runtime.packed_logits import (  # noqa: E402
+    DEFAULT_CONTACT_RADIUS,
+    DEFAULT_SIGMA_CUT,
+    DEFAULT_TIER_INT4_FRAC,
+    DEFAULT_TIER_U2_3D_FRAC,
+)
+from src.runtime.policy import FastPolicy  # noqa: E402
+from src.runtime.resfold import ResFoldConfig  # noqa: E402
+from tools.official_baseline._common import timing_summary  # noqa: E402
+
+SCHEMA_VERSION = 1
+GIB = float(2**30)
+DEFAULT_USALIGN = "/mnt/fuse4_data/tae/tools/USalign/USalign"
+DEFAULT_PREPARED_DIR = Path("/home/tae/protein-sequence-input-data")
+DEFAULT_ARMS = ("control_bf16", "resfold_mxfp8_res", "resfold_mxfp8_tiered")
+DEFAULT_TOKENS = "2048,4096,8192,12288,16384,20480,24576,28672,32768"
+
+WORKLOAD_DEFAULTS: dict[str, dict[str, int]] = {
+    "af3": {"recycles": 10, "steps": 200, "samples": 5},
+    "boltz2": {"recycles": 3, "steps": 200, "samples": 5},
+    "openfold3": {"recycles": 3, "steps": 200, "samples": 5},
+}
+
+AA1_TO_AA3 = {
+    "A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS",
+    "Q": "GLN", "E": "GLU", "G": "GLY", "H": "HIS", "I": "ILE",
+    "L": "LEU", "K": "LYS", "M": "MET", "F": "PHE", "P": "PRO",
+    "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL",
+    "U": "SEC", "O": "PYL", "X": "UNK",
+}
+STD_AA3_LIST = (
+    "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+    "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
+)
+ATOMIC_SYMBOLS = {
+    1: "H", 6: "C", 7: "N", 8: "O", 9: "F", 11: "NA", 12: "MG", 15: "P",
+    16: "S", 17: "CL", 19: "K", 20: "CA", 25: "MN", 26: "FE", 29: "CU",
+    30: "ZN", 34: "SE", 35: "BR", 53: "I",
+}
+FALLBACK_BACKBONE_ATOMS = ("N", "CA", "C", "O", "CB", "CG", "CD", "CE", "CZ", "NZ")
+CIF_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9'_+*,-]*$")
+
+CSV_COLUMNS = (
+    "model",
+    "arm",
+    "backend",
+    "case",
+    "pdb_id",
+    "tokens",
+    "seed",
+    "status",
+    "failure_class",
+    "first_error_line",
+    "gpu_name",
+    "allocator",
+    "memory_counter",
+    "recycles",
+    "steps",
+    "samples",
+    "warmup",
+    "repeats",
+    "cold_s",
+    "warm_median_s",
+    "warm_spread_pct",
+    "trunk_s",
+    "diffusion_s",
+    "heads_s",
+    "peak_allocated_gib",
+    "peak_reserved_gib",
+    "trunk_peak_allocated_gib",
+    "diffusion_peak_allocated_gib",
+    "heads_peak_allocated_gib",
+    "host_peak_rss_gib",
+    "tm_score",
+    "rmsd",
+    "lddt",
+    "lddt_matched_residues",
+    "lddt_reference_residues",
+    "geometry_status",
+    "clashes_top",
+    "bond_outliers_top",
+    "angle_outliers_top",
+    "speedup_vs_control",
+    "trunk_speedup_vs_control",
+    "diffusion_speedup_vs_control",
+    "tm_delta_vs_control",
+    "lddt_delta_vs_control",
+    "coord_rmsd_vs_control",
+    "coord_max_abs_vs_control",
+    "record_path",
+)
+
+
+@dataclass(frozen=True)
+class CaseSpec:
+    name: str
+    pdb_id: str | None
+    tokens: int
+    case_dir: Path | None
+    fold_input: Path | None
+    reference_cif: Path | None
+    af3_batch: Path | None
+    boltz2_batch: Path | None
+    openfold3_batch: Path | None
+
+    def batch_for(self, model: str) -> Path | None:
+        if model == "af3":
+            return self.af3_batch
+        if model == "boltz2":
+            return self.boltz2_batch
+        return self.openfold3_batch
+
+
+# ------------------------------------------------------------------ Helpers
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _first_line(text: str) -> str:
+    for line in str(text).splitlines():
+        clean = line.strip()
+        if clean:
+            return clean[:300]
+    return ""
+
+
+def _host_peak_rss_gib() -> float:
+    raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        return round(float(raw) / GIB, 6)
+    return round(float(raw) * 1024.0 / GIB, 6)
+
+
+def _normalize_phase_name(name: str) -> str:
+    return "heads" if name == "confidence" else name
+
+
+def classify_failure(
+    exc_or_text: BaseException | str,
+    *,
+    timed_out: bool = False,
+    returncode: int | None = None,
+) -> tuple[str, str]:
+    """Classify subprocess or in-process failures without confusing host RAM or timeouts with GPU OOM."""
+    if timed_out:
+        msg = _first_line(str(exc_or_text)) or "subprocess timed out"
+        return "timeout", msg
+    if isinstance(exc_or_text, BaseException):
+        text = f"{type(exc_or_text).__name__}: {exc_or_text}"
+    else:
+        text = str(exc_or_text)
+    line = _first_line(text) or "unknown error"
+    lower = text.lower()
+    # Check host memory / pinned allocation failures BEFORE GPU OOM ("cudaHostAlloc ... out of memory").
+    if any(
+        tok in lower
+        for tok in (
+            "cudahostalloc",
+            "host memory",
+            "pin_memory",
+            "hostgrid",
+            "hostslabs",
+            "cannot allocate memory",
+            "page-locked",
+        )
+    ):
+        return "host_oom", line
+    if any(
+        tok in lower
+        for tok in (
+            "outofmemoryerror",
+            "cuda out of memory",
+            "cuda error: out of memory",
+            "cublas_status_alloc_failed",
+            "resource_exhausted",
+            "out of memory",
+        )
+    ):
+        return "oom", line
+    if any(tok in lower for tok in ("nonfinite", "non-finite", "nan coordinate", "inf coordinate")):
+        return "nonfinite", line
+    if isinstance(exc_or_text, (FileNotFoundError, ImportError, ModuleNotFoundError)) or any(
+        tok in lower for tok in ("sm90", "cuda is unavailable", "filenotfounderror", "modulenotfounderror")
+    ):
+        return "setup", line
+    if returncode in (-9, 137):
+        return "host_oom", line if line != "unknown error" else f"killed by SIGKILL (rc={returncode})"
+    return "error", line
+
+
+def parse_csv_tokens(text: str | None) -> list[int]:
+    if text is None:
+        return []
+    return e2e_driver.parse_tokens(text)
+
+
+def parse_csv_strings(text: str | None, *, flag_name: str) -> list[str]:
+    if not text:
+        return []
+    items = [part.strip() for part in text.split(",") if part.strip()]
+    if not items:
+        raise ValueError(f"{flag_name} must name at least one item")
+    return items
+
+
+# ------------------------------------------------------------------ Case Discovery
+
+
+def _find_single(folder: Path, patterns: Sequence[str]) -> Path | None:
+    for pat in patterns:
+        matches = sorted(folder.glob(pat))
+        if matches:
+            return matches[0]
+    return None
+
+
+def _case_from_dir(case_dir: Path, entry_hint: Mapping[str, Any] | None = None) -> CaseSpec | None:
+    meta_path = case_dir / "source_meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    tokens = None
+    if entry_hint and entry_hint.get("tokens") is not None:
+        tokens = int(entry_hint["tokens"])
+    elif meta.get("total_tokens") is not None:
+        tokens = int(meta["total_tokens"])
+    else:
+        m = re.match(r"^n(\d+)$", case_dir.name)
+        if m:
+            tokens = int(m.group(1))
+    if tokens is None or tokens <= 0:
+        return None
+
+    pdb_id = None
+    if entry_hint and entry_hint.get("pdb_id"):
+        pdb_id = str(entry_hint["pdb_id"]).upper()
+    elif meta.get("pdb_id"):
+        pdb_id = str(meta["pdb_id"]).upper()
+
+    fold_input: Path | None = None
+    if entry_hint and entry_hint.get("fold_input"):
+        cand = Path(entry_hint["fold_input"])
+        fold_input = cand if cand.is_absolute() else (case_dir / cand)
+        if not fold_input.is_file():
+            fold_input = None
+    if fold_input is None:
+        fold_input = _find_single(
+            case_dir,
+            (
+                "fold_input.json",
+                f"{pdb_id.lower()}.json" if pdb_id else "*.none",
+                "raw/*_with_msa.json",
+                "raw/*.json",
+            ),
+        )
+        if fold_input is None:
+            for jpath in sorted(case_dir.glob("*.json")):
+                if jpath.name not in ("source_meta.json", "manifest.json", "af3_batch.json"):
+                    fold_input = jpath
+                    break
+
+    ref_cif: Path | None = None
+    if meta.get("cif_file"):
+        cand = case_dir / str(meta["cif_file"])
+        if cand.is_file():
+            ref_cif = cand
+    if ref_cif is None:
+        ref_cif = _find_single(case_dir, ("*-assembly1.cif", "*.cif", "raw/*.cif"))
+
+    af3_batch = _find_single(case_dir, ("af3_batch.pkl.zst", "af3/*.pkl.zst", "*_batch.pkl.zst"))
+    b2_batch = _find_single(case_dir, ("boltz2/batch.npz", "boltz2/*.npz"))
+    of3_batch = _find_single(case_dir, ("openfold3/batch.npz", "openfold3/*.npz"))
+    return CaseSpec(
+        name=case_dir.name,
+        pdb_id=pdb_id,
+        tokens=tokens,
+        case_dir=case_dir,
+        fold_input=fold_input,
+        reference_cif=ref_cif,
+        af3_batch=af3_batch,
+        boltz2_batch=b2_batch,
+        openfold3_batch=of3_batch,
+    )
+
+
+def discover_cases(
+    *,
+    prepared_dir: Path | None,
+    cases_filter: Sequence[str] = (),
+    synthetic: bool = False,
+    tokens: Sequence[int] = (),
+) -> list[CaseSpec]:
+    """Discover real prepared cases or construct ascending synthetic cases."""
+    if synthetic:
+        unique_tokens = sorted(set(int(t) for t in tokens))
+        if not unique_tokens:
+            raise ValueError("--synthetic requires positive token lengths in --tokens")
+        return [
+            CaseSpec(
+                name=f"n{n}",
+                pdb_id=None,
+                tokens=n,
+                case_dir=None,
+                fold_input=None,
+                reference_cif=None,
+                af3_batch=None,
+                boltz2_batch=None,
+                openfold3_batch=None,
+            )
+            for n in unique_tokens
+        ]
+
+    if prepared_dir is None:
+        raise ValueError("--prepared-dir is required unless --synthetic is set")
+    root = Path(prepared_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"prepared directory does not exist: {root}")
+
+    found_by_name: dict[str, CaseSpec] = {}
+    manifest_path = root / "manifest.json"
+    if manifest_path.is_file():
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for entry in doc.get("cases") or []:
+            rel_dir = entry.get("dir")
+            if not rel_dir:
+                continue
+            cdir = root / str(rel_dir)
+            if not cdir.is_dir():
+                continue
+            spec = _case_from_dir(cdir, entry_hint=entry)
+            if spec is not None:
+                found_by_name[spec.name] = spec
+
+    if cases_filter:
+        for name in cases_filter:
+            if name not in found_by_name:
+                cdir = root / name
+                if cdir.is_dir():
+                    spec = _case_from_dir(cdir)
+                    if spec is not None:
+                        found_by_name[spec.name] = spec
+            if name not in found_by_name:
+                raise FileNotFoundError(f"requested case {name!r} not found under {root}")
+        cases = [found_by_name[name] for name in cases_filter]
+    else:
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and child.name not in found_by_name and child.name not in ("logs", "colabfold_cache"):
+                spec = _case_from_dir(child)
+                if spec is not None:
+                    found_by_name[spec.name] = spec
+        cases = list(found_by_name.values())
+
+    if not cases:
+        raise FileNotFoundError(f"no valid prepared cases found under {root}")
+    return sorted(cases, key=lambda c: (c.tokens, c.name))
+
+
+# ------------------------------------------------------------------ Multi-Length Case Sweep
+
+
+def run_case_sweep(
+    cases: Sequence[CaseSpec],
+    probe_fn: Callable[[int], str],
+    *,
+    stop_after_oom: bool = False,
+    on_skip: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Run ascending cases in order, optionally skipping larger lengths after the first GPU OOM."""
+    if not cases:
+        raise ValueError("case ladder must be non-empty")
+
+    lo_idx: int | None = None
+    hi_idx: int | None = None
+    unresolved: str | None = None
+    oom_case: str | None = None
+    ran_cases: list[str] = []
+
+    for idx, case in enumerate(cases):
+        if oom_case is not None:
+            if on_skip is not None:
+                on_skip(idx, oom_case)
+            continue
+        status = probe_fn(idx)
+        ran_cases.append(case.name)
+        if status == "fit":
+            lo_idx = idx
+        elif status == "oom":
+            if hi_idx is None:
+                hi_idx = idx
+            if stop_after_oom:
+                oom_case = case.name
+        elif unresolved is None:
+            unresolved = status
+
+    if unresolved is not None:
+        b_stat = "unresolved"
+    elif lo_idx is None and hi_idx is not None:
+        b_stat = "below_min"
+    elif hi_idx is not None:
+        b_stat = "bounded"
+    else:
+        b_stat = "open_upper"
+
+    return {
+        "bracket_status": b_stat,
+        "unresolved_reason": unresolved,
+        "largest_fit_index": lo_idx,
+        "largest_fit_case": None if lo_idx is None else cases[lo_idx].name,
+        "largest_fit_tokens": None if lo_idx is None else cases[lo_idx].tokens,
+        "smallest_gpu_oom_index": hi_idx,
+        "smallest_gpu_oom_case": None if hi_idx is None else cases[hi_idx].name,
+        "smallest_gpu_oom_tokens": None if hi_idx is None else cases[hi_idx].tokens,
+        "ran_cases": ran_cases,
+    }
+
+
+# ------------------------------------------------------------------ Direct Heavy-Atom mmCIF Writer
+
+
+def _quote_cif(val: str) -> str:
+    if not val:
+        return "."
+    if any(ch.isspace() for ch in val) or val[0] in "_#" or ("'" in val and '"' in val):
+        if "'" not in val:
+            return f"'{val}'"
+        if '"' not in val:
+            return f'"{val}"'
+    if "'" in val:
+        return f'"{val}"'
+    if '"' in val:
+        return f"'{val}'"
+    return val
+
+
+def _expand_fold_input_tokens(fold_input_path: Path | None) -> list[tuple[str, str, str, str]] | None:
+    """Return per-token ``(asym_id, entity_id, seq_id, comp_id_3)`` from AF3 v4 ``fold_input.json``."""
+    if fold_input_path is None or not fold_input_path.is_file():
+        return None
+    doc = json.loads(fold_input_path.read_text(encoding="utf-8"))
+    rows: list[tuple[str, str, str, str]] = []
+    for ent_idx, entry in enumerate(doc.get("sequences") or [], start=1):
+        if "protein" not in entry:
+            return None  # only pure-protein direct mapping uses this fast path; else fall back to batch tensors
+        prot = entry["protein"]
+        ids = prot["id"] if isinstance(prot["id"], list) else [prot["id"]]
+        seq = str(prot["sequence"])
+        ent_str = str(ent_idx)
+        for cid in ids:
+            for pos, aa1 in enumerate(seq, start=1):
+                rows.append((str(cid), ent_str, str(pos), AA1_TO_AA3.get(aa1.upper(), "UNK")))
+    return rows or None
+
+
+def _decode_atom_names(chars: np.ndarray) -> list[str]:
+    """Decode ``[M, 4]`` AF3/Boltz-2/OF3 ``ord(c) - 32`` codes to atom name strings."""
+    names: list[str] = []
+    for row in chars:
+        chars_decoded = []
+        ok = True
+        for code in row:
+            c = int(code)
+            if c <= 0 or c == 0:
+                continue
+            ch = chr(c + 32)
+            if ch.isspace():
+                continue
+            if not (33 <= ord(ch) <= 126):
+                ok = False
+                break
+            chars_decoded.append(ch)
+        name = "".join(chars_decoded) if ok else ""
+        names.append(name)
+    return names
+
+
+def _extract_model_structure_payload(
+    model_name: str,
+    batch: Mapping[str, torch.Tensor],
+    out: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Normalize coordinates, per-atom pLDDT (0..100), ranking scores, atom metadata, and element symbols."""
+    if model_name == "af3":
+        mask = batch["pred_dense_atom_mask"].detach().cpu().numpy().astype(bool)  # [N, 24]
+        n_tok, slots = mask.shape
+        xyz_all = out["diffusion_samples"]["atom_positions"].detach().cpu().float().numpy()[:, mask]  # [S, A, 3]
+        plddt_t = out.get("predicted_lddt")
+        if plddt_t is not None:
+            plddt_all = plddt_t.detach().cpu().float().numpy()[:, mask]
+        else:
+            plddt_all = np.full(xyz_all.shape[:2], 50.0, dtype=np.float32)
+        ranks_t = out.get("ranking_confidence")
+        if ranks_t is not None:
+            ranks = ranks_t.detach().cpu().float().numpy().reshape(-1)
+        else:
+            ranks = plddt_all.mean(axis=1) / 100.0
+        tok_idx = np.broadcast_to(np.arange(n_tok)[:, None], (n_tok, slots))[mask]
+        atom_names = _decode_atom_names(batch["ref_atom_name_chars"].detach().cpu().numpy()[mask])
+        elem_z = batch["ref_element"].detach().cpu().numpy()[mask].astype(np.int64)
+        asym_tok = batch["asym_id"].detach().cpu().numpy().astype(np.int64)
+        ent_tok = batch["entity_id"].detach().cpu().numpy().astype(np.int64)
+        res_tok = batch["residue_index"].detach().cpu().numpy().astype(np.int64)
+        aa_tok = batch["aatype"].detach().cpu().numpy().astype(np.int64)
+        comp_tok = [STD_AA3_LIST[i] if 0 <= int(i) < 20 else "UNK" for i in aa_tok]
+    elif model_name == "boltz2":
+        mask = batch["atom_pad_mask"][0].detach().cpu().numpy().astype(bool)  # [A]
+        xyz_all = out["sample_atom_coords"].detach().cpu().float().numpy()[:, mask]
+        tok_full = batch["atom_to_token"][0].detach().cpu().numpy().argmax(-1)
+        tok_idx = tok_full[mask]
+        plddt_t = out.get("plddt")
+        if plddt_t is not None:
+            # Boltz-2 outputs pLDDT in [0, 1]; scale to [0, 100] B-factors.
+            plddt_tok = plddt_t.detach().cpu().float().numpy() * 100.0
+            plddt_all = plddt_tok[:, tok_idx]
+        else:
+            plddt_all = np.full(xyz_all.shape[:2], 50.0, dtype=np.float32)
+        ranks_t = out.get("confidence_score")
+        ranks = (
+            ranks_t.detach().cpu().float().numpy().reshape(-1)
+            if ranks_t is not None
+            else plddt_all.mean(axis=1) / 100.0
+        )
+        chars_codes = batch["ref_atom_name_chars"][0].detach().cpu().numpy().argmax(-1)[mask]
+        atom_names = _decode_atom_names(chars_codes)
+        elem_z = batch["ref_element"][0].detach().cpu().numpy().argmax(-1)[mask].astype(np.int64)
+        asym_tok = batch["asym_id"][0].detach().cpu().numpy().astype(np.int64)
+        ent_tok = batch["entity_id"][0].detach().cpu().numpy().astype(np.int64)
+        res_tok = batch["residue_index"][0].detach().cpu().numpy().astype(np.int64)
+        aa_tok = batch["res_type"][0].detach().cpu().numpy().argmax(-1).astype(np.int64)
+        comp_tok = [STD_AA3_LIST[i - 2] if 2 <= int(i) < 22 else "UNK" for i in aa_tok]
+    else:
+        mask = batch["atom_mask"].detach().cpu().numpy().astype(bool)
+        xyz_all = out["atom_positions_predicted"].detach().cpu().float().numpy()[:, mask]
+        tok_idx = batch["atom_to_token_index"].detach().cpu().numpy()[mask].astype(np.int64)
+        plddt_logits = out.get("plddt_logits")
+        if plddt_logits is not None:
+            logits = plddt_logits.detach().cpu().float()
+            nbins = logits.shape[-1]
+            centers = (torch.arange(nbins, dtype=torch.float32) + 0.5) / float(nbins) * 100.0
+            plddt_all = (torch.softmax(logits, dim=-1) * centers).sum(-1).numpy()[:, mask]
+        else:
+            plddt_all = np.full(xyz_all.shape[:2], 50.0, dtype=np.float32)
+        ranks = plddt_all.mean(axis=1) / 100.0
+        chars_codes = batch["ref_atom_name_chars"].detach().cpu().numpy().argmax(-1)[mask]
+        atom_names = _decode_atom_names(chars_codes)
+        elem_z = batch["ref_element"].detach().cpu().numpy().argmax(-1)[mask].astype(np.int64)
+        asym_tok = batch["asym_id"].detach().cpu().numpy().astype(np.int64)
+        ent_tok = batch["entity_id"].detach().cpu().numpy().astype(np.int64)
+        res_tok = batch["residue_index"].detach().cpu().numpy().astype(np.int64)
+        aa_tok = batch["restype"].detach().cpu().numpy().argmax(-1).astype(np.int64)
+        comp_tok = [STD_AA3_LIST[i] if 0 <= int(i) < 20 else "UNK" for i in aa_tok]
+
+    return {
+        "xyz": xyz_all,
+        "plddt": plddt_all,
+        "ranks": ranks,
+        "tok_idx": tok_idx,
+        "atom_names": atom_names,
+        "elem_z": elem_z,
+        "asym_tok": asym_tok,
+        "ent_tok": ent_tok,
+        "res_tok": res_tok,
+        "comp_tok": comp_tok,
+    }
+
+
+def _chain_label_for_int(idx: int) -> str:
+    n = max(1, int(idx))
+    chars = []
+    while n > 0:
+        n -= 1
+        chars.append(chr(n % 26 + ord("A")))
+        n //= 26
+    return "".join(reversed(chars))
+
+
+def write_predicted_structures(
+    *,
+    model_name: str,
+    case_name: str,
+    seed: int,
+    batch: Mapping[str, torch.Tensor],
+    out: Mapping[str, Any],
+    structures_dir: Path,
+    fold_input_path: Path | None = None,
+    top_coords_path: Path | None = None,
+) -> dict[str, Any]:
+    """Write heavy-atom mmCIF files, ``<case>_ranking_scores.csv``, and optional ``top_coords.npz``."""
+    payload = _extract_model_structure_payload(model_name, batch, out)
+    xyz_all = payload["xyz"]
+    plddt_all = payload["plddt"]
+    ranks = payload["ranks"]
+    tok_idx = payload["tok_idx"]
+    raw_names = payload["atom_names"]
+    elem_z = payload["elem_z"]
+
+    tok_meta = _expand_fold_input_tokens(fold_input_path)
+    n_tok = int(payload["asym_tok"].shape[0])
+    if tok_meta is None or len(tok_meta) != n_tok:
+        # 1-based residue index reset per asym chain when deriving from batch tensors alone.
+        tok_meta = []
+        per_chain_counter: dict[int, int] = {}
+        last_res_raw: dict[int, int] = {}
+        for t in range(n_tok):
+            aid = int(payload["asym_tok"][t])
+            eid = int(payload["ent_tok"][t])
+            rraw = int(payload["res_tok"][t])
+            if aid not in per_chain_counter:
+                per_chain_counter[aid] = 1
+            elif rraw != last_res_raw[aid]:
+                per_chain_counter[aid] += 1
+            last_res_raw[aid] = rraw
+            tok_meta.append((_chain_label_for_int(aid), str(max(1, eid)), str(rraw if rraw > 0 else per_chain_counter[aid]), payload["comp_tok"][t]))
+
+    # Track per-token atom offsets only for fallback names on synthetic batches.
+    atom_names: list[str] = []
+    atom_elems: list[str] = []
+    per_tok_seen: dict[int, int] = {}
+    for a_i, raw_name in enumerate(raw_names):
+        t = int(tok_idx[a_i])
+        offset = per_tok_seen.get(t, 0)
+        per_tok_seen[t] = offset + 1
+        if raw_name and CIF_NAME_RE.match(raw_name):
+            aname = raw_name
+        else:
+            aname = FALLBACK_BACKBONE_ATOMS[offset] if offset < len(FALLBACK_BACKBONE_ATOMS) else f"X{offset}"
+        z = int(elem_z[a_i])
+        sym = ATOMIC_SYMBOLS.get(z)
+        if sym is None:
+            sym = aname[0] if aname and aname[0].isalpha() else "C"
+        atom_names.append(aname)
+        atom_elems.append(sym)
+
+    run_dir = structures_dir / case_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    header_lines = [
+        f"data_{case_name}",
+        "#",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_entity_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.pdbx_PDB_ins_code",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_comp_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.auth_atom_id",
+        "_atom_site.pdbx_PDB_model_num",
+    ]
+    n_samples = int(xyz_all.shape[0])
+    n_atoms = int(xyz_all.shape[1])
+    ranking_rows: list[tuple[int, int, float]] = []
+    sample_cifs: list[str] = []
+    for s_idx in range(n_samples):
+        sample_dir = run_dir / f"seed-{seed}_sample-{s_idx}"
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        cif_path = sample_dir / f"{case_name}_seed-{seed}_sample-{s_idx}_model.cif"
+        xyz = xyz_all[s_idx]
+        plddt = plddt_all[s_idx]
+        lines = list(header_lines)
+        for a_i in range(n_atoms):
+            asym, ent, seq_s, comp = tok_meta[int(tok_idx[a_i])]
+            qname = _quote_cif(atom_names[a_i])
+            lines.append(
+                f"ATOM {a_i + 1} {atom_elems[a_i]} {qname} . {comp} {asym} {ent} {seq_s} ? "
+                f"{float(xyz[a_i, 0]):.6f} {float(xyz[a_i, 1]):.6f} {float(xyz[a_i, 2]):.6f} "
+                f"1.00 {float(plddt[a_i]):.2f} {seq_s} {comp} {asym} {qname} 1"
+            )
+        lines.append("#")
+        cif_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        sample_cifs.append(str(cif_path))
+        r_score = float(ranks[s_idx]) if s_idx < len(ranks) else 0.0
+        ranking_rows.append((seed, s_idx, r_score))
+
+    csv_path = run_dir / f"{case_name}_ranking_scores.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["seed", "sample", "ranking_score"])
+        for s_v, smp_v, r_v in ranking_rows:
+            writer.writerow([s_v, smp_v, f"{r_v:.6f}"])
+
+    top_idx = int(max(range(n_samples), key=lambda idx: ranking_rows[idx][2])) if n_samples else 0
+    if top_coords_path is not None and n_samples > 0:
+        top_coords_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(top_coords_path, coords=xyz_all[top_idx].astype(np.float32))
+
+    return {
+        "structure_root": str(run_dir),
+        "ranking_csv": str(csv_path),
+        "sample_cifs": sample_cifs,
+        "top_sample": top_idx,
+        "ranking_score": ranking_rows[top_idx][2] if ranking_rows else None,
+        "real_atoms": n_atoms,
+    }
+
+
+# ------------------------------------------------------------------ Single-Cell Execution (--worker)
+
+
+def _make_resfold_cfg(args, arm) -> ResFoldConfig:
+    assert arm.residual_pair_format is not None and arm.packed_cache is not None
+    return ResFoldConfig(
+        residual_pair_format=arm.residual_pair_format,
+        packed_cache=arm.packed_cache,
+        r_cut=args.r_cut,
+        sigma_cut=args.sigma_cut,
+        res_keep_frac=args.res_keep_frac,
+        tier_int4_frac=args.tier_int4_frac,
+        tier_u2_3d_frac=args.tier_u2_3d_frac,
+        band_rows=args.band_rows,
+        trimul_band_rows=args.trimul_band,
+        backend=args.backend,
+    )
+
+
+def _execute_one_forward(
+    model_name: str,
+    params,
+    config,
+    batch: dict[str, torch.Tensor],
+    arm,
+    args,
+    device: torch.device,
+) -> tuple[dict[str, Any], dict[str, Any], e2e_driver._PhaseTracker, dict[str, Any] | None]:
+    tracker = e2e_driver._PhaseTracker(device)
+    telemetry: dict[str, Any] = {}
+    plan_dict: dict[str, Any] | None = None
+    if arm.residual_pair_format is None:
+        # control_bf16 legacy offload baseline
+        tracker.start_run()
+        if model_name == "af3":
+            policy = FastPolicy(
+                backend=args.backend, dtype=torch.bfloat16, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
+            )
+            model = AF3Model(
+                params, config, AF3PrecisionPolicy("official"), fast_policy=policy,
+                offload_whole_trunk=True, offload_whole_chained=True,
+            )
+            sampling: dict[str, Any] = {
+                "num_steps": args.steps, "num_samples": args.samples, "attention_backend": args.backend,
+                "token_bias_projection": "triton", "band_rows": args.band_rows, "offload_whole": True,
+                "cache_dtype": torch.bfloat16,
+            }
+            gen = torch.Generator(device=device).manual_seed(args.seed)
+            gathers = model.atom_gathers(batch)
+            embeddings = model.run_trunk(batch, num_recycles=args.recycles, generator=gen, gathers=gathers)
+            tracker.mark("trunk")
+            if gathers is not None:
+                sampling.setdefault("gathers", gathers)
+            sampling["generator"] = gen
+            try:
+                diff_out = model.sample_diffusion(batch, embeddings, **sampling)
+                tracker.mark("diffusion")
+                restore_pair(embeddings, embeddings["single"].device)
+                confidence = model.confidence_heads(batch, embeddings, diff_out["atom_positions"])
+                distogram = model.distogram_head(batch, embeddings)
+                out = {"diffusion_samples": diff_out, "distogram": distogram, **confidence}
+                out.update(model.confidence_scores(batch, confidence))
+                tracker.mark("heads")
+            finally:
+                close_pair(embeddings)
+        elif model_name == "boltz2":
+            precision = boltz2_model.Boltz2Precision(
+                "native", backend=args.backend, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
+            )
+            offload = parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode="recompute")
+            msa_idx = boltz2_model.msa_indices_for_passes(batch, args.recycles + 1, torch.Generator().manual_seed(args.seed))
+            draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+            out = boltz2_model.fold(
+                params, batch, recycling_steps=args.recycles, sampling_steps=args.steps, samples=args.samples,
+                msa_indices=msa_idx, draws=draws, mode="recompute", precision=precision, config=config,
+                offload=offload, phase_hook=tracker.mark,
+            )
+        else:
+            policy = FastPolicy(
+                backend=args.backend, dtype=torch.float32, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
+            )
+            offload = parse_offload("pair:trunk+diffusion+confidence", OF3_RULES, mode="recompute")
+            draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+            out = openfold3_model.fold(
+                params, batch, policy=policy, mode="recompute", offload=offload,
+                num_recycles=args.recycles, num_samples=args.samples, steps=args.steps,
+                draws=draws, config=config, heads=True, on_phase=tracker.mark,
+            )
+        return out, telemetry, tracker, plan_dict
+
+    cfg = _make_resfold_cfg(args, arm)
+    n = e2e_driver._batch_tokens(model_name, batch)
+    channels = 128 if model_name != "openfold3" else int(config.c_z)
+    plan_dict = asdict(cfg.resolve_plan(n, device, channels=channels))
+    tracker.start_run()
+    if model_name == "af3":
+        gen = torch.Generator(device=device).manual_seed(args.seed)
+        out = af3_resfold_fold(
+            params, batch, cfg, config=config, num_recycles=args.recycles, num_samples=args.samples,
+            steps=args.steps, generator=gen, on_phase=tracker.mark, packed_telemetry_out=telemetry,
+        )
+    elif model_name == "boltz2":
+        msa_idx = boltz2_model.msa_indices_for_passes(batch, args.recycles + 1, torch.Generator().manual_seed(args.seed))
+        draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+        out = boltz2_model.resfold_fold(
+            params, batch, cfg, config=config, recycling_steps=args.recycles, sampling_steps=args.steps,
+            samples=args.samples, msa_indices=msa_idx, draws=draws, phase_hook=tracker.mark,
+            packed_telemetry_out=telemetry,
+        )
+    else:
+        draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+        out = openfold3_model.resfold_fold(
+            params, batch, cfg, config=config, num_recycles=args.recycles, num_samples=args.samples,
+            steps=args.steps, draws=draws, heads=True, on_phase=tracker.mark, packed_telemetry_out=telemetry,
+        )
+    return out, telemetry, tracker, plan_dict
+
+
+def _verify_cell_arm(arm, steps: int, coords: torch.Tensor, telemetry: Mapping[str, Any]) -> tuple[dict[str, bool], bool]:
+    coords_finite = bool(coords.isfinite().all().item())
+    if arm.packed_cache is None:
+        checks = {
+            "coords_finite": coords_finite,
+            "telemetry_present": True,
+            "telemetry_fmt_match": True,
+            "telemetry_steps_ok": True,
+            "telemetry_base_positive": True,
+            "telemetry_tier_counts_ok": True,
+        }
+    else:
+        base_bytes = int(telemetry.get("gpu_base_nbytes", 0)) + int(telemetry.get("host_base_nbytes", 0))
+        checks = {
+            "coords_finite": coords_finite,
+            "telemetry_present": bool(telemetry),
+            "telemetry_fmt_match": telemetry.get("fmt") == arm.packed_cache,
+            "telemetry_steps_ok": int(telemetry.get("steps_total", 0)) >= steps,
+            # Bases move to pinned host memory when packed_bases='host' (e.g. N >= 16k).
+            "telemetry_base_positive": base_bytes > 0,
+            "telemetry_tier_counts_ok": (
+                isinstance(telemetry.get("tier_counts"), dict) if arm.packed_cache == "u2max-3d-tiered" else True
+            ),
+        }
+    return checks, all(checks.values())
+
+
+def _cell_config_signature(args, arm_name: str, case: CaseSpec, seed: int) -> dict[str, Any]:
+    return {
+        "model": args.model,
+        "arm": arm_name,
+        "backend": args.backend,
+        "release": args.release if args.model == "openfold3" else None,
+        "case": case.name,
+        "tokens": case.tokens,
+        "seed": int(seed),
+        "recycles": int(args.recycles),
+        "steps": int(args.steps),
+        "samples": int(args.samples),
+        "warmup": int(args.warmup),
+        "repeats": int(args.repeats),
+        "band_rows": int(args.band_rows),
+        "trimul_band": int(args.trimul_band),
+        "synthetic": bool(args.synthetic),
+        "r_cut": float(args.r_cut),
+        "sigma_cut": float(args.sigma_cut),
+        "res_keep_frac": args.res_keep_frac,
+        "tier_int4_frac": float(args.tier_int4_frac),
+        "tier_u2_3d_frac": float(args.tier_u2_3d_frac),
+    }
+
+
+def _run_worker(args) -> int:
+    args.model = args.worker_model
+    args.seed = int(args.worker_seed)
+    arm = e2e_driver.ARM_SPECS[args.worker_arm]
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is unavailable for --device cuda")
+    backend = ("triton" if device.type == "cuda" else "torch") if args.backend == "auto" else args.backend
+    if backend == "triton" and device.type != "cuda":
+        raise RuntimeError("--backend triton requires CUDA")
+    args.backend = backend
+
+    cell_dir = Path(args.worker_cell_dir)
+    cell_dir.mkdir(parents=True, exist_ok=True)
+    record_path = cell_dir / "record.json"
+    status_path = cell_dir / "status.json"
+
+    case = CaseSpec(
+        name=args.worker_case,
+        pdb_id=args.worker_pdb_id or None,
+        tokens=int(args.worker_tokens),
+        case_dir=None if not args.worker_fold_input else Path(args.worker_fold_input).parent,
+        fold_input=Path(args.worker_fold_input) if args.worker_fold_input else None,
+        reference_cif=Path(args.worker_ref_cif) if args.worker_ref_cif else None,
+        af3_batch=Path(args.worker_batch) if (args.worker_batch and args.model == "af3") else None,
+        boltz2_batch=Path(args.worker_batch) if (args.worker_batch and args.model == "boltz2") else None,
+        openfold3_batch=Path(args.worker_batch) if (args.worker_batch and args.model == "openfold3") else None,
+    )
+    config_sig = _cell_config_signature(args, arm.name, case, args.seed)
+
+    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
+    gpu_bus = None
+    gpu_total_gib = None
+    if device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        gpu_total_gib = round(float(torch.cuda.get_device_properties(idx).total_memory) / GIB, 3)
+        try:
+            gpu_bus = torch.cuda.get_device_pcibus_id(idx)
+        except Exception:
+            gpu_bus = os.environ.get("SF_CARD_BUS")
+
+    base_record: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "program": f"resfold-{arm.name}" if arm.residual_pair_format else "streamfold-control-bf16",
+        "resfold_commit": e2e_driver._git_commit(),
+        "model": args.model,
+        "arm": arm.name,
+        "residual_pair_format": arm.residual_pair_format,
+        "packed_cache": arm.packed_cache,
+        "backend": backend,
+        "case": case.name,
+        "pdb_id": case.pdb_id,
+        "tokens": case.tokens,
+        "seed": int(args.seed),
+        "device": str(device),
+        "gpu_name": gpu_name,
+        "gpu_pci_bus": gpu_bus,
+        "gpu_total_gib": gpu_total_gib,
+        "allocator": allocator_in_effect(),
+        "memory_counter": "torch.cuda.max_memory_allocated" if device.type == "cuda" else "cpu",
+        "memory_region": "per_phase_reset_peak_memory_stats",
+        "workload": {
+            "recycles": int(args.recycles),
+            "trunk_passes": int(args.recycles) + 1,
+            "steps": int(args.steps),
+            "samples": int(args.samples),
+            "warmup": int(args.warmup),
+            "repeats": int(args.repeats),
+            "band_rows": int(args.band_rows),
+            "trimul_band": int(args.trimul_band),
+        },
+        "config_signature": config_sig,
+        "reference_cif": str(case.reference_cif) if case.reference_cif else None,
+        "fold_input": str(case.fold_input) if case.fold_input else None,
+    }
+
+    try:
+        weights_path = e2e_driver._resolve_weights_path(args.model, args.weights, synthetic=args.synthetic)
+        if not args.synthetic and weights_path is None:
+            raise FileNotFoundError(f"real input requires --weights or the {args.model} weights env var")
+        params, config = e2e_driver._load_model_params(args, device, weights_path)
+        if args.synthetic:
+            if args.model == "af3":
+                batch = e2e_driver._synthetic_af3_batch(case.tokens, seed=args.seed)
+            elif args.model == "boltz2":
+                batch = e2e_driver._synthetic_boltz2_batch(case.tokens, seed=args.seed)
+            else:
+                batch = e2e_driver._synthetic_of3_batch(case.tokens, seed=args.seed)
+            batch = e2e_driver._place_batch(args.model, batch, device)
+            tokens_actual = case.tokens
+        else:
+            batch_path = case.batch_for(args.model)
+            if batch_path is None or not batch_path.is_file():
+                raise FileNotFoundError(f"missing {args.model} batch for case {case.name}: {batch_path}")
+            batch, tokens_actual, _ = e2e_driver._load_batch_from_path(args.model, batch_path, device)
+            base_record["tokens"] = int(tokens_actual)
+            config_sig["tokens"] = int(tokens_actual)
+
+        total_execs = (1 + int(args.repeats)) if args.warmup else int(args.repeats)
+        exec_wall_s: list[float] = []
+        exec_phases: list[dict[str, dict[str, float | None]]] = []
+        last_out: dict[str, Any] | None = None
+        last_telemetry: dict[str, Any] = {}
+        plan_dict: dict[str, Any] | None = None
+        checks: dict[str, bool] = {}
+
+        for run_idx in range(total_execs):
+            if run_idx > 0:
+                last_out = None
+                gc.collect()
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+            t0 = time.perf_counter()
+            out, tel, tracker, p_dict = _execute_one_forward(args.model, params, config, batch, arm, args, device)
+            wall = tracker.wall_seconds() if device.type == "cuda" else round(time.perf_counter() - t0, 6)
+            norm_phases: dict[str, dict[str, float | None]] = {}
+            for pname, pvals in tracker.phases.items():
+                norm_phases[_normalize_phase_name(pname)] = pvals
+            coords = e2e_driver._extract_coords(args.model, out)
+            checks, passed = _verify_cell_arm(arm, args.steps, coords, tel)
+            if not checks["coords_finite"]:
+                raise ValueError("nonfinite coordinates produced in forward")
+            if not passed:
+                raise RuntimeError(f"verification check failed: {checks}")
+            exec_wall_s.append(float(wall))
+            exec_phases.append(norm_phases)
+            last_out = out
+            last_telemetry = tel
+            plan_dict = p_dict
+
+        assert last_out is not None
+        t_sum = timing_summary(exec_wall_s, warmup=bool(args.warmup))
+        phase_keys = tuple(dict.fromkeys(k for p in exec_phases for k in p))
+        phase_src = exec_phases[1:] if (args.warmup and len(exec_phases) > 1) else exec_phases
+        phase_seconds: dict[str, float | None] = {}
+        phase_memory: dict[str, dict[str, float | None]] = {}
+        for pk in phase_keys:
+            secs = [float(p[pk]["seconds"]) for p in phase_src if pk in p and p[pk]["seconds"] is not None]
+            allocs = [
+                float(p[pk]["peak_allocated_gib"])
+                for p in exec_phases
+                if pk in p and p[pk]["peak_allocated_gib"] is not None
+            ]
+            resvs = [
+                float(p[pk]["peak_reserved_gib"])
+                for p in exec_phases
+                if pk in p and p[pk]["peak_reserved_gib"] is not None
+            ]
+            phase_seconds[pk] = round(float(statistics_median(secs)), 6) if secs else None
+            phase_memory[pk] = {
+                "peak_allocated_gib": round(max(allocs), 6) if allocs else None,
+                "peak_reserved_gib": round(max(resvs), 6) if resvs else None,
+            }
+
+        all_alloc = [
+            v["peak_allocated_gib"]
+            for p in exec_phases
+            for v in p.values()
+            if v["peak_allocated_gib"] is not None
+        ]
+        all_resv = [
+            v["peak_reserved_gib"]
+            for p in exec_phases
+            for v in p.values()
+            if v["peak_reserved_gib"] is not None
+        ]
+
+        struct_info: dict[str, Any] = {}
+        if not args.no_write_structures:
+            struct_info = write_predicted_structures(
+                model_name=args.model,
+                case_name=case.name,
+                seed=int(args.seed),
+                batch=batch,
+                out=last_out,
+                structures_dir=cell_dir / "structures",
+                fold_input_path=case.fold_input,
+                top_coords_path=cell_dir / "top_coords.npz",
+            )
+
+        record = {
+            **base_record,
+            "status": "fit",
+            "failure_class": None,
+            "first_error_line": None,
+            "memory_plan": plan_dict,
+            "atoms": struct_info.get("real_atoms"),
+            "timing": t_sum,
+            "phase_seconds": phase_seconds,
+            "memory": {
+                "peak_allocated_gib": round(max(all_alloc), 6) if all_alloc else None,
+                "peak_reserved_gib": round(max(all_resv), 6) if all_resv else None,
+            },
+            "phase_memory": phase_memory,
+            "host_peak_rss_gib": _host_peak_rss_gib(),
+            "checks": checks,
+            "coords_finite": True,
+            "diffusion_telemetry": last_telemetry or None,
+            "structures": struct_info or None,
+        }
+        _write_json_atomic(record_path, record)
+        _write_json_atomic(
+            status_path,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "status": "fit",
+                "failure_class": None,
+                "first_error_line": None,
+                "tokens": record["tokens"],
+                "gpu_name": gpu_name,
+                "config_signature": config_sig,
+                "record_path": str(record_path),
+            },
+        )
+        return 0
+    except BaseException as exc:
+        fclass, fline = classify_failure(exc)
+        status = fclass if fclass in ("oom", "host_oom", "timeout", "nonfinite", "setup") else "error"
+        alloc_now = round(float(torch.cuda.max_memory_allocated(device)) / GIB, 6) if device.type == "cuda" else None
+        resv_now = round(float(torch.cuda.max_memory_reserved(device)) / GIB, 6) if device.type == "cuda" else None
+        record = {
+            **base_record,
+            "status": status,
+            "failure_class": fclass,
+            "first_error_line": fline,
+            "timing": timing_summary([], warmup=bool(args.warmup)),
+            "phase_seconds": {},
+            "memory": {"peak_allocated_gib": alloc_now, "peak_reserved_gib": resv_now},
+            "phase_memory": {},
+            "host_peak_rss_gib": _host_peak_rss_gib(),
+            "coords_finite": False,
+        }
+        _write_json_atomic(record_path, record)
+        _write_json_atomic(
+            status_path,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "status": status,
+                "failure_class": fclass,
+                "first_error_line": fline,
+                "tokens": base_record["tokens"],
+                "gpu_name": gpu_name,
+                "config_signature": config_sig,
+                "record_path": str(record_path),
+            },
+        )
+        print(f"WORKER_FAILED [{status}] {args.model}/{arm.name}/{case.name}: {fline}", file=sys.stderr)
+        return 3 if fclass == "oom" else 1
+
+
+def statistics_median(values: Sequence[float]) -> float:
+    import statistics
+
+    return float(statistics.median(values))
+
+
+# ------------------------------------------------------------------ Subprocess Supervisor
+
+
+def _run_cell_subprocess(
+    *,
+    args,
+    model_name: str,
+    arm_name: str,
+    case: CaseSpec,
+    seed: int,
+    cell_dir: Path,
+) -> dict[str, Any]:
+    cell_dir.mkdir(parents=True, exist_ok=True)
+    status_path = cell_dir / "status.json"
+    record_path = cell_dir / "record.json"
+    wl = _effective_workload(args, model_name)
+    w_args = argparse.Namespace(**vars(args))
+    w_args.model = model_name
+    w_args.recycles = wl["recycles"]
+    w_args.steps = wl["steps"]
+    w_args.samples = wl["samples"]
+    expected_sig = _cell_config_signature(w_args, arm_name, case, seed)
+
+    if status_path.is_file():
+        existing = json.loads(status_path.read_text(encoding="utf-8"))
+        if args.resume and existing.get("status") == "fit" and record_path.is_file():
+            stored_sig = existing.get("config_signature")
+            if stored_sig != expected_sig:
+                raise RuntimeError(
+                    f"--resume config mismatch in {cell_dir}: stored {stored_sig!r} != current {expected_sig!r}"
+                )
+            return existing
+        if not args.resume:
+            raise FileExistsError(f"refusing to overwrite pre-existing cell without --resume: {cell_dir}")
+
+    batch_path = case.batch_for(model_name)
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--worker",
+        "--worker-model", model_name,
+        "--arms", arm_name,
+        "--worker-arm", arm_name,
+        "--worker-case", case.name,
+        "--worker-pdb-id", case.pdb_id or "",
+        "--worker-tokens", str(case.tokens),
+        "--worker-batch", "" if batch_path is None else str(batch_path),
+        "--worker-fold-input", "" if case.fold_input is None else str(case.fold_input),
+        "--worker-ref-cif", "" if case.reference_cif is None else str(case.reference_cif),
+        "--worker-cell-dir", str(cell_dir),
+        "--release", args.release,
+        "--recycles", str(wl["recycles"]),
+        "--steps", str(wl["steps"]),
+        "--samples", str(wl["samples"]),
+        "--band-rows", str(args.band_rows),
+        "--trimul-band", str(args.trimul_band),
+        "--warmup", str(args.warmup),
+        "--repeats", str(args.repeats),
+        "--worker-seed", str(seed),
+        "--device", args.device,
+        "--backend", args.backend,
+        "--r-cut", str(args.r_cut),
+        "--sigma-cut", str(args.sigma_cut),
+        "--tier-int4-frac", str(args.tier_int4_frac),
+        "--tier-u2-3d-frac", str(args.tier_u2_3d_frac),
+    ]
+    if args.synthetic:
+        cmd.append("--synthetic")
+        cmd.extend(["--tokens", str(case.tokens)])
+    else:
+        cmd.extend(["--prepared-dir", str(args.prepared_dir)])
+    if args.weights is not None:
+        cmd.extend(["--weights", str(args.weights)])
+    if args.res_keep_frac is not None:
+        cmd.extend(["--res-keep-frac", str(args.res_keep_frac)])
+    if args.no_write_structures:
+        cmd.append("--no-write-structures")
+
+    timeout_s = None if args.cell_timeout_s <= 0 else float(args.cell_timeout_s)
+    stdout_log = cell_dir / "stdout.log"
+    stderr_log = cell_dir / "stderr.log"
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_s)
+        stdout_log.write_text(proc.stdout or "", encoding="utf-8")
+        stderr_log.write_text(proc.stderr or "", encoding="utf-8")
+    except subprocess.TimeoutExpired as exc:
+        out_txt = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_txt = exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        stdout_log.write_text(out_txt, encoding="utf-8")
+        stderr_log.write_text(err_txt, encoding="utf-8")
+        fline = _first_line(err_txt) or f"cell timed out after {timeout_s}s"
+        _write_json_atomic(
+            status_path,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "status": "timeout",
+                "failure_class": "timeout",
+                "first_error_line": fline,
+                "tokens": case.tokens,
+                "config_signature": expected_sig,
+                "record_path": str(record_path),
+            },
+        )
+        return json.loads(status_path.read_text(encoding="utf-8"))
+
+    if status_path.is_file():
+        return json.loads(status_path.read_text(encoding="utf-8"))
+
+    combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+    fclass, fline = classify_failure(combined, returncode=proc.returncode)
+    status = fclass if fclass in ("oom", "host_oom", "timeout", "nonfinite", "setup") else "error"
+    _write_json_atomic(
+        status_path,
+        {
+            "schema_version": SCHEMA_VERSION,
+            "status": status,
+            "failure_class": fclass,
+            "first_error_line": fline,
+            "tokens": case.tokens,
+            "config_signature": expected_sig,
+            "record_path": str(record_path),
+        },
+    )
+    return json.loads(status_path.read_text(encoding="utf-8"))
+
+
+def _write_skipped_after_oom(
+    *,
+    cell_dir: Path,
+    model_name: str,
+    arm_name: str,
+    case: CaseSpec,
+    seed: int,
+    oom_case: str,
+    args,
+) -> None:
+    cell_dir.mkdir(parents=True, exist_ok=True)
+    record_path = cell_dir / "record.json"
+    status_path = cell_dir / "status.json"
+    wl = _effective_workload(args, model_name)
+    _write_json_atomic(
+        record_path,
+        {
+            "schema_version": SCHEMA_VERSION,
+            "program": f"resfold-{arm_name}" if arm_name != "control_bf16" else "streamfold-control-bf16",
+            "resfold_commit": e2e_driver._git_commit(),
+            "model": model_name,
+            "arm": arm_name,
+            "backend": args.backend,
+            "case": case.name,
+            "pdb_id": case.pdb_id,
+            "tokens": case.tokens,
+            "seed": int(seed),
+            "workload": {**wl, "warmup": int(args.warmup), "repeats": int(args.repeats)},
+            "status": "skipped_after_oom",
+            "failure_class": "skipped_after_oom",
+            "first_error_line": f"skipped after GPU OOM on {oom_case}",
+        },
+    )
+    _write_json_atomic(
+        status_path,
+        {
+            "schema_version": SCHEMA_VERSION,
+            "status": "skipped_after_oom",
+            "failure_class": "skipped_after_oom",
+            "first_error_line": f"skipped after GPU OOM on {oom_case}",
+            "tokens": case.tokens,
+            "record_path": str(record_path),
+        },
+    )
+
+
+# ------------------------------------------------------------------ Scoring & Summary Aggregation
+
+
+def _score_and_aggregate(
+    *,
+    out_dir: Path,
+    models: Sequence[str],
+    arms: Sequence[str],
+    cases: Sequence[CaseSpec],
+    seeds: Sequence[int],
+    usalign_bin: str,
+    monlib_dir: Path | None,
+    ceilings: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    from tools.official_baseline import score_baseline
+
+    usalign_available = bool(usalign_bin) and Path(usalign_bin).is_file()
+    rows: list[dict[str, Any]] = []
+    record_cache: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    coord_cache: dict[tuple[str, str, str, int], np.ndarray] = {}
+
+    for model in models:
+        for arm in arms:
+            for case in cases:
+                for seed in seeds:
+                    cell_dir = out_dir / model / arm / case.name / f"seed-{seed}"
+                    rec_path = cell_dir / "record.json"
+                    st_path = cell_dir / "status.json"
+                    if not rec_path.is_file() and not st_path.is_file():
+                        continue
+                    rec = json.loads(rec_path.read_text(encoding="utf-8")) if rec_path.is_file() else {}
+                    st = json.loads(st_path.read_text(encoding="utf-8")) if st_path.is_file() else {}
+                    status = str(rec.get("status") or st.get("status") or "error")
+                    timing = rec.get("timing") or {}
+                    p_sec = rec.get("phase_seconds") or {}
+                    mem = rec.get("memory") or {}
+                    p_mem = rec.get("phase_memory") or {}
+                    wl = rec.get("workload") or {}
+
+                    acc_info: dict[str, Any] = {
+                        "tm_score": None,
+                        "rmsd": None,
+                        "lddt": None,
+                        "lddt_matched_residues": None,
+                        "lddt_reference_residues": None,
+                        "geometry_status": "not_requested",
+                        "clashes_top": None,
+                        "bond_outliers_top": None,
+                        "angle_outliers_top": None,
+                    }
+                    struct_root_str = (rec.get("structures") or {}).get("structure_root")
+                    if status == "fit" and struct_root_str:
+                        sroot = Path(struct_root_str)
+                        ref_path = case.reference_cif or (Path(rec["reference_cif"]) if rec.get("reference_cif") else None)
+                        top_sample = int((rec.get("structures") or {}).get("top_sample") or 0)
+                        if ref_path is not None and ref_path.is_file() and usalign_available:
+                            top_m, _ = score_baseline._score_tm_lddt(
+                                sroot, int(seed), ref_path, usalign_bin, "align", "label", 0.05, all_samples=False
+                            )
+                            acc_info["tm_score"] = round(float(top_m["tm_score"]), 5)
+                            acc_info["rmsd"] = round(float(top_m["rmsd"]), 4)
+                            acc_info["lddt"] = round(float(top_m["lddt"]), 5)
+                            acc_info["lddt_matched_residues"] = int(top_m["lddt_matched_residues"])
+                            acc_info["lddt_reference_residues"] = int(top_m["lddt_reference_residues"])
+                            top_sample = int(top_m["sample"])
+                        geom = score_baseline._score_geometry_for_seed(sroot, int(seed), top_sample, monlib_dir)
+                        acc_info["geometry_status"] = geom.get("geometry_status")
+                        acc_info["clashes_top"] = geom.get("clashes_top")
+                        acc_info["bond_outliers_top"] = geom.get("bond_outliers_top")
+                        acc_info["angle_outliers_top"] = geom.get("angle_outliers_top")
+
+                    tc_path = cell_dir / "top_coords.npz"
+                    if status == "fit" and tc_path.is_file():
+                        with np.load(tc_path) as arr:
+                            coord_cache[(model, arm, case.name, int(seed))] = np.asarray(arr["coords"], dtype=np.float32)
+
+                    row: dict[str, Any] = {
+                        "model": model,
+                        "arm": arm,
+                        "backend": rec.get("backend"),
+                        "case": case.name,
+                        "pdb_id": case.pdb_id or rec.get("pdb_id"),
+                        "tokens": int(rec.get("tokens") or st.get("tokens") or case.tokens),
+                        "seed": int(seed),
+                        "status": status,
+                        "failure_class": rec.get("failure_class") or st.get("failure_class"),
+                        "first_error_line": rec.get("first_error_line") or st.get("first_error_line"),
+                        "gpu_name": rec.get("gpu_name") or st.get("gpu_name"),
+                        "gpu_total_gib": rec.get("gpu_total_gib"),
+                        "allocator": rec.get("allocator"),
+                        "memory_counter": rec.get("memory_counter"),
+                        "recycles": wl.get("recycles"),
+                        "steps": wl.get("steps"),
+                        "samples": wl.get("samples"),
+                        "warmup": wl.get("warmup"),
+                        "repeats": wl.get("repeats"),
+                        "cold_s": timing.get("cold_s"),
+                        "warm_median_s": timing.get("warm_median_s"),
+                        "warm_spread_pct": timing.get("warm_spread_pct"),
+                        "trunk_s": p_sec.get("trunk"),
+                        "diffusion_s": p_sec.get("diffusion"),
+                        "heads_s": p_sec.get("heads"),
+                        "peak_allocated_gib": mem.get("peak_allocated_gib"),
+                        "peak_reserved_gib": mem.get("peak_reserved_gib"),
+                        "trunk_peak_allocated_gib": (p_mem.get("trunk") or {}).get("peak_allocated_gib"),
+                        "diffusion_peak_allocated_gib": (p_mem.get("diffusion") or {}).get("peak_allocated_gib"),
+                        "heads_peak_allocated_gib": (p_mem.get("heads") or {}).get("peak_allocated_gib"),
+                        "host_peak_rss_gib": rec.get("host_peak_rss_gib"),
+                        "memory_plan": rec.get("memory_plan"),
+                        "resfold_commit": rec.get("resfold_commit"),
+                        "record_path": str(rec_path),
+                        **acc_info,
+                        "speedup_vs_control": None,
+                        "trunk_speedup_vs_control": None,
+                        "diffusion_speedup_vs_control": None,
+                        "tm_delta_vs_control": None,
+                        "lddt_delta_vs_control": None,
+                        "coord_rmsd_vs_control": None,
+                        "coord_max_abs_vs_control": None,
+                    }
+                    rows.append(row)
+                    record_cache[(model, arm, case.name, int(seed))] = row
+
+    # Paired comparison against control_bf16 on the exact same (model, case, seed, gpu_name) and matching timing scope.
+    for row in rows:
+        if row["arm"] == "control_bf16" or row["status"] != "fit":
+            continue
+        ctrl = record_cache.get((row["model"], "control_bf16", row["case"], int(row["seed"])))
+        if ctrl is None or ctrl["status"] != "fit":
+            continue
+        if ctrl.get("gpu_name") != row.get("gpu_name"):
+            continue
+        if bool(ctrl.get("warmup")) == bool(row.get("warmup")):
+            c_t = ctrl["warm_median_s"] if row.get("warmup") else ctrl["cold_s"]
+            a_t = row["warm_median_s"] if row.get("warmup") else row["cold_s"]
+            if c_t and a_t and float(a_t) > 0:
+                row["speedup_vs_control"] = round(float(c_t) / float(a_t), 4)
+            if ctrl.get("trunk_s") and row.get("trunk_s") and float(row["trunk_s"]) > 0:
+                row["trunk_speedup_vs_control"] = round(float(ctrl["trunk_s"]) / float(row["trunk_s"]), 4)
+            if ctrl.get("diffusion_s") and row.get("diffusion_s") and float(row["diffusion_s"]) > 0:
+                row["diffusion_speedup_vs_control"] = round(float(ctrl["diffusion_s"]) / float(row["diffusion_s"]), 4)
+        if ctrl.get("tm_score") is not None and row.get("tm_score") is not None:
+            row["tm_delta_vs_control"] = round(float(row["tm_score"]) - float(ctrl["tm_score"]), 5)
+        if ctrl.get("lddt") is not None and row.get("lddt") is not None:
+            row["lddt_delta_vs_control"] = round(float(row["lddt"]) - float(ctrl["lddt"]), 5)
+        key_a = (row["model"], row["arm"], row["case"], int(row["seed"]))
+        key_c = (row["model"], "control_bf16", row["case"], int(row["seed"]))
+        if key_a in coord_cache and key_c in coord_cache:
+            c_a = torch.from_numpy(coord_cache[key_a]).float()
+            c_c = torch.from_numpy(coord_cache[key_c]).float()
+            if c_a.shape == c_c.shape:
+                drift = e2e_driver._drift_metrics(c_a, c_c, torch.ones(c_a.shape[:-1], dtype=torch.bool))
+                row["coord_rmsd_vs_control"] = drift["rmsd"]
+                row["coord_max_abs_vs_control"] = drift["max_abs_diff"]
+
+    if ceilings is None:
+        cpath = out_dir / "ceilings.json"
+        ceilings = json.loads(cpath.read_text(encoding="utf-8")) if cpath.is_file() else {}
+
+    summary_dir = out_dir / "summary"
+    summary_dir.mkdir(parents=True, exist_ok=True)
+    summary_json = summary_dir / "benchmark_summary.json"
+    summary_csv = summary_dir / "benchmark_summary.csv"
+    summary_md = summary_dir / "benchmark_summary.md"
+
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "resfold_commit": e2e_driver._git_commit(),
+        "models": list(models),
+        "arms": list(arms),
+        "cases": [{"name": c.name, "pdb_id": c.pdb_id, "tokens": c.tokens} for c in cases],
+        "seeds": [int(s) for s in seeds],
+        "ceilings": ceilings,
+        "rows": rows,
+    }
+    _write_json_atomic(summary_json, payload)
+
+    with summary_csv.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(CSV_COLUMNS))
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({col: row.get(col) for col in CSV_COLUMNS})
+
+    md_lines = _render_markdown(payload, summary_csv, summary_json)
+    summary_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    return payload
+
+
+def _fmt_num(val: Any, fmt: str = ".2f") -> str:
+    if val is None:
+        return "—"
+    return format(float(val), fmt)
+
+
+def _render_markdown(payload: Mapping[str, Any], csv_path: Path, json_path: Path) -> list[str]:
+    rows = payload["rows"]
+    gpus = list(dict.fromkeys(str(r["gpu_name"]) for r in rows if r.get("gpu_name")))
+    commits = list(dict.fromkeys(str(r["resfold_commit"]) for r in rows if r.get("resfold_commit")))
+    lines = [
+        "# ResFold Benchmark Summary",
+        "",
+        f"- **Commits:** `{', '.join(commits) if commits else payload.get('resfold_commit', 'unknown')}`",
+        f"- **Hardware:** {', '.join(gpus) if gpus else 'CPU / synthetic'}",
+        "- **Primary GPU memory counter:** `torch.cuda.max_memory_allocated` (per phase); secondary: `max_memory_reserved`.",
+        "",
+        "## Length Ceilings",
+        "",
+        "| Model | Arm | Seed | Largest fit | Smallest GPU OOM | Ceiling | Status |",
+        "| --- | --- | ---: | --- | --- | --- | --- |",
+    ]
+    for key, c in sorted((payload.get("ceilings") or {}).items()):
+        fit_s = f"`{c['largest_fit_case']}` ({c['largest_fit_tokens']})" if c.get("largest_fit_tokens") else "—"
+        oom_s = f"`{c['smallest_gpu_oom_case']}` ({c['smallest_gpu_oom_tokens']})" if c.get("smallest_gpu_oom_tokens") else "—"
+        if c.get("largest_fit_tokens") and c.get("smallest_gpu_oom_tokens"):
+            br = f"`[{c['largest_fit_tokens']}, {c['smallest_gpu_oom_tokens']})`"
+        elif c.get("largest_fit_tokens"):
+            br = f"`>= {c['largest_fit_tokens']}`"
+        elif c.get("smallest_gpu_oom_tokens"):
+            br = f"`< {c['smallest_gpu_oom_tokens']}`"
+        else:
+            br = "—"
+        st_s = c.get("bracket_status", "—")
+        if c.get("unresolved_reason"):
+            st_s = f"{st_s} ({c['unresolved_reason']})"
+        lines.append(
+            f"| `{c.get('model')}` | `{c.get('arm')}` | {c.get('seed')} | {fit_s} | {oom_s} | {br} | {st_s} |"
+        )
+
+    lines.extend([
+        "",
+        "## Per-Case Results (Speed, Memory, Accuracy)",
+        "",
+        "| Case (Tokens) | Model | Arm | Status | Alloc Peak (GiB) | Trunk / Diff (s) | Warm (s) | Speedup vs ctrl | TM-score | CA lDDT | Clashes/Bond/Ang |",
+        "| --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | --- |",
+    ])
+    for r in rows:
+        geom = (
+            f"{r['clashes_top']}/{r['bond_outliers_top']}/{r['angle_outliers_top']}"
+            if r.get("geometry_status") == "ok"
+            else "—"
+        )
+        sp = f"{float(r['speedup_vs_control']):.2f}x" if r.get("speedup_vs_control") is not None else "—"
+        td = f"{_fmt_num(r.get('trunk_s'), '.1f')} / {_fmt_num(r.get('diffusion_s'), '.1f')}"
+        wt = _fmt_num(r.get("warm_median_s") if r.get("warm_median_s") is not None else r.get("cold_s"), ".1f")
+        lines.append(
+            "| "
+            + " | ".join([
+                f"`{r['case']}` ({r['tokens']})",
+                f"`{r['model']}`",
+                f"`{r['arm']}`",
+                str(r["status"]),
+                _fmt_num(r.get("peak_allocated_gib"), ".2f"),
+                td,
+                wt,
+                sp,
+                _fmt_num(r.get("tm_score"), ".4f"),
+                _fmt_num(r.get("lddt"), ".4f"),
+                geom,
+            ])
+            + " |"
+        )
+    lines.extend(["", f"- Summary CSV: `{csv_path}`", f"- Summary JSON: `{json_path}`", ""])
+    return lines
+
+
+# ------------------------------------------------------------------ CLI & Main
+
+
+def _effective_workload(args, model_name: str) -> dict[str, int]:
+    dflt = WORKLOAD_DEFAULTS[model_name]
+    return {
+        "recycles": dflt["recycles"] if args.recycles is None else int(args.recycles),
+        "steps": dflt["steps"] if args.steps is None else int(args.steps),
+        "samples": dflt["samples"] if args.samples is None else int(args.samples),
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--prepared-dir", type=Path, default=None, help="Root created by benchmarks/inputs/prepare_inputs.sh")
+    p.add_argument("--cases", type=str, default=None, help="Comma-separated case names under --prepared-dir")
+    p.add_argument("--synthetic", action="store_true", help="Generate deterministic synthetic inputs for --tokens")
+    p.add_argument("--tokens", default=DEFAULT_TOKENS, help="Comma-separated synthetic token lengths")
+    p.add_argument("--models", default="af3", help="Comma-separated models from af3,boltz2,openfold3")
+    p.add_argument("--arms", default=",".join(DEFAULT_ARMS), help="Comma-separated arms")
+    p.add_argument("--stage", default="all", choices=("fold", "score", "all"), help="Pipeline stage")
+    p.add_argument(
+        "--stop-after-oom",
+        action="store_true",
+        help="Skip larger cases for a (model, arm, seed) after the first GPU OOM",
+    )
+    p.add_argument("--seeds", default="1", help="Comma-separated integer seeds")
+    p.add_argument("--weights", type=Path, default=None, help="Override checkpoint weights path")
+    p.add_argument("--release", default=OF3_DEFAULT_RELEASE.name, choices=sorted(OF3_RELEASES))
+    p.add_argument("--recycles", type=int, default=None, help="Override model-default recycles (af3=10, b2/of3=3)")
+    p.add_argument("--steps", type=int, default=None, help="Override model-default diffusion steps (default 200)")
+    p.add_argument("--samples", type=int, default=None, help="Override model-default diffusion samples (default 5)")
+    p.add_argument("--warmup", type=int, default=0, choices=(0, 1), help="Untimed warm-up pass before timed repeats")
+    p.add_argument("--repeats", type=int, default=1, help="Measured warm repeats (or single cold run if warmup=0)")
+    p.add_argument("--band-rows", type=int, default=64)
+    p.add_argument("--trimul-band", type=int, default=256)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--backend", default="auto", choices=("auto", "torch", "triton", "cute"))
+    p.add_argument("--r-cut", type=float, default=DEFAULT_CONTACT_RADIUS)
+    p.add_argument("--sigma-cut", type=float, default=DEFAULT_SIGMA_CUT)
+    p.add_argument("--res-keep-frac", type=float, default=None)
+    p.add_argument("--tier-int4-frac", type=float, default=DEFAULT_TIER_INT4_FRAC)
+    p.add_argument("--tier-u2-3d-frac", type=float, default=DEFAULT_TIER_U2_3D_FRAC)
+    p.add_argument("--cell-timeout-s", type=float, default=7200.0, help="Per-cell subprocess timeout seconds (0=none)")
+    p.add_argument("--resume", action="store_true", help="Reuse verified fit cells matching current configuration")
+    p.add_argument("--no-write-structures", action="store_true", help="Skip heavy-atom mmCIF export")
+    p.add_argument("--usalign", type=str, default=DEFAULT_USALIGN, help="Path to USalign executable")
+    p.add_argument("--monlib", type=Path, default=None, help="Optional CCP4 monomer library for geometry checks")
+    p.add_argument("--out", type=Path, default=None, help="Output directory root")
+    p.add_argument("--dry-run", action="store_true", help="Print planned cases and paths without running")
+    # Internal isolated subprocess worker flags
+    p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--worker-model", default="af3", choices=e2e_driver.MODELS, help=argparse.SUPPRESS)
+    p.add_argument("--worker-seed", type=int, default=1, help=argparse.SUPPRESS)
+    p.add_argument("--worker-arm", default="", help=argparse.SUPPRESS)
+    p.add_argument("--worker-case", default="", help=argparse.SUPPRESS)
+    p.add_argument("--worker-pdb-id", default="", help=argparse.SUPPRESS)
+    p.add_argument("--worker-tokens", type=int, default=0, help=argparse.SUPPRESS)
+    p.add_argument("--worker-batch", default="", help=argparse.SUPPRESS)
+    p.add_argument("--worker-fold-input", default="", help=argparse.SUPPRESS)
+    p.add_argument("--worker-ref-cif", default="", help=argparse.SUPPRESS)
+    p.add_argument("--worker-cell-dir", default="", help=argparse.SUPPRESS)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.worker:
+        return _run_worker(args)
+
+    if args.out is None:
+        parser.error("--out is required")
+
+    models = parse_csv_strings(args.models, flag_name="--models")
+    for m in models:
+        if m not in e2e_driver.MODELS:
+            parser.error(f"unknown model {m!r}; valid: {e2e_driver.MODELS}")
+    arms = [spec.name for spec in e2e_driver.parse_arms(args.arms)]
+    seeds = [int(s) for s in parse_csv_tokens(args.seeds)]
+    cases_filter = parse_csv_strings(args.cases, flag_name="--cases") if args.cases else []
+    syn_tokens = parse_csv_tokens(args.tokens) if args.synthetic else []
+    cases = discover_cases(
+        prepared_dir=args.prepared_dir,
+        cases_filter=cases_filter,
+        synthetic=args.synthetic,
+        tokens=syn_tokens,
+    )
+    if args.repeats < 1:
+        parser.error("--repeats must be >= 1")
+
+    if args.dry_run:
+        preview = {
+            "stage": args.stage,
+            "models": models,
+            "arms": arms,
+            "seeds": seeds,
+            "backend": args.backend,
+            "device": args.device,
+            "cases": [{"name": c.name, "pdb_id": c.pdb_id, "tokens": c.tokens} for c in cases],
+            "out": str(args.out),
+        }
+        print(json.dumps(preview, indent=2, sort_keys=True))
+        return 0
+
+    ceilings: dict[str, Any] = {}
+    if args.stage in ("fold", "all"):
+        args.out.mkdir(parents=True, exist_ok=True)
+        for model in models:
+            for arm in arms:
+                for seed in seeds:
+                    key = f"{model}:{arm}:seed-{seed}"
+
+                    def _probe(idx: int, _m=model, _a=arm, _s=seed) -> str:
+                        c = cases[idx]
+                        st = _run_cell_subprocess(
+                            args=args,
+                            model_name=_m,
+                            arm_name=_a,
+                            case=c,
+                            seed=_s,
+                            cell_dir=args.out / _m / _a / c.name / f"seed-{_s}",
+                        )
+                        return str(st.get("status") or "error")
+
+                    def _skip(idx: int, oom_case: str, _m=model, _a=arm, _s=seed) -> None:
+                        c = cases[idx]
+                        _write_skipped_after_oom(
+                            cell_dir=args.out / _m / _a / c.name / f"seed-{_s}",
+                            model_name=_m,
+                            arm_name=_a,
+                            case=c,
+                            seed=_s,
+                            oom_case=oom_case,
+                            args=args,
+                        )
+
+                    res = run_case_sweep(
+                        cases,
+                        _probe,
+                        stop_after_oom=bool(args.stop_after_oom),
+                        on_skip=_skip,
+                    )
+                    ceilings[key] = {"model": model, "arm": arm, "seed": seed, **res}
+        _write_json_atomic(args.out / "ceilings.json", ceilings)
+
+    if args.stage in ("score", "all"):
+        payload = _score_and_aggregate(
+            out_dir=args.out,
+            models=models,
+            arms=arms,
+            cases=cases,
+            seeds=seeds,
+            usalign_bin=args.usalign,
+            monlib_dir=args.monlib,
+            ceilings=ceilings or None,
+        )
+        print(
+            f"resfold bench summary: {len(payload['rows'])} cell(s) -> {args.out / 'summary' / 'benchmark_summary.json'}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
