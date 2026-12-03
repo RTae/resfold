@@ -13,7 +13,8 @@ See [benchmarks/README.md](benchmarks/README.md) for measurement workflows and [
 | `src/runtime/` | `ResFoldConfig`, `BandStream`, `ResidualPairStream`, `PackedLogitSession`, CUDA graphs, and isolated `src/runtime/legacy/` offload planners |
 | `src/stacks/` | Shared Pairformer and MSA trunk blocks composed from `ops/` and `runtime/` |
 | `src/models/` | Config, weight binding, and `resfold_fold` entrypoints for `af3`, `boltz2`, and `openfold3` |
-| `benchmarks/` | Multi-length `resfold e2e` driver, cluster card guards, accuracy scorers, offload copy bench, and figure scripts |
+| `benchmarks/` | Single-input runner (`resfold run`), multi-length verifier (`resfold e2e`), ceiling/speed/accuracy benchmark (`resfold bench`), cluster scripts, and visualizer (`resfold viz`) |
+| `docs/` | End-user guides including [docs/run_and_viz.md](docs/run_and_viz.md) |
 | `tools/` | `parity/` writers (`af3`, `boltz2`, `openfold3`), `port_accuracy/`, and native helpers |
 | `tests/` | `tests/core/` mirroring `src/`, `tests/ports/models/openfold3/`, and `tests/accuracy/` |
 | `autoresearch/` | Local scratchpads and raw JSON outputs carried forward from `split-mantissa` gates |
@@ -27,15 +28,32 @@ uv run resfold doctor
 
 ## How to run
 
-Run a local CPU smoke verification with synthetic inputs, or see [benchmarks/README.md](benchmarks/README.md#how-to-run) for cluster multi-length verification on real batches:
+Follow [docs/run_and_viz.md](docs/run_and_viz.md) for folding real inputs (FASTA, inline sequence, AF3 JSON, PDB ID, or prepared folder) across `af3`, `boltz2`, and `openfold3`, and generating plots plus interactive 3D HTML views.
+
+### Preprocess data
+
+Prepare shared real-protein batches (FASTA/JSON/PDB assemblies with optional ColabFold MSAs) on CPU before folding with `resfold run --prep-only`, then fold the prepared directory directly:
 
 ```bash
-uv run resfold e2e --model af3 --synthetic --tokens 16,24 --arms control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --device cpu --backend torch --out runs/smoke_af3.json
+uv run resfold run --input target.fasta --msa-mode colabfold --model af3 --prep-only --out runs/target_prep
+```
+
+### Run
+
+Fold a prepared real input (or synthetic CPU check) and generate `top_model.cif`, `viz/fig-fold-overview.{png,pdf}`, and `viz/structure_3d.html`:
+
+```bash
+MPLCONFIGDIR=/tmp/mpl-cache uv run resfold run --synthetic --tokens 32 --model af3 --arm resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --recycles 0 --steps 2 --samples 1 --device cpu --backend torch --viz --out runs/smoke_run
+uv run resfold viz --run-dir runs/smoke_run
 ```
 
 ## Benchmark
 
-Prepare real benchmark inputs, score predicted structures, run kernel copy timings, and compare outputs by following [benchmarks/README.md](benchmarks/README.md#benchmark).
+Run multi-length E2E verification (`resfold e2e`), benchmark sweeps (`resfold bench`), structure scoring, and `figures4papers` plotting by following [benchmarks/README.md](benchmarks/README.md#benchmark):
+
+```bash
+uv run resfold e2e --model af3 --synthetic --tokens 16,24 --arms control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --device cpu --backend torch --out runs/smoke_af3.json
+```
 
 ## Test
 

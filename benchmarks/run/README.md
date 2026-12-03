@@ -1,6 +1,6 @@
-# End-to-end ResFold verification (`resfold e2e`)
+# Running and Benchmarking ResFold
 
-Run multi-length ResFold end-to-end checks (`resfold e2e`) across AF3, Boltz-2, and OpenFold3. Run commands from the repository root, and run GPU compute inside approved Slurm jobs.
+Fold single real inputs (`resfold run`), visualize predicted structures (`resfold viz`), run multi-length E2E checks (`resfold e2e`), and run multi-length memory/speed/accuracy benchmarks (`resfold bench`) across AF3, Boltz-2, and OpenFold3. See [../../docs/run_and_viz.md](../../docs/run_and_viz.md) for the single-input guide. Run commands from the repository root, and run GPU compute inside approved Slurm jobs.
 
 ## Install
 
@@ -16,7 +16,23 @@ Inside a Slurm job on `fuse`, [../cluster/gpu_env.sh](../cluster/gpu_env.sh) set
 
 ## How to run
 
-`resfold e2e` ([resfold_e2e.py](resfold_e2e.py)) is the functional verification driver for AF3, Boltz-2, and OpenFold3. By default it tests three sequence lengths (`2048,4096,8192`) in a single pass per arm (`--recycles 0`, `--steps 3`, `--samples 1`) and verifies finite coordinates, packed diffusion cache telemetry parity, and coordinate drift relative to `control_bf16`. It returns exit status `0` only when every requested length and arm passes.
+### Fold and visualize a single input (`resfold run` / `resfold viz`)
+
+`resfold run` ([resfold_run.py](resfold_run.py)) folds any FASTA file, raw `--sequence`, AF3 v4 `.json`, RCSB `--pdb-id`, prepared directory, pre-featurized batch (`.pkl.zst` / `.npz`), or `--synthetic` input, writes `top_model.cif` + `viz_data.npz` + `run_summary.json`, and invokes [../figures/viz_folding_result.py](../figures/viz_folding_result.py) when `--viz` is set:
+
+1. Run a local CPU smoke fold with visualization:
+
+   ```bash
+   MPLCONFIGDIR=/tmp/mpl-cache uv run resfold run --synthetic --tokens 32 --model af3 --arm resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --recycles 0 --steps 2 --samples 1 --device cpu --backend torch --viz --out runs/smoke_run
+   ```
+
+2. Fold a real prepared complex on `fuse3` (RTX PRO 6000) via [../cluster/resfold_run_job.sh](../cluster/resfold_run_job.sh) after owner approval:
+
+   ```bash
+   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=180G -t 02:00:00 -J resfold-run -o /mnt/fuse4_data/tae/measure/logs/resfold-run-%j.log --open-mode=append --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,RUN_INPUT=/home/tae/protein-sequence-input-data/2k_30gd,RUN_MODEL=af3,RUN_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-run-2k_30gd /home/tae/resfold/benchmarks/cluster/resfold_run_job.sh'
+   ```
+
+### Multi-length functional verification (`resfold e2e`)
 
 1. Run a local CPU smoke verification across small synthetic batches:
 
@@ -55,5 +71,5 @@ Supported arms are `control_bf16`, `resfold_mxfp8_int4`, `resfold_mxfp8_u2max3d`
 Run E2E driver, ceiling benchmark, `ResFoldConfig`, and multi-model unit tests from the repository root:
 
 ```bash
-uv run pytest tests/core/test_resfold_benchmark.py tests/core/test_resfold_e2e_driver.py tests/core/runtime/test_resfold.py tests/core/models/test_resfold_e2e_all_models.py
+uv run pytest tests/core/test_resfold_run.py tests/core/test_resfold_benchmark.py tests/core/test_resfold_e2e_driver.py tests/core/runtime/test_resfold.py tests/core/models/test_resfold_e2e_all_models.py tests/accuracy/test_viz_folding_result.py
 ```

@@ -130,7 +130,7 @@ def test_discover_cases_from_prepared_dir_and_dry_run(tmp_path, capsys):
     assert exc.value.code == 0
 
     with pytest.raises(SystemExit) as exc_bad:
-        cli.main(["run"])
+        cli.main(["unknown-cmd"])
     assert exc_bad.value.code == 2
 
     out_dir = tmp_path / "dry_out"
