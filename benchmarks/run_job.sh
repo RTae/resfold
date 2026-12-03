@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run `streamfold run ARGS...` inside a Slurm job. Details: benchmarks/README.md
+# Run `resfold run ARGS` inside a Slurm job. Details: benchmarks/README.md
 set -euo pipefail
 : "${SF_REPO:?add SF_REPO=CHECKOUT to the export list of the job: Slurm runs a spooled copy of this script}"
 set +eu

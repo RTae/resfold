@@ -35,7 +35,7 @@ Native Triton physics- and geometry-guided 2D pair memory and residual quantizat
 - `uv sync --locked --extra dev --extra cuda --extra official` builds the environment (omit `--extra cuda` on macOS).
 - `uv run pytest` runs `tests/core` without slow tests; `uv run pytest tests -m ''` runs every active group.
 - `uv run ruff check <changed files>` lints changed files only.
-- `uv run resfold doctor|run|bench` is the CLI.
+- `uv run resfold doctor|run|e2e` is the CLI.
 
 ## Architecture and code rules
 

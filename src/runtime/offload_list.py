@@ -6,9 +6,8 @@ checks a list against one model's :class:`Rules` (``src/models/<model>/offload_r
 items gives one text, one run ID and one record. The settings that move no tensor stay flags of their own: ``--chain``,
 ``--sampler-bands``, ``--template-output`` and ``--prefetch``.
 
-This module imports only the standard library. ``bench.py`` runs on a login node without torch (``src/cli.py:1-3,28``),
-and the front ends load their helpers by path (``benchmarks/bench.py:207-218``,
-``benchmarks/run/streamfold_run.py:208-212``). It also has no ``from __future__ import annotations``: a dataclass
+This module imports only the standard library so CLI helpers (``src/cli.py`` and
+``benchmarks/run/streamfold_run.py``) can load it without importing torch. It also has no ``from __future__ import annotations``: a dataclass
 module that a loader runs by path without ``sys.modules`` must evaluate its annotations itself.
 
     Item, Offload     one item, and a checked list with its settings

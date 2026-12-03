@@ -2,7 +2,7 @@
 legal and an illegal list, the one order of a sorted list, and the text, the driver flags, the run ID and the reader
 names of each configuration of the rename's name table. The rules here are stand-ins: AF3's items with the MSA item, the
 operand item, the template sum item, four needs and two needed settings, and a port's items. ``tests/core/models/test_offload_rules.py`` tests each model's own rules. The module
-loads by path without torch, as ``bench.py`` loads its helpers on a login node.
+loads by path without torch, as ``benchmarks/run/streamfold_run.py`` loads its helpers before launching a driver.
 """
 
 import argparse
