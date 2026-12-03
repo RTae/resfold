@@ -1,0 +1,12 @@
+[submodule "alphafold3"]
+	path = benchmarks-models/alphafold3
+	url = https://github.com/google-deepmind/alphafold3.git
+	ignore = untracked
+[submodule "boltz2"]
+	path = benchmarks-models/boltz2
+	url = https://github.com/jwohlwend/boltz.git
+	ignore = untracked
+[submodule "openfold3"]
+	path = benchmarks-models/openfold3
+	url = https://github.com/aqlaboratory/openfold-3.git
+	ignore = untracked

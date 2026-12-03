@@ -60,7 +60,7 @@ Source [cluster/job_monitor.sh](cluster/job_monitor.sh) inside a job to sample G
 | `cluster/` | Hardware table, PCIe card guard, GPU env, and Slurm E2E job script | [cluster/README.md](cluster/README.md) |
 | `inputs/` | Target selection, ColabFold MSA queries, cropping, AF3 featurization, mmCIF export | [inputs/README.md](inputs/README.md) |
 | `run/` | Multi-length ResFold E2E verifier (`resfold e2e`) | [run/README.md](run/README.md) |
-| `accuracy/` | Structure and ligand scorers, numerical comparators, target tables, verdict checks | [accuracy/score.sh](accuracy/score.sh) |
+| `accuracy/` | Structure and ligand scorers, official baseline runner, numerical comparators, target tables | [accuracy/README.md](accuracy/README.md) |
 | `kernels/` | Host-device band copy timing and shared CUDA timing helpers | [kernels/README.md](kernels/README.md) |
 | `figures/` | `figures4papers` style rules and plotting scripts | [figures/README.md](figures/README.md) |
 
@@ -69,6 +69,6 @@ Source [cluster/job_monitor.sh](cluster/job_monitor.sh) inside a job to sample G
 Run shell syntax, accuracy, and E2E driver checks locally, or run CUDA and Triton kernel suites inside an approved Slurm GPU job:
 
 ```bash
-bash -n benchmarks/cluster/resfold_e2e_job.sh benchmarks/inputs/prepare_inputs.sh benchmarks/accuracy/score.sh
+bash -n benchmarks/cluster/resfold_e2e_job.sh benchmarks/cluster/official_baseline_job.sh benchmarks/cluster/setup_official_af3_venv_job.sh benchmarks/inputs/prepare_inputs.sh benchmarks/accuracy/score.sh benchmarks/accuracy/run_official_baseline.sh
 uv run pytest tests/core/test_resfold_e2e_driver.py tests/accuracy/
 ```
