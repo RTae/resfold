@@ -10,7 +10,9 @@
 # Optional environment overrides:
 #   RESFOLD_MODEL=af3|boltz2|openfold3|all   (default: all)
 #   RESFOLD_ARMS=control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered
-#   RESFOLD_SYNTHETIC=0|1                   (default: 0; uses real AF3 2k/4k/8k batches when present)
+#   RESFOLD_SYNTHETIC=0|1                   (default: 0; uses real prepared batches when present)
+#   RESFOLD_DATA_DIR=...                    (default: /home/tae/protein-sequence-input-data)
+#   RESFOLD_INPUT_TEMPLATE=...              (optional override containing {tokens})
 #   RESFOLD_TOKENS=2048,4096,8192           (comma-separated token lengths to test)
 #   RESFOLD_RECYCLES=0                      (default: 0 => 1 trunk pass)
 #   RESFOLD_STEPS=3                         (default: 3 diffusion steps for E2E functional check)
@@ -35,6 +37,8 @@ mkdir -p "$OUT_DIR"
 
 RESFOLD_MODEL="${RESFOLD_MODEL:-all}"
 RESFOLD_ARMS="${RESFOLD_ARMS:-control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered}"
+RESFOLD_DATA_DIR="${RESFOLD_DATA_DIR:-/home/tae/protein-sequence-input-data}"
+RESFOLD_INPUT_TEMPLATE="${RESFOLD_INPUT_TEMPLATE:-}"
 RESFOLD_TOKENS="${RESFOLD_TOKENS:-2048,4096,8192}"
 RESFOLD_RECYCLES="${RESFOLD_RECYCLES:-0}"
 RESFOLD_STEPS="${RESFOLD_STEPS:-3}"
@@ -67,9 +71,10 @@ if [[ "${RESFOLD_RUN_TESTS:-1}" == "1" ]]; then
     tests/core/runtime/test_packed_logits_tiered.py
 fi
 
-af3_inputs_exist() {
+template_inputs_exist() {
   local tmpl="$1" tokens="$2"
   local -a lens=()
+  [[ -n $tmpl ]] || return 1
   IFS=, read -r -a lens <<< "$tokens"
   for n in "${lens[@]}"; do
     local p="${tmpl//\{tokens\}/$n}"
@@ -78,11 +83,35 @@ af3_inputs_exist() {
   return 0
 }
 
+default_template_for_model() {
+  local model="$1"
+  local primary=""
+  case "$model" in
+    af3)
+      primary="$RESFOLD_DATA_DIR/n{tokens}/af3_batch.pkl.zst"
+      if template_inputs_exist "$primary" "$RESFOLD_TOKENS"; then
+        printf '%s\n' "$primary"
+      else
+        printf '%s\n' "$SF_DATA/bench_v2/tier1_inputs_20261002/query_only_official_n{tokens}_c0f97eda2f1f.pkl.zst"
+      fi
+      ;;
+    boltz2)
+      printf '%s\n' "$RESFOLD_DATA_DIR/n{tokens}/boltz2/batch.npz"
+      ;;
+    openfold3)
+      printf '%s\n' "$RESFOLD_DATA_DIR/n{tokens}/openfold3/batch.npz"
+      ;;
+  esac
+}
+
 run_one_model() {
   local model="$1"
   local explicit_input="$2"
   local out_json="$OUT_DIR/${model}_e2e.json"
-  local af3_template="$SF_DATA/bench_v2/tier1_inputs_20261002/query_only_official_n{tokens}_c0f97eda2f1f.pkl.zst"
+  local tmpl="$RESFOLD_INPUT_TEMPLATE"
+  if [[ -z $tmpl ]]; then
+    tmpl=$(default_template_for_model "$model")
+  fi
   local -a cmd=(
     "$PY" benchmarks/run/resfold_e2e.py
     --model "$model"
@@ -98,8 +127,8 @@ run_one_model() {
   )
   if [[ -n "$explicit_input" && -e "$explicit_input" ]]; then
     cmd+=(--input "$explicit_input")
-  elif [[ "$model" == "af3" && "${RESFOLD_SYNTHETIC:-0}" != "1" ]] && af3_inputs_exist "$af3_template" "$RESFOLD_TOKENS"; then
-    cmd+=(--input-template "$af3_template" --tokens "$RESFOLD_TOKENS")
+  elif [[ "${RESFOLD_SYNTHETIC:-0}" != "1" ]] && template_inputs_exist "$tmpl" "$RESFOLD_TOKENS"; then
+    cmd+=(--input-template "$tmpl" --tokens "$RESFOLD_TOKENS")
   else
     cmd+=(--synthetic --tokens "$RESFOLD_TOKENS")
   fi
