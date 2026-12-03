@@ -639,16 +639,17 @@ def _run_of3_once(
     packed_tier_u2_3d_frac: float,
     device: torch.device,
 ) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
+    is_control = arm.residual_pair_format is None
     policy = FastPolicy(
         backend=backend,
-        dtype=torch.bfloat16,
+        dtype=torch.float32 if is_control else torch.bfloat16,
         band_rows=band_rows,
         trimul_band_rows=trimul_band,
     )
     mode = "recompute" if arm.packed_cache is None else "store"
     offload = (
-        parse_offload("pair:diffusion+confidence", OF3_RULES, mode=mode)
-        if arm.residual_pair_format is None
+        parse_offload("pair:trunk+diffusion+confidence", OF3_RULES, mode=mode)
+        if is_control
         else parse_offload("none", OF3_RULES, mode=mode)
     )
     draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(seed + 1))
