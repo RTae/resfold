@@ -185,3 +185,55 @@ def test_openfold3_parity_checks_accept_msa_index():
     broken["msa_index"][0, 0, 0] = np.uint8((int(broken["msa_index"][0, 0, 0]) + 1) % 20)
     with pytest.raises(RuntimeError, match="first MSA row differs"):
         parity_batch.check_query_rows("synth_broken", broken)
+
+
+def _openfold_collate(sample: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Mirror openfold_batch_collator's pad_sequence + squeeze(-1) (data_module.py:717-720)."""
+    return {
+        k: torch.nn.utils.rnn.pad_sequence([v], batch_first=True, padding_value=0).squeeze(-1)
+        for k, v in sample.items()
+    }
+
+
+def test_compact_openfold3_survives_native_pad_sequence_collator(params):
+    dense, compact = _dense_and_compact_batches(seed=11)
+    n_tok = int(dense["token_mask"].shape[0])
+    s_input = torch.randn(n_tok, 449, generator=torch.Generator().manual_seed(29))
+
+    for bond_pairs in ((), ((1, 4),), ((0, 3), (2, 7), (8, 10))):
+        d_case = dict(dense)
+        bonds = torch.zeros(n_tok, n_tok, dtype=torch.int32)
+        for u, v in bond_pairs:
+            bonds[u, v] = 1
+            bonds[v, u] = 1
+        # Include an asymmetric single directed bond when len == 1 to hit E == 1 directly.
+        if len(bond_pairs) == 1:
+            bonds.zero_()
+            bonds[bond_pairs[0][0], bond_pairs[0][1]] = 2
+        d_case["token_bonds"] = bonds
+
+        c_case = dict(compact)
+        # Native OpenFold3 emits 1-D [n_rows_paired] for num_paired_seqs (batch.py:233).
+        c_case["num_paired_seqs"] = torch.tensor([0], dtype=torch.int32)
+        nz = bonds.nonzero(as_tuple=False)
+        c_case["template_pair_zero"] = torch.tensor([True], dtype=torch.bool)
+        c_case["token_bond_edges"] = nz.to(torch.int32)
+        c_case["token_bond_values"] = (
+            bonds[nz[:, 0], nz[:, 1]].float() if nz.numel() > 0 else torch.zeros((0,), dtype=torch.float32)
+        )
+
+        collated = _openfold_collate(c_case)
+        unbatched = trunk.unbatch(collated)
+
+        assert unbatched["template_pair_zero"].shape == ()
+        assert bool(unbatched["template_pair_zero"].item()) is True
+        assert unbatched["token_bond_edges"].shape == (nz.shape[0], 2)
+        assert torch.equal(
+            trunk.token_pair_rows(params, s_input, unbatched)(slice(None)),
+            trunk.token_pair_rows(params, s_input, d_case)(slice(None)),
+        )
+        assert torch.equal(
+            trunk.template_pair_features(params, unbatched, 0),
+            trunk.template_pair_features(params, d_case, 0),
+        )
+

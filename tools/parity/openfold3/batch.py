@@ -213,7 +213,8 @@ def patch_compact_openfold3():
             "template_pseudo_beta_mask": mask,
             "template_backbone_frame_mask": mask.clone(),
             "template_restype": create_template_restype(res_names, mask),
-            "template_pair_zero": torch.tensor(True, dtype=torch.bool),
+            # 1-D so openfold_batch_collator's pad_sequence -> squeeze(-1) yields shape (1,) before unbatch.
+            "template_pair_zero": torch.tensor([True], dtype=torch.bool),
         }
 
     def compact_msa_create_features(self, msa_feature_precursor):

@@ -137,6 +137,9 @@ def token_pair_rows(params: OpenFold3Params, s_input: torch.Tensor, batch: dict)
 
     edges = batch["token_bond_edges"]
     values = batch.get("token_bond_values")
+    if values is not None and values.ndim == 0:
+        # Restores shape (1,) when openfold_batch_collator's squeeze(-1) + unbatch collapses E=1 bonds to 0-D.
+        values = values.reshape(1)
     n = s_input.shape[0]
 
     def rows_of_sparse(rows: slice) -> torch.Tensor:
