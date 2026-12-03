@@ -10,6 +10,7 @@ REPO="${SF_REPO:-/home/tae/resfold}"
 AF3_REPO="${AF3_REPO:-$REPO/benchmarks-models/alphafold3}"
 AF3_VENV="${AF3_VENV:-/mnt/fuse4_data/tae/venvs/bench_v2/alphafold3}"
 EXPECTED_AF3_COMMIT="c0f97eda2f1f482fd94d3a38bece18c7069b4a5c"
+SKIP_INSTALL="${SKIP_INSTALL:-0}"
 
 [[ -e "$AF3_REPO/.git" ]] || {
   echo "ERROR: missing initialized AF3 submodule at $AF3_REPO (run git submodule update --init benchmarks-models/alphafold3)" >&2
@@ -61,8 +62,6 @@ echo "AF3 repo: $AF3_REPO ($ACTUAL_COMMIT)"
 echo "AF3 venv: $AF3_VENV"
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,pci.bus_id,memory.total,driver_version --format=csv,noheader
 
-"$UV" venv --clear --python 3.12 "$AF3_VENV"
-
 CPP_SO_NAME="cpp.cpython-312-x86_64-linux-gnu.so"
 CPP_SO_CACHED="$AF3_RESOURCE_DIR/$CPP_SO_NAME"
 if [[ -n "${AF3_PREBUILT_CPP_SO:-}" && -f "$AF3_PREBUILT_CPP_SO" && ! -f "$CPP_SO_CACHED" ]]; then
@@ -77,20 +76,44 @@ else
   CPP_SO_SRC=""
 fi
 
+if [[ "$SKIP_INSTALL" != "1" ]]; then
+  "$UV" venv --clear --python 3.12 "$AF3_VENV"
+  if [[ -n "$CPP_SO_SRC" ]]; then
+    if [[ -n "${UV_DEFAULT_INDEX:-}" ]]; then
+      REQ_FILE="$TMPDIR/af3-locked-requirements.txt"
+      "$UV" export --frozen --no-emit-project --no-dev --offline --project "$AF3_REPO" -o "$REQ_FILE"
+      "$UV" pip install --python "$AF3_VENV/bin/python" --require-hashes --default-index "$UV_DEFAULT_INDEX" -r "$REQ_FILE"
+    else
+      UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --python 3.12 --no-install-project --project "$AF3_REPO"
+    fi
+  else
+    UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --python 3.12 --project "$AF3_REPO"
+  fi
+else
+  [[ -x "$AF3_VENV/bin/python" ]] || {
+    echo "ERROR: SKIP_INSTALL=1 requires $AF3_VENV/bin/python" >&2
+    exit 2
+  }
+  echo "SKIP_INSTALL=1: reusing existing venv at $AF3_VENV"
+fi
+
 if [[ -n "$CPP_SO_SRC" ]]; then
   echo "Using prebuilt AF3 C++ extension ($ACTUAL_COMMIT): $CPP_SO_SRC"
-  if [[ -n "${UV_DEFAULT_INDEX:-}" ]]; then
-    REQ_FILE="$TMPDIR/af3-locked-requirements.txt"
-    "$UV" export --frozen --no-emit-project --no-dev --offline --project "$AF3_REPO" -o "$REQ_FILE"
-    "$UV" pip install --python "$AF3_VENV/bin/python" --require-hashes --default-index "$UV_DEFAULT_INDEX" -r "$REQ_FILE"
-  else
-    UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --python 3.12 --no-install-project --project "$AF3_REPO"
-  fi
   SITE_PKGS="$("$AF3_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
   printf '%s\n' "$AF3_REPO/src" > "$SITE_PKGS/alphafold3.pth"
   ln -sfn "$CPP_SO_SRC" "$AF3_REPO/src/alphafold3/$CPP_SO_NAME"
-else
-  UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --python 3.12 --project "$AF3_REPO"
+  LIBCIFPP_CACHED="$AF3_RESOURCE_DIR/libcifpp"
+  if [[ -n "${AF3_PREBUILT_LIBCIFPP_DIR:-}" && -f "$AF3_PREBUILT_LIBCIFPP_DIR/components.cif" && ! -f "$LIBCIFPP_CACHED/components.cif" ]]; then
+    mkdir -p "$LIBCIFPP_CACHED"
+    cp -p "$AF3_PREBUILT_LIBCIFPP_DIR"/* "$LIBCIFPP_CACHED/"
+  fi
+  if [[ -f "$LIBCIFPP_CACHED/components.cif" ]]; then
+    mkdir -p "$SITE_PKGS/share"
+    ln -sfn "$LIBCIFPP_CACHED" "$SITE_PKGS/share/libcifpp"
+  elif [[ -n "${AF3_PREBUILT_LIBCIFPP_DIR:-}" && -f "$AF3_PREBUILT_LIBCIFPP_DIR/components.cif" ]]; then
+    mkdir -p "$SITE_PKGS/share"
+    ln -sfn "$AF3_PREBUILT_LIBCIFPP_DIR" "$SITE_PKGS/share/libcifpp"
+  fi
 fi
 
 # Verify alphafold3 (including compiled C++ ext), pinned CCD, and GPU JAX bf16 matmul.
