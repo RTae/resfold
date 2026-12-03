@@ -183,11 +183,8 @@ def split_batch(batch: dict[str, Any]) -> tuple[dict[str, np.ndarray], dict[str,
 
 def pin_approved_ccd() -> dict[str, Any]:
     """Point Biotite at the approved components.bcif, which both releases read, and return the file it reads."""
-    from tools.bioir_reference.adapter import pin_ccd
-    from tools.bioir_reference.assets import OPENFOLD3_P2_SHA256
-
-    pinned = pin_ccd(_common.CCD)
-    if pinned["sha256"] != OPENFOLD3_P2_SHA256["ccd"]:
+    pinned = _common.pin_ccd(_common.CCD)
+    if pinned["sha256"] != _common.OPENFOLD3_P2_SHA256["ccd"]:
         raise RuntimeError(f"Biotite reads {pinned}, not the approved components.bcif")
     return pinned
 
@@ -197,19 +194,15 @@ def featurize(query: Path, output: Path, settings: dict[str, Any]) -> tuple[dict
     import torch
     import yaml
 
-    from tools.bioir_reference.adapter import ccd_in_use
-
     pinned = pin_approved_ccd()      # before OpenFold3 reads any residue
     from openfold3.projects.of3_all_atom.model import OpenFold3
     from openfold3.projects.of3_all_atom.runner import OpenFold3AllAtom
     from openfold3.run_openfold import cli
 
-    from tools.openfold3_reference.p2 import snapshot
-
     seen: list[dict[str, Any]] = []
 
     def forward(self: Any, batch: dict) -> Any:
-        seen.append(snapshot(batch, {}))   # before the forward, which pops a field and adds a sample axis
+        seen.append(_common.snapshot(batch, {}))   # before the forward, which pops a field and adds a sample axis
         raise Captured
 
     def log_exception(self: Any, error: BaseException, query_id: Any) -> None:
@@ -227,8 +220,8 @@ def featurize(query: Path, output: Path, settings: dict[str, Any]) -> tuple[dict
             pass
     if len(seen) != 1:
         raise RuntimeError(f"The native predict command reached the forward {len(seen)} times, not once")
-    if ccd_in_use() != pinned:
-        raise RuntimeError(f"Biotite read another chemical component file: {ccd_in_use()}")
+    if _common.ccd_in_use() != pinned:
+        raise RuntimeError(f"Biotite read another chemical component file: {_common.ccd_in_use()}")
     precision = torch.get_float32_matmul_precision()     # 0.4.3's command sets "high" for the whole process
     _common.cpu_settings()
     return seen[0], {"argv": argv, "ccd": pinned, "cli_float32_matmul_precision": precision}
@@ -244,13 +237,11 @@ def predict_argv(query: Path, runner_yaml: Path, output: Path) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from tools.openfold3_reference.p2 import local_folders
-
     cases = _common.cases_from_argv(
         {"peptide": 0, "peptide_deep": 0, "protein": 0, "complex": 0, "smoke_n1024": 0}, argv)
     # The native command sets no thread count (benchmarks-models/openfold3/openfold3/entry_points/import_utils.py:36-43)
     threads = _common.cpu_settings()
-    folders = local_folders(_common.CACHE)
+    folders = _common.local_folders(_common.CACHE)
     tools = _common.tools_identity()
     asset = _common.checkpoint_identity()
     source, openfold3 = _common.import_native()

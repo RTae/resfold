@@ -222,7 +222,7 @@ def resolve_input(args):
     folder = source if args.crop is None else source / "crops" / f"n{args.crop}"
     if not folder.is_dir():
         raise Refused(f"no prepared {'crop ' + str(args.crop) + ' in ' if args.crop is not None else 'input '}"
-                      f"{source}: run benchmarks/prepare_inputs.sh for it first")
+                      f"{source}: run benchmarks/inputs/prepare_inputs.sh for it first")
     batch = folder / INPUT_FILES[args.model]
     if not batch.is_file():
         raise Refused(f"{folder} holds no {INPUT_FILES[args.model]} for --model {args.model}")

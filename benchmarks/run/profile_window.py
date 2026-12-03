@@ -1,4 +1,4 @@
-"""The profile window of the speed gate (gate 13): operation marks, and one forward under PyTorch's profiler.
+"""The profile window: operation marks, and one forward under PyTorch's profiler.
 
 ``mark(family, tensor)`` opens the range ``sf::<family>:<dtype>``. The dtype is that of the first tensor argument of
 the marked call: ``float32``, ``bfloat16`` or ``float16``. ``phase(name)`` opens the range ``sf::phase:<name>``. With
@@ -25,10 +25,8 @@ no shapes and no memory, and it exports no trace. It writes two tables and retur
 
 The profiler can also list a range as a device-side annotation with the range's name, as it does for a user-scope
 range. The tables leave out every event and every kernel entry with the name of a range, so no range counts twice.
-Without the CUDA activity the
-tables hold zero GPU time. The module is plain Python on torch, so that both BioIR's environment (PyTorch 2.12) and
-StreamFold's (2.14) import it. It reads only ``name``, ``device_type``, ``kernels``, ``cpu_parent`` and
-``time_range`` of the profiler's events.
+Without the CUDA activity the tables hold zero GPU time. The module is plain Python on torch; it reads only ``name``,
+``device_type``, ``kernels``, ``cpu_parent`` and ``time_range`` of the profiler's events.
 """
 
 import csv

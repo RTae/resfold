@@ -33,6 +33,7 @@ import time  # noqa: E402
 import traceback  # noqa: E402
 
 import attention_kernel  # noqa: E402
+import failure_rules  # noqa: E402
 import numpy as np  # noqa: E402
 import op_marks  # noqa: E402
 import torch  # noqa: E402
@@ -377,11 +378,10 @@ def main(argv=None) -> int:
 # ---- the runner contract of the benchmark arms ------------------------------------------------------------------------
 
 PROGRAM = "streamfold-openfold3"
-MEMORY_CLASSES = ("framework_oom", "outside_allocator")  # as tools/tier2_reference/runner.py:176,191 counts them
-# pae and pde hold 5 x N^2 x 64 float32 values each, 1.3 GiB at 1024 tokens and 21 GiB at 4096. The smokes, which
-# benchmarks/tier2/port_ok.sh compares bit for bit, run at 1024 tokens and keep every array
+MEMORY_CLASSES = ("framework_oom", "outside_allocator")
+# pae and pde hold 5 x N^2 x 64 float32 values each, 1.3 GiB at 1024 tokens and 21 GiB at 4096.
 LARGE_OUTPUTS, LARGE_OUTPUT_TOKENS = ("zij_trunk", "distogram_logits", "pae_logits", "pde_logits"), 1024
-ASSETS = REPO / "tools" / "bioir_reference" / "assets_fuse_openfold3_preview2.json"  # the reference's checked assets
+ASSETS = REPO / "tools" / "parity" / "openfold3" / "assets_fuse_openfold3_preview2.json"
 
 
 def sha256(path) -> str:
@@ -457,8 +457,6 @@ def failed_row(cuda: bool) -> dict:
 
 def run_arm(args) -> int:
     """One run under the runner contract: every check before CUDA, the forwards, the status and the outputs."""
-    from tools.tier2_reference import runner
-
     release = RELEASES[args.release]
     cuda = args.device.startswith("cuda")
     status_path = args.status_json
@@ -500,7 +498,7 @@ def run_arm(args) -> int:
         stage = "load"
         params = load_params(weights, release=release)  # its SHA-256 check runs on the CPU, before CUDA starts
         if cuda:
-            status.update(runner.device_identity(torch))
+            status.update(failure_rules.device_identity(torch))
         params, batch = params.to(args.device), batch_on_device(batch, args)
         forwards = 1 + args.timed_forwards if args.warmup else 1
         for index in range(forwards):
@@ -577,7 +575,7 @@ def run_arm(args) -> int:
         first_forward_reserved_gib=first.get("reserved_peak_gib"),
         execute_seconds=[row["execute_s"] for row in rows], forwards=rows,
         memory_stats=memory_stats_or_none())   # the length driver's fallback after a failure (ceiling_probe.py)
-    packages = runner.versions()
+    packages = failure_rules.versions()
     packages["triton"] = triton_version()
     # the settings that the fold ran, in the layout of native's adapter (tools/boltz2_reference/adapter.py:154,
     # 249-253), which the collector reads (tools/tier2_reference/collect.py:305-310). The port runs no CUDA graph

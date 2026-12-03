@@ -48,10 +48,10 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from tools.hashing import sha256  # noqa: E402
 from tools.port_accuracy import contract  # noqa: E402
 from tools.port_accuracy.rank import append_ranking_csv  # noqa: E402
 from tools.port_accuracy.write_samples import positions, seeds_of  # noqa: E402
-from tools.tier2_reference.inputs import sha256  # noqa: E402
 
 SAMPLES = 5   # the samples of each seed (the gate's Settings)
 

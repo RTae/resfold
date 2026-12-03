@@ -52,7 +52,7 @@ def expected_tokens(program, record):
 
     The targets CSV counts the tokens the AF3 way: one for each standard residue, and one for each heavy atom of a
     ligand or a modified residue, with the heavy atoms of the CCD before any leaving atom goes
-    (benchmarks/targets/select_targets.py:33-37).
+    (benchmarks/inputs/select_targets.py:33-37).
     """
     tokens = record["tokens"]
     polymers = [entity for entity in record["entities"] if entity["kind"] in ("protein", "dna", "rna")]

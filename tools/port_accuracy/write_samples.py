@@ -46,10 +46,10 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from tools.hashing import sha256  # noqa: E402
 from tools.port_accuracy import oxt  # noqa: E402
 from tools.port_accuracy.cif import COORDINATES, rewrite_atom_site, same_atoms, scorer  # noqa: E402
 from tools.port_accuracy.rank import append_ranking_csv, read_ranking  # noqa: E402
-from tools.tier2_reference.inputs import sha256  # noqa: E402
 
 POSITIONS = "diffusion_samples/atom_positions"   # every port driver saves its samples under this name
 # The batch's mask of real atoms: Boltz-2 pads its atoms (benchmarks-models/boltz2/src/boltz/data/write/writer.py:102-108),

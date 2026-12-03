@@ -29,13 +29,18 @@ the versions and the draws.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import importlib.metadata
 import json
 import os
+import re
 import subprocess
 import sys
+import tarfile
 import time
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -44,13 +49,20 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.hashing import sha256  # noqa: E402
+
 NATIVE_COMMIT = "cb04aeccdd480fd4db707f0bbafde538397fa2ac"
 CACHE = Path(os.environ.get("BOLTZ2_CACHE", "/mnt/fuse4_data/tae/weights/programs/boltz2"))
 CHECKPOINT = CACHE / "boltz2_conf.ckpt"
 REFERENCE_DIR = Path(os.environ.get("STREAMFOLD_BOLTZ2_REFERENCE_DIR", "/mnt/fuse4_data/tae/streamfold-reference-boltz2"))
 OUT_DIR = Path(os.environ.get("STREAMFOLD_BOLTZ2_REFERENCE_OUT", str(REFERENCE_DIR)))
 INPUTS = Path(__file__).resolve().parent / "inputs"
-ASSETS = ROOT / "tools" / "bioir_reference" / "assets_fuse_boltz2.json"
+ASSETS = Path(__file__).resolve().with_name("assets_fuse_boltz2.json")
+BOLTZ_SHA256 = {
+    "checkpoint": "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1",
+    "ccd": "2d3b2f03a3c5665944adba51e33263511e51b21c9cd05d902f9c4b7c1e58d2f4",
+    "mols_tar": "39e076d96dbec6b4e86982bbda16f3a53a2a60c9bdc17828d88f6f9a0c7d1fd7",
+}
 GROUPS = ("batch", "ops", "trunk", "diffusion", "heads", "model")
 # The parity settings: 2 trunk passes, 2 samples, 8 steps (plan 3.5).
 RECYCLING_STEPS, SAMPLES, STEPS = 1, 2, 8
@@ -267,9 +279,98 @@ def check_native_source() -> dict:
     return {"boltz_source": str(source), **identity}
 
 
+def _identity(path: Path) -> dict:
+    return {"path": str(path.resolve()), "bytes": path.stat().st_size, "sha256": sha256(path)}
+
+
+def _versions() -> dict:
+    result = {}
+    for name in (
+        "boltz", "torch", "pytorch-lightning", "triton", "cuequivariance",
+        "cuequivariance-torch", "cuequivariance-ops-torch-cu12", "cuequivariance-ops-cu12",
+    ):
+        try:
+            result[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            result[name] = None
+    provenance_text = importlib.metadata.distribution("boltz").read_text("direct_url.json")
+    result["boltz_direct_url"] = json.loads(provenance_text) if provenance_text else None
+    return result
+
+
+def _asset_record(role: str, data: dict[str, Any], expected: str) -> dict[str, Any]:
+    path = Path(data.get("path", "")).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing local {role}: {path}. Automatic downloads are disabled")
+    if data.get("access") != "existing-authorized" or not data.get("publisher"):
+        raise PermissionError(f"{role} needs documented existing publisher-authorized access")
+    if not re.fullmatch(r"[0-9a-f]{40}", data.get("publisher_revision", "")):
+        raise ValueError(f"{role} needs a pinned publisher revision")
+    digest = data.get("sha256", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest) or digest != expected:
+        raise ValueError(f"{role} manifest differs from the checked release digest")
+    if sha256(path) != digest:
+        raise ValueError(f"{role} SHA-256 mismatch: {path}")
+    return {**data, "path": str(path), "bytes": path.stat().st_size, "sha256": digest}
+
+
+def verify_molecules(archive: str | Path, mol_dir: str | Path) -> dict[str, Any]:
+    """Compare every staged molecule with the verified tar, without extraction."""
+    root = Path(mol_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Missing local molecule directory: {root}")
+    records, seen = [], set()
+    with tarfile.open(archive, "r:*") as handle:
+        for member in handle:
+            if member.isdir():
+                continue
+            relative = Path(member.name)
+            if relative.is_absolute() or ".." in relative.parts or not member.isfile():
+                raise ValueError("Molecule archive contains an unsafe member")
+            if relative.parts and relative.parts[0] == "mols":
+                relative = Path(*relative.parts[1:])
+            if str(relative) in seen:
+                raise ValueError("Molecule archive contains duplicate members")
+            seen.add(str(relative))
+            target = (root / relative).resolve()
+            if not target.is_relative_to(root) or not target.is_file():
+                raise ValueError(f"Molecule archive member is missing or escapes its directory: {relative}")
+            with handle.extractfile(member) as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            if target.stat().st_size != member.size or sha256(target) != digest:
+                raise ValueError(f"Molecule differs from the publisher archive: {relative}")
+            records.append((str(relative), member.size, digest))
+    if not records:
+        raise ValueError("Molecule archive is empty")
+    actual = {str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()}
+    if actual != seen:
+        raise ValueError("Molecule directory has files absent from the publisher archive")
+    tree_hash = hashlib.sha256(json.dumps(sorted(records), separators=(",", ":")).encode()).hexdigest()
+    return {"path": str(root), "files": len(records), "tree_sha256": tree_hash, "archive_matched": True}
+
+
+def verify_boltz2_assets(manifest: str | Path) -> dict[str, Any]:
+    """Validate Boltz-2 checkpoint, CCD, and molecule directory against the asset manifest."""
+    data = json.loads(Path(manifest).read_text())
+    ckpt = data.get("checkpoint", {})
+    path = Path(ckpt.get("path", ""))
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing local checkpoint: {path}. Automatic downloads are disabled")
+    if path.name != "boltz2_conf.ckpt":
+        raise ValueError(f"Boltz-2 assets require boltz2_conf.ckpt, got {path.name}")
+    if ckpt.get("publisher") != "boltz-community/boltz-2":
+        raise PermissionError("Checkpoint provenance must name boltz-community/boltz-2")
+    checked = {
+        "checkpoint": _asset_record("checkpoint", ckpt, BOLTZ_SHA256["checkpoint"]),
+        "ccd": _asset_record("ccd", data.get("ccd", {}), BOLTZ_SHA256["ccd"]),
+        "mols_tar": _asset_record("mols_tar", data.get("mols_tar", {}), BOLTZ_SHA256["mols_tar"]),
+    }
+    checked["mol_dir"] = verify_molecules(checked["mols_tar"]["path"], data.get("mol_dir", ""))
+    return checked
+
+
 def checkpoint_identity(checkpoint: Path | None = None) -> dict:
     """The path, size and SHA-256 of the checkpoint. Anything but the release file refuses."""
-    from tools.boltz2_reference.adapter import _identity
     from tools.parity.boltz2.state_dict import RELEASE_SHA256
 
     identity = _identity(Path(CHECKPOINT if checkpoint is None else checkpoint))
@@ -280,15 +381,11 @@ def checkpoint_identity(checkpoint: Path | None = None) -> dict:
 
 def stored_inputs(case: str, groups) -> dict[str, str]:
     """``{path: sha256}`` of the stored ``.npz`` of ``case`` in each of ``groups``, the inputs that a group reads."""
-    from tools.tier2_reference.inputs import sha256
-
     return {str(path): sha256(path) for path in (stored_path(group, case) for group in groups)}
 
 
 def provenance(checkpoint: Path | None = None) -> dict:
     """The versions, the trees and the checkpoint of this run, for every ``<case>.json``."""
-    from tools.boltz2_reference.adapter import _versions
-
     return {"native": check_native_source(), "harness": git_identity(ROOT), "versions": _versions(),
             "checkpoint": checkpoint_identity(checkpoint), "threads": torch.get_num_threads(),
             "matmul_precision": torch.get_float32_matmul_precision()}

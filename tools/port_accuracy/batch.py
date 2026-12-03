@@ -38,9 +38,9 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from tools.hashing import sha256  # noqa: E402
 from tools.port_accuracy import contract  # noqa: E402
 from tools.port_accuracy.convert import check_record  # noqa: E402
-from tools.tier2_reference.inputs import sha256  # noqa: E402
 
 WORK = "batch_work"
 BOLTZ2_ASSETS = "assets_boltz2.json"   # the asset record of the cluster, beside the Boltz-2 weights

@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = next(p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").is_file())
 # Every path to another script, relative to the checkout. A move of a script changes this one table.
-SCRIPTS = {"ceiling_probe": "benchmarks/fuse/ceiling_probe.py", "node_cards": "benchmarks/cluster/node_cards.py",
+SCRIPTS = {"failure_rules": "benchmarks/run/failure_rules.py", "node_cards": "benchmarks/cluster/node_cards.py",
            "hashing": "tools/hashing.py"}
 FORMAT = 1
 RECORD = "record.json"
@@ -189,7 +189,7 @@ def empty():
 
 def host_memory_line(line):
     """True when ``line`` is a failure of PyTorch's host allocator, by the ceiling gate's own pattern."""
-    return bool(line) and bool(load_script("ceiling_probe").TORCH_HOST_ALLOC_RE.search(line))
+    return bool(line) and bool(load_script("failure_rules").TORCH_HOST_ALLOC_RE.search(line))
 
 
 def outcome(status, *, ended=None):
@@ -648,11 +648,11 @@ class LinkSampler(threading.Thread):
 def run_child(cmd, *, env=None, log=None, timeout=None, card=None):
     """Run ``cmd`` to its end and say how it ended, as a runner cannot write its own end after a kill.
 
-    ``ended`` is ``time_limit`` when ``timeout`` seconds passed, the class of ``ceiling_probe.sigterm_class`` when a
+    ``ended`` is ``time_limit`` when ``timeout`` seconds passed, the class of ``failure_rules.sigterm_class`` when a
     SIGTERM reached this process (Slurm's time limit or a cancel), ``host_oom`` when the child died of SIGKILL while
-    the cgroup's OOM kill counter rose (``ceiling_probe.oom_kill_count``), and None otherwise.
+    the cgroup's OOM kill counter rose (``failure_rules.oom_kill_count``), and None otherwise.
     """
-    probe = load_script("ceiling_probe")
+    probe = load_script("failure_rules")
     slurm_end, kills_before = probe.slurm_end_epoch(), probe.oom_kill_count()
     started, ended, terms = utc_now(), None, []
     with open(log, "ab") if log else open(os.devnull, "wb") as handle:
@@ -703,7 +703,7 @@ def tool_version(tool):
 
 
 def input_group(path, key, *, crop=None):
-    """The input group of a record. ``path`` is a prepared folder of ``benchmarks/prepare_inputs.sh`` or a batch
+    """The input group of a record. ``path`` is a prepared folder of ``benchmarks/inputs/prepare_inputs.sh`` or a batch
     file. ``key`` picks the facts of one program from the folder's ``manifest.json``: ``af3`` or ``boltz2``.
 
     ``padded_tokens`` is the token count that the program ran, padding included: the AF3 batch's bucket, which
@@ -712,7 +712,7 @@ def input_group(path, key, *, crop=None):
     that ran. A ratio joins two runs of one padded count only (benchmarks/collect.py).
 
     A batch file gets ``batch_sha256``, the SHA-256 of the file, as a manifest names its batch
-    (benchmarks/crop_input.py:166-167), so a record names its input without a manifest. Its ``tokens`` come from the
+    (benchmarks/inputs/crop_input.py), so a record names its input without a manifest. Its ``tokens`` come from the
     AF3 driver's status (:data:`STATUS_INPUT`), whose ``num_tokens`` is the input bucket and ``tokens`` the count.
     The manifest's ``fold_input_sha256`` also identifies a common source when native formats do not share a batch."""
     path = Path(path)
@@ -833,10 +833,10 @@ def main(argv=None):
     get.add_argument("file", type=Path)
     get.add_argument("key")
     sub.add_parser("time-left", help="print the whole seconds left in this Slurm job, or nothing outside a job "
-                   "(ceiling_probe.slurm_end_epoch)")
+                   "(failure_rules.slurm_end_epoch)")
     args = parser.parse_args(argv)
     if args.command == "time-left":
-        end = load_script("ceiling_probe").slurm_end_epoch()
+        end = load_script("failure_rules").slurm_end_epoch()
         if end is not None:
             print(int(end - time.time()))
         return 0

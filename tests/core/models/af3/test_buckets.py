@@ -1,5 +1,5 @@
 """CPU tests of ``src/models/af3/buckets.py``: the run bucket above 5120 tokens, the zero padding that must equal
-``benchmarks/fuse/prep_target.py pad`` array for array, and the crop of the outputs back to the input bucket."""
+``benchmarks/inputs/prep_target.py pad`` array for array, and the crop of the outputs back to the input bucket."""
 
 import importlib.util
 
@@ -12,7 +12,7 @@ from src.runtime.constants import DEFAULT_BAND_ROWS
 from tests.conftest import REPO
 from tests.helpers.af3_stand_ins import fake_batch, layout_batch
 
-SCRIPT = REPO / "benchmarks" / "fuse" / "prep_target.py"
+SCRIPT = REPO / "benchmarks" / "inputs" / "prep_target.py"
 
 
 @pytest.fixture(scope="module")

@@ -31,7 +31,7 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from tools.tier2_reference.inputs import sha256  # noqa: E402
+from tools.hashing import sha256  # noqa: E402
 
 RANKING_FIELDS = ("seed", "sample", "ranking_score")   # the scorer's columns (benchmarks/accuracy/score_structures.py:367-381)
 BOLTZ2_FORMULA = "benchmarks-models/boltz2/src/boltz/model/models/boltz2.py:1085-1094"

@@ -61,8 +61,6 @@ def batch_facts(arrays: dict[str, np.ndarray], gap: int) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from tools.openfold3_reference.p2 import local_folders
-
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("converted", nargs="+", type=Path, help="the openfold3-p2 folders of converted targets")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
@@ -73,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     if wrong:
         raise ValueError(f"not {PROGRAM} inputs: {wrong}")
     threads = _common.cpu_settings()
-    folders = local_folders(_common.CACHE)
+    folders = _common.local_folders(_common.CACHE)
     tools = _common.tools_identity()
     asset = _common.checkpoint_identity()
     source, openfold3 = _common.import_native()

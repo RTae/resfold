@@ -23,7 +23,7 @@ MARKED = "__sf_marked__"   # a wrapper's attribute: the function it wraps
 ATOM_TRANSFORMER = "atom_transformer"
 OPAQUE = "opaque"   # a family pick: no range for the call, and no range inside it
 INPUT_EMBEDDER = "input_embedder"   # the parameter prefix of each port's input embedder
-PROFILE_WINDOW_FILE = Path(__file__).resolve().parents[2] / "tools" / "tier2_reference" / "profile_window.py"
+PROFILE_WINDOW_FILE = Path(__file__).resolve().with_name("profile_window.py")
 
 
 def timed_forwards(environ=os.environ) -> int:
@@ -113,7 +113,7 @@ _active = {"on": False, "opaque": 0}
 
 
 def window_module():
-    """``tools/tier2_reference/profile_window.py`` of this checkout, loaded once by its path."""
+    """``benchmarks/run/profile_window.py`` of this checkout, loaded once by its path."""
     if not _window:
         spec = importlib.util.spec_from_file_location("sf_profile_window", PROFILE_WINDOW_FILE)
         module = importlib.util.module_from_spec(spec)

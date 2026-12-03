@@ -296,12 +296,7 @@ def ceiling_rows(roots):
 
 
 def write_csv(path, columns, rows):
-    """Write ``rows`` under the configuration IDs of the offload list, as a record from before the list keeps its old
-    ID."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "run"))
-    import configuration_ids  # benchmarks/run/configuration_ids.py: the records keep their old IDs
-
-    rows = configuration_ids.map_rows(rows)
+    """Write ``rows`` as a CSV table."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="") as handle:

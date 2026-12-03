@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common  # noqa: E402
 import torch  # noqa: E402
 
-from tools.tier2_reference.inputs import sha256  # noqa: E402
+from tools.hashing import sha256  # noqa: E402
 
 SEED = 42
 REQUIRED_CACHE = ("boltz2_conf.ckpt", "boltz2_aff.ckpt", "mols.tar", "mols")
@@ -146,9 +146,7 @@ def main(argv=None) -> int:
     torch.set_num_threads(args.threads)
     from boltz.data import const
 
-    from tools.bioir_reference.assets import verify_assets
-
-    assets = verify_assets("bioir-boltz2", _common.ASSETS)
+    assets = _common.verify_boltz2_assets(_common.ASSETS)
     manifest = json.loads(_common.ASSETS.read_text())
     if (_common.CACHE / "mols").resolve() != Path(manifest["mol_dir"]).resolve():
         raise ValueError(f"native reads {_common.CACHE / 'mols'}, not the asset manifest's {manifest['mol_dir']}")

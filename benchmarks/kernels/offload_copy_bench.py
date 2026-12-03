@@ -1,6 +1,6 @@
 """Time BF16 pair-grid copies between host memory and one GPU.
 
-Commands: README.md; benchmarks/fuse/band_copy.sh owns job placement.
+Commands: benchmarks/kernels/README.md. Run inside an approved Slurm GPU job via benchmarks/cluster/gpu_env.sh.
 Whole-grid rounds alternate pageable and pinned copies and require a bit-exact return.
 The pinned implementation reproduces the unadopted path at commit fc2cbd3: first-round
 page locking counts, later rounds reuse the block, and each new size starts cold.

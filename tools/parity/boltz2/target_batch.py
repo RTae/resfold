@@ -31,9 +31,9 @@ import _common  # noqa: E402
 import batch as saver  # noqa: E402
 import torch  # noqa: E402
 
+from tools.hashing import sha256  # noqa: E402
 from tools.port_accuracy.checks import check_target_batch, rows_per_chain  # noqa: E402
 from tools.port_accuracy.convert import check_record  # noqa: E402
-from tools.tier2_reference.inputs import sha256  # noqa: E402
 
 PROGRAM = "boltz2"
 
@@ -72,9 +72,7 @@ def main(argv=None) -> int:
         raise ValueError(f"{args.converted} holds the input of {record['program']}, not {PROGRAM}")
     from boltz.data import const
 
-    from tools.bioir_reference.assets import verify_assets
-
-    assets = verify_assets("bioir-boltz2", args.assets)
+    assets = _common.verify_boltz2_assets(args.assets)
     manifest = json.loads(args.assets.read_text())
     if (_common.CACHE / "mols").resolve() != Path(manifest["mol_dir"]).resolve():
         raise ValueError(f"native reads {_common.CACHE / 'mols'}, not the asset manifest's {manifest['mol_dir']}")

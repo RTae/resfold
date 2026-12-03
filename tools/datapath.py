@@ -1,8 +1,7 @@
 """The rule for a data path: absolute and outside /home, or under the cluster's data root SF_DATA.
 
 On fuse, /home is full and shared, and the data root is /mnt/fuse4_data/tae. On ja, the data root is
-/home/tae/sf_data, a volume of its own (benchmarks/cluster/gpu_env.sh:16,26). The installers hold the same rule in
-benchmarks/programs/data_path.sh.
+/home/tae/sf_data, a volume of its own (benchmarks/cluster/gpu_env.sh).
 """
 
 from __future__ import annotations

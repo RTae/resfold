@@ -589,7 +589,7 @@ def add_msas(in_path: Path, out_dir: Path, client: ColabFoldClient, args) -> dic
     if replaced:
         notes.append(f"replaced input fields: {', '.join(replaced)}")
     meta = {
-        "tool": "benchmarks/targets/colabfold_msa.py",
+        "tool": "benchmarks/inputs/colabfold_msa.py",
         "tool_version": VERSION,
         "tool_sha256": sha256_file(Path(__file__)),
         "created_utc": utc_now(),

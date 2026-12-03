@@ -46,19 +46,18 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from tools.hashing import sha256  # noqa: E402
 from tools.port_accuracy.contract import PAIR_PROGRAM, program_of, run  # noqa: E402
-from tools.tier2_reference.inputs import sha256  # noqa: E402
-from tools.tier2_reference.sources import MODEL_SOURCES, NESTED_SOURCES  # noqa: E402
 
 TARGETS_CSV = REPO / "benchmarks/figures/data/streamfold/bench_v2_targets.csv"
-PROGRAMS = ("boltz2", "openfold3-p2", "opendde")
-INPUT_FILES = {"boltz2": "{name}.yaml", "openfold3-p2": "query.json", "opendde": "input.json"}
+PROGRAMS = ("boltz2", "openfold3-p2")
+INPUT_FILES = {"boltz2": "{name}.yaml", "openfold3-p2": "query.json"}
 POLYMERS = ("protein", "dna", "rna")
-# The pin of each native program, without a git call: a job checkout on ja holds no nested OpenFold3 clone
-# (tools/tier2_reference/sources.py:19-22). The batch scripts record the commit that the native environment runs.
-NATIVE_SOURCES = {"boltz2": MODEL_SOURCES["boltz2"],
-                  "openfold3-p2": {key: NESTED_SOURCES["openfold3-p2"][key] for key in ("release", "url", "model")},
-                  "opendde": MODEL_SOURCES["opendde"]}
+NATIVE_SOURCES = {
+    "boltz2": {"release": "v2.2.1", "url": "https://github.com/jwohlwend/boltz.git", "model": "boltz2"},
+    "openfold3-p2": {"release": "0.4.3", "url": "https://github.com/aqlaboratory/openfold-3.git",
+                     "model": "of3-p2-155k.pt"},
+}
 
 
 def records(a3m):

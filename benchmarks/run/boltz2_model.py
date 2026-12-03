@@ -31,6 +31,7 @@ if not any(name in os.environ for name in VARIABLES):
     os.environ[VARIABLES[0]] = SCRIPT_DEFAULT
 
 import attention_kernel  # noqa: E402
+import failure_rules  # noqa: E402
 import gate_status  # noqa: E402
 import numpy as np  # noqa: E402
 import op_marks  # noqa: E402
@@ -432,9 +433,9 @@ def main(argv=None) -> int:
 
 PROGRAM = "streamfold-boltz2"
 WEIGHTS_FILE = "boltz2_conf.state_dict.pt"
-MEMORY_CLASSES = ("framework_oom", "outside_allocator")  # as tools/tier2_reference/runner.py:176,191 counts them
+MEMORY_CLASSES = ("framework_oom", "outside_allocator")
 LARGE_OUTPUTS, LARGE_OUTPUT_TOKENS = ("z", "pdistogram"), 2048  # 2 GiB and 1 GiB at 2048 tokens; 18 GiB at 6000
-ASSETS = REPO / "tools" / "bioir_reference" / "assets_fuse_boltz2.json"  # the reference's checked assets
+ASSETS = REPO / "tools" / "parity" / "boltz2" / "assets_fuse_boltz2.json"  # the reference's checked assets
 TF32 = {   # what runs in TF32 at each --matmul-precision (the module docstring)
     "highest": "none",
     "high": "cuBLAS float32 products and the token transformer's pair-bias projection",
@@ -443,7 +444,7 @@ TF32 = {   # what runs in TF32 at each --matmul-precision (the module docstring)
 
 def bench_input(input_file, batch_root) -> dict:
     """The checked Tier 2 record of ``input_file`` and the batch that native made of it, or ValueError."""
-    from tools.tier2_reference.inputs import sha256
+    from tools.hashing import sha256
 
     path = Path(input_file).resolve()
     record = json.loads((path.parent / "metadata.json").read_text())
@@ -498,8 +499,6 @@ def failed_row(device) -> dict:
 
 def run_arm(args) -> int:
     """One run under the runner contract: the checks before CUDA, the forwards, the status and the outputs."""
-    from tools.tier2_reference import runner
-
     torch.set_float32_matmul_precision(args.matmul_precision)
     status_path = Path(args.status_json) if args.status_json else None
     if status_path is not None and status_path.exists():
@@ -533,7 +532,7 @@ def run_arm(args) -> int:
         stage = "load"
         params = load_params(weights)  # its SHA-256 check runs on the CPU, before CUDA starts
         if device.type == "cuda":
-            status.update(runner.device_identity(torch))
+            status.update(failure_rules.device_identity(torch))
         params = params.to(device)
         feats = load_batch(found["batch"], device, host_batch_inputs(args))
         forwards = 1 + args.timed_forwards if args.warmup else 1
@@ -594,7 +593,7 @@ def run_arm(args) -> int:
         first_forward_reserved_gib=first.get("reserved_peak_gib"),
         execute_seconds=[row["execute_s"] for row in rows], forwards=rows,
         memory_stats=gate_status.memory_stats_or_none())
-    packages = runner.versions()
+    packages = failure_rules.versions()
     packages["triton"], packages["torch_cuda"] = triton_version(), torch.version.cuda
     # the settings that the fold ran, in the layout of native's adapter (tools/boltz2_reference/adapter.py:154,
     # 249-253), which the collector reads (tools/tier2_reference/collect.py:305-310). The port runs no CUDA graph

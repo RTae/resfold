@@ -106,7 +106,7 @@ def native_config():
 def query_of(meta: dict) -> tuple[Path, str]:
     """The converted query that the port's batch records (``tools/parity/openfold3/target_batch.py:95-99``) and the
     batch's query ID, after a check of the query's SHA-256 against its record."""
-    from tools.tier2_reference.inputs import sha256
+    from tools.hashing import sha256
 
     record = meta.get("converted_input")
     if not record:
@@ -131,16 +131,14 @@ def native_atom_array(query_file: Path, query_id: str):
 def with_atom_array(batch: dict, atom_array, pinned: dict) -> dict:
     """The batch with a rebuilt atom array, after a check that it holds the batch's real atoms in the batch's token
     order and that Biotite read the pinned chemical component file."""
-    from tools.bioir_reference.adapter import ccd_in_use
-
     real = batch["atom_mask"][0].bool().cpu().numpy()
     if len(atom_array) != int(real.sum()):
         raise ValueError(f"the rebuilt atom array holds {len(atom_array)} atoms, not the batch's {int(real.sum())}")
     tokens = batch["atom_to_token_index"][0].cpu().numpy()[real]
     if not np.array_equal(np.asarray(atom_array.token_id), tokens):
         raise ValueError("the rebuilt atom array's token IDs differ from the batch's atom_to_token_index")
-    if ccd_in_use() != pinned:
-        raise RuntimeError(f"Biotite read another chemical component file: {ccd_in_use()}")
+    if _common.ccd_in_use() != pinned:
+        raise RuntimeError(f"Biotite read another chemical component file: {_common.ccd_in_use()}")
     return {**batch, "atom_array": [atom_array]}
 
 

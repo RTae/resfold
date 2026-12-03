@@ -2,13 +2,13 @@
 # Prepare shared AF3 and Boltz-2 benchmark inputs on the CPU.
 set -euo pipefail
 
-REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 AF3_PY=${AF3_PY:-$REPO/benchmarks-models/alphafold3/.venv/bin/python}
 SF_PY=${SF_PY:-${PY:-python3}}
 B2_PY=${B2_PY:-/mnt/fuse4_data/tae/venvs/boltz2/bin/python}
 B2_WEIGHTS_DIR=${B2_WEIGHTS_DIR:-/mnt/fuse4_data/tae/weights/programs/boltz2}
-PREP=$REPO/benchmarks/fuse/prep_target.py
-CROP=$REPO/benchmarks/crop_input.py
+PREP=$REPO/benchmarks/inputs/prep_target.py
+CROP=$REPO/benchmarks/inputs/crop_input.py
 FOLD_INPUTS="" COMPLEXES="" SOURCE="" CROPS="" B2_CROPS="" OUT="" DRY_RUN=0
 
 usage() {

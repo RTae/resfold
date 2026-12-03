@@ -4,7 +4,7 @@ Official AF3 pads a fold input to the first of its buckets that holds the tokens
 it keeps the exact token count (``run_alphafold.py:356-365``). StreamFold runs a bucket above 5120 at the next
 multiple of ``RUN_BUCKET_MULTIPLE``, so the Triton kernels keep their aligned variants. Such a bucket is also a
 multiple of ``TRITON_DIVISIBILITY`` (``src/kernels/constants.py:42-45``), so the bands keep store mode's bits there.
-:func:`pad_inputs` adds masked padding tokens with the rule of ``benchmarks/fuse/prep_target.py pad``
+:func:`pad_inputs` adds masked padding tokens with the rule of ``benchmarks/inputs/prep_target.py pad``
 (``prep_target.py:439-457``), and :func:`crop_outputs` cuts the outputs back to the input bucket. ``prep_target.py``
 runs in official AF3's environment without torch, so it cannot import this module.
 ``tests/core/models/af3/test_buckets.py`` keeps the two copies of the rule equal.

@@ -1,7 +1,6 @@
 """The status file of the gates, written by the StreamFold benchmarks.
 
-The length-ceiling gate's driver (the status contract in ``benchmarks/fuse/ceiling_probe.py``)
-reads one JSON object per run with the keys status, failure_class, stage, first_error_line,
+The failure rules (``benchmarks/run/failure_rules.py``) read one JSON object per run with the keys status, failure_class, stage, first_error_line,
 allocated_peak_gib, reserved_peak_gib and coords_finite, and optionally peak_phase, compile_s, execute_s
 and memory_stats. A failure is classified with that driver's own rules (``classify_line`` in
 ``ceiling_probe.py``), so every gate names a failure by one set of rules:
@@ -24,8 +23,8 @@ from pathlib import Path
 import torch
 
 REPO = next(p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").is_file())
-# The length-ceiling gate's classifier. It imports the standard library only.
-CEILING_RULES = REPO / "benchmarks" / "fuse"
+# The failure classifier. It imports the standard library only.
+CEILING_RULES = REPO / "benchmarks" / "run" / "failure_rules.py"
 GIB = 2**30
 EXIT_MEMORY = 3
 EXIT_NONFINITE = 4
@@ -34,15 +33,16 @@ REFUSED = "refused"             # the status and the failure class of a refusal
 
 
 def ceiling_rules():
-    """``benchmarks/fuse/ceiling_probe.py``, so both gates name a failure by one set of rules."""
-    sys.path.insert(0, str(CEILING_RULES))
+    """``benchmarks/run/failure_rules.py``, so runs classify failures by one shared set of rules."""
+    rules_dir = str(CEILING_RULES.parent)
+    sys.path.insert(0, rules_dir)
     try:
-        import ceiling_probe
+        import failure_rules
     except ImportError as exc:
-        raise SystemExit(f"cannot import ceiling_probe from {CEILING_RULES}: {exc}") from None
+        raise SystemExit(f"cannot import failure_rules from {CEILING_RULES}: {exc}") from None
     finally:
-        sys.path.remove(str(CEILING_RULES))
-    return ceiling_probe
+        sys.path.remove(rules_dir)
+    return failure_rules
 
 
 def failure_chain(exc):

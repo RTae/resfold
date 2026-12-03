@@ -43,6 +43,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -56,10 +57,23 @@ REPO = Path(__file__).resolve().parents[3]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from tools.bioir_reference.assets import OPENFOLD3_P2_SHA256  # noqa: E402
 from tools.datapath import check_data_path  # noqa: E402
-from tools.openfold3_reference import release as release_050  # noqa: E402
-from tools.tier2_reference.sources import MODEL_SOURCES, NESTED_SOURCES  # noqa: E402
+from tools.hashing import sha256  # noqa: E402
+
+OPENFOLD3_P2_SHA256 = {
+    "checkpoint": "af09eac4f29cef856633af07558cb143226fe95ebbef2c20921769d4a5f4bee4",
+    "ccd": "473d845c8b250b188dbed9bf505ae206692a178a2a7c4869bf8f9de707ffcc0c",
+}
+OF3_P2_RELEASE = {"release": "0.4.3", "commit": "0bb17be5199846e806b6347b6e17c6249c88ff1b", "model": "of3-p2-155k.pt"}
+OF3_050_RELEASE = {
+    "release": "v0.5.0",
+    "version": "0.5.0",
+    "commit": "c4771653c5d0a3ebb0b3af71b05efd64bc44ee86",
+    "model": "of3-ob-2025-06-30-174k.pt",
+    "checkpoint_sha256": "bd43301c011d5f87580d3e8b548658869433e4488399feb03035ba248f8e29e4",
+    "checkpoint_bytes": 2_287_872_989,
+}
+VERSION_TENSOR = "model.version_tensor"
 
 FUSE = Path("/mnt/fuse4_data/tae")
 CCD = Path(os.environ.get("OF3_PARITY_CCD", FUSE / "weights/programs/openfold3/components.bcif"))
@@ -102,9 +116,9 @@ RELEASES = {
     # to its single attention (core/model/latent/pairformer.py:193-202 there), the rollout the kernel flags to the
     # sampler, and both autocast on "cuda" (projects/of3_all_atom/model.py:384-406,418 there).
     "0.4.3": Release(
-        name="0.4.3", tag=NESTED_SOURCES["openfold3-p2"]["release"], version="0.4.3",
-        commit=NESTED_SOURCES["openfold3-p2"]["commit"], env=FUSE / "venvs/openfold3-p2-0.4.3",
-        checkpoint=FUSE / "weights/programs/openfold3" / NESTED_SOURCES["openfold3-p2"]["model"],
+        name="0.4.3", tag=OF3_P2_RELEASE["release"], version="0.4.3",
+        commit=OF3_P2_RELEASE["commit"], env=FUSE / "venvs/openfold3-p2-0.4.3",
+        checkpoint=FUSE / "weights/programs/openfold3" / OF3_P2_RELEASE["model"],
         checkpoint_sha256=OPENFOLD3_P2_SHA256["checkpoint"],
         checkpoint_bytes=2_287_928_196,     # of3-p2-155k.pt on fuse, whose SHA-256 the .sha256 file beside it records
         reference_dir=FUSE / "streamfold-reference-openfold3-p2", cache=FUSE / "cache/openfold3-parity-p2",
@@ -115,10 +129,10 @@ RELEASES = {
     # benchmarks-models/openfold3/openfold3/core/model/latent/base_blocks.py:397, benchmarks-models/openfold3/openfold3/core/model/latent/pairformer.py:195-200
     # and benchmarks-models/openfold3/openfold3/projects/of3_all_atom/model.py:386-407,420-422.
     "0.5.0": Release(
-        name="0.5.0", tag=MODEL_SOURCES["openfold3"]["release"], version=release_050.VERSION,
-        commit=release_050.COMMIT, env=FUSE / "venvs/openfold3-0.5.0",
-        checkpoint=FUSE / "weights/programs/openfold3" / MODEL_SOURCES["openfold3"]["model"],
-        checkpoint_sha256=release_050.CHECKPOINT_SHA256, checkpoint_bytes=release_050.CHECKPOINT_BYTES,
+        name="0.5.0", tag=OF3_050_RELEASE["release"], version=OF3_050_RELEASE["version"],
+        commit=OF3_050_RELEASE["commit"], env=FUSE / "venvs/openfold3-0.5.0",
+        checkpoint=FUSE / "weights/programs/openfold3" / OF3_050_RELEASE["model"],
+        checkpoint_sha256=OF3_050_RELEASE["checkpoint_sha256"], checkpoint_bytes=OF3_050_RELEASE["checkpoint_bytes"],
         reference_dir=FUSE / "streamfold-reference-openfold3", cache=FUSE / "cache/openfold3-parity",
         load_state_dict="_load_state_dict_with_version_validation", tf32_option=True, transpose_bias=True,
         single_attention={"use_high_precision_attention": True}, rollout={"use_high_precision_attention": True},
@@ -335,14 +349,83 @@ def check_environment(release: Release | None = None, prefix: str | Path | None 
     return prefix
 
 
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def local_folders(cache_root: str | Path) -> dict[str, str]:
+    """OpenFold3's cache and temporary folders under the run cache, never under /home."""
+    root = Path(cache_root)
+    folders = {"OPENFOLD_CACHE": root / "openfold3", "TMPDIR": root / "tmp"}
+    for path in folders.values():
+        path.mkdir(parents=True, exist_ok=True)
+    os.environ.update({key: str(path) for key, path in folders.items()})
+    tempfile.tempdir = None
+    return {key: str(path) for key, path in folders.items()}
+
+
+def shapes_of(state_dict: dict[str, Any]) -> dict[str, tuple]:
+    return {key: tuple(getattr(value, "shape", ())) for key, value in state_dict.items()}
+
+
+def compare_keys(model: dict[str, tuple], checkpoint: dict[str, tuple]) -> dict[str, Any]:
+    """Require checkpoint keys and shapes to match the model (allowing only ``model.version_tensor`` missing)."""
+    missing = sorted(set(model) - set(checkpoint))
+    extra = sorted(set(checkpoint) - set(model))
+    shapes = sorted(key for key in set(model) & set(checkpoint) if tuple(model[key]) != tuple(checkpoint[key]))
+    return dict(ok=set(missing) <= {VERSION_TENSOR} and not extra and not shapes, model_keys=len(model),
+                checkpoint_keys=len(checkpoint), missing=missing[:20], extra=extra[:20], shape_mismatch=shapes[:20])
+
+
+def import_openfold3(source: dict[str, Any]) -> Any:
+    """Import OpenFold3 from its pinned clone, refusing namespace packages."""
+    loaded = sys.modules.get("openfold3")
+    if loaded is not None and getattr(loaded, "__file__", None) is None:
+        raise RuntimeError(f"openfold3 was imported as a namespace package from {list(loaded.__path__)}")
+    if source["path"] not in sys.path:
+        sys.path.insert(0, source["path"])
+    import openfold3
+
+    origin = getattr(openfold3, "__file__", None)
+    if origin is None or not Path(origin).resolve().is_relative_to(Path(source["path"]).resolve()):
+        raise RuntimeError(f"OpenFold3 imported outside its pinned clone: {origin}")
+    return openfold3
+
+
+def snapshot(value: Any, devices: dict, key: tuple = ()) -> Any:
+    """Return a CPU copy of tensors in ``value`` while recording original devices."""
+    import torch
+
+    if torch.is_tensor(value):
+        devices[key] = value.device
+        return value.detach().to("cpu", copy=True)
+    if isinstance(value, dict):
+        return {k: snapshot(v, devices, (*key, k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [snapshot(v, devices, (*key, i)) for i, v in enumerate(value)]
+    if isinstance(value, tuple):
+        return tuple(snapshot(v, devices, (*key, i)) for i, v in enumerate(value))
+    return value
+
+
+def ccd_in_use() -> dict[str, Any]:
+    """Return the active Biotite chemical component file path and SHA-256."""
+    from biotite.structure.info import ccd
+
+    path = Path(ccd._CCD_FILE).resolve()
+    return {"path": str(path), "sha256": sha256(path) if path.is_file() else None}
+
+
+def pin_ccd(path: str | Path) -> dict[str, Any]:
+    """Point Biotite at ``path`` before any residue is read and return ``ccd_in_use()``."""
+    import biotite.structure.info as info
+
+    info.set_ccd_path(Path(path))
+    return ccd_in_use()
+
+
 def clone_identity(release: Release | None = None, prefix: str | Path | None = None) -> dict[str, Any]:
-    """The environment's clone of OpenFold3: at the release's commit, which its tag names, with no change.
-
-    As tools/openfold3_reference/p2.py:113-124 and tools/openfold3_reference/release.py:59-71 check it, for either
-    release.
-    """
-    from tools.openfold3_reference.p2 import _git
-
+    """The environment's clone of OpenFold3: at the release's commit, which its tag names, with no change."""
     release = release or RELEASE
     clone = Path(prefix or sys.prefix) / "src" / "openfold-3"
     if not (clone / ".git").exists():
@@ -357,8 +440,6 @@ def clone_identity(release: Release | None = None, prefix: str | Path | None = N
 
 def import_native(release: Release | None = None) -> tuple[dict[str, Any], Any]:
     """The clone's identity, and OpenFold3 imported from that clone at the release's installed version."""
-    from tools.openfold3_reference.p2 import import_openfold3
-
     release = release or RELEASE
     check_environment(release)
     source = clone_identity(release)
@@ -511,8 +592,6 @@ class Session:
     """
 
     def __init__(self, group: str, recycles: int = 3, samples: int = 5, steps: int = 200, seed: int = 42) -> None:
-        from tools.openfold3_reference.p2 import local_folders
-
         threads = cpu_settings()
         self.release = RELEASE
         self.group, self.seed = group, seed
@@ -544,8 +623,6 @@ class Session:
         )
         from openfold3.entry_points.experiment_runner import InferenceExperimentRunner
         from openfold3.entry_points.validator import InferenceExperimentConfig
-
-        from tools.openfold3_reference.p2 import compare_keys, shapes_of
 
         config = InferenceExperimentConfig(inference_ckpt_path=Path(self.asset["path"]), **self.settings)
         runner = InferenceExperimentRunner(config, None, None, False, False,

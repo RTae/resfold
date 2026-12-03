@@ -50,8 +50,6 @@ def tier2_input(inputs: Path, n: int) -> tuple[Path, list[Path], Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from tools.openfold3_reference.p2 import local_folders
-
     parser = argparse.ArgumentParser(description="native OpenFold3 batches of Tier 2's converted inputs")
     parser.add_argument("--inputs", type=Path, default=INPUTS)
     parser.add_argument("lengths", nargs="+", type=int)
@@ -60,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     _common.output_root()      # refuse /home and the repository before any work
     checked = {n: tier2_input(args.inputs, n) for n in args.lengths}
     threads = _common.cpu_settings()
-    folders = local_folders(_common.CACHE)
+    folders = _common.local_folders(_common.CACHE)
     tools = _common.tools_identity()
     asset = _common.checkpoint_identity()
     source, openfold3 = _common.import_native()
