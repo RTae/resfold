@@ -65,6 +65,8 @@ def main(argv=None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="the batch root, outside the repository")
     parser.add_argument("--assets", type=Path, default=_common.ASSETS, help="the checked asset record")
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--compact", action="store_true",
+                        help="Emit 1D index / sparse bond features for inference (avoids O(N^2) CPU allocations)")
     args = parser.parse_args(argv)
     torch.set_num_threads(args.threads)
     record = check_record(args.converted)
@@ -79,7 +81,7 @@ def main(argv=None) -> int:
     spec = {"yaml": record["input_file"],
             "files": {record["input_file"]: record["input_sha256"], **record["msa_files"]}}
     work = args.out.resolve() / "batch" / "work"
-    feats, info = saver.featurize(record["name"], spec, work)
+    feats, info = saver.featurize(record["name"], spec, work, compact=args.compact)
     facts = batch_facts(feats, const)
     summary = check_target_batch(PROGRAM, record, facts["tokens"], facts["chains"], facts["protein_depths"])
     meta = {**saver.check_batch(feats), **info, "seed": saver.SEED, "files": spec["files"],

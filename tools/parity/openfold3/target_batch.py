@@ -45,7 +45,7 @@ def batch_facts(arrays: dict[str, np.ndarray], gap: int) -> dict:
     pads a shallow chain keeps its mask (``tools/parity/openfold3/batch.py:31-34``), so the gap decides.
     """
     mask = arrays["token_mask"][0].astype(bool)
-    letters = arrays["msa"][0].argmax(-1)
+    letters = arrays["msa_index"][0].astype(np.int64) if "msa_index" in arrays else arrays["msa"][0].argmax(-1)
     real = (letters != gap) & arrays["msa_mask"][0].astype(bool)
     asym = arrays["asym_id"][0]
     depths = rows_per_chain(real, asym, mask)
@@ -67,6 +67,11 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-dirty",
         action="store_true",
         help="Allow dirty repo status when preparing batches for user inference rather than parity records",
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Omit zero template pair grids, sparse token_bonds, and store uint8 msa_index",
     )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     _common.select(RELEASE)
@@ -92,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         case = record["target"]
         settings = _common.runner_settings()
         native, run = batch.featurize(Path(record["input_file"]), Path(folders["TMPDIR"]) / f"pacc_batch_{case}",
-                                      settings)
+                                      settings, compact=args.compact)
         batch.refuse_unsupported(native)
         arrays, fields = batch.split_batch(native, copy=False)
         facts = batch_facts(arrays, len(STANDARD_RESIDUES_WITH_GAP_1) - 1)

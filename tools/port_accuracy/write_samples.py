@@ -70,10 +70,13 @@ def batch_atoms(program, batch):
     names_key, token_key, asym_key = ATOM_KEYS[program]
     with np.load(batch) as data:
         chars = np.asarray(data[names_key]).reshape(-1, 4, 64).argmax(-1)
-        token = np.asarray(data[token_key])
         asym = np.asarray(data[asym_key]).reshape(-1)
         real = None if ATOM_MASKS[program] is None else np.asarray(data[ATOM_MASKS[program]]).reshape(-1).astype(bool)
-    token = token.reshape(-1, token.shape[-1]).argmax(-1) if program == "boltz2" else token.reshape(-1)
+        if program == "boltz2" and "feat/atom_to_token_idx" in data.files:
+            token = np.asarray(data["feat/atom_to_token_idx"]).reshape(-1)
+        else:
+            raw_tok = np.asarray(data[token_key])
+            token = raw_tok.reshape(-1, raw_tok.shape[-1]).argmax(-1) if program == "boltz2" else raw_tok.reshape(-1)
     names = ["".join(chr(int(c) + 32) for c in row).strip() for row in chars]
     if real is not None:
         names, token = [name for name, keep in zip(names, real, strict=True) if keep], token[real]

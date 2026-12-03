@@ -31,6 +31,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 
 from src.models.boltz2.atom_attention import _linear, _ln, atom_attention_encoder, atom_encoder
+from src.models.boltz2.compact import token_bonds_rows
 from src.models.boltz2.config import Boltz2Config
 from src.models.boltz2.weights import ParamScope
 from src.ops.bands import rowwise_slices
@@ -84,6 +85,11 @@ def relative_position_encoding(p: ParamScope, feats, *, fix_sym_check: bool = Tr
 
 def has_constraints(feats) -> bool:
     """Whether any token pair carries a contact class other than ``UNSPECIFIED`` (class 0)."""
+    if "contact_conditioning" not in feats:
+        flag = feats.get("contact_unspecified")
+        if flag is not None and flag.numel() > 0 and bool(flag.bool().all().item()):
+            return False
+        raise KeyError("contact_conditioning")
     return bool(feats["contact_conditioning"][..., 1:].any())
 
 
@@ -92,6 +98,12 @@ def contact_conditioning(p: ParamScope, feats, *, shortcut: bool = True, rows: s
     tokens ``rows``. With every pair ``UNSPECIFIED`` the result is exactly ``encoding_unspecified``, which
     ``shortcut`` returns without the encoder."""
     rows = _all(rows)
+    if "contact_conditioning" not in feats:
+        has_constraints(feats)
+        b, n = feats["token_pad_mask"].shape[:2]
+        start, stop, step = rows.indices(n)
+        r = len(range(start, stop, step))
+        return p.get("encoding_unspecified").expand(b, r, n, -1).clone()
     classes = feats["contact_conditioning"][:, rows]
     if shortcut and not has_constraints(feats):
         return p.get("encoding_unspecified").expand(*classes.shape[:-1], -1).clone()
@@ -126,6 +138,10 @@ def token_bonds(p: ParamScope, feats, rows: slice | None = None):
     """The bond terms of the pair init: ``token_bonds`` and ``token_bonds_type`` (``boltz2.py:426-428``), for the
     query tokens ``rows`` or all of them."""
     rows = _all(rows)
+    if "token_bonds" not in feats and "token_bond_edges" in feats:
+        device = p.get("token_bonds.weight").device
+        b_rows, t_rows = token_bonds_rows(feats, rows, device)
+        return _linear(p, "token_bonds", b_rows) + F.embedding(t_rows, p.get("token_bonds_type.weight"))
     bonds = _linear(p, "token_bonds", feats["token_bonds"][:, rows].float())
     return bonds + F.embedding(feats["type_bonds"][:, rows].long(), p.get("token_bonds_type.weight"))
 
@@ -200,7 +216,7 @@ def msa_embedding(p: ParamScope, s_inputs, feats, msa_indices=None):
     def rows(x):  # the kept rows before the one-hot, which selects the same values as native's order
         return x if msa_indices is None else x[:, msa_indices.to(x.device)]
 
-    m = torch.cat([F.one_hot(rows(feats["msa"]), num_classes=NUM_TOKENS), rows(feats["has_deletion"]).unsqueeze(-1),
+    m = torch.cat([F.one_hot(rows(feats["msa"]).long(), num_classes=NUM_TOKENS), rows(feats["has_deletion"]).unsqueeze(-1),
                    rows(feats["deletion_value"]).unsqueeze(-1), rows(feats["msa_paired"]).unsqueeze(-1)], dim=-1)
     return _linear(p, "msa_proj", m.float()) + _linear(p, "s_proj", s_inputs).unsqueeze(1), rows(feats["msa_mask"])
 

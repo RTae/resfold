@@ -63,7 +63,7 @@ def native_env(pair, weights_dir, cache):
     raise ValueError(f"pair {pair!r} has no native tools")
 
 
-def command(pair, inputs, work, weights_dir, *, allow_dirty=False):
+def command(pair, inputs, work, weights_dir, *, allow_dirty=False, compact=False):
     """The featuriser's argument list and the environment it adds, for one pair."""
     inputs, work = Path(inputs), Path(work)
     script = REPO / "tools" / "parity" / pair / "target_batch.py"
@@ -72,11 +72,15 @@ def command(pair, inputs, work, weights_dir, *, allow_dirty=False):
         argv = [sys.executable, str(script), str(inputs)]
         if allow_dirty:
             argv.append("--allow-dirty")
+        if compact:
+            argv.append("--compact")
         return argv, {"STREAMFOLD_OF3_REFERENCE_OUT": str(work), **extra}
     argv = [sys.executable, str(script), "--converted", str(inputs), "--out", str(work)]
     record = Path(weights_dir) / BOLTZ2_ASSETS
     if pair == "boltz2" and record.is_file():
         argv += ["--assets", str(record)]
+    if compact and pair == "boltz2":
+        argv.append("--compact")
     return argv, extra
 
 
@@ -107,7 +111,7 @@ def batch_record(pair, npz):
         return json.loads(str(data["meta"]))
 
 
-def make_batch(pair, inputs, weights_dir, out, *, work_dir=None, allow_dirty=False):
+def make_batch(pair, inputs, weights_dir, out, *, work_dir=None, allow_dirty=False, compact=False):
     inputs, out = Path(inputs).resolve(), Path(out).resolve()
     if not (inputs / "metadata.json").is_file():
         raise ValueError(f"{inputs}: no metadata.json, so the folder holds no converted target")
@@ -116,7 +120,7 @@ def make_batch(pair, inputs, weights_dir, out, *, work_dir=None, allow_dirty=Fal
         raise ValueError(f"{inputs} holds the input of {record['program']}, not of the pair {pair}")
     work = Path(work_dir).resolve() if work_dir is not None else (inputs / WORK)
     shutil.rmtree(work, ignore_errors=True)   # a cut run leaves its files, and a featuriser never replaces one
-    argv, extra = command(pair, inputs, work, weights_dir, allow_dirty=allow_dirty)
+    argv, extra = command(pair, inputs, work, weights_dir, allow_dirty=allow_dirty, compact=compact)
     code, last = run(argv, child_env(extra), REPO)
     if code != 0:
         if last.startswith("ValueError: "):
@@ -152,6 +156,7 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True, help="<inputs>/batch.npz")
     parser.add_argument("--work-dir", type=Path, default=None, help="Optional scratch directory for native featurization")
     parser.add_argument("--allow-dirty", action="store_true", help="Allow dirty git tree when creating user batches")
+    parser.add_argument("--compact", action="store_true", help="Pass --compact to Boltz-2 / OpenFold3 batch writers")
     args = parser.parse_args(argv)
     info = make_batch(
         args.pair,
@@ -160,6 +165,7 @@ def main(argv=None):
         args.out,
         work_dir=args.work_dir,
         allow_dirty=args.allow_dirty,
+        compact=args.compact,
     )
     print(f"{info['target']} {args.pair}: {info['tokens']} tokens, {info['chains']} chains -> {args.out}", flush=True)
     return 0

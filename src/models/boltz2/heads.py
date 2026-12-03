@@ -32,6 +32,7 @@ import torch.nn.functional as F  # noqa: N812
 
 from src.models.boltz2 import bands
 from src.models.boltz2.atom_attention import _linear, _ln
+from src.models.boltz2.compact import gather_rep_atoms, gather_tokens_to_atoms
 from src.models.boltz2.embedders import contact_conditioning, relative_position_encoding, token_bonds
 from src.models.boltz2.trunk import PARITY_POLICY, pairformer, streamed_pairformer
 from src.models.boltz2.weights import native_boundaries
@@ -66,16 +67,7 @@ def confidence_init(params, s_inputs, s, z, x_pred, feats, *, band_rows: int | N
     p = params.scope(CONFIDENCE)
     s_inputs = _ln(p, "s_inputs_norm", s_inputs)
     s = _ln(p, "s_norm", s) + _linear(p, "s_input_to_s", s_inputs)
-    rep_mat = feats["token_to_rep_atom"]
-    n_tok = rep_mat.shape[1]
-    x_repr = torch.empty(
-        (rep_mat.shape[0], n_tok, x_pred.shape[-1]),
-        dtype=torch.promote_types(torch.float32, x_pred.dtype),
-        device=x_pred.device,
-    )
-    for t0 in range(0, n_tok, 256):
-        t1 = min(t0 + 256, n_tok)
-        x_repr[:, t0:t1, :] = torch.bmm(rep_mat[:, t0:t1, :].float(), x_pred)
+    x_repr = gather_rep_atoms(feats, x_pred)
     d = torch.cdist(x_repr, x_repr)
     boundaries = native_boundaries().to(d.device)
     to_z = _linear(p, "s_to_z", s_inputs)[0]
@@ -140,13 +132,16 @@ def frame_mask(pred_atom_coords, feats, multiplicity: int = 1):
     chain of 3 or more atoms takes each atom's two nearest atoms as its frame. Returns ``[B, M, N]``."""
     frames_idx_true = feats["frames_idx"]
     asym_id_token = feats["asym_id"]
-    a2t = feats["atom_to_token"]
-    n_atoms = a2t.shape[1]
     asym_tok_f = asym_id_token.unsqueeze(-1).float()
-    asym_id_atom = torch.empty((a2t.shape[0], n_atoms), dtype=torch.float32, device=a2t.device)
-    for a0 in range(0, n_atoms, 2048):
-        a1 = min(a0 + 2048, n_atoms)
-        asym_id_atom[:, a0:a1] = torch.bmm(a2t[:, a0:a1, :].float(), asym_tok_f).squeeze(-1)
+    if "atom_to_token_idx" in feats:
+        asym_id_atom = gather_tokens_to_atoms(feats, asym_tok_f).squeeze(-1)
+    else:
+        a2t = feats["atom_to_token"]
+        n_atoms = a2t.shape[1]
+        asym_id_atom = torch.empty((a2t.shape[0], n_atoms), dtype=torch.float32, device=a2t.device)
+        for a0 in range(0, n_atoms, 2048):
+            a1 = min(a0 + 2048, n_atoms)
+            asym_id_atom[:, a0:a1] = torch.bmm(a2t[:, a0:a1, :].float(), asym_tok_f).squeeze(-1)
     count, _, _ = pred_atom_coords.shape
     coords = pred_atom_coords.reshape(count // multiplicity, multiplicity, -1, 3)
     frames = frames_idx_true.clone().repeat_interleave(multiplicity, 0).reshape(count // multiplicity, multiplicity,

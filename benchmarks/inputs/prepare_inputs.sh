@@ -34,7 +34,7 @@ CROP=$REPO/benchmarks/inputs/crop_input.py
 CONVERT=$REPO/tools/port_accuracy/convert.py
 BATCH=$REPO/tools/port_accuracy/batch.py
 
-FOLD_INPUTS="" COMPLEXES="" PDB_ID="" PDB_LIST="" MIN_TOKENS="" SOURCE="" CROPS="" B2_CROPS="" MODELS="" LAYOUT="" OUT="" DRY_RUN=0
+FOLD_INPUTS="" COMPLEXES="" PDB_ID="" PDB_LIST="" MIN_TOKENS="" SOURCE="" CROPS="" B2_CROPS="" MODELS="" LAYOUT="" OUT="" DRY_RUN=0 COMPACT=0
 
 usage() {
   printf '%s\n' \
@@ -44,7 +44,7 @@ usage() {
     '         --complexes IDS --crop-source ID' \
     '         --crops SPEC (comma list or START:END:STEP)' \
     '         --models LIST (comma subset of af3,openfold3,boltz2)' \
-    '         --boltz2-crops SPEC --layout flat|nested --dry-run' \
+    '         --boltz2-crops SPEC --layout flat|nested --compact --dry-run' \
     'Details: benchmarks/inputs/README.md'
 }
 fail() { echo "prepare_inputs.sh: $1" >&2; exit 2; }
@@ -63,6 +63,7 @@ while (($#)); do
     --boltz2-crops) need "$@"; B2_CROPS=$2; shift 2 ;;
     --layout) need "$@"; LAYOUT=$2; shift 2 ;;
     --out) need "$@"; OUT=$2; shift 2 ;;
+    --compact) COMPACT=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) fail "unknown option $1" ;;
@@ -315,14 +316,20 @@ run_native_pair_batch() {
     return 0
   fi
   run "$SF_PY" "$CONVERT" --pair "$pair" --fold-input "$fold_json" --out-dir "$sub" || exit 3
+  local compact_args=()
+  if ((COMPACT)) && [[ $pair == openfold3 || $pair == boltz2 ]]; then
+    compact_args=(--compact)
+  fi
   if ((DRY_RUN)); then
     if [[ $pair == openfold3 ]]; then
       local of3_env
       of3_env=$(dirname "$(dirname "$py")")
       run env SF_DATA="$OUT" OF3_PARITY_ENV="$of3_env" "$py" "$BATCH" \
-        --pair "$pair" --inputs "$sub" --weights-dir "$weights" --out "$sub/batch.npz"
+        --pair "$pair" --inputs "$sub" --weights-dir "$weights" --out "$sub/batch.npz" \
+        ${compact_args[@]+"${compact_args[@]}"}
     else
-      run "$py" "$BATCH" --pair "$pair" --inputs "$sub" --weights-dir "$weights" --out "$sub/batch.npz"
+      run "$py" "$BATCH" --pair "$pair" --inputs "$sub" --weights-dir "$weights" --out "$sub/batch.npz" \
+        ${compact_args[@]+"${compact_args[@]}"}
     fi
     return 0
   fi
@@ -332,10 +339,12 @@ run_native_pair_batch() {
     local of3_env
     of3_env=$(cd "$(dirname "$(dirname "$py")")" && pwd)
     SF_DATA="$OUT" OF3_PARITY_ENV="$of3_env" "$py" "$BATCH" \
-      --pair "$pair" --inputs "$sub" --weights-dir "$weights" --out "$sub/batch.npz"
+      --pair "$pair" --inputs "$sub" --weights-dir "$weights" --out "$sub/batch.npz" \
+      ${compact_args[@]+"${compact_args[@]}"}
     rc=$?
   else
-    "$py" "$BATCH" --pair "$pair" --inputs "$sub" --weights-dir "$weights" --out "$sub/batch.npz"
+    "$py" "$BATCH" --pair "$pair" --inputs "$sub" --weights-dir "$weights" --out "$sub/batch.npz" \
+      ${compact_args[@]+"${compact_args[@]}"}
     rc=$?
   fi
   set -e

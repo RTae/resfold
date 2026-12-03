@@ -35,9 +35,11 @@ process, so the pin holds. A batch that sets a cyclic chain or pocket sampling i
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -157,7 +159,7 @@ def check_query_rows(case: str, arrays: dict[str, np.ndarray]) -> None:
     The first row is each chain's query, so a chain that reads another entity's alignment fails here.
     """
     protein = arrays["is_protein"][0].astype(bool)
-    query = arrays["msa"][0, 0].argmax(-1)
+    query = arrays["msa_index"][0, 0].astype(np.int64) if "msa_index" in arrays else arrays["msa"][0, 0].argmax(-1)
     wrong = int((query[protein] != arrays["restype"][0].argmax(-1)[protein]).sum())
     if wrong:
         raise RuntimeError(f"{case}: the first MSA row differs from the residues on {wrong} protein tokens, "
@@ -189,7 +191,70 @@ def pin_approved_ccd() -> dict[str, Any]:
     return pinned
 
 
-def featurize(query: Path, output: Path, settings: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+@contextlib.contextmanager
+def patch_compact_openfold3():
+    """Patch OpenFold3 featurizers to omit all-zero template pair grids, sparse token_bonds, and store uint8 msa_index."""
+    import torch
+    from openfold3.core.data.framework.single_datasets import inference as of3_inf
+    from openfold3.core.data.pipelines.featurization import msa as of3_msa_pipe
+    from openfold3.core.data.pipelines.featurization import structure as of3_struct_pipe
+    from openfold3.core.data.pipelines.featurization import template as of3_tmpl_pipe
+    from openfold3.core.data.primitives.featurization.template import create_template_restype
+
+    orig_tmpl = of3_tmpl_pipe.featurize_template_structures_of3
+    orig_struct = of3_struct_pipe.featurize_structure_of3
+
+    def compact_templates(atom_array, template_slice_collection, n_templates, n_tokens, min_bin, max_bin, n_bins):
+        if any(template_slice_collection.template_slices.values()):
+            return orig_tmpl(atom_array, template_slice_collection, n_templates, n_tokens, min_bin, max_bin, n_bins)
+        res_names = np.full((n_templates, n_tokens), "GAP", dtype=np.dtype("U3"))
+        mask = torch.zeros((n_templates, n_tokens), dtype=torch.float32)
+        return {
+            "template_pseudo_beta_mask": mask,
+            "template_backbone_frame_mask": mask.clone(),
+            "template_restype": create_template_restype(res_names, mask),
+            "template_pair_zero": torch.tensor(True, dtype=torch.bool),
+        }
+
+    def compact_msa_create_features(self, msa_feature_precursor):
+        if self.subsample_with_bands:
+            raise NotImplementedError("Subsampling with bands is not implemented yet.")
+        msa_idx = np.asarray(msa_feature_precursor.msa_index)
+        if msa_idx.size and (int(msa_idx.min()) < 0 or int(msa_idx.max()) >= 256):
+            raise ValueError(f"MSA index out of uint8 range: min={msa_idx.min()}, max={msa_idx.max()}")
+        deletion_matrix = torch.tensor(msa_feature_precursor.deletion_matrix, dtype=torch.int64)
+        return {
+            "msa_index": torch.tensor(msa_idx, dtype=torch.uint8),
+            "has_deletion": (deletion_matrix != 0).to(torch.float32),
+            "deletion_value": torch.atan(deletion_matrix / 3.0)
+            * (2.0 / torch.acos(torch.zeros(1, device=deletion_matrix.device)) * 2).to(torch.float32),
+            "deletion_mean": torch.tensor(msa_feature_precursor.deletion_mean, dtype=torch.float32),
+            "profile": torch.tensor(msa_feature_precursor.msa_profile, dtype=torch.float32),
+            "num_paired_seqs": torch.tensor([msa_feature_precursor.n_rows_paired], dtype=torch.int32),
+            "msa_mask": torch.tensor(msa_feature_precursor.msa_mask, dtype=torch.float32),
+        }
+
+    def compact_structure(atom_array, n_tokens, is_gt, add_perm_features=True):
+        feats = orig_struct(atom_array, n_tokens, is_gt, add_perm_features=add_perm_features)
+        if "token_bonds" in feats:
+            bonds = feats.pop("token_bonds")
+            nz = bonds.nonzero(as_tuple=False)
+            feats["token_bond_edges"] = nz.to(torch.int32)
+            feats["token_bond_values"] = (
+                bonds[nz[:, 0], nz[:, 1]].to(torch.float32) if nz.numel() > 0 else torch.zeros((0,), dtype=torch.float32)
+            )
+        return feats
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(of3_tmpl_pipe, "featurize_template_structures_of3", compact_templates))
+        stack.enter_context(patch.object(of3_inf, "featurize_template_structures_of3", compact_templates))
+        stack.enter_context(patch.object(of3_msa_pipe.MsaFeaturizerOF3, "create_features", compact_msa_create_features))
+        stack.enter_context(patch.object(of3_struct_pipe, "featurize_structure_of3", compact_structure))
+        stack.enter_context(patch.object(of3_inf, "featurize_structure_of3", compact_structure))
+        yield
+
+
+def featurize(query: Path, output: Path, settings: dict[str, Any], *, compact: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run the native predict command in this process up to the forward, and return a CPU copy of the batch."""
     import torch
     import yaml
@@ -212,7 +277,8 @@ def featurize(query: Path, output: Path, settings: dict[str, Any]) -> tuple[dict
     runner_yaml = output / "runner.yml"
     runner_yaml.write_text(yaml.safe_dump(settings, sort_keys=False))
     argv = predict_argv(query, runner_yaml, output / "predict")
-    with patch.object(OpenFold3, "forward", forward), \
+    feat_ctx = patch_compact_openfold3() if compact else contextlib.nullcontext()
+    with feat_ctx, patch.object(OpenFold3, "forward", forward), \
             patch.object(OpenFold3AllAtom, "_log_predict_exception", log_exception):
         try:
             cli.main(args=argv, prog_name="run_openfold", standalone_mode=False)
@@ -224,7 +290,7 @@ def featurize(query: Path, output: Path, settings: dict[str, Any]) -> tuple[dict
         raise RuntimeError(f"Biotite read another chemical component file: {_common.ccd_in_use()}")
     precision = torch.get_float32_matmul_precision()     # 0.4.3's command sets "high" for the whole process
     _common.cpu_settings()
-    return seen[0], {"argv": argv, "ccd": pinned, "cli_float32_matmul_precision": precision}
+    return seen[0], {"argv": argv, "ccd": pinned, "cli_float32_matmul_precision": precision, "compact": compact}
 
 
 def predict_argv(query: Path, runner_yaml: Path, output: Path) -> list[str]:

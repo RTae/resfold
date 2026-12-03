@@ -9,6 +9,7 @@
 #   PREP_OUT=/home/tae/protein-sequence-input-data
 #   PREP_PDB_LIST=2k:30GD,4k:10FD,8k:8VB4,12k:9R9H,16k:8WHT,20k:31LI,24k:9K09,28k:9CBA,32k:9E7Z
 #   PREP_MODELS=af3,openfold3,boltz2
+#   PREP_COMPACT=0|1
 
 set -euo pipefail
 
@@ -16,6 +17,7 @@ REPO="${SF_REPO:-/home/tae/resfold}"
 PREP_OUT="${PREP_OUT:-/home/tae/protein-sequence-input-data}"
 PREP_PDB_LIST="${PREP_PDB_LIST:-2k:30GD,4k:10FD,8k:8VB4,12k:9R9H,16k:8WHT,20k:31LI,24k:9K09,28k:9CBA,32k:9E7Z}"
 PREP_MODELS="${PREP_MODELS:-af3,openfold3,boltz2}"
+PREP_COMPACT="${PREP_COMPACT:-0}"
 
 export CUDA_VISIBLE_DEVICES=""
 export JAX_PLATFORMS=cpu
@@ -38,10 +40,16 @@ echo "Commit: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknow
 echo "Out: $PREP_OUT  PDB list: $PREP_PDB_LIST  Models: $PREP_MODELS"
 df -h "$PREP_OUT"
 
+EXTRA_ARGS=()
+if [[ $PREP_COMPACT == 1 ]]; then
+  EXTRA_ARGS+=(--compact)
+fi
+
 bash "$REPO/benchmarks/inputs/prepare_inputs.sh" \
   --pdb-list "$PREP_PDB_LIST" \
   --models "$PREP_MODELS" \
   --layout flat \
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
   --out "$PREP_OUT"
 
 if [[ -f $PREP_OUT/manifest.json ]]; then

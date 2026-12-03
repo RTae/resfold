@@ -370,23 +370,37 @@ def token_centroids_3d(atom_positions: torch.Tensor, feats) -> tuple[torch.Tenso
     """Masked per-token 3D atom centroids for ``[M, A, 3]`` (or ``[A, 3]``) denoised Boltz-2 coordinates."""
     dev = atom_positions.device
     am = feats["atom_pad_mask"][0].to(device=dev, dtype=torch.float32)
-    a2t = feats["atom_to_token"][0]
-    num_atoms, num_tokens = a2t.shape
     pos_f = atom_positions.float()
     if pos_f.ndim not in (2, 3):
         raise ValueError(f"atom_positions must be 2D or 3D, got {tuple(atom_positions.shape)}")
-    counts = torch.zeros(num_tokens, device=dev, dtype=torch.float32)
-    cent_shape = (num_tokens, 3) if pos_f.ndim == 2 else (pos_f.shape[0], num_tokens, 3)
-    centroids = torch.zeros(cent_shape, device=dev, dtype=torch.float32)
-    chunk = 2048
-    for a0 in range(0, num_atoms, chunk):
-        a1 = min(a0 + chunk, num_atoms)
-        w_a = a2t[a0:a1].to(device=dev, dtype=torch.float32) * am[a0:a1, None]
-        counts.add_(w_a.sum(dim=0))
+    if "atom_to_token_idx" in feats:
+        idx_raw = feats["atom_to_token_idx"][0].to(device=dev, dtype=torch.long)
+        valid = (idx_raw >= 0) & (am > 0)
+        num_tokens = int(feats["token_pad_mask"].shape[1])
+        idx = idx_raw[valid]
+        counts = torch.zeros(num_tokens, device=dev, dtype=torch.float32)
+        counts.index_add_(0, idx, torch.ones(idx.shape[0], device=dev, dtype=torch.float32))
+        cent_shape = (num_tokens, 3) if pos_f.ndim == 2 else (pos_f.shape[0], num_tokens, 3)
+        centroids = torch.zeros(cent_shape, device=dev, dtype=torch.float32)
         if pos_f.ndim == 2:
-            centroids.add_(torch.matmul(w_a.t(), pos_f[a0:a1]))
+            centroids.index_add_(0, idx, pos_f[valid])
         else:
-            centroids.add_(torch.einsum("an,mad->mnd", w_a, pos_f[:, a0:a1]))
+            centroids.index_add_(1, idx, pos_f[:, valid])
+    else:
+        a2t = feats["atom_to_token"][0]
+        num_atoms, num_tokens = a2t.shape
+        counts = torch.zeros(num_tokens, device=dev, dtype=torch.float32)
+        cent_shape = (num_tokens, 3) if pos_f.ndim == 2 else (pos_f.shape[0], num_tokens, 3)
+        centroids = torch.zeros(cent_shape, device=dev, dtype=torch.float32)
+        chunk = 2048
+        for a0 in range(0, num_atoms, chunk):
+            a1 = min(a0 + chunk, num_atoms)
+            w_a = a2t[a0:a1].to(device=dev, dtype=torch.float32) * am[a0:a1, None]
+            counts.add_(w_a.sum(dim=0))
+            if pos_f.ndim == 2:
+                centroids.add_(torch.matmul(w_a.t(), pos_f[a0:a1]))
+            else:
+                centroids.add_(torch.einsum("an,mad->mnd", w_a, pos_f[:, a0:a1]))
     tok_valid = feats["token_pad_mask"][0].to(device=dev, dtype=torch.bool) & (counts > 0.0)
     denom = counts.clamp_min(1.0)
     if pos_f.ndim == 2:

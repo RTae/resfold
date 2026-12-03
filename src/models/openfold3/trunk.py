@@ -125,14 +125,43 @@ def token_pair_rows(params: OpenFold3Params, s_input: torch.Tensor, batch: dict)
     rows, each row computed on its own."""
     p = params.scope("input_embedder")
     z_i, z_j = _linear(s_input, p, "linear_z_i"), _linear(s_input, p, "linear_z_j")
-    bonds = batch["token_bonds"]
+    if "token_bonds" in batch:
+        bonds = batch["token_bonds"]
 
-    def rows_of(rows: slice) -> torch.Tensor:
+        def rows_of(rows: slice) -> torch.Tensor:
+            z = z_i[rows, None, :] + z_j[None, :, :]
+            z = z + _linear(relative_encoding(batch, rows=rows).to(z.dtype), p, "linear_relpos")
+            return z + _linear(input_rows(bonds, rows, z.device)[:, :, None].to(z.dtype), p, "linear_token_bonds")
+
+        return rows_of
+
+    edges = batch["token_bond_edges"]
+    values = batch.get("token_bond_values")
+    n = s_input.shape[0]
+
+    def rows_of_sparse(rows: slice) -> torch.Tensor:
         z = z_i[rows, None, :] + z_j[None, :, :]
         z = z + _linear(relative_encoding(batch, rows=rows).to(z.dtype), p, "linear_relpos")
-        return z + _linear(input_rows(bonds, rows, z.device)[:, :, None].to(z.dtype), p, "linear_token_bonds")
+        start, stop, step = rows.indices(n)
+        if step != 1:
+            raise ValueError("strided row slices are not supported for sparse token_bond_edges")
+        r = max(0, stop - start)
+        bond_band = torch.zeros((r, n), dtype=z.dtype, device=z.device)
+        if edges.numel() > 0 and r > 0:
+            u = edges[:, 0].long()
+            sel = (u >= start) & (u < stop)
+            if bool(sel.any()):
+                u_sub = (u[sel] - start).to(z.device)
+                v_sub = edges[sel, 1].long().to(z.device)
+                val = (
+                    torch.ones(u_sub.shape[0], dtype=z.dtype, device=z.device)
+                    if values is None
+                    else values[sel].to(device=z.device, dtype=z.dtype)
+                )
+                bond_band[u_sub, v_sub] = val
+        return z + _linear(bond_band[:, :, None], p, "linear_token_bonds")
 
-    return rows_of
+    return rows_of_sparse
 
 
 def embed_tokens(params: OpenFold3Params, s_input: torch.Tensor, batch: dict, *,
@@ -148,13 +177,29 @@ def template_pair_features(params: OpenFold3Params, batch: dict, index: int, row
     (``benchmarks-models/openfold3/openfold3/core/model/feature_embedders/template_embedders.py:70-114``)."""
     p = params.scope("template_embedder.template_pair_embedder")
     rows = slice(None) if rows is None else rows
-    dtype = batch["template_unit_vector"].dtype
     asym = batch["asym_id"]
     same_chain = (asym[rows, None] == asym[None, :])[..., None]
     beta = batch["template_pseudo_beta_mask"][index]
     frame = batch["template_backbone_frame_mask"][index]
     beta_pair = (beta[rows, None] * beta[None, :])[..., None] * same_chain
     frame_pair = (frame[rows, None] * frame[None, :])[..., None] * same_chain
+    if "template_distogram" not in batch and "template_unit_vector" not in batch:
+        flag = batch.get("template_pair_zero")
+        if flag is None or flag.numel() == 0 or not bool(flag.bool().all().item()):
+            raise KeyError("template_distogram")
+        dtype = torch.float32
+        restype = batch["template_restype"][index].to(dtype)
+        n = restype.shape[0]
+        start, stop, step = rows.indices(n)
+        if step != 1:
+            raise ValueError("strided row slices are not supported for compact template_pair_features")
+        r = max(0, stop - start)
+        a = _linear(beta_pair.to(dtype), p, "pseudo_beta_mask_linear")
+        a = a + _linear(restype[rows, None, :].expand(r, n, -1), p, "aatype_linear_1")
+        a = a + _linear(restype[None, :, :].expand(r, n, -1), p, "aatype_linear_2")
+        return a + _linear(frame_pair.to(dtype), p, "backbone_mask_linear")
+
+    dtype = batch["template_unit_vector"].dtype
     unit = input_rows(batch["template_unit_vector"][index], rows, asym.device)
     restype = batch["template_restype"][index].to(dtype)
     n = restype.shape[0]
@@ -292,11 +337,22 @@ def msa_rows(msa_mask: torch.Tensor, num: int, draws: Draws) -> torch.Tensor:
 def msa_embedding(params: OpenFold3Params, batch: dict, s_input: torch.Tensor, rows: torch.Tensor):
     """``MSAModuleEmbedder.forward`` (``input_embedders.py:489-570``) on the selected ``rows``: ``(m, msa_mask)``."""
     p = params.scope("msa_module_embedder")
-    msa = batch["msa"].index_select(0, rows)
-    feat = torch.cat([msa.to(s_input.dtype), batch["has_deletion"].index_select(0, rows)[..., None],
-                      batch["deletion_value"].index_select(0, rows)[..., None]], dim=-1)
+    dev = s_input.device
+    if "msa" in batch:
+        msa_t = batch["msa"]
+        msa = msa_t.index_select(0, rows.to(msa_t.device)).to(device=dev, dtype=s_input.dtype)
+    else:
+        msa_idx_t = batch["msa_index"]
+        idx_rows = msa_idx_t.index_select(0, rows.to(msa_idx_t.device)).to(device=dev, dtype=torch.long)
+        msa = F.one_hot(idx_rows, 32).to(s_input.dtype)
+    hd_t = batch["has_deletion"]
+    dv_t = batch["deletion_value"]
+    mm_t = batch["msa_mask"]
+    has_del = hd_t.index_select(0, rows.to(hd_t.device)).to(device=dev, dtype=s_input.dtype)[..., None]
+    del_val = dv_t.index_select(0, rows.to(dv_t.device)).to(device=dev, dtype=s_input.dtype)[..., None]
+    feat = torch.cat([msa, has_del, del_val], dim=-1)
     m = _linear(feat, p, "linear_m") + _linear(s_input, p, "linear_s_input")[None]
-    return m, batch["msa_mask"].index_select(0, rows).to(s_input.dtype)
+    return m, mm_t.index_select(0, rows.to(mm_t.device)).to(device=dev, dtype=s_input.dtype)
 
 
 def msa_blocks(params: OpenFold3Params):

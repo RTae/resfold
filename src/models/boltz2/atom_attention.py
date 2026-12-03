@@ -28,6 +28,11 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 
 from src.kernels.packed_bias_attention import PackedBlockBias, packed_bias_attention
+from src.models.boltz2.compact import (
+    atom_to_token_indices,
+    gather_tokens_to_atoms,
+    scatter_atoms_to_tokens_mean,
+)
 from src.models.boltz2.weights import ParamScope
 from src.ops.bands import rowwise_gather
 
@@ -142,20 +147,26 @@ def atom_encoder(p: ParamScope, feats, *, s_trunk=None, z=None, structure_predic
 
     q = c
     if structure_prediction:
-        atom_to_token = feats["atom_to_token"].float()
         s_to_c = _linear(p, "s_to_c_trans.1", _ln(p, "s_to_c_trans.0", s_trunk.float()))
-        c = c + torch.bmm(atom_to_token, s_to_c).to(c)
+        if "atom_to_token_idx" in feats:
+            c = c + gather_tokens_to_atoms(feats, s_to_c).to(c)
+            token, has_token, n = atom_to_token_indices(feats)
+            token = token.to(c.device)
+            has_token = has_token.to(c.device)
+        else:
+            atom_to_token = feats["atom_to_token"].float()
+            c = c + torch.bmm(atom_to_token, s_to_c).to(c)
+            n = atom_to_token.shape[-1]
+            token, has_token = _token_of_atom(atom_to_token)
         if (z is None) == (z_rows is None):
             raise ValueError("the conditioned pair is z or z_rows, one of them")
         if batch != 1:
             raise NotImplementedError(f"the banded pair gather takes a batch of one, got {batch}")
-        n = atom_to_token.shape[-1]
 
         def z_to_p(rows):  # [R, N, atom_z]
             band = z[0, rows] if z_rows is None else z_rows(rows)
             return _linear(p, "z_to_p_trans.1", _ln(p, "z_to_p_trans.0", band.float()))
 
-        token, has_token = _token_of_atom(atom_to_token)
         token_q = token.view(batch, count, queries)
         token_k = windows.to_keys(token.unsqueeze(-1)).view(batch, count, keys)
         valid = (has_token.view(batch, count, queries)[..., None]
@@ -281,8 +292,11 @@ def atom_attention_encoder(p: ParamScope, feats, q, c, atom_enc_bias, windows: A
     q = atom_transformer(p.child("atom_encoder"), q, c, atom_enc_bias, atom_mask, windows, depth=depth,
                          num_heads=num_heads, multiplicity=multiplicity)
     q_to_a = F.relu(_linear(p, "atom_to_token_trans.0", q)).float()
-    mean = _atom_to_token_mean(feats["atom_to_token"]).repeat_interleave(multiplicity, 0)
-    a = torch.bmm(mean.transpose(1, 2), q_to_a).to(q)
+    if "atom_to_token_idx" in feats:
+        a = scatter_atoms_to_tokens_mean(feats, q_to_a, eps=ATOM_TO_TOKEN_EPS, multiplicity=multiplicity).to(q)
+    else:
+        mean = _atom_to_token_mean(feats["atom_to_token"]).repeat_interleave(multiplicity, 0)
+        a = torch.bmm(mean.transpose(1, 2), q_to_a).to(q)
     return a, q, c
 
 
@@ -291,8 +305,12 @@ def atom_attention_decoder(p: ParamScope, a, q, c, atom_dec_bias, feats, windows
                            multiplicity: int = 1, depth: int = 3, num_heads: int = 4):
     """``AtomAttentionDecoder.forward`` (``encodersv2.py:534-565``): tokens back to atoms, then the position
     update ``[B * M, A, 3]``."""
-    atom_to_token = feats["atom_to_token"].float().repeat_interleave(multiplicity, 0)
-    q = q + torch.bmm(atom_to_token, _linear(p, "a_to_q_trans", a.float())).to(q)
+    a_proj = _linear(p, "a_to_q_trans", a.float())
+    if "atom_to_token_idx" in feats:
+        q = q + gather_tokens_to_atoms(feats, a_proj, multiplicity=multiplicity).to(q)
+    else:
+        atom_to_token = feats["atom_to_token"].float().repeat_interleave(multiplicity, 0)
+        q = q + torch.bmm(atom_to_token, a_proj).to(q)
     atom_mask = feats["atom_pad_mask"].repeat_interleave(multiplicity, 0)
     q = atom_transformer(p.child("atom_decoder"), q, c, atom_dec_bias, atom_mask, windows, depth=depth,
                          num_heads=num_heads, multiplicity=multiplicity)

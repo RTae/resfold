@@ -571,7 +571,10 @@ def _extract_model_structure_payload(
     elif model_name == "boltz2":
         mask = batch["atom_pad_mask"][0].detach().cpu().numpy().astype(bool)  # [A]
         xyz_all = out["sample_atom_coords"].detach().cpu().float().numpy()[:, mask]
-        tok_full = batch["atom_to_token"][0].detach().cpu().numpy().argmax(-1)
+        if "atom_to_token_idx" in batch:
+            tok_full = batch["atom_to_token_idx"][0].detach().cpu().numpy().astype(np.int64)
+        else:
+            tok_full = batch["atom_to_token"][0].detach().cpu().numpy().argmax(-1)
         tok_idx = tok_full[mask]
         plddt_t = out.get("plddt")
         if plddt_t is not None:

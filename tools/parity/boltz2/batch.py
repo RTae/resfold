@@ -21,6 +21,7 @@ which must be the molecule folder of BioIR's asset manifest.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import shutil
@@ -110,11 +111,12 @@ def native_args(yaml: Path, out_dir: Path) -> list[str]:
             "--diffusion_samples", str(_common.SAMPLES), "--output_format", "mmcif"]
 
 
-def featurize(case: str, spec: dict, work: Path) -> tuple[dict, dict]:
+def featurize(case: str, spec: dict, work: Path, *, compact: bool = False) -> tuple[dict, dict]:
     from unittest.mock import patch
 
     import boltz.main as native
     from boltz.model.models.boltz2 import Boltz2
+    from compact_featurizer import patch_compact_boltz2
 
     for name in REQUIRED_CACHE:
         if not (_common.CACHE / name).exists():
@@ -133,11 +135,16 @@ def featurize(case: str, spec: dict, work: Path) -> tuple[dict, dict]:
         saved["other_keys"] = sorted(key for key, value in batch.items() if not torch.is_tensor(value))
         return {"exception": True}  # the writer skips it (benchmarks-models/boltz2/src/boltz/data/write/writer.py:60)
 
-    with patch.object(Boltz2, "predict_step", predict_step):
+    feat_ctx = patch_compact_boltz2() if compact else contextlib.nullcontext()
+    with feat_ctx, patch.object(Boltz2, "predict_step", predict_step):
         native.cli.main(args=native_args(yaml, case_dir / "out"), prog_name="boltz", standalone_mode=False)
     if "feats" not in saved:
         raise RuntimeError(f"native made no batch for {case}")
-    return saved["feats"], {"other_keys": saved["other_keys"], "native_args": native_args(yaml, case_dir / "out")}
+    return saved["feats"], {
+        "other_keys": saved["other_keys"],
+        "native_args": native_args(yaml, case_dir / "out"),
+        "compact": compact,
+    }
 
 
 def main(argv=None) -> int:

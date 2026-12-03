@@ -100,12 +100,13 @@ ARM_SPECS: dict[str, ArmSpec] = {
 DEFAULT_ARMS = ("control_bf16", "resfold_mxfp8_res", "resfold_mxfp8_tiered")
 
 _BOLTZ2_READ_KEYS = frozenset({
-    "asym_id", "atom_pad_mask", "atom_to_token", "contact_conditioning", "contact_pair_index", "cyclic_period",
-    "deletion_mean", "deletion_value", "entity_id", "frames_idx", "has_deletion", "method_feature", "modified",
-    "mol_type", "msa", "msa_mask", "msa_paired", "profile", "ref_atom_name_chars", "ref_charge", "ref_element",
-    "ref_pos", "ref_space_uid", "res_type", "residue_index", "sym_id", "template_ca", "template_cb", "template_force",
-    "template_frame_rot", "template_frame_t", "template_mask", "template_mask_cb", "template_mask_frame",
-    "template_restype", "token_bonds", "token_index", "token_pad_mask", "token_to_rep_atom", "type_bonds",
+    "asym_id", "atom_pad_mask", "atom_to_token", "atom_to_token_idx", "contact_conditioning", "contact_pair_index",
+    "contact_unspecified", "cyclic_period", "deletion_mean", "deletion_value", "entity_id", "frames_idx",
+    "has_deletion", "method_feature", "modified", "mol_type", "msa", "msa_mask", "msa_paired", "profile",
+    "ref_atom_name_chars", "ref_charge", "ref_element", "ref_pos", "ref_space_uid", "res_type", "residue_index",
+    "sym_id", "template_ca", "template_cb", "template_force", "template_frame_rot", "template_frame_t",
+    "template_mask", "template_mask_cb", "template_mask_frame", "template_restype", "token_bond_edges",
+    "token_bonds", "token_index", "token_pad_mask", "token_to_rep_atom", "token_to_rep_atom_idx", "type_bonds",
     "visibility_ids",
 })
 
@@ -408,6 +409,8 @@ def _load_af3_input(path: Path, device: torch.device) -> dict[str, torch.Tensor]
 
 
 def _load_boltz2_input(path: Path, device: torch.device) -> dict[str, torch.Tensor]:
+    from src.models.boltz2.compact import compact_boltz2_feats
+
     if path.is_dir():
         candidates = sorted(path.glob("*.npz"))
         if not candidates:
@@ -415,7 +418,8 @@ def _load_boltz2_input(path: Path, device: torch.device) -> dict[str, torch.Tens
         path = candidates[0]
     with np.load(path) as data:
         keys = [k for k in data.files if k.startswith("feat/") and k.removeprefix("feat/") in _BOLTZ2_READ_KEYS]
-        return {k.removeprefix("feat/"): torch.from_numpy(data[k].copy()).to(device) for k in keys}
+        feats = {k.removeprefix("feat/"): torch.from_numpy(data[k].copy()) for k in keys}
+    return {k: v.to(device) for k, v in compact_boltz2_feats(feats).items()}
 
 
 def _load_of3_input(path: Path, device: torch.device) -> dict[str, torch.Tensor]:

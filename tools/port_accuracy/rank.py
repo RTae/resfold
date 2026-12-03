@@ -124,15 +124,23 @@ def rank_boltz2(outputs, batch, out):
                  for key in ("complex_plddt", "iptm", "ptm", "confidence_score")}
         plddt = np.asarray(data["plddt"], dtype=np.float64)
     with np.load(batch) as data:
-        atom_to_token = np.asarray(data["feat/atom_to_token"][0], dtype=np.float64)
         real = np.asarray(data["feat/atom_pad_mask"][0], dtype=bool)
+        if "feat/atom_to_token_idx" in data.files:
+            tok_idx = np.asarray(data["feat/atom_to_token_idx"][0], dtype=np.int64)
+            atom_plddt = None
+        else:
+            atom_to_token = np.asarray(data["feat/atom_to_token"][0], dtype=np.float64)
+            tok_idx = None
     scores = boltz2_score(parts["complex_plddt"], parts["iptm"], parts["ptm"])
     worst = float(np.abs(scores - parts["confidence_score"]).max())
     if worst > SCORE_TOLERANCE:
         raise ValueError(f"the port's confidence_score differs from native's formula by {worst}")
     if plddt.ndim == 1:
         plddt = plddt[None]
-    atom_plddt = (plddt @ atom_to_token.T)[:, real] * 100
+    if tok_idx is not None:
+        atom_plddt = plddt[:, tok_idx[real]] * 100
+    else:
+        atom_plddt = (plddt @ atom_to_token.T)[:, real] * 100
     samples = [{"sample": i, "ranking_score": scores[i], "complex_plddt": parts["complex_plddt"][i],
                 "iptm": parts["iptm"][i], "ptm": parts["ptm"][i]} for i in range(len(scores))]
     return write_ranking(out, "boltz2", samples, atom_plddt, formula=BOLTZ2_FORMULA, outputs=str(outputs),
