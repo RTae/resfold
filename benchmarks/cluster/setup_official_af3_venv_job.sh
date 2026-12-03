@@ -79,7 +79,13 @@ fi
 
 if [[ -n "$CPP_SO_SRC" ]]; then
   echo "Using prebuilt AF3 C++ extension ($ACTUAL_COMMIT): $CPP_SO_SRC"
-  UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --python 3.12 --no-install-project --project "$AF3_REPO"
+  if [[ -n "${UV_DEFAULT_INDEX:-}" ]]; then
+    REQ_FILE="$TMPDIR/af3-locked-requirements.txt"
+    "$UV" export --frozen --no-emit-project --no-dev --offline --project "$AF3_REPO" -o "$REQ_FILE"
+    "$UV" pip install --python "$AF3_VENV/bin/python" --require-hashes --default-index "$UV_DEFAULT_INDEX" -r "$REQ_FILE"
+  else
+    UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --python 3.12 --no-install-project --project "$AF3_REPO"
+  fi
   SITE_PKGS="$("$AF3_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
   printf '%s\n' "$AF3_REPO/src" > "$SITE_PKGS/alphafold3.pth"
   ln -sfn "$CPP_SO_SRC" "$AF3_REPO/src/alphafold3/$CPP_SO_NAME"
