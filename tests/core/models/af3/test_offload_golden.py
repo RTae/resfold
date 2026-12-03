@@ -497,7 +497,7 @@ def test_the_logits_in_host_memory_are_refused_where_the_mode_rebuilds_them():
 
     from src.models.af3.offload_rules import RULES
     from src.models.af3.residency import BANDED, PLANS, STAGES, mode_residency, residency_from_offload
-    from src.runtime.offload_list import parse
+    from src.runtime.legacy.offload_list import parse
 
     listed = residency_from_offload(parse("pair:diffusion+confidence,logits:diffusion", RULES, mode="store"))
     replace(listed, rebuilt=mode_residency(decision("store", None)).rebuilt).check(PLANS, banded=BANDED, stages=STAGES)

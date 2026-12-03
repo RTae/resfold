@@ -2,7 +2,7 @@
 
 This folder holds the hardware and card settings of the independent fuse and ja Slurm clusters.
 The [runtime table](#runtime-table) is the card table. `node_cards.py` and `card_guard.sh` read it.
-The [benchmark README](../README.md#run-on-slurm) shows how to run jobs on these cards.
+The [benchmark README](../README.md#how-to-run) shows how to run jobs on these cards.
 
 ## Files
 
@@ -27,7 +27,7 @@ The fuse paths were checked on 2026-11-17. The ja paths come from `gpu_env.sh` a
 | Weights, `STREAMFOLD_AF3_WEIGHTS` | `/mnt/fuse4_data/tae/alphafold3-weights/af3.bin.zst` | `/home/tae/alphafold3-weights/af3.bin.zst` |
 | Triton cache | `$SF_DATA/cache/triton-resfold` | the same |
 | Reference dumps | `$SF_DATA/streamfold-reference` | the same |
-| Test batches of 1024 to 8192 tokens | `/mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n<N>_c0f97eda2f1f.pkl.zst`, with N = 1024, 2048, 3072, 4096, 6144 or 8192 | `$SF_DATA/inputs`, comparison profile, see `batch_for` in `gpu_env.sh` |
+| Test batches of 1024 to 8192 tokens | `/mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n{tokens}_c0f97eda2f1f.pkl.zst`, with `tokens` in `1024, 2048, 3072, 4096, 6144, 8192` | `$SF_DATA/inputs`, comparison profile, see `batch_for` in `gpu_env.sh` |
 | Real complexes, featurised, seed 1 | `/mnt/fuse4_data/tae/run/accuracy_20260924`, `run/accuracy_long_20260924`, `bench_v2/tier1_inputs_20261002/complexes` and `long_input/run_whole`. The [real complexes](#real-complexes) table lists each batch | not checked |
 | Run output and logs | `/mnt/fuse4_data/tae/measure/runs` and `/mnt/fuse4_data/tae/measure/logs` | a folder under `$SF_DATA` |
 
@@ -41,14 +41,14 @@ Keep the weights outside the repository. Their terms of use forbid sharing them.
 A quick test needs no prepare step. Fuse holds synthetic batches of 1024, 2048, 3072, 4096, 6144 and 8192 tokens:
 
 ```
-/mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n<N>_c0f97eda2f1f.pkl.zst
+/mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n{tokens}_c0f97eda2f1f.pkl.zst
 ```
 
-Pass one batch file to `--input`. Use `N=2048`, `4096` and `8192` for a 2k, 4k and 8k test.
+Pass `query_only_official_n2048_c0f97eda2f1f.pkl.zst`, `n4096`, or `n8192` to `--input`, or use `--input-template` with `--tokens 2048,4096,8192` in `resfold e2e`.
 
 ### Real complexes
 
-Fuse also holds featurised batches of real complexes. Each path below is the seed-1 batch. The files exist (checked 2026-11-17), but none has been run with `streamfold run` yet. Paths start at `/mnt/fuse4_data/tae`.
+Fuse also holds featurised batches of real complexes. Each path below is the seed-1 batch (checked 2026-11-17). Paths start at `/mnt/fuse4_data/tae`.
 
 | Length | Complex | Tokens | Batch |
 |---|---|---|---|
@@ -71,7 +71,7 @@ Fuse also holds featurised batches of real complexes. Each path below is the see
 
 The token counts of 5k and above come from `benchmarks/figures/data/streamfold/long_input_accuracy_h100.csv`. The 3k and 4k counts come from the manifest of `bench_v2/tier1_inputs_20261002`.
 
-For an input of 5k tokens or more, start with `--mode recompute`, as the [root README](../../README.md#run) says for inputs that store mode does not fit. Add `--offload` if recompute mode does not fit. Set `--time` above the 30 minutes of the [quick test](../README.md#run-a-quick-test).
+For an input of 5k tokens or more, run ResFold split-precision arms (`resfold_mxfp8_res` or `resfold_mxfp8_tiered`) and set `--time` above the 1-hour quick verification window described in the [benchmark README](../README.md#how-to-run).
 
 ## Data folders on fuse
 
@@ -125,7 +125,7 @@ Kept code names `alphafold3-weights`, `weights`, `venvs`, `bench_v2`, `long_inpu
 
 ## Hardware and card settings
 
-This is recorded hardware, not live availability. Check `squeue -a` and `scontrol show node <node> -d` before planning.
+This is recorded hardware, not live availability. Check `squeue -a` and `scontrol show node fuse1 -d` (replace `fuse1` with the target node) before planning.
 
 | Node | Logical CPUs | NUMA placement | GPUs |
 |---|---:|---|---|

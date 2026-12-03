@@ -42,10 +42,11 @@ from src.models.boltz2 import bands, embedders, heads, trunk
 from src.models.boltz2 import diffusion as dm
 from src.models.boltz2.config import Boltz2Config
 from src.models.boltz2.offload_rules import RULES as OFFLOAD_RULES
-from src.runtime.constants import DEFAULT_BAND_ROWS
+from src.runtime.constants import DEFAULT_BAND_ROWS, DEFAULT_PREFETCH_DEPTH
 from src.runtime.host_grid import HostGrid
+from src.runtime.legacy.offload_list import Offload, parse, run_id
+from src.runtime.legacy.residency import CopyPlan, Residency, TensorPlan
 from src.runtime.memory import offload_pair_to_host, release_cached_blocks, restore_pair, to_host_grid
-from src.runtime.offload_list import Offload, parse, run_id
 from src.runtime.packed_logits import (
     DEFAULT_CONTACT_RADIUS,
     DEFAULT_SIGMA_CUT,
@@ -55,10 +56,10 @@ from src.runtime.packed_logits import (
     PackedLogitSession,
 )
 from src.runtime.policy import FastPolicy
-from src.runtime.residency import CopyPlan, Residency, TensorPlan
+from src.runtime.resfold import ResFoldConfig
 
 __all__ = ["PLANS", "PRESETS", "STAGES", "TRUNK_TRIMUL_BAND_ROWS", "Boltz2Precision", "check_supported", "fold",
-           "msa_indices_for_passes", "residency_from_offload", "trimul_band_rows"]
+           "msa_indices_for_passes", "resfold_fold", "residency_from_offload", "trimul_band_rows"]
 
 PRECISIONS = ("fp32", "native")
 # The switches of a fold, read from the residency of its offload list (_switches), named as AF3's phases:
@@ -114,6 +115,7 @@ class Boltz2Precision:
     name: str = "fp32"
     backend: str | None = None
     band_rows: int = DEFAULT_BAND_ROWS
+    trimul_band_rows: int | None = None
 
     def __post_init__(self):
         if self.name not in PRECISIONS:
@@ -121,9 +123,10 @@ class Boltz2Precision:
 
     def policy(self) -> FastPolicy:
         if self.name == "fp32":
-            return FastPolicy(backend=self.backend or "torch", dtype=torch.float32, band_rows=self.band_rows)
+            return FastPolicy(backend=self.backend or "torch", dtype=torch.float32, band_rows=self.band_rows,
+                              trimul_band_rows=self.trimul_band_rows)
         return FastPolicy(backend=self.backend or "triton", dtype=torch.bfloat16, single_dtype=torch.float32,
-                          band_rows=self.band_rows)
+                          band_rows=self.band_rows, trimul_band_rows=self.trimul_band_rows)
 
 
 def check_supported(feats) -> None:
@@ -280,6 +283,74 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
         raise ValueError(f"ResidualPairStream requires torch.bfloat16 policy.dtype, got {policy.dtype}")
     if trunk_streamed:
         policy = replace(policy, trimul_band_rows=policy.trimul_band_rows or trimul_band_rows(offload) or TRUNK_TRIMUL_BAND_ROWS)
+    return _fold_body(
+        params,
+        feats,
+        recycling_steps=recycling_steps,
+        sampling_steps=sampling_steps,
+        samples=samples,
+        msa_indices=msa_indices,
+        draws=draws,
+        mode=mode,
+        policy=policy,
+        config=config,
+        on=on,
+        trunk_streamed=trunk_streamed,
+        trunk_chained=trunk_chained,
+        offload_diffusion=offload_diffusion,
+        moved=moved,
+        trunk_depth=copy_plan.depth("trunk"),
+        confidence_depth=copy_plan.depth("confidence"),
+        phase_hook=phase_hook,
+        confidence_probe=confidence_probe,
+        diffusion_probe=diffusion_probe,
+        residual_pair_format=residual_pair_format,
+        residual_read_only_hi_bypass=residual_read_only_hi_bypass,
+        packed_cache=packed_cache,
+        packed_r_cut=packed_r_cut,
+        packed_sigma_cut=packed_sigma_cut,
+        packed_res_keep_frac=packed_res_keep_frac,
+        packed_tier_int4_frac=packed_tier_int4_frac,
+        packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
+        packed_tier_scores=packed_tier_scores,
+        packed_telemetry_out=packed_telemetry_out,
+    )
+
+
+@torch.no_grad()
+def _fold_body(
+    params,
+    feats,
+    *,
+    recycling_steps: int,
+    sampling_steps: int,
+    samples: int,
+    msa_indices: list[torch.Tensor] | None,
+    draws: dm.SamplerDraws | None,
+    mode: str,
+    policy: FastPolicy,
+    config: Boltz2Config,
+    on: tuple[str, ...],
+    trunk_streamed: bool,
+    trunk_chained: bool,
+    offload_diffusion: bool,
+    moved: bool,
+    trunk_depth: int,
+    confidence_depth: int,
+    phase_hook=None,
+    confidence_probe=None,
+    diffusion_probe=None,
+    residual_pair_format: str | None = None,
+    residual_read_only_hi_bypass: bool | None = None,
+    packed_cache: str | None = None,
+    packed_r_cut: float = DEFAULT_CONTACT_RADIUS,
+    packed_sigma_cut: float = DEFAULT_SIGMA_CUT,
+    packed_res_keep_frac: float | None = None,
+    packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+    packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+    packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+    packed_telemetry_out: dict | None = None,
+) -> dict:
     hook = phase_hook or (lambda name: None)
     passes = recycling_steps + 1
     if msa_indices is None:
@@ -296,7 +367,7 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
             hook("embedding")
             s, pair = trunk.trunk_in_host_memory(
                 params, feats, s_inputs, init, msa_indices, policy=policy, config=config,
-                chained=trunk_chained, prefetch_depth=copy_plan.depth("trunk"),
+                chained=trunk_chained, prefetch_depth=trunk_depth,
                 residual_pair_format=residual_pair_format,
                 residual_read_only_hi_bypass=residual_read_only_hi_bypass,
             )
@@ -376,7 +447,7 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
                                                  policy=policy, streamed=trunk_streamed,
                                                  chained=trunk_chained)
         out |= heads.confidence(params, s_inputs, s, pair, coords, feats, None, pairformer, probe=confidence_probe,
-                                contact=contact, band_rows=band, prefetch_depth=copy_plan.depth("confidence"))
+                                contact=contact, band_rows=band, prefetch_depth=confidence_depth)
         out["z"] = pair.release().float()[None] if isinstance(pair, HostGrid) else pair[None]
     finally:
         for grid in grids:
@@ -384,3 +455,64 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
     out["confidence_score"] = heads.confidence_score(out)
     hook("confidence")
     return out
+
+
+@torch.no_grad()
+def resfold_fold(
+    params,
+    feats,
+    cfg: ResFoldConfig = ResFoldConfig(),
+    *,
+    config: Boltz2Config = Boltz2Config(),
+    recycling_steps: int = 0,
+    sampling_steps: int = 20,
+    samples: int = 1,
+    msa_indices: list[torch.Tensor] | None = None,
+    draws: dm.SamplerDraws | None = None,
+    phase_hook=None,
+    packed_telemetry_out: dict | None = None,
+) -> dict:
+    """Run Boltz-2 inference under a CPU-GPU split-precision ``ResFoldConfig`` without legacy offload planners."""
+    check_supported(feats)
+    if embedders.has_template(feats):
+        raise NotImplementedError(
+            "the pair in host memory in the template module needs the streamed template "
+            "module, which the port defers (decision D5): run a template input without residual offload"
+        )
+    fast = cfg.fast_policy(dtype=torch.bfloat16)
+    policy = FastPolicy(
+        backend=fast.backend,
+        dtype=fast.dtype,
+        band_rows=fast.band_rows,
+        trimul_band_rows=fast.trimul_band_rows,
+        single_dtype=torch.float32,
+    )
+    return _fold_body(
+        params,
+        feats,
+        recycling_steps=recycling_steps,
+        sampling_steps=sampling_steps,
+        samples=samples,
+        msa_indices=msa_indices,
+        draws=draws,
+        mode="store",
+        policy=policy,
+        config=config,
+        on=(),
+        trunk_streamed=True,
+        trunk_chained=True,
+        offload_diffusion=False,
+        moved=True,
+        trunk_depth=DEFAULT_PREFETCH_DEPTH,
+        confidence_depth=DEFAULT_PREFETCH_DEPTH,
+        phase_hook=phase_hook,
+        residual_pair_format=cfg.residual_pair_format,
+        residual_read_only_hi_bypass=cfg.read_only_hi_bypass,
+        packed_cache=cfg.packed_cache,
+        packed_r_cut=cfg.r_cut,
+        packed_sigma_cut=cfg.sigma_cut,
+        packed_res_keep_frac=cfg.res_keep_frac,
+        packed_tier_int4_frac=cfg.tier_int4_frac,
+        packed_tier_u2_3d_frac=cfg.tier_u2_3d_frac,
+        packed_telemetry_out=packed_telemetry_out,
+    )

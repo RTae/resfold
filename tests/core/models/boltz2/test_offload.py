@@ -13,9 +13,9 @@ from src.models.boltz2 import diffusion as dm
 from src.models.boltz2 import heads, model, trunk
 from src.models.boltz2.offload_rules import RULES
 from src.runtime import memory
-from src.runtime.offload_list import parse
+from src.runtime.legacy.offload_list import parse
+from src.runtime.legacy.residency import CopyPlan
 from src.runtime.pair_stream import PairStream
-from src.runtime.residency import CopyPlan
 from tests.helpers.boltz2_batch import SMALL_CONFIG, small_params, tiny_batch
 
 BAND = 16

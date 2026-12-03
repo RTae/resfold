@@ -8,7 +8,7 @@ from src.models.boltz2 import embedders, heads, model
 from src.models.boltz2.config import Boltz2Config
 from src.models.boltz2.offload_rules import RULES
 from src.models.boltz2.weights import native_boundaries
-from src.runtime.offload_list import parse
+from src.runtime.legacy.offload_list import parse
 from tests.core.models.boltz2._parity import (
     RTOL,
     STACK_LIMIT,

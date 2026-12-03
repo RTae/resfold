@@ -498,13 +498,19 @@ def test_packed_bias_attention_contracts_and_refusals():
                 pb_i4, mask_mode="additive", rows=bad_rows, backend="torch",
             )
 
-    # Unsupported backend raises ValueError.
+    # Unsupported backend raises ValueError; unimplemented CuTe dispatch raises NotImplementedError cleanly.
     with pytest.raises(ValueError, match="backend"):
         packed_bias_attention(q, k, v, pb_i4, mask_mode="additive", backend="cuda")
     with pytest.raises(ValueError, match="backend"):
         pack_int4_bias(bias, backend="cuda")
     with pytest.raises(ValueError, match="backend"):
         pack_u2max_and_residuals(bias, backend="cuda")
+    with pytest.raises(NotImplementedError, match="CUTLASS CuTe"):
+        packed_bias_attention(q, k, v, pb_i4, mask_mode="additive", backend="cute")
+    with pytest.raises(NotImplementedError, match="CUTLASS CuTe"):
+        pack_int4_bias(bias, backend="cute")
+    with pytest.raises(NotImplementedError, match="CUTLASS CuTe"):
+        pack_u2max_and_residuals(bias, backend="cute")
 
     # backend="triton" on CPU fails clearly with RuntimeError (never silent fallback).
     with pytest.raises(RuntimeError):

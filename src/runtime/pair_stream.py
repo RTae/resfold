@@ -72,13 +72,14 @@ from src.runtime.host_grid import (
     read_slabs,
     ring_buffers,
 )
+from src.runtime.resfold import BandStream
 
 __all__ = ["PairLogits", "PairStream", "TriangleBias", "TriangleOperand", "WholeFromBands", "feed", "msa_attention",
            "outer_product_mean", "pair_logits", "tile_halves", "transition", "triangle_attention",
            "triangle_multiplication"]
 
 
-class PairStream:
+class PairStream(BandStream):
     """A pair grid in host memory, moved through ``device`` in bands of ``band_rows`` rows.
 
     On a CUDA device each pass is a :class:`~.host_grid.BandRing` that loads ``prefetch_depth`` bands ahead, one
@@ -215,7 +216,7 @@ class PairStream:
             band.copy_(values[start:stop])
 
 
-def _in_place_on_whole(stream: PairStream, operation, after_band=None) -> PairStream:
+def _in_place_on_whole(stream: BandStream, operation, after_band=None) -> BandStream:
     """Run an in-place ``operation(act)`` of ``src.ops`` on the whole grid gathered on the device, and
     store the result band by band: the PyTorch backend of an operation that computes on the whole grid at once.
     ``after_band`` sees each stored band of rows, as after an update pass."""

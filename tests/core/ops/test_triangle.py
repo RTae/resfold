@@ -306,7 +306,7 @@ def test_an_unknown_tile_and_another_tile_on_float32_are_refused(monkeypatch, ti
         _ours(act.to(dtype), mask, _attention_weights(31), starting=True, band_rows=4)
 
 
-# ------------------------------------------------------------------ opt-in SM90 mixed-precision switch
+# ------------------------------------------------------------------ opt-in SM90 CuTe FP16 switch
 
 
 def _weights_dim32(seed):
@@ -323,22 +323,24 @@ def _weights_dim32(seed):
     )
 
 
-def test_sm90_mp_switch_validation_and_template_head_passthrough(monkeypatch):
+def test_cute_fp16_switch_validation_and_template_head_passthrough(monkeypatch):
+    from src.kernels import triattn_cute
+
     # Unknown preset fails clearly.
-    monkeypatch.setattr(triangle_ops, "attention_sm90_mp", "nonexistent-preset")
+    monkeypatch.setattr(triangle_ops, "attention_cute_fp16", "nonexistent-preset")
     act, mask, _ = _asymmetric_case(seed=40)
-    with pytest.raises(ValueError, match="attention_sm90_mp"):
+    with pytest.raises(ValueError, match="attention_cute_fp16"):
         _ours(act.bfloat16(), mask, _attention_weights(41), starting=True, band_rows=4)
 
     # dim != 32 (e.g. AF3 template pair stack with dim=16) stays on flash_attention cleanly.
-    monkeypatch.setattr(triangle_ops, "attention_sm90_mp", "bf16qk-b16step-k32-smma")
-    out_mp = _ours(act.bfloat16(), mask, _attention_weights(41), starting=True, band_rows=4)
-    monkeypatch.setattr(triangle_ops, "attention_sm90_mp", None)
+    monkeypatch.setattr(triangle_ops, "attention_cute_fp16", triattn_cute.CHAMPION_PRESET)
+    out_cute = _ours(act.bfloat16(), mask, _attention_weights(41), starting=True, band_rows=4)
+    monkeypatch.setattr(triangle_ops, "attention_cute_fp16", None)
     out_ref = _ours(act.bfloat16(), mask, _attention_weights(41), starting=True, band_rows=4)
-    assert torch.equal(out_mp, out_ref)
+    assert torch.equal(out_cute, out_ref)
 
     # dim == 32 refuses unsupported backend, float32, or non-AF3 mask_mode cleanly.
-    monkeypatch.setattr(triangle_ops, "attention_sm90_mp", "bf16qk-b16step-k32-smma")
+    monkeypatch.setattr(triangle_ops, "attention_cute_fp16", triattn_cute.CHAMPION_PRESET)
     w32 = _weights_dim32(42)
     act32 = torch.randn(8, 8, 32, dtype=torch.bfloat16)
     mask32 = torch.ones(8, 8)
@@ -346,7 +348,7 @@ def test_sm90_mp_switch_validation_and_template_head_passthrough(monkeypatch):
         triangle_ops.triangle_attention(act32, mask32, w32, transpose=False, band_rows=4, backend="torch",
                                         fast_variance=True, key_mask_swapped=True, bias_from_untransposed=True,
                                         mask_mode="where")
-    with pytest.raises(NotImplementedError, match="bfloat16"):
+    with pytest.raises(NotImplementedError, match="bfloat16 or float16"):
         triangle_ops.triangle_attention(act32.float(), mask32, w32, transpose=False, band_rows=4, backend="triton",
                                         fast_variance=True, key_mask_swapped=True, bias_from_untransposed=True,
                                         mask_mode="where")
@@ -356,24 +358,23 @@ def test_sm90_mp_switch_validation_and_template_head_passthrough(monkeypatch):
                                         mask_mode="additive")
 
 
-def test_sm90_mp_switch_dispatches_once_per_call_and_checks_status(monkeypatch):
-    from src.kernels import triattn_sm90_mp as sm90_mp
+def test_cute_fp16_switch_dispatches_once_per_call_and_checks_status(monkeypatch):
+    from src.kernels import triattn_cute
 
     staged_calls, band_calls = [], []
 
-    def fake_stage(bias, scale, key_mask, *, bias_mode, key_chunk, backend):
-        staged_calls.append((tuple(bias.shape), bias_mode, key_chunk, backend))
-        return {"staged": bias, "key_in_bits": torch.empty(1, dtype=torch.int32),
-                "key_val_bits": torch.empty(1, dtype=torch.int32)}
+    def fake_stage(bias, scale, key_mask, *, backend):
+        staged_calls.append((tuple(bias.shape), backend))
+        return {"staged": bias, "bias_mode": "fp16", "key_chunk": 32}
 
-    def fake_band(q, k, v, staged, bits, ki, kv, out, **kwargs):
-        band_calls.append((tuple(q.shape), kwargs["bias_mode"], kwargs["key_chunk"], kwargs["use_sum_mma"]))
+    def fake_band(q, k, v, staged, bits, out, *, scale, **kwargs):
+        band_calls.append((tuple(q.shape), q.dtype, out.dtype, kwargs["key_chunk"], kwargs["split_q"], kwargs["late_b_tw"]))
         out.zero_()
         return {"status": torch.zeros(1, dtype=torch.int32)}
 
-    monkeypatch.setattr(triangle_ops, "attention_sm90_mp", "bf16qk-b16step-k32-smma")
-    monkeypatch.setattr(sm90_mp, "stage_call_mp", fake_stage)
-    monkeypatch.setattr(sm90_mp, "band_attention_mp", fake_band)
+    monkeypatch.setattr(triangle_ops, "attention_cute_fp16", triattn_cute.CHAMPION_PRESET)
+    monkeypatch.setattr(triattn_cute, "stage_call_fp16", fake_stage)
+    monkeypatch.setattr(triattn_cute, "band_attention_fp16", fake_band)
     for name in ("layer_norm_linear", "gated_projection"):
         monkeypatch.setattr(triangle_ops, name, _on_torch(getattr(triangle_ops, name)))
 
@@ -382,9 +383,20 @@ def test_sm90_mp_switch_dispatches_once_per_call_and_checks_status(monkeypatch):
     triangle_ops.triangle_attention(act, mask, _weights_dim32(43), transpose=True, band_rows=4, backend="triton",
                                     fast_variance=True, key_mask_swapped=True, bias_from_untransposed=True,
                                     mask_mode="where")
-    assert staged_calls == [((2, 11, 11), "bf16", 32, "triton")]
+    assert staged_calls == [((2, 11, 11), "triton")]
     assert band_calls == [
-        ((4, 2, 11, 32), "bf16", 32, True),
-        ((4, 2, 11, 32), "bf16", 32, True),
-        ((3, 2, 11, 32), "bf16", 32, True),
+        ((4, 2, 11, 32), torch.float16, torch.float16, 64, True, True),
+        ((4, 2, 11, 32), torch.float16, torch.float16, 64, True, True),
+        ((3, 2, 11, 32), torch.float16, torch.float16, 64, True, True),
     ]
+
+    # Non-zero status fails clearly in finish().
+    def failing_band(q, k, v, staged, bits, out, *, scale, **kwargs):
+        out.zero_()
+        return {"status": torch.ones(1, dtype=torch.int32)}
+
+    monkeypatch.setattr(triattn_cute, "band_attention_fp16", failing_band)
+    with pytest.raises(RuntimeError, match="band wait failure"):
+        triangle_ops.triangle_attention(act, mask, _weights_dim32(43), transpose=False, band_rows=4, backend="triton",
+                                        fast_variance=True, key_mask_swapped=True, bias_from_untransposed=True,
+                                        mask_mode="where")

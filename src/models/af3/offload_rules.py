@@ -24,7 +24,7 @@ path, with the repository on ``sys.path``: the package's ``__init__.py`` imports
   sum on the GPU (``src/models/af3/templates.py:491-497``).
 """
 
-from src.runtime.offload_list import Rules
+from src.runtime.legacy.offload_list import Rules
 
 PINNED = ("pair:diffusion+confidence", "pair:trunk+diffusion+confidence")
 OPERAND = "operand:trunk+confidence"

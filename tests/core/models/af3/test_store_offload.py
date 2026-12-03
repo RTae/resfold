@@ -41,8 +41,8 @@ from src.models.af3.model import Model
 from src.models.af3.offload_rules import RULES
 from src.models.af3.residency import residency_from_offload
 from src.runtime.host_grid import HostGrid
+from src.runtime.legacy.offload_list import parse
 from src.runtime.memory import close_pair
-from src.runtime.offload_list import parse
 from src.runtime.policy import FastPolicy
 from tests.core.models.af3.test_diffusion_offload import (
     _gpu_case,

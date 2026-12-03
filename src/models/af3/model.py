@@ -51,13 +51,14 @@ from src.models.af3.trunk import REFERENCE_TRUNK_OPS, TrunkOps
 from src.models.af3.weights import OfficialParams, ParamScope
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
 from src.runtime.host_grid import HostGrid, HostSlabs
+from src.runtime.legacy.residency import Residency
 from src.runtime.memory import close_pair, release_cached_blocks, restore_pair
-from src.runtime.residency import Residency
+from src.runtime.resfold import ResFoldConfig
 from src.runtime.residual_pair_stream import ResidualPairStream
 
 __all__ = [
     "CONFIDENCE_OUTPUT_KEYS", "MODEL_SCOPE", "Model", "gumbel_noise", "msa_pass_permutations", "recycle_trunk",
-    "stack_samples",
+    "resfold_fold", "stack_samples",
 ]
 
 MODEL_SCOPE = "diffuser"
@@ -554,6 +555,43 @@ class Model:
     # ------------------------------------------------------------------ the whole forward
 
     @torch.no_grad()
+    def _forward(self, batch: Mapping, *, num_recycles: int | None = None, msa_permutations=None,
+                 msa_gumbel=None, generator: torch.Generator | None = None, sampling: Mapping | None = None,
+                 return_embeddings: bool = False, return_distogram: bool = False,
+                 on_phase: Callable[[str], None] | None = None) -> dict:
+        mark = on_phase or (lambda name: None)
+        gathers = self.atom_gathers(batch)
+        embeddings = self.run_trunk(batch, num_recycles=num_recycles, msa_permutations=msa_permutations,
+                                    msa_gumbel=msa_gumbel, generator=generator, gathers=gathers)
+        mark("trunk")
+        sampling = dict(sampling or {})
+        if gathers is not None:
+            sampling.setdefault("gathers", gathers)
+        if sampling.get("draws") is None and sampling.get("generator") is None:
+            sampling["generator"] = generator
+        try:
+            samples = self.sample_diffusion(batch, embeddings, **sampling)
+            mark("diffusion")
+            # With sampling["offload_pair"], the diffusion offload, the sampler moved the trunk pair to the host,
+            # and it comes back here. With the whole-run offload (sampling["offload_whole"]) it stays in page-locked
+            # host memory, a HostGrid, and the heads read it in bands.
+            restore_pair(embeddings, embeddings["single"].device)
+            # model.py:328-339 maps the confidence head over the sample axis, one sample per shard.
+            confidence = self.confidence_heads(batch, embeddings, samples["atom_positions"])
+            distogram = self.distogram_head(batch, embeddings, return_distogram=return_distogram)
+            output = {"diffusion_samples": samples, "distogram": distogram, **confidence}
+            output.update(self.confidence_scores(batch, confidence))
+            mark("heads")
+            if return_embeddings:
+                pair = embeddings["pair"]
+                output["single_embeddings"] = embeddings["single"]
+                # A pair in host memory returns as a host tensor.
+                output["pair_embeddings"] = (pair.to_dense() if isinstance(pair, HostGrid) else pair).to(torch.float32)
+        finally:
+            close_pair(embeddings)  # a HostGrid pair: wait for its copies and unlock its pages
+        return output
+
+    @torch.no_grad()
     def __call__(self, batch: Mapping, *, num_recycles: int | None = None, msa_permutations=None,
                  msa_gumbel=None, generator: torch.Generator | None = None, sampling: Mapping | None = None,
                  return_embeddings: bool = False, return_distogram: bool = False) -> dict:
@@ -576,30 +614,59 @@ class Model:
         The forward builds one set of atom gathers (:meth:`atom_gathers`), which the trunk's input embedding and the
         sampler both read: none in the padded layout.
         """
-        gathers = self.atom_gathers(batch)
-        embeddings = self.run_trunk(batch, num_recycles=num_recycles, msa_permutations=msa_permutations,
-                                    msa_gumbel=msa_gumbel, generator=generator, gathers=gathers)
-        sampling = dict(sampling or {})
-        if gathers is not None:
-            sampling.setdefault("gathers", gathers)
-        if sampling.get("draws") is None and sampling.get("generator") is None:
-            sampling["generator"] = generator
-        try:
-            samples = self.sample_diffusion(batch, embeddings, **sampling)
-            # With sampling["offload_pair"], the diffusion offload, the sampler moved the trunk pair to the host,
-            # and it comes back here. With the whole-run offload (sampling["offload_whole"]) it stays in page-locked
-            # host memory, a HostGrid, and the heads read it in bands.
-            restore_pair(embeddings, embeddings["single"].device)
-            # model.py:328-339 maps the confidence head over the sample axis, one sample per shard.
-            confidence = self.confidence_heads(batch, embeddings, samples["atom_positions"])
-            distogram = self.distogram_head(batch, embeddings, return_distogram=return_distogram)
-            output = {"diffusion_samples": samples, "distogram": distogram, **confidence}
-            output.update(self.confidence_scores(batch, confidence))
-            if return_embeddings:
-                pair = embeddings["pair"]
-                output["single_embeddings"] = embeddings["single"]
-                # A pair in host memory returns as a host tensor.
-                output["pair_embeddings"] = (pair.to_dense() if isinstance(pair, HostGrid) else pair).to(torch.float32)
-        finally:
-            close_pair(embeddings)  # a HostGrid pair: wait for its copies and unlock its pages
-        return output
+        return self._forward(
+            batch,
+            num_recycles=num_recycles,
+            msa_permutations=msa_permutations,
+            msa_gumbel=msa_gumbel,
+            generator=generator,
+            sampling=sampling,
+            return_embeddings=return_embeddings,
+            return_distogram=return_distogram,
+        )
+
+
+@torch.no_grad()
+def resfold_fold(
+    params: OfficialParams,
+    batch: Mapping,
+    cfg: ResFoldConfig = ResFoldConfig(),
+    *,
+    config: OfficialAF3Config | None = None,
+    num_recycles: int = 0,
+    num_samples: int = 1,
+    steps: int = 20,
+    generator: torch.Generator | None = None,
+    on_phase: Callable[[str], None] | None = None,
+    packed_telemetry_out: dict | None = None,
+) -> dict:
+    """Run AF3 inference under a CPU-GPU split-precision ``ResFoldConfig`` without legacy offload planners."""
+    policy = cfg.fast_policy(dtype=torch.bfloat16)
+    model = Model(
+        params,
+        config,
+        PrecisionPolicy("official"),
+        fast_policy=policy,
+        offload_whole_trunk=True,
+        offload_whole_template=True,
+        offload_whole_chained=True,
+        residual_pair_format=cfg.residual_pair_format,
+        residual_read_only_hi_bypass=cfg.read_only_hi_bypass,
+    )
+    sampling: dict[str, object] = {
+        "num_steps": steps,
+        "num_samples": num_samples,
+        "attention_backend": cfg.backend,
+        "token_bias_projection": "triton",
+        "band_rows": cfg.band_rows,
+        "offload_whole": True,
+        "packed_cache": cfg.packed_cache,
+        "packed_r_cut": cfg.r_cut,
+        "packed_sigma_cut": cfg.sigma_cut,
+        "packed_res_keep_frac": cfg.res_keep_frac,
+        "packed_tier_int4_frac": cfg.tier_int4_frac,
+        "packed_tier_u2_3d_frac": cfg.tier_u2_3d_frac,
+        "packed_telemetry_out": packed_telemetry_out,
+        "generator": generator,
+    }
+    return model._forward(batch, num_recycles=num_recycles, generator=generator, sampling=sampling, on_phase=on_phase)

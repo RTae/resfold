@@ -30,7 +30,7 @@ from src.models.af3.blocks import self_attention
 from src.models.af3.weights import OfficialParams, ParamScope
 from src.ops.constants import OUTER_PRODUCT_MEAN_EPS
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
-from src.runtime.residency import CopyPlan
+from src.runtime.legacy.residency import CopyPlan
 from src.stacks.gpu import msa_holder
 
 __all__ = [

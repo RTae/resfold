@@ -154,3 +154,19 @@ def test_the_models_folder_imports_no_model_at_load():
         bad += [f"{path.name}:{line} imports {target}"
                 for line, target in model_violations("", path.read_text(), module, is_package=path.stem == "__init__")]
     assert not bad, "a module of src/models/ imports a model package:\n" + "\n".join(bad)
+
+
+def test_resfold_core_imports_no_legacy_runtime():
+    """Core kernels, ops, stacks, and top-level ResFold runtime modules never import ``src.runtime.legacy``."""
+    bad = []
+    roots = [PACKAGE / "kernels", PACKAGE / "ops", PACKAGE / "stacks"]
+    files = [path for root in roots if root.is_dir() for path in sorted(root.rglob("*.py"))]
+    files.extend(sorted((PACKAGE / "runtime").glob("*.py")))
+    for path in files:
+        parts = path.relative_to(PACKAGE.parent).with_suffix("").parts
+        is_package = parts[-1] == "__init__"
+        module = ".".join(parts[:-1] if is_package else parts)
+        for line, target in imported_modules(path.read_text(), module, is_package=is_package):
+            if target == "src.runtime.legacy" or target.startswith("src.runtime.legacy."):
+                bad.append(f"{path.relative_to(PACKAGE.parent)}:{line} imports {target}")
+    assert not bad, "ResFold core imports legacy runtime:\n" + "\n".join(bad)

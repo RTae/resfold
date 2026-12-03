@@ -38,7 +38,7 @@ from src.models.af3.residency import residency_from_offload
 from src.models.af3.templates import TEMPLATE_SLOT_KEYS, template_slot_runs
 from src.models.af3.trunk import TrunkOps
 from src.runtime.host_grid import HostGrid
-from src.runtime.offload_list import parse
+from src.runtime.legacy.offload_list import parse
 from src.runtime.policy import FastPolicy
 from tests.core.models.af3.test_heads_offload import (
     _assert_same_outputs,

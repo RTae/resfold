@@ -13,8 +13,8 @@ import torch
 
 from benchmarks.accuracy import attention_input_error as aie
 from benchmarks.accuracy import attention_inputs_verdict as aiv
+from benchmarks.accuracy._records import NODES, bf16_bits, write_record
 from benchmarks.accuracy.operation_error import per_vector_errors
-from benchmarks.run.update_margin_probe import NODES, bf16_bits, write_record
 
 
 @pytest.mark.parametrize("fmt, dtype", [("e4m3", torch.float8_e4m3fn), ("e5m2", torch.float8_e5m2)])

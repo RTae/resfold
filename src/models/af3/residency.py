@@ -37,10 +37,10 @@ from dataclasses import replace
 from src.models.af3.modes import DIFFUSION_CACHES, ModeRequest, run_settings
 from src.models.af3.offload_rules import OPERAND, TEMPLATE_SUM
 from src.models.af3.offload_rules import RULES as OFFLOAD_RULES
-from src.runtime.modes import ModeDecision
-from src.runtime.offload_list import Offload, parse, run_id
+from src.runtime.legacy.modes import ModeDecision
+from src.runtime.legacy.offload_list import Offload, parse, run_id
+from src.runtime.legacy.residency import CopyPlan, Residency, TensorPlan
 from src.runtime.packed_logits import PACKED_LOGIT_FORMATS
-from src.runtime.residency import CopyPlan, Residency, TensorPlan
 
 __all__ = ["BANDED", "PLANS", "PRESETS", "STAGES", "mode_residency", "residency_from_offload", "sampling_keywords",
            "run_keywords", "template_output_in_bands", "with_decision"]

@@ -6,6 +6,6 @@ and ``pair:trunk+diffusion+confidence`` keep it in pinned host memory after the 
 (``model.residency_from_offload``). The port has no setting beside the chain.
 """
 
-from src.runtime.offload_list import Rules
+from src.runtime.legacy.offload_list import Rules
 
 RULES = Rules(items=("pair:diffusion", "pair:diffusion+confidence", "pair:trunk+diffusion+confidence"))

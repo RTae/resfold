@@ -34,7 +34,7 @@ from pathlib import Path  # noqa: E402
 
 import torch  # noqa: E402
 
-from benchmarks.run.gate_status import commit  # noqa: E402
+from benchmarks.accuracy._records import commit  # noqa: E402
 from src.kernels.primitives import gated_linear_unit, linear  # noqa: E402
 from src.models.af3 import (  # noqa: E402
     OfficialParams,

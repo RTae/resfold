@@ -5,7 +5,7 @@ import pytest
 
 from src.models.boltz2 import model
 from src.models.boltz2.offload_rules import RULES
-from src.runtime.offload_list import Item, Offload, parse
+from src.runtime.legacy.offload_list import Item, Offload, parse
 from tests.core.models.af3.test_offload_golden import literal
 
 EVERY = "pair:trunk+diffusion+confidence"

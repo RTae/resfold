@@ -35,7 +35,7 @@ from pathlib import Path
 import torch
 
 from src.runtime.constants import GIB, HOST_MARGIN_FRACTION, HOST_MARGIN_MIN_GIB, KIB
-from src.runtime.residency import ModeError
+from src.runtime.legacy.residency import ModeError
 
 __all__ = [
     "GIB", "MODES", "ModeDecision", "ModeError", "PeakModel", "Rung", "RungCheck", "check_mode", "choose_rung",

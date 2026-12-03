@@ -42,8 +42,12 @@ def _check_format(fmt: str) -> tuple[int, int]:
 
 
 def _check_backend(backend: str) -> None:
-    if backend not in ("torch", "triton"):
-        raise ValueError(f"backend must be 'torch' or 'triton', got {backend!r}")
+    if backend not in ("torch", "triton", "cute"):
+        raise ValueError(f"backend must be 'torch', 'triton', or 'cute', got {backend!r}")
+    if backend == "cute":
+        raise NotImplementedError(
+            "CUTLASS CuTe backend for residual_pair is not yet implemented; use backend='triton' on CUDA or 'torch' on CPU"
+        )
 
 
 def _check_bf16_band(band: torch.Tensor, name: str = "band") -> tuple[int, int]:

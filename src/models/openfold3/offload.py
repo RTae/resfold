@@ -28,9 +28,9 @@ from __future__ import annotations
 import torch
 
 from src.models.openfold3.offload_rules import RULES as OFFLOAD_RULES
+from src.runtime.legacy.offload_list import Offload, parse, run_id
+from src.runtime.legacy.residency import CopyPlan, Residency, TensorPlan
 from src.runtime.memory import pair_bands, pair_tokens, to_host_grid  # to_host_grid: the shared whole move
-from src.runtime.offload_list import Offload, parse, run_id
-from src.runtime.residency import CopyPlan, Residency, TensorPlan
 
 __all__ = ["PAIR_INPUTS", "PLANS", "PRESETS", "STAGES", "PairRows", "host_empty", "place_batch",
            "residency_from_offload", "to_host_grid"]

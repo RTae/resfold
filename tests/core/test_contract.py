@@ -22,6 +22,7 @@ def test_the_entry_meets_the_contract(model_entry):
     assert registry.PORTED[model_entry.NAME] == model_entry.__name__.rsplit(".", 1)[0]
     assert isinstance(model_entry.CONFIG, type)
     assert callable(model_entry.load_params) and callable(model_entry.random_params)
+    assert callable(model_entry.resfold_fold)
 
 
 def test_each_model_package_has_its_folder():

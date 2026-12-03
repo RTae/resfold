@@ -20,10 +20,10 @@ from src.models.openfold3.config import PREVIEW2
 from src.models.openfold3.model import fold
 from src.models.openfold3.offload_rules import RULES
 from src.models.openfold3.trunk import Draws
-from src.runtime.offload_list import parse
+from src.runtime.legacy.offload_list import parse
+from src.runtime.legacy.residency import CopyPlan
 from src.runtime.pair_stream import PairStream
 from src.runtime.policy import FastPolicy
-from src.runtime.residency import CopyPlan
 from tests.ports.models.openfold3.products import ProductSpy
 from tests.ports.models.openfold3.synthetic import fold_batch, reduced_params
 

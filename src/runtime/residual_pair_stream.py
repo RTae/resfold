@@ -1,4 +1,4 @@
-"""Two-stage GPU-base + pinned-host-residual :class:`PairStream` for trunk pair state ``Z``.
+"""Two-stage GPU-base + pinned-host-residual :class:`BandStream` for trunk pair state ``Z``.
 
 Stores compact quantized bases (``MXFP8 E4M3`` or ``INT4``) resident in GPU VRAM beside
 quantized rounding residuals (``INT4`` or ``INT8``) in a page-locked :class:`HostGrid`.
@@ -23,19 +23,18 @@ from src.kernels.residual_pair import (
 )
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
 from src.runtime.host_grid import BandRing, HostGrid, band_bounds, ring_buffers
-from src.runtime.pair_stream import PairStream
+from src.runtime.resfold import BandStream
 
 __all__ = ["ResidualPairStream"]
 
 _C = constants.RESIDUAL_PAIR_CHANNELS
 
 
-class ResidualPairStream(PairStream):
-    """A ``PairStream`` backed by packed GPU ``z_hi`` and pinned host residual ``lo_grid``.
+class ResidualPairStream(BandStream):
+    """A :class:`BandStream` backed by packed GPU ``z_hi`` and pinned host residual ``lo_grid``.
 
-    Inherits from :class:`~src.runtime.pair_stream.PairStream` so ``src.stacks.host`` stacks and
-    model trunk builders operate on its row/column bands without allocating a full ``[N, N, 128]``
-    bfloat16 tensor on the GPU.
+    Inherits directly from :class:`~src.runtime.resfold.BandStream` so ``src.stacks.host`` stacks and
+    model trunk builders operate on its row/column bands without depending on legacy full-BF16 offload.
     """
 
     def __init__(
@@ -51,10 +50,17 @@ class ResidualPairStream(PairStream):
     ) -> None:
         if isinstance(n, bool) or n < 1:
             raise ValueError(f"n must be positive, got {n!r}")
+        if isinstance(band_rows, bool) or band_rows < 1:
+            raise ValueError(f"band_rows must be positive, got {band_rows!r}")
         if fmt not in RESIDUAL_PAIR_FORMATS:
             raise ValueError(f"residual pair fmt must be one of {tuple(RESIDUAL_PAIR_FORMATS)}, got {fmt!r}")
-        if backend not in ("torch", "triton"):
-            raise ValueError(f"backend must be 'torch' or 'triton', got {backend!r}")
+        if backend not in ("torch", "triton", "cute"):
+            raise ValueError(f"backend must be 'torch', 'triton', or 'cute', got {backend!r}")
+        if backend == "cute":
+            raise NotImplementedError(
+                "CUTLASS CuTe backend for ResidualPairStream is not yet implemented; "
+                "use backend='triton' on CUDA or 'torch' on CPU"
+            )
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
@@ -68,10 +74,14 @@ class ResidualPairStream(PairStream):
         self.hi_bytes = hi_bytes
         self.lo_bytes = lo_bytes
         self.read_only_hi_bypass = (fmt == "mxfp8_i4lo") if read_only_hi_bypass is None else bool(read_only_hi_bypass)
+        self.device = dev
+        self.band_rows = int(band_rows)
+        self.prefetch_depth = int(prefetch_depth)
+        self.slabs = None
+        self._active = False
 
         self.lo_grid = HostGrid(self._n, lo_bytes, torch.uint8, pin=(dev.type == "cuda"))
         try:
-            super().__init__(self.lo_grid, dev, band_rows, prefetch_depth=prefetch_depth, slabs=None)
             self.z_hi: torch.Tensor | None = torch.empty((self._n, self._n, hi_bytes), dtype=torch.uint8, device=dev)
         except BaseException:
             self.lo_grid.close()
@@ -314,7 +324,6 @@ class ResidualPairStream(PairStream):
             self.z_hi = None
             self._lo_buffers = []
             self._work_buf = None
-            self._buffers = []
             self._closed = True
 
     def __enter__(self) -> ResidualPairStream:

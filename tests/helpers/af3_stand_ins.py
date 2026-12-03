@@ -1,8 +1,6 @@
-"""Stand-ins and small batches that the AF3 tests of several groups share: the two drivers on a CPU stand-in for
-the GPU, the weights and the model, a linear memory model for the mode resolver, featurised batches at a bucket, and
-the batch of every key of the forward."""
+"""Stand-ins and small batches that the AF3 tests of several groups share: a linear memory model for the mode
+resolver, featurised batches at a bucket, and the batch of every key of the forward."""
 
-import importlib
 import types
 
 import numpy as np
@@ -12,16 +10,7 @@ import torch
 from src.models.af3.features import padded_num_atoms
 from src.models.af3.modes import PROTOCOL, resolve_mode
 from src.runtime.allocator import PYTORCH_DEFAULT as DEFAULT
-from tests.conftest import REPO
 from tests.core.models.af3.test_diffusion import _token_batch
-
-
-@pytest.fixture
-def drivers(monkeypatch):
-    # importing official_model sets the allocator default when no variable is set; keep it inside the test
-    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:False")
-    monkeypatch.syspath_prepend(str(REPO / "benchmarks" / "run"))
-    return importlib.import_module("official_model"), importlib.import_module("fold_target")
 
 
 def long_payload(bucket):

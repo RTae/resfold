@@ -48,6 +48,7 @@ from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
 from src.runtime.host_grid import HostGrid, HostSlabs, band_bounds, lockstep, read_bands
 from src.runtime.memory import to_host_grid
 from src.runtime.pair_stream import PairStream
+from src.runtime.resfold import BandStream
 
 __all__ = [
     "CONFIDENCE_HEAD_SCOPE", "DISTOGRAM_HEAD_SCOPE", "EMBED_FEATURES_SUBSCOPE", "OFFICIAL_CONFIDENCE_KEYS",
@@ -366,7 +367,7 @@ def _to_host(values):
 def _confidence_rows(pair_act, band_rows: int):
     """The bands of rows of the confidence pair, ``(start, stop, rows)``: slices of a tensor, or the bands of a
     :class:`PairStream` read from host memory."""
-    if isinstance(pair_act, PairStream):
+    if isinstance(pair_act, BandStream):
         yield from pair_act.read(band_rows)
         return
     for start, stop in band_bounds(pair_act.shape[0], band_rows):

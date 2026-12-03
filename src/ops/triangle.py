@@ -15,8 +15,7 @@ from __future__ import annotations
 
 import torch
 
-from src.kernels import triattn_sm90 as sm90
-from src.kernels import triattn_sm90_mp as sm90_mp
+from src.kernels import triattn_cute
 from src.kernels.constants import (
     TRIANGLE_ATTENTION_BATCH_GROUP,
     TRIANGLE_ATTENTION_TILE,
@@ -27,7 +26,7 @@ from src.kernels.fused_linear import gated_projection, layer_norm_linear
 from src.kernels.triangle_multiplication import triangle_multiplication as tri_mul_kernel
 from src.ops.weights import TriangleAttentionWeights, TriangleMultiplicationWeights
 
-__all__ = ["TriangleAttentionBands", "attention_batch_group", "attention_sm90_mp", "attention_tile",
+__all__ = ["TriangleAttentionBands", "attention_batch_group", "attention_cute_fp16", "attention_tile",
            "attention_tile_keywords", "triangle_attention", "triangle_multiplication"]
 
 # The first switch of triangle attention's launch, read once for each operation call. A whole number G, the default, runs
@@ -43,34 +42,34 @@ attention_batch_group = TRIANGLE_ATTENTION_BATCH_GROUP
 # program (src/kernels/_flash_triton.py, _flash_fwd_rows). No rule promises that it keeps the bits. Only this operation
 # reads the switch: the diffusion attention and the single attention keep the default tile.
 attention_tile = TRIANGLE_ATTENTION_TILE
-# Opt-in Hopper SM90 mixed-precision CuTe DSL triangle-attention kernel preset name (or config dict). None keeps the
-# default flash_attention path untouched. Applies to head_dim == 32 BF16 AF3 calls; smaller template heads stay on flash.
-attention_sm90_mp: str | dict | None = None
+# Opt-in Hopper SM90 CUTLASS CuTe FP16-accumulator triangle-attention kernel preset name (or config dict). None keeps the
+# default flash_attention path untouched. Applies to head_dim == 32 16-bit AF3 calls; smaller template heads stay on flash.
+attention_cute_fp16: str | dict | None = None
 
 
-def _resolve_sm90_mp(spec, *, dtype, dim: int, backend: str, mask_mode: str, bias_from_untransposed: bool):
+def _resolve_cute_fp16(spec, *, dtype, dim: int, backend: str, mask_mode: str, bias_from_untransposed: bool):
     if spec is None:
         return None
     if isinstance(spec, str):
-        if spec not in sm90_mp.SM90_MP_PRESETS:
+        if spec not in triattn_cute.SM90_CUTE_PRESETS:
             raise ValueError(
-                f"unknown attention_sm90_mp preset {spec!r}; choose from {', '.join(sm90_mp.SM90_MP_PRESETS)}"
+                f"unknown attention_cute_fp16 preset {spec!r}; choose from {', '.join(triattn_cute.SM90_CUTE_PRESETS)}"
             )
-        cfg = dict(sm90_mp.SM90_MP_PRESETS[spec])
+        cfg = dict(triattn_cute.SM90_CUTE_PRESETS[spec])
     elif isinstance(spec, dict):
         cfg = dict(spec)
     else:
-        raise TypeError(f"attention_sm90_mp must be None, preset name, or dict, got {type(spec).__name__}")
-    if dim != sm90_mp.DIMS:
-        # AF3's template pair stack uses head_dim=16; keep it on flash_attention while Pairformer (dim=32) uses SM90 MP.
+        raise TypeError(f"attention_cute_fp16 must be None, preset name, or dict, got {type(spec).__name__}")
+    if dim != triattn_cute.DIMS:
+        # AF3's template pair stack uses head_dim=16; keep it on flash_attention while Pairformer (dim=32) uses SM90 CuTe.
         return None
     if backend != "triton":
-        raise NotImplementedError(f"attention_sm90_mp requires backend='triton', got {backend!r}")
-    if dtype != torch.bfloat16:
-        raise NotImplementedError(f"attention_sm90_mp requires bfloat16 inputs, got {dtype}")
+        raise NotImplementedError(f"attention_cute_fp16 requires backend='triton', got {backend!r}")
+    if dtype not in (torch.bfloat16, torch.float16):
+        raise NotImplementedError(f"attention_cute_fp16 requires bfloat16 or float16 inputs, got {dtype}")
     if mask_mode != "where" or not bias_from_untransposed:
         raise NotImplementedError(
-            f"attention_sm90_mp requires AF3 conventions (mask_mode='where', bias_from_untransposed=True), "
+            f"attention_cute_fp16 requires AF3 conventions (mask_mode='where', bias_from_untransposed=True), "
             f"got mask_mode={mask_mode!r}, bias_from_untransposed={bias_from_untransposed!r}"
         )
     return cfg
@@ -161,24 +160,24 @@ class TriangleAttentionBands:
         self.dtype = dtype
         self.key_mask_swapped = key_mask_swapped
         self.bias_from_untransposed = bias_from_untransposed
-        self._sm90_mp = _resolve_sm90_mp(
-            attention_sm90_mp, dtype=dtype, dim=self.dim, backend=backend,
+        self._cute_fp16 = _resolve_cute_fp16(
+            attention_cute_fp16, dtype=dtype, dim=self.dim, backend=backend,
             mask_mode=mask_mode, bias_from_untransposed=bias_from_untransposed,
         )
         if key_mask_swapped:
             self.key_mask = pair_mask.transpose(0, 1).to(torch.bool)  # modules.py:222: swapped, never swapped back
         else:
             self.key_mask = pair_mask.to(torch.bool)  # rows; the columns read its transpose
-        self._mp_key_mask_bool = self.key_mask if self._sm90_mp is not None else None
-        self._mp_staged: dict | None = None
-        self._mp_all_bits: torch.Tensor | None = None
-        self._mp_statuses: list[torch.Tensor] = []
+        self._cute_key_mask_bool = self.key_mask if self._cute_fp16 is not None else None
+        self._cute_staged: dict | None = None
+        self._cute_all_bits: torch.Tensor | None = None
+        self._cute_statuses: list[torch.Tensor] = []
         # The switch, once for each object, so that the group and the mask's layout of one call cannot differ. A group
         # takes one row-major uint8 copy of the key mask for each operation call, so the keys of one row lie next to
         # each other and the Triton launch makes no uint8 copy of each band. The mask is bool first: a cast of 0.5 to
         # uint8 gives 0. The values do not change.
         self.batch_group, self._key_mask_columns = attention_batch_group, None
-        if self.batch_group is not None and self._sm90_mp is None:
+        if self.batch_group is not None and self._cute_fp16 is None:
             self.key_mask = self.key_mask.contiguous().view(torch.uint8)
         # The tile, once for each object too, checked before any band runs.
         self.tile = attention_tile
@@ -189,26 +188,24 @@ class TriangleAttentionBands:
         return torch.empty((self.heads, n, n), device=device, dtype=self.dtype)
 
     def prepare_bias(self, bias: torch.Tensor):
-        """Stage ``bias`` once when opt-in SM90 mixed-precision attention is active; otherwise return ``bias``."""
-        if self._sm90_mp is None:
+        """Stage ``bias`` once when opt-in SM90 CuTe FP16 attention is active; otherwise return ``bias``."""
+        if self._cute_fp16 is None:
             return bias
-        cfg = self._sm90_mp
-        self._mp_staged = sm90_mp.stage_call_mp(
-            bias, self.dim ** -0.5, self._mp_key_mask_bool,
-            bias_mode=cfg["bias_mode"], key_chunk=cfg["key_chunk"], backend="triton",
+        self._cute_staged = triattn_cute.stage_call_fp16(
+            bias, self.dim ** -0.5, self._cute_key_mask_bool, backend="triton",
         )
-        self._mp_all_bits = sm90.row_flags(self._mp_key_mask_bool)
-        return self._mp_staged
+        self._cute_all_bits = triattn_cute.row_flags(self._cute_key_mask_bool)
+        return self._cute_staged
 
     def finish(self) -> None:
-        """Verify all SM90 mixed-precision band wait statuses once at the end of an operation call."""
-        if self._mp_statuses:
-            bad = sum(int(s.item()) for s in self._mp_statuses)
-            self._mp_statuses.clear()
-            self._mp_staged = None
-            self._mp_all_bits = None
+        """Verify all SM90 CuTe band wait statuses once at the end of an operation call."""
+        if self._cute_statuses:
+            bad = sum(int(s.item()) for s in self._cute_statuses)
+            self._cute_statuses.clear()
+            self._cute_staged = None
+            self._cute_all_bits = None
             if bad != 0:
-                raise RuntimeError(f"SM90 mixed-precision triangle attention reported {bad} band wait failure(s)")
+                raise RuntimeError(f"SM90 CuTe triangle attention reported {bad} band wait failure(s)")
 
     def bias_rows(self, rows, bias, start: int) -> None:
         """Write the pair bias of the untransposed grid's rows ``rows`` ``[R, N, C]``, which start at row
@@ -241,26 +238,22 @@ class TriangleAttentionBands:
                                  fast_variance=self.fast_variance, backend=self.backend)
         q, k, v, gate = proj.split(hd, dim=-1)
         out = torch.empty((*rows.shape[:2], hd), device=rows.device, dtype=rows.dtype)
-        if self._sm90_mp is not None:
+        if self._cute_fp16 is not None:
             call = self.prepare_bias(bias) if isinstance(bias, torch.Tensor) else bias
-            cfg = self._sm90_mp
-            qh, kh, vh, oh = by_head(q), by_head(k), by_head(v), by_head(out)
-            bits = self._mp_all_bits[start:start + band]
-            res = sm90_mp.band_attention_mp(
-                qh, kh, vh, call["staged"], bits, call["key_in_bits"], call["key_val_bits"], oh,
-                scale=dim ** -0.5, key_chunk=cfg["key_chunk"], bias_mode=cfg["bias_mode"],
-                q_in_registers=cfg["q_in_registers"], b_stages=cfg["b_stages"], q_stages=cfg["q_stages"],
-                p_split=cfg["p_split"], row_group=cfg["row_group"], use_sum_mma=cfg["use_sum_mma"],
-                fused_vote=cfg["fused_vote"], dbl_p=cfg["dbl_p"],
-                raw_max=cfg.get("raw_max", False), poly_div=cfg.get("poly_div", 0),
-                fast_wait=cfg.get("fast_wait", False), spec_max=cfg.get("spec_max", False),
-                spec_pp=cfg.get("spec_pp", False), spec_df=cfg.get("spec_df", False),
-                inplace_acc=cfg.get("inplace_acc", False), pre_ex2=cfg.get("pre_ex2", -1),
-                vote_before_wait=cfg.get("vote_before_wait", False), order=cfg["order"],
+            cfg = self._cute_fp16
+            qh = by_head(q).to(torch.float16).contiguous()
+            kh = by_head(k).to(torch.float16).contiguous()
+            vh = by_head(v).to(torch.float16).contiguous()
+            out_f16 = torch.empty((band, heads, n, dim), device=rows.device, dtype=torch.float16)
+            bits = self._cute_all_bits[start:start + band]
+            res = triattn_cute.band_attention_fp16(
+                qh, kh, vh, call["staged"], bits, out_f16, scale=dim ** -0.5, **cfg,
             )
-            self._mp_statuses.append(res["status"])
-            gated_projection(out, gate, self.w_out, residual=rows, out=rows, backend=self.backend)
-            del proj, q, k, v, gate, out, qh, kh, vh, oh
+            self._cute_statuses.append(res["status"])
+            out_band = out_f16.permute(2, 0, 1, 3) if transpose else out_f16.permute(0, 2, 1, 3)
+            gated_projection(out_band.reshape(*rows.shape[:2], hd).to(rows.dtype), gate, self.w_out,
+                             residual=rows, out=rows, backend=self.backend)
+            del proj, q, k, v, gate, out, qh, kh, vh, out_f16, out_band
             return
 
         key_mask = self.key_mask

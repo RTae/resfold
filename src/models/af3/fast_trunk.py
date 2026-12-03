@@ -22,8 +22,8 @@ from src.models.af3 import bind
 from src.models.af3.trunk import MSA_STACK_SCOPE, TRUNK_PAIRFORMER_SCOPE, TrunkOps, _layers
 from src.models.af3.weights import OfficialParams, ParamScope
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH, TILE_SLAB_TOKENS
+from src.runtime.legacy.residency import CopyPlan
 from src.runtime.policy import FastPolicy
-from src.runtime.residency import CopyPlan
 from src.stacks import gpu
 from src.stacks.conventions import TrunkConventions
 from src.stacks.weights import MSABlockWeights, PairformerBlockWeights, PairUpdateWeights

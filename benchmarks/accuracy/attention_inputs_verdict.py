@@ -21,8 +21,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from benchmarks.accuracy._records import NODES, bf16_from_bits
 from benchmarks.accuracy.operation_error import per_vector_errors
-from benchmarks.run.update_margin_probe import NODES, bf16_from_bits
 
 __all__ = ["ARMS", "SLOW_VARIANTS", "exp2_fit", "m2", "read_cell", "reference", "scores", "slow_path_counts",
            "verdicts", "vote_status"]

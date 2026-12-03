@@ -18,7 +18,7 @@ from src.models.af3.modes import (
     select_table,
 )
 from src.runtime.allocator import PYTORCH_DEFAULT as DEFAULT
-from src.runtime.modes import (
+from src.runtime.legacy.modes import (
     GIB,
     device_memory_gib,
 )

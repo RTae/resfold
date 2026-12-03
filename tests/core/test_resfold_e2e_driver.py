@@ -37,6 +37,10 @@ def test_resfold_e2e_cli_help_and_validation():
         cli.main(["e2e", "--help"])
     assert exc.value.code == 0
 
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run"])
+    assert exc.value.code == 2
+
 
 def test_resfold_e2e_driver_multi_length_boltz2_and_openfold3(tmp_path):
     for model in ("boltz2", "openfold3"):

@@ -41,7 +41,7 @@ from src.models.openfold3.config import OpenFold3Config
 from src.models.openfold3.offload import PairRows
 from src.models.openfold3.trunk import Draws, relative_encoding
 from src.models.openfold3.weights import OpenFold3Params, ParamScope
-from src.runtime.modes import check_mode
+from src.runtime.legacy.modes import check_mode
 from src.runtime.packed_logits import (
     DEFAULT_CONTACT_RADIUS,
     DEFAULT_SIGMA_CUT,

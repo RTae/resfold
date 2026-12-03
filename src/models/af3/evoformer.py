@@ -47,6 +47,7 @@ from src.models.af3.trunk import REFERENCE_TRUNK_OPS, TrunkOps
 from src.models.af3.weights import ParamScope
 from src.runtime.host_grid import HostGrid, HostSlabs
 from src.runtime.pair_stream import PairStream
+from src.runtime.resfold import BandStream
 from src.runtime.residual_pair_stream import ResidualPairStream
 
 __all__ = [
@@ -156,7 +157,7 @@ def embed_template_pair(p: ParamScope, batch: Mapping, pair_activations, pair_ma
     dtype = pair_activations.dtype
     asym_id = batch["asym_id"]
     multichain_mask = (asym_id[:, None] == asym_id[None, :]).to(dtype)
-    if isinstance(pair_activations, PairStream):
+    if isinstance(pair_activations, BandStream):
         return template_embedding_streamed(
             p.child("template_embedding"), pair_activations, batch["template_aatype"],
             batch["template_atom_positions"], batch["template_atom_mask"], pair_mask, multichain_mask, ops=ops,
@@ -204,7 +205,7 @@ def embed_single(p: ParamScope, target_feat, prev_single):
 class EvoformerEmbedding:
     """The pairformer's inputs, as ``Evoformer.__call__`` builds them before ``evoformer.py:319``."""
 
-    pair: torch.Tensor | PairStream  # (N, N, 128), or the stream of its host grid (TrunkOps.offload_whole_trunk)
+    pair: torch.Tensor | BandStream  # (N, N, 128), or the stream of its host grid / residual pair stream
     single: torch.Tensor  # (N, 384)
     pair_mask: torch.Tensor  # (N, N), activation dtype
     seq_mask: torch.Tensor  # (N,), activation dtype

@@ -61,8 +61,8 @@ from src.ops.weights import TransitionWeights, TriangleAttentionWeights, Triangl
 from src.runtime import pair_stream as stream_ops
 from src.runtime.host_grid import HostWhole
 from src.runtime.memory import working_copy
-from src.runtime.pair_stream import PairStream
 from src.runtime.policy import FastPolicy
+from src.runtime.resfold import BandStream
 from src.stacks import gpu
 from src.stacks.conventions import TrunkConventions
 from src.stacks.weights import MSABlockWeights, PairformerBlockWeights, PairUpdateWeights
@@ -75,9 +75,9 @@ __all__ = ["MSA_PLACEMENTS", "msa_iteration", "msa_stack", "pair_transition", "p
 MSA_PLACEMENTS = ("device", "pinned")
 
 
-def _check(stream: PairStream, policy: FastPolicy, chained: bool = False) -> None:
-    if not isinstance(stream, PairStream):
-        raise TypeError(f"the streamed stacks take a PairStream, the pair grid in host memory, not {type(stream)}")
+def _check(stream: BandStream, policy: FastPolicy, chained: bool = False) -> None:
+    if not isinstance(stream, BandStream):
+        raise TypeError(f"the streamed stacks take a BandStream, the pair grid streamed in bands, not {type(stream)}")
     if stream.dtype != policy.dtype:
         raise ValueError(f"the pair grid in host memory is {stream.dtype}, the policy computes in {policy.dtype}")
     if chained and stream.slabs is not None:
@@ -85,14 +85,14 @@ def _check(stream: PairStream, policy: FastPolicy, chained: bool = False) -> Non
                          "chained round trips: a chained round trip builds the next whole operand b on the device")
 
 
-def pair_transition(w: TransitionWeights, stream: PairStream, policy: FastPolicy, conventions: TrunkConventions, *,
+def pair_transition(w: TransitionWeights, stream: BandStream, policy: FastPolicy, conventions: TrunkConventions, *,
                     after_band=None):
     """``gpu.transition`` on the pair: the whole update."""
     stream_ops.transition(stream, w, backend=policy.backend, fast_variance=conventions.transition_fast_variance,
                           update_mask=None, band_rows=policy.transition_band_rows, after_band=after_band)
 
 
-def triangle_attention(w: TriangleAttentionWeights, stream: PairStream, pair_mask, *, transpose: bool,
+def triangle_attention(w: TriangleAttentionWeights, stream: BandStream, pair_mask, *, transpose: bool,
                        policy: FastPolicy, conventions: TrunkConventions, bias=None, after_band=None):
     """``gpu.triangle_attention`` with the pair in host memory."""
     stream_ops.triangle_attention(stream, pair_mask, w, transpose=transpose, band_rows=policy.band_rows,
@@ -100,7 +100,7 @@ def triangle_attention(w: TriangleAttentionWeights, stream: PairStream, pair_mas
                                   **conventions.triangle_attention())
 
 
-def triangle_multiplication(w: TriangleMultiplicationWeights, stream: PairStream, pair_mask, *, outgoing: bool,
+def triangle_multiplication(w: TriangleMultiplicationWeights, stream: BandStream, pair_mask, *, outgoing: bool,
                             policy: FastPolicy, conventions: TrunkConventions, operand=None, after_band=None):
     """``gpu.triangle_multiplication`` with the pair in host memory, in the tile schedule when the stream has slabs."""
     stream_ops.triangle_multiplication(stream, pair_mask, w, outgoing=outgoing, band_rows=policy.trimul_band_rows,
@@ -109,7 +109,7 @@ def triangle_multiplication(w: TriangleMultiplicationWeights, stream: PairStream
                                        operand=operand, after_band=after_band, slabs=stream.slabs)
 
 
-def _pair_updates(w: PairUpdateWeights, stream: PairStream, pair_mask, policy: FastPolicy,
+def _pair_updates(w: PairUpdateWeights, stream: BandStream, pair_mask, policy: FastPolicy,
                   conventions: TrunkConventions) -> None:
     """The five pair updates of a block, in ``gpu.pair_updates``'s order, one round trip each."""
     triangle_multiplication(w.triangle_multiplication_outgoing, stream, pair_mask, outgoing=True, policy=policy,
@@ -123,7 +123,7 @@ def _pair_updates(w: PairUpdateWeights, stream: PairStream, pair_mask, policy: F
     pair_transition(w.pair_transition, stream, policy, conventions)
 
 
-def _operand_builder(w: PairUpdateWeights | None, stream: PairStream, pair_mask, policy: FastPolicy,
+def _operand_builder(w: PairUpdateWeights | None, stream: BandStream, pair_mask, policy: FastPolicy,
                      conventions: TrunkConventions):
     """The builder of outgoing triangle multiplication's operand of the block ``w``, or ``None``."""
     if w is None:
@@ -133,7 +133,7 @@ def _operand_builder(w: PairUpdateWeights | None, stream: PairStream, pair_mask,
                                       fast_variance=conventions.triangle_multiplication_fast_variance)
 
 
-def _pair_updates_chained(w: PairUpdateWeights, stream: PairStream, pair_mask, policy: FastPolicy,
+def _pair_updates_chained(w: PairUpdateWeights, stream: BandStream, pair_mask, policy: FastPolicy,
                           conventions: TrunkConventions, *, operand, after_last,
                           chain_starting_bias: bool = True) -> None:
     """The five pair updates of a block as chained round trips (step 5): the passes of the module docstring.
@@ -178,7 +178,7 @@ def _pair_updates_chained(w: PairUpdateWeights, stream: PairStream, pair_mask, p
                        conventions=conventions, bias=bias2.finish(), after_band=transition_then)
 
 
-def _pairformer_iteration(w: PairformerBlockWeights, stream: PairStream, pair_mask, single_act, seq_mask,
+def _pairformer_iteration(w: PairformerBlockWeights, stream: BandStream, pair_mask, single_act, seq_mask,
                           policy: FastPolicy, conventions: TrunkConventions, extra_logit_bias=None):
     """``gpu.pairformer_iteration`` with the pair in host memory. The single track is updated in place."""
     _pair_updates(w.pair, stream, pair_mask, policy, conventions)
@@ -194,7 +194,7 @@ def _pairformer_iteration(w: PairformerBlockWeights, stream: PairStream, pair_ma
     return single_act
 
 
-def _pairformer_iteration_chained(w: PairformerBlockWeights, stream: PairStream, pair_mask, single_act, seq_mask,
+def _pairformer_iteration_chained(w: PairformerBlockWeights, stream: BandStream, pair_mask, single_act, seq_mask,
                                   policy: FastPolicy, conventions: TrunkConventions, *, operands: list,
                                   next_w: PairformerBlockWeights | None = None, extra_logit_bias=None):
     """:func:`_pairformer_iteration` as chained round trips. ``operands`` holds this block's operand, built by the
@@ -221,7 +221,7 @@ def _pairformer_iteration_chained(w: PairformerBlockWeights, stream: PairStream,
 
 
 @torch.no_grad()
-def pairformer_iteration(w: PairformerBlockWeights, stream: PairStream, pair_mask, single_act=None, seq_mask=None,
+def pairformer_iteration(w: PairformerBlockWeights, stream: BandStream, pair_mask, single_act=None, seq_mask=None,
                          *, policy: FastPolicy, conventions: TrunkConventions, chained: bool = False,
                          extra_logit_bias=None):
     """One pairformer block with the pair in host memory, as ``gpu.pairformer_iteration`` computes it. The pair is
@@ -244,7 +244,7 @@ def pairformer_iteration(w: PairformerBlockWeights, stream: PairStream, pair_mas
 
 
 @torch.no_grad()
-def pairformer_stack(blocks: Sequence[PairformerBlockWeights], stream: PairStream, single, pair_mask, seq_mask, *,
+def pairformer_stack(blocks: Sequence[PairformerBlockWeights], stream: BandStream, single, pair_mask, seq_mask, *,
                      policy: FastPolicy, conventions: TrunkConventions, chained: bool = False,
                      extra_logit_bias=None):
     """``gpu.pairformer_stack`` with the pair in host memory. Returns ``(stream, single)``.
@@ -266,7 +266,7 @@ def pairformer_stack(blocks: Sequence[PairformerBlockWeights], stream: PairStrea
     return stream, single
 
 
-def _msa_iteration(w: MSABlockWeights, held: list, stream: PairStream, msa_mask, pair_mask, policy: FastPolicy,
+def _msa_iteration(w: MSABlockWeights, held: list, stream: BandStream, msa_mask, pair_mask, policy: FastPolicy,
                    conventions: TrunkConventions, chained: bool, skip_msa_update: bool, host: HostWhole | None = None):
     """:func:`msa_iteration` on the MSA in ``held``. It takes the MSA out, so no frame keeps the block's input past
     the MSA update: only the new MSA lives during the pair updates. With ``host`` the new MSA waits there during the
@@ -319,7 +319,7 @@ def _msa_iteration(w: MSABlockWeights, held: list, stream: PairStream, msa_mask,
 
 
 @torch.no_grad()
-def msa_iteration(w: MSABlockWeights, msa_act, stream: PairStream, msa_mask, pair_mask, *, policy: FastPolicy,
+def msa_iteration(w: MSABlockWeights, msa_act, stream: BandStream, msa_mask, pair_mask, *, policy: FastPolicy,
                   conventions: TrunkConventions, chained: bool = False, skip_msa_update: bool = False):
     """One MSA block with the pair in host memory, as ``gpu.msa_iteration`` computes it. Returns the new MSA. The
     pair is updated in its grid.
@@ -334,7 +334,7 @@ def msa_iteration(w: MSABlockWeights, msa_act, stream: PairStream, msa_mask, pai
 
 
 @torch.no_grad()
-def msa_stack(blocks: Sequence[MSABlockWeights], msa, stream: PairStream, msa_mask, pair_mask, *,
+def msa_stack(blocks: Sequence[MSABlockWeights], msa, stream: BandStream, msa_mask, pair_mask, *,
               policy: FastPolicy, conventions: TrunkConventions, chained: bool = False,
               msa_placement: str = "device"):
     """``gpu.msa_stack`` with the pair in host memory. Returns ``(msa, stream)``. ``chained`` is that of

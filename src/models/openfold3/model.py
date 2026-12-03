@@ -24,9 +24,11 @@ from src.models.openfold3.heads import check_supported, confidence_heads
 from src.models.openfold3.offload import PLANS, STAGES, residency_from_offload, to_host_grid
 from src.models.openfold3.trunk import FLOAT32_POLICY, Draws, s_input_features, trunk
 from src.models.openfold3.weights import OpenFold3Params
+from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
 from src.runtime.host_grid import HostGrid
+from src.runtime.legacy.offload_list import Offload
+from src.runtime.legacy.residency import CopyPlan, Residency
 from src.runtime.memory import release_cached_blocks
-from src.runtime.offload_list import Offload
 from src.runtime.packed_logits import (
     DEFAULT_CONTACT_RADIUS,
     DEFAULT_SIGMA_CUT,
@@ -34,9 +36,9 @@ from src.runtime.packed_logits import (
     DEFAULT_TIER_U2_3D_FRAC,
 )
 from src.runtime.policy import FastPolicy
-from src.runtime.residency import CopyPlan, Residency
+from src.runtime.resfold import ResFoldConfig
 
-__all__ = ["REFUSED_BATCH_KEYS", "fold", "input_embedding"]
+__all__ = ["REFUSED_BATCH_KEYS", "fold", "input_embedding", "resfold_fold"]
 
 # Batch features that the port does not implement: pocket sampling (benchmarks-models/openfold3/openfold3/core/model/structure/
 # diffusion_module.py:424-480). A true cyclic_mask is refused in trunk.relative_encoding.
@@ -110,6 +112,66 @@ def fold(params: OpenFold3Params, batch: dict, *, policy: FastPolicy = FLOAT32_P
             raise ValueError(f"ResidualPairStream requires torch.bfloat16 policy.dtype, got {policy.dtype}")
     if (use_residual or "trunk" in on) and policy.trimul_band_rows is None:
         raise ValueError("the trunk phase streams triangle multiplication in bands: set FastPolicy.trimul_band_rows")
+    return _fold_body(
+        params,
+        batch,
+        policy=policy,
+        mode=mode,
+        num_recycles=num_recycles,
+        num_samples=num_samples,
+        steps=steps,
+        draws=draws,
+        config=config,
+        heads=heads,
+        on=on,
+        use_residual=use_residual,
+        trunk_depth=copy_plan.depth("trunk"),
+        confidence_depth=copy_plan.depth("confidence"),
+        on_phase=on_phase,
+        confidence_probe=confidence_probe,
+        residual_pair_format=residual_pair_format,
+        residual_read_only_hi_bypass=residual_read_only_hi_bypass,
+        packed_cache=packed_cache,
+        packed_r_cut=packed_r_cut,
+        packed_sigma_cut=packed_sigma_cut,
+        packed_res_keep_frac=packed_res_keep_frac,
+        packed_tier_int4_frac=packed_tier_int4_frac,
+        packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
+        packed_tier_scores=packed_tier_scores,
+        packed_telemetry_out=packed_telemetry_out,
+    )
+
+
+@torch.no_grad()
+def _fold_body(
+    params: OpenFold3Params,
+    batch: dict,
+    *,
+    policy: FastPolicy,
+    mode: str,
+    num_recycles: int | None,
+    num_samples: int | None,
+    steps: int | None,
+    draws: Draws | None,
+    config: OpenFold3Config,
+    heads: bool,
+    on: tuple[str, ...],
+    use_residual: bool,
+    trunk_depth: int,
+    confidence_depth: int,
+    on_phase=None,
+    confidence_probe=None,
+    residual_pair_format: str | None = None,
+    residual_read_only_hi_bypass: bool | None = None,
+    packed_cache: str | None = None,
+    packed_r_cut: float = DEFAULT_CONTACT_RADIUS,
+    packed_sigma_cut: float = DEFAULT_SIGMA_CUT,
+    packed_res_keep_frac: float | None = None,
+    packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+    packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+    packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+    packed_telemetry_out: dict | None = None,
+) -> dict:
     if heads:
         check_supported(params.release, batch)  # before the trunk and the sampler spend the run's GPU time
     draws = draws or Draws()
@@ -125,7 +187,7 @@ def fold(params: OpenFold3Params, batch: dict, *, policy: FastPolicy = FLOAT32_P
         policy=policy,
         config=config,
         offload=on_trunk,
-        prefetch_depth=copy_plan.depth("trunk"),
+        prefetch_depth=trunk_depth,
         residual_pair_format=residual_pair_format,
         residual_read_only_hi_bypass=residual_read_only_hi_bypass,
     )
@@ -160,7 +222,7 @@ def fold(params: OpenFold3Params, batch: dict, *, policy: FastPolicy = FLOAT32_P
             head_out = confidence_heads(params, batch, s_input, s, z, x, policy=policy, probe=confidence_probe,
                                         stream_pairformer=use_residual or ("trunk" in on),
                                         chained=use_residual or ("chained" in on),
-                                        prefetch_depth=copy_plan.depth("confidence"))
+                                        prefetch_depth=confidence_depth)
             if on_phase:
                 on_phase("heads")
         if host is not None:
@@ -169,3 +231,51 @@ def fold(params: OpenFold3Params, batch: dict, *, policy: FastPolicy = FLOAT32_P
         if host is not None:
             host.close()
     return {"si_trunk": s, "zij_trunk": z, "atom_positions_predicted": x, **head_out}
+
+
+@torch.no_grad()
+def resfold_fold(
+    params: OpenFold3Params,
+    batch: dict,
+    cfg: ResFoldConfig = ResFoldConfig(),
+    *,
+    config: OpenFold3Config = OpenFold3Config(),
+    num_recycles: int | None = None,
+    num_samples: int | None = None,
+    steps: int | None = None,
+    draws: Draws | None = None,
+    heads: bool = True,
+    on_phase=None,
+    packed_telemetry_out: dict | None = None,
+) -> dict:
+    """Run OpenFold3 inference under a CPU-GPU split-precision ``ResFoldConfig`` without legacy offload planners."""
+    refused = [key for key in REFUSED_BATCH_KEYS if key in batch]
+    if refused:
+        raise NotImplementedError(f"the port does not implement pocket sampling: {refused}")
+    policy = cfg.fast_policy(dtype=torch.bfloat16)
+    return _fold_body(
+        params,
+        batch,
+        policy=policy,
+        mode="store",
+        num_recycles=num_recycles,
+        num_samples=num_samples,
+        steps=steps,
+        draws=draws,
+        config=config,
+        heads=heads,
+        on=(),
+        use_residual=True,
+        trunk_depth=DEFAULT_PREFETCH_DEPTH,
+        confidence_depth=DEFAULT_PREFETCH_DEPTH,
+        on_phase=on_phase,
+        residual_pair_format=cfg.residual_pair_format,
+        residual_read_only_hi_bypass=cfg.read_only_hi_bypass,
+        packed_cache=cfg.packed_cache,
+        packed_r_cut=cfg.r_cut,
+        packed_sigma_cut=cfg.sigma_cut,
+        packed_res_keep_frac=cfg.res_keep_frac,
+        packed_tier_int4_frac=cfg.tier_int4_frac,
+        packed_tier_u2_3d_frac=cfg.tier_u2_3d_frac,
+        packed_telemetry_out=packed_telemetry_out,
+    )

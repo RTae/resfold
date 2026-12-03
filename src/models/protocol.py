@@ -24,3 +24,6 @@ class ModelEntry(Protocol):
 
     def random_params(self, seed: int = 0) -> Any:
         """Random parameters with the released names, shapes and dtypes, for tests without the weights."""
+
+    def resfold_fold(self, params, batch, cfg: Any = ..., **kwargs) -> dict:
+        """Run one ResFold inference forward under a ``ResFoldConfig``."""

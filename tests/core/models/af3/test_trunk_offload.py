@@ -243,7 +243,7 @@ def test_the_streamed_stacks_equal_the_in_place_stacks_on_the_cpu(params, dtype,
     params = params.to(dtype=dtype)
     _check_stacks(params, 14, _cpu_policy(dtype, 5), "cpu", chained=chained, band_rows=5, seed=3)
     pair, pair_mask, _, _ = _operation_inputs(6, dtype=dtype, device="cpu")
-    with pytest.raises(TypeError, match="PairStream"):
+    with pytest.raises(TypeError, match="BandStream"):
         st.stream_pairformer_stack(params, pair, pair[:, 0, :], pair_mask, pair_mask[0], num_layers=1,
                                    policy=_cpu_policy(dtype, 5))
 

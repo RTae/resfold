@@ -10,7 +10,7 @@ import pytest
 from src.models.af3.offload_rules import RULES as AF3
 from src.models.boltz2.offload_rules import RULES as BOLTZ2
 from src.models.openfold3.offload_rules import RULES as OPENFOLD3
-from src.runtime.offload_list import OffloadError, Rules, parse, reader_name, run_id
+from src.runtime.legacy.offload_list import OffloadError, Rules, parse, reader_name, run_id
 from tests.conftest import REPO
 
 AFTER = "pair:diffusion+confidence"

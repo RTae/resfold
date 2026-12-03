@@ -25,6 +25,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from benchmarks.accuracy._records import NODES, commit
 from benchmarks.accuracy.attention_inputs_verdict import (
     FTZ,
     LOG2E,
@@ -37,8 +38,6 @@ from benchmarks.accuracy.attention_inputs_verdict import (
     staged_bias,
 )
 from benchmarks.accuracy.operation_error import per_vector_errors
-from benchmarks.run.gate_status import commit
-from benchmarks.run.update_margin_probe import NODES
 
 F32 = torch.float32
 KEY_GROUP, SLOT, TOKEN_BLOCK = 32, (128, 32), 64

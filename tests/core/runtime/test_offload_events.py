@@ -21,7 +21,6 @@ from src.runtime.offload_events import (
     set_recorder,
 )
 from tests.conftest import REPO as ROOT
-from tests.helpers.af3_stand_ins import FakeParams, drivers, stand_in  # noqa: F401  (fixtures)
 
 BITS = ROOT / "benchmarks" / "accuracy" / "bits.sh"
 CUDA = torch.cuda.is_available()

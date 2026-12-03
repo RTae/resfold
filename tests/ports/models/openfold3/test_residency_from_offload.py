@@ -5,7 +5,7 @@ import pytest
 
 from src.models.openfold3 import model, offload
 from src.models.openfold3.offload_rules import RULES
-from src.runtime.offload_list import Item, Offload, parse
+from src.runtime.legacy.offload_list import Item, Offload, parse
 from tests.core.models.af3.test_offload_golden import literal
 
 EVERY = "pair:trunk+diffusion+confidence"

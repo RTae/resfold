@@ -6,6 +6,6 @@ trunk or in every phase (``offload.residency_from_offload``). The port has no se
 chain.
 """
 
-from src.runtime.offload_list import Rules
+from src.runtime.legacy.offload_list import Rules
 
 RULES = Rules(items=("pair:diffusion+confidence", "pair:trunk+diffusion+confidence"))

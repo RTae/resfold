@@ -65,9 +65,9 @@ import torch
 
 from src.kernels.constants import TRITON_DIVISIBILITY
 from src.models.af3.offload_rules import RULES as OFFLOAD_RULES
-from src.runtime import offload_list
 from src.runtime.allocator import allocator_name, selecting
-from src.runtime.modes import (
+from src.runtime.legacy import offload_list
+from src.runtime.legacy.modes import (
     GIB,
     ModeDecision,
     ModeError,
@@ -78,7 +78,7 @@ from src.runtime.modes import (
     host_available_gib,
     host_margin_gib,
 )
-from src.runtime.offload_list import Offload, OffloadError
+from src.runtime.legacy.offload_list import Offload, OffloadError
 from src.runtime.packed_logits import PACKED_LOGIT_FORMATS
 
 __all__ = [

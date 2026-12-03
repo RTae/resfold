@@ -19,7 +19,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from src.kernels._triattn_sm90_cute import (
+from src.kernels._cute_sm90_common import (
     BIAS_WARP,
     CONSUMER_REGS,
     DIAG_DRAIN,
@@ -35,18 +35,21 @@ from src.kernels._triattn_sm90_cute import (
     ONES_N8,
     PRODUCER_REGS,
     WG,
+    _tma_tile,
     counter_load,
     decode,
     fence_arrive,
     fence_wait,
     fence_wait_warp,
     global_timer,
+    issue_pv_kblocks,
+    issue_qk_chunk,
     nanosleep,
+    quad_sum_f32,
     release_read,
+    wait_mbar,
     warp_release,
 )
-from src.kernels._triattn_sm90_int8_cute import _tma_tile, quad_sum_f32
-from src.kernels._triattn_sm90_mp_cute import issue_pv_kblocks, issue_qk_chunk, wait_mbar
 from src.kernels.constants import (
     SM90_BLOCKS,
     SM90_FENCE_STEPS,
@@ -55,7 +58,7 @@ from src.kernels.constants import (
     SM90_QUERY_TILE,
     SM90_ROW_GROUP,
 )
-from src.kernels.triattn_sm90 import fail_field
+from src.kernels.triattn_cute import fail_field
 
 TILE_BYTES_FP16 = SM90_QUERY_TILE * DIMS * 2  # 8 KiB per FP16 [128, 32] row tile
 PRODUCER_REGS_RG4, CONSUMER_REGS_RG4 = 32, 112  # 32*128 + 112*512 = 61,440 == 640*96 CTA pool

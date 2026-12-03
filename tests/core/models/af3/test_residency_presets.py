@@ -35,9 +35,9 @@ from src.models.af3.residency import (
     template_output_in_bands,
     with_decision,
 )
-from src.runtime.offload_list import Item, Offload, parse
+from src.runtime.legacy.offload_list import Item, Offload, parse
+from src.runtime.legacy.residency import Residency
 from src.runtime.policy import FastPolicy
-from src.runtime.residency import Residency
 from tests.core.models.af3.test_offload_golden import MODEL
 
 POLICY = PrecisionPolicy()
@@ -293,8 +293,8 @@ def test_each_call_site_reads_the_depth_of_its_stage_on_the_cpu(monkeypatch, ran
     confidence head's reads and stream, the distogram's reads and the sampler's reads, each with its own stage's depth.
     On the CPU a stream copies its bands plainly, so the outputs are those of the default plan."""
     from src.models.af3 import heads
+    from src.runtime.legacy.residency import CopyPlan
     from src.runtime.pair_stream import PairStream
-    from src.runtime.residency import CopyPlan
     from tests.core.models.af3.test_heads_offload import _assert_same_outputs, _flat
     from tests.helpers.af3_stand_ins import synthetic_model_batch
 

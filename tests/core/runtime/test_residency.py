@@ -4,7 +4,7 @@ a residency the bands cannot run. Each model's presets are tested beside the mod
 
 import pytest
 
-from src.runtime.residency import CopyPlan, Residency, TensorPlan
+from src.runtime.legacy.residency import CopyPlan, Residency, TensorPlan
 
 PLANS = (
     TensorPlan("pair", "trunk", "rows+columns", "update"),

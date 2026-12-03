@@ -56,7 +56,7 @@ from src.models.boltz2.weights import ParamScope
 from src.ops import attention as attention_ops
 from src.ops import transition as transition_ops
 from src.runtime.host_grid import band_bounds
-from src.runtime.modes import MODES, check_mode
+from src.runtime.legacy.modes import MODES, check_mode
 from src.runtime.packed_logits import (
     DEFAULT_TIER_INT4_FRAC,
     DEFAULT_TIER_U2_3D_FRAC,

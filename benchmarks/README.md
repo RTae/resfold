@@ -1,6 +1,6 @@
 # Benchmarks
 
-Verify ResFold end-to-end across AF3, Boltz-2, and OpenFold3, measure single model runs, prepare shared benchmark inputs, run kernel probes, score predicted structures, and render figures. Run commands from the repository root, and run all GPU compute, model loads, compilation, and scoring inside approved Slurm jobs.
+Verify ResFold end-to-end across AF3, Boltz-2, and OpenFold3, prepare shared benchmark inputs, run host-device copy probes, score predicted structures, and render figures. Run commands from the repository root, and run all GPU compute, model loads, compilation, and scoring inside approved Slurm jobs.
 
 ## Install
 
@@ -16,9 +16,7 @@ Inside a Slurm job on `fuse`, [cluster/gpu_env.sh](cluster/gpu_env.sh) sets thes
 
 ## How to run
 
-### Run end-to-end verification (`resfold e2e`)
-
-Verify `control_bf16` alongside ResFold arms (`resfold_mxfp8_int4`, `resfold_mxfp8_u2max3d`, `resfold_mxfp8_res`, `resfold_mxfp8_tiered`, `resfold_int4_tiered`) at sequence lengths `2048,4096,8192` using `resfold e2e`:
+Verify `control_bf16` alongside ResFold CPU-GPU split-precision arms (`resfold_mxfp8_int4`, `resfold_mxfp8_u2max3d`, `resfold_mxfp8_res`, `resfold_mxfp8_tiered`, `resfold_int4_tiered`) at sequence lengths `2048,4096,8192` using `resfold e2e`:
 
 1. Run a local CPU smoke check on small deterministic synthetic batches:
 
@@ -42,28 +40,16 @@ Verify `control_bf16` alongside ResFold arms (`resfold_mxfp8_int4`, `resfold_mxf
    ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --mem=240G --open-mode=append --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000 -J resfold-e2e -t 01:00:00 -o /mnt/fuse4_data/tae/measure/logs/resfold-e2e-%j.log /home/tae/resfold/benchmarks/cluster/resfold_e2e_job.sh'
    ```
 
-### Run one configuration (`resfold run`)
-
-Measure a single AF3 or Boltz-2 configuration and write `record.json`, `status.json`, and `run.log` with `resfold run`:
-
-```bash
-uv run resfold run --model af3 --mode recompute --offload pair:trunk+diffusion+confidence --input /mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n1024_c0f97eda2f1f.pkl.zst --samples 1 --passes 1 --steps 20 --warmup 1 --repeats 1 --out runs/test_single
-```
-
-On Slurm, wrap the command with [run_job.sh](run_job.sh) and include `SF_REPO=/home/tae/resfold` plus `--open-mode=append` in `sbatch` so card-guard retries preserve logs and execute the cluster checkout cleanly. Pass `--dry-run` to print the resolved runner command without running it.
-
 ## Benchmark
 
-Prepare inputs on a CPU job, score predicted structures, and collect records with [collect.py](collect.py):
+Prepare inputs on a CPU job, score predicted structures, and inspect numerical output differences with standalone benchmark utilities:
 
 ```bash
 bash benchmarks/inputs/prepare_inputs.sh --fold-inputs FOLD_INPUTS_DIR --out OUT_DIR --complexes 8AQL --dry-run
 bash benchmarks/accuracy/score.sh all AF3:RUN_DIR:TARGETS.tsv
-uv run python benchmarks/collect.py runs RUNS_DIR --out runs.csv --ceilings ceilings.csv
-uv run python benchmarks/collect.py ratio RUN_A RUN_B --metric time --quantity seconds --forward warm
 ```
 
-Report primary `max_memory_allocated` alongside secondary `max_memory_reserved` per named stage, synchronize before reading timers, and pair timing comparisons within one job on one card. Use [accuracy/compare_outputs.py](accuracy/compare_outputs.py) for numerical output comparisons and [accuracy/verdict.py](accuracy/verdict.py) for accuracy gates.
+Report primary `max_memory_allocated` alongside secondary `max_memory_reserved` per named stage, synchronize before reading timers, and pair timing comparisons within one job on one card. Use [accuracy/compare_outputs.py](accuracy/compare_outputs.py) for numerical output comparisons and [accuracy/verdict.py](accuracy/verdict.py) for accuracy checks.
 
 Source [cluster/job_monitor.sh](cluster/job_monitor.sh) inside a job to sample GPU state (`SF_CARD_BUS`) and detect PCIe link drops. Use [cluster/cuda_tool.sh](cluster/cuda_tool.sh) to resolve `nsys` or `ncu`, [cluster/node_load.sh](cluster/node_load.sh) to sample node CPU load, and [cluster/pcie_probe.py](cluster/pcie_probe.py) to measure pinned host-device transfer rates inside an approved GPU job.
 
@@ -73,16 +59,16 @@ Source [cluster/job_monitor.sh](cluster/job_monitor.sh) inside a job to sample G
 | --- | --- | --- |
 | `cluster/` | Hardware table, PCIe card guard, GPU env, and Slurm E2E job script | [cluster/README.md](cluster/README.md) |
 | `inputs/` | Target selection, ColabFold MSA queries, cropping, AF3 featurization, mmCIF export | [inputs/README.md](inputs/README.md) |
-| `run/` | Multi-length E2E verifier, `resfold run`, per-model runners, records, and probes | [run/README.md](run/README.md) |
-| `accuracy/` | Structure and ligand scorers, geometry counters, target tables, verdict checks | [accuracy/score.sh](accuracy/score.sh) |
-| `kernels/` | Triangle-attention timing harnesses, SM90 probes, and offload copy bench | [kernels/README.md](kernels/README.md) |
+| `run/` | Multi-length ResFold E2E verifier (`resfold e2e`) | [run/README.md](run/README.md) |
+| `accuracy/` | Structure and ligand scorers, numerical comparators, target tables, verdict checks | [accuracy/score.sh](accuracy/score.sh) |
+| `kernels/` | Host-device band copy timing and shared CUDA timing helpers | [kernels/README.md](kernels/README.md) |
 | `figures/` | `figures4papers` style rules and plotting scripts | [figures/README.md](figures/README.md) |
 
 ## Test
 
-Run accuracy, bucket, and E2E driver checks locally, or run CUDA/Triton kernel suites inside an approved Slurm GPU job:
+Run shell syntax, accuracy, and E2E driver checks locally, or run CUDA and Triton kernel suites inside an approved Slurm GPU job:
 
 ```bash
-bash -n benchmarks/run_job.sh benchmarks/cluster/resfold_e2e_job.sh benchmarks/inputs/prepare_inputs.sh benchmarks/accuracy/score.sh
+bash -n benchmarks/cluster/resfold_e2e_job.sh benchmarks/inputs/prepare_inputs.sh benchmarks/accuracy/score.sh
 uv run pytest tests/core/test_resfold_e2e_driver.py tests/accuracy/
 ```

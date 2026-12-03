@@ -40,6 +40,7 @@ from src.runtime.host_grid import HostGrid, lockstep
 from src.runtime.memory import release_cached_blocks
 from src.runtime.pair_stream import PairStream
 from src.runtime.policy import FastPolicy
+from src.runtime.resfold import BandStream
 from src.runtime.residual_pair_stream import ResidualPairStream
 from src.stacks import gpu, host
 from src.stacks.conventions import TrunkConventions
@@ -162,7 +163,7 @@ def msa_module(params, z, s_inputs, feats, msa_indices, *, num_blocks: int = 4, 
     token = feats["token_pad_mask"].float()
     pair_mask = token[:, :, None] * token[:, None, :]
     blocks = [msa_block(params.scope(f"{MSA_MODULE}.layers.{i}")) for i in range(num_blocks)]
-    if isinstance(z, PairStream):
+    if isinstance(z, BandStream):
         # The MSA stack keeps one round trip per operation: Boltz-2's block order does not chain (src/stacks/host.py).
         _, stream = host.msa_stack(blocks, m[0], z, msa_mask[0].float(), pair_mask[0], policy=policy,
                                    conventions=BOLTZ2_TRUNK_CONVENTIONS)

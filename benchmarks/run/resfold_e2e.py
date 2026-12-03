@@ -31,20 +31,16 @@ from src.models.af3 import (
     OfficialAF3Config,
 )
 from src.models.af3 import (
-    PrecisionPolicy as AF3PrecisionPolicy,
-)
-from src.models.af3 import (
     load_official_params as load_af3_params,
 )
 from src.models.af3 import (
     random_official_params as random_af3_params,
 )
 from src.models.af3.features import atom_cross_att_gathers, batch_from_arrays, padded_num_atoms
-from src.models.af3.model import Model as AF3Model
+from src.models.af3.model import resfold_fold as af3_resfold_fold
 from src.models.boltz2 import diffusion as boltz2_dm
 from src.models.boltz2 import model as boltz2_model
 from src.models.boltz2.config import Boltz2Config
-from src.models.boltz2.offload_rules import RULES as BOLTZ2_RULES
 from src.models.boltz2.weights import (
     _committed_inventory as boltz2_committed_inventory,
 )
@@ -59,7 +55,6 @@ from src.models.openfold3.config import DEFAULT_RELEASE as OF3_DEFAULT_RELEASE
 from src.models.openfold3.config import RELEASES as OF3_RELEASES
 from src.models.openfold3.config import OpenFold3Config
 from src.models.openfold3.offload import PAIR_INPUTS as OF3_PAIR_INPUTS
-from src.models.openfold3.offload_rules import RULES as OF3_RULES
 from src.models.openfold3.trunk import Draws as OF3Draws
 from src.models.openfold3.trunk import unbatch as of3_unbatch
 from src.models.openfold3.weights import (
@@ -72,8 +67,6 @@ from src.models.openfold3.weights import (
     random_params as random_of3_params,
 )
 from src.runtime.allocator import allocator_in_effect
-from src.runtime.memory import close_pair, restore_pair
-from src.runtime.offload_list import parse as parse_offload
 from src.runtime.packed_logits import (
     DEFAULT_CONTACT_RADIUS,
     DEFAULT_RES_KEEP_FRAC,
@@ -82,6 +75,7 @@ from src.runtime.packed_logits import (
     DEFAULT_TIER_U2_3D_FRAC,
 )
 from src.runtime.policy import FastPolicy
+from src.runtime.resfold import ResFoldConfig
 
 GIB = float(2**30)
 MODELS = ("af3", "boltz2", "openfold3")
@@ -479,11 +473,10 @@ def _drift_metrics(
     }
 
 
-def _run_af3_once(
+def _run_af3_legacy_control(
     params,
     config: OfficialAF3Config,
     batch: dict[str, torch.Tensor],
-    arm: ArmSpec,
     *,
     backend: str,
     band_rows: int,
@@ -492,13 +485,12 @@ def _run_af3_once(
     steps: int,
     samples: int,
     seed: int,
-    packed_r_cut: float,
-    packed_sigma_cut: float,
-    packed_res_keep_frac: float | None,
-    packed_tier_int4_frac: float,
-    packed_tier_u2_3d_frac: float,
     device: torch.device,
 ) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
+    from src.models.af3 import PrecisionPolicy as AF3PrecisionPolicy
+    from src.models.af3.model import Model as AF3Model
+    from src.runtime.memory import close_pair, restore_pair
+
     policy = FastPolicy(
         backend=backend,
         dtype=torch.bfloat16,
@@ -512,9 +504,7 @@ def _run_af3_once(
         fast_policy=policy,
         offload_whole_trunk=True,
         offload_whole_chained=True,
-        residual_pair_format=arm.residual_pair_format,
     )
-    telemetry: dict[str, Any] = {}
     sampling: dict[str, Any] = {
         "num_steps": steps,
         "num_samples": samples,
@@ -522,32 +512,19 @@ def _run_af3_once(
         "token_bias_projection": "triton",
         "band_rows": band_rows,
         "offload_whole": True,
+        "cache_dtype": torch.bfloat16,
     }
-    if arm.packed_cache is None:
-        sampling["cache_dtype"] = torch.bfloat16
-    else:
-        sampling.update({
-            "packed_cache": arm.packed_cache,
-            "packed_r_cut": packed_r_cut,
-            "packed_sigma_cut": packed_sigma_cut,
-            "packed_res_keep_frac": packed_res_keep_frac,
-            "packed_tier_int4_frac": packed_tier_int4_frac,
-            "packed_tier_u2_3d_frac": packed_tier_u2_3d_frac,
-            "packed_telemetry_out": telemetry,
-        })
-
     tracker = _PhaseTracker(device)
     tracker.start_run()
     gen = torch.Generator(device=device).manual_seed(seed)
     gathers = model.atom_gathers(batch)
     embeddings = model.run_trunk(batch, num_recycles=recycles, generator=gen, gathers=gathers)
     tracker.mark("trunk")
-    diff_kw = dict(sampling)
     if gathers is not None:
-        diff_kw.setdefault("gathers", gathers)
-    diff_kw["generator"] = gen
+        sampling.setdefault("gathers", gathers)
+    sampling["generator"] = gen
     try:
-        diff_out = model.sample_diffusion(batch, embeddings, **diff_kw)
+        diff_out = model.sample_diffusion(batch, embeddings, **sampling)
         tracker.mark("diffusion")
         restore_pair(embeddings, embeddings["single"].device)
         confidence = model.confidence_heads(batch, embeddings, diff_out["atom_positions"])
@@ -558,38 +535,32 @@ def _run_af3_once(
         close_pair(embeddings)
     coords = _extract_coords("af3", out)
     del out, embeddings, confidence, distogram, diff_out
-    return coords, telemetry, tracker
+    return coords, {}, tracker
 
 
-def _run_boltz2_once(
+def _run_boltz2_legacy_control(
     params,
     config: Boltz2Config,
     feats: dict[str, torch.Tensor],
-    arm: ArmSpec,
     *,
     backend: str,
     band_rows: int,
+    trimul_band: int,
     recycles: int,
     steps: int,
     samples: int,
     seed: int,
-    packed_r_cut: float,
-    packed_sigma_cut: float,
-    packed_res_keep_frac: float | None,
-    packed_tier_int4_frac: float,
-    packed_tier_u2_3d_frac: float,
     device: torch.device,
 ) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
-    precision = boltz2_model.Boltz2Precision("native", backend=backend, band_rows=band_rows)
-    mode = "recompute" if arm.packed_cache is None else "store"
-    offload = (
-        parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode=mode)
-        if arm.residual_pair_format is None
-        else parse_offload("none", BOLTZ2_RULES, mode=mode)
+    from src.models.boltz2.offload_rules import RULES as BOLTZ2_RULES
+    from src.runtime.legacy.offload_list import parse as parse_offload
+
+    precision = boltz2_model.Boltz2Precision(
+        "native", backend=backend, band_rows=band_rows, trimul_band_rows=trimul_band
     )
+    offload = parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode="recompute")
     msa_indices = boltz2_model.msa_indices_for_passes(feats, recycles + 1, torch.Generator().manual_seed(seed))
     draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(seed + 1))
-    telemetry: dict[str, Any] = {}
     tracker = _PhaseTracker(device)
     tracker.start_run()
     out = boltz2_model.fold(
@@ -600,28 +571,67 @@ def _run_boltz2_once(
         samples=samples,
         msa_indices=msa_indices,
         draws=draws,
-        mode=mode,
+        mode="recompute",
         precision=precision,
         config=config,
         offload=offload,
         phase_hook=tracker.mark,
-        residual_pair_format=arm.residual_pair_format,
-        packed_cache=arm.packed_cache,
-        packed_r_cut=packed_r_cut,
-        packed_sigma_cut=packed_sigma_cut,
-        packed_res_keep_frac=packed_res_keep_frac,
-        packed_tier_int4_frac=packed_tier_int4_frac,
-        packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
-        packed_telemetry_out=telemetry,
     )
     coords = _extract_coords("boltz2", out)
     del out
-    return coords, telemetry, tracker
+    return coords, {}, tracker
 
 
-def _run_of3_once(
+def _run_of3_legacy_control(
     params,
     config: OpenFold3Config,
+    batch: dict[str, torch.Tensor],
+    *,
+    backend: str,
+    band_rows: int,
+    trimul_band: int,
+    recycles: int,
+    steps: int,
+    samples: int,
+    seed: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
+    from src.models.openfold3.offload_rules import RULES as OF3_RULES
+    from src.runtime.legacy.offload_list import parse as parse_offload
+
+    policy = FastPolicy(
+        backend=backend,
+        dtype=torch.float32,
+        band_rows=band_rows,
+        trimul_band_rows=trimul_band,
+    )
+    offload = parse_offload("pair:trunk+diffusion+confidence", OF3_RULES, mode="recompute")
+    draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(seed + 1))
+    tracker = _PhaseTracker(device)
+    tracker.start_run()
+    out = openfold3_model.fold(
+        params,
+        batch,
+        policy=policy,
+        mode="recompute",
+        offload=offload,
+        num_recycles=recycles,
+        num_samples=samples,
+        steps=steps,
+        draws=draws,
+        config=config,
+        heads=True,
+        on_phase=tracker.mark,
+    )
+    coords = _extract_coords("openfold3", out)
+    del out
+    return coords, {}, tracker
+
+
+def _run_resfold_arm(
+    model_name: str,
+    params,
+    config,
     batch: dict[str, torch.Tensor],
     arm: ArmSpec,
     *,
@@ -639,46 +649,68 @@ def _run_of3_once(
     packed_tier_u2_3d_frac: float,
     device: torch.device,
 ) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
-    is_control = arm.residual_pair_format is None
-    policy = FastPolicy(
-        backend=backend,
-        dtype=torch.float32 if is_control else torch.bfloat16,
+    assert arm.residual_pair_format is not None and arm.packed_cache is not None
+    cfg = ResFoldConfig(
+        residual_pair_format=arm.residual_pair_format,
+        packed_cache=arm.packed_cache,
+        r_cut=packed_r_cut,
+        sigma_cut=packed_sigma_cut,
+        res_keep_frac=packed_res_keep_frac,
+        tier_int4_frac=packed_tier_int4_frac,
+        tier_u2_3d_frac=packed_tier_u2_3d_frac,
         band_rows=band_rows,
         trimul_band_rows=trimul_band,
+        backend=backend,
     )
-    mode = "recompute" if arm.packed_cache is None else "store"
-    offload = (
-        parse_offload("pair:trunk+diffusion+confidence", OF3_RULES, mode=mode)
-        if is_control
-        else parse_offload("none", OF3_RULES, mode=mode)
-    )
-    draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(seed + 1))
     telemetry: dict[str, Any] = {}
     tracker = _PhaseTracker(device)
     tracker.start_run()
-    out = openfold3_model.fold(
-        params,
-        batch,
-        policy=policy,
-        mode=mode,
-        offload=offload,
-        num_recycles=recycles,
-        num_samples=samples,
-        steps=steps,
-        draws=draws,
-        config=config,
-        heads=True,
-        on_phase=tracker.mark,
-        residual_pair_format=arm.residual_pair_format,
-        packed_cache=arm.packed_cache,
-        packed_r_cut=packed_r_cut,
-        packed_sigma_cut=packed_sigma_cut,
-        packed_res_keep_frac=packed_res_keep_frac,
-        packed_tier_int4_frac=packed_tier_int4_frac,
-        packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
-        packed_telemetry_out=telemetry,
-    )
-    coords = _extract_coords("openfold3", out)
+    if model_name == "af3":
+        gen = torch.Generator(device=device).manual_seed(seed)
+        out = af3_resfold_fold(
+            params,
+            batch,
+            cfg,
+            config=config,
+            num_recycles=recycles,
+            num_samples=samples,
+            steps=steps,
+            generator=gen,
+            on_phase=tracker.mark,
+            packed_telemetry_out=telemetry,
+        )
+    elif model_name == "boltz2":
+        msa_indices = boltz2_model.msa_indices_for_passes(batch, recycles + 1, torch.Generator().manual_seed(seed))
+        draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(seed + 1))
+        out = boltz2_model.resfold_fold(
+            params,
+            batch,
+            cfg,
+            config=config,
+            recycling_steps=recycles,
+            sampling_steps=steps,
+            samples=samples,
+            msa_indices=msa_indices,
+            draws=draws,
+            phase_hook=tracker.mark,
+            packed_telemetry_out=telemetry,
+        )
+    else:
+        draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(seed + 1))
+        out = openfold3_model.resfold_fold(
+            params,
+            batch,
+            cfg,
+            config=config,
+            num_recycles=recycles,
+            num_samples=samples,
+            steps=steps,
+            draws=draws,
+            heads=True,
+            on_phase=tracker.mark,
+            packed_telemetry_out=telemetry,
+        )
+    coords = _extract_coords(model_name, out)
     del out
     return coords, telemetry, tracker
 
@@ -739,7 +771,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steps", type=int, default=3, help="Diffusion steps")
     p.add_argument("--samples", type=int, default=1, help="Diffusion samples")
     p.add_argument("--band-rows", type=int, default=64, help="Pair-row band size")
-    p.add_argument("--trimul-band", type=int, default=256, help="Triangle-multiplication band size (AF3 & OpenFold3)")
+    p.add_argument("--trimul-band", type=int, default=256, help="Triangle-multiplication band size")
     p.add_argument("--seed", type=int, default=42, help="Shared PRNG seed across arms")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu", help="Target torch device")
     p.add_argument("--backend", default="auto", choices=("auto", "torch", "triton"), help="Attention & kernel backend")
@@ -903,26 +935,29 @@ def main(argv: list[str] | None = None) -> int:
     def run_arm(arm: ArmSpec, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
         if device.type == "cuda":
             torch.cuda.empty_cache()
-        if args.model == "af3":
-            return _run_af3_once(
-                params, config, batch, arm,
+        if arm.residual_pair_format is None:
+            if args.model == "af3":
+                return _run_af3_legacy_control(
+                    params, config, batch,
+                    backend=backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
+                    recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
+                    device=device,
+                )
+            if args.model == "boltz2":
+                return _run_boltz2_legacy_control(
+                    params, config, batch,
+                    backend=backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
+                    recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
+                    device=device,
+                )
+            return _run_of3_legacy_control(
+                params, config, batch,
                 backend=backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
                 recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
-                packed_r_cut=args.r_cut, packed_sigma_cut=args.sigma_cut,
-                packed_res_keep_frac=args.res_keep_frac, packed_tier_int4_frac=args.tier_int4_frac,
-                packed_tier_u2_3d_frac=args.tier_u2_3d_frac, device=device,
+                device=device,
             )
-        if args.model == "boltz2":
-            return _run_boltz2_once(
-                params, config, batch, arm,
-                backend=backend, band_rows=args.band_rows,
-                recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
-                packed_r_cut=args.r_cut, packed_sigma_cut=args.sigma_cut,
-                packed_res_keep_frac=args.res_keep_frac, packed_tier_int4_frac=args.tier_int4_frac,
-                packed_tier_u2_3d_frac=args.tier_u2_3d_frac, device=device,
-            )
-        return _run_of3_once(
-            params, config, batch, arm,
+        return _run_resfold_arm(
+            args.model, params, config, batch, arm,
             backend=backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
             recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
             packed_r_cut=args.r_cut, packed_sigma_cut=args.sigma_cut,
@@ -998,7 +1033,7 @@ def main(argv: list[str] | None = None) -> int:
             "steps": int(args.steps),
             "samples": int(args.samples),
             "band_rows": int(args.band_rows),
-            "trimul_band": int(args.trimul_band) if args.model != "boltz2" else boltz2_model.TRUNK_TRIMUL_BAND_ROWS,
+            "trimul_band": int(args.trimul_band),
             "seed": int(args.seed),
             "r_cut": float(args.r_cut),
             "sigma_cut": float(args.sigma_cut),

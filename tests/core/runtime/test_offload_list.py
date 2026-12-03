@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from src.runtime.offload_list import (
+from src.runtime.legacy.offload_list import (
     Item,
     Offload,
     OffloadError,
@@ -256,7 +256,7 @@ def test_the_flags_follow_the_rules_and_take_no_old_flag():
 
 def test_the_module_loads_by_path_without_torch():
     code = ("import importlib.util, sys\n"
-            f"spec = importlib.util.spec_from_file_location('offload_list', {str(REPO / 'src/runtime/offload_list.py')!r})\n"
+            f"spec = importlib.util.spec_from_file_location('offload_list', {str(REPO / 'src/runtime/legacy/offload_list.py')!r})\n"
             "module = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(module)\n"
             "assert module.run_id('', 'store', module.parse('pair:diffusion', module.Rules(('pair:diffusion',)), "

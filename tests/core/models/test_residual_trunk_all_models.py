@@ -14,7 +14,7 @@ from src.models.boltz2.offload_rules import RULES as BOLTZ2_RULES
 from src.models.openfold3 import model as openfold3_model
 from src.models.openfold3.trunk import FLOAT32_POLICY as OF3_FLOAT32_POLICY
 from src.models.openfold3.trunk import Draws as OF3Draws
-from src.runtime.offload_list import Offload, parse
+from src.runtime.legacy.offload_list import Offload, parse
 from src.runtime.policy import FastPolicy
 from tests.helpers.af3_stand_ins import synthetic_model_batch
 from tests.helpers.boltz2_batch import SMALL_CONFIG as BOLTZ2_SMALL_CONFIG
