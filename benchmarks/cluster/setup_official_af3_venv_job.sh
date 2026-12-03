@@ -2,7 +2,7 @@
 # Slurm job to build a dedicated AlphaFold 3 runtime venv on scratch from resfold's pinned submodule.
 #
 # Submit after owner approval on fuse3 (logs, uv caches, and venv stay under /mnt/fuse4_data/tae):
-#   ssh -n fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=128G --open-mode=append -t 01:00:00 -J setup-af3-venv -o /mnt/fuse4_data/tae/logs/setup-af3-venv-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-one /home/tae/resfold/benchmarks/cluster/setup_official_af3_venv_job.sh'
+#   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=128G --open-mode=append -t 01:00:00 -J setup-af3-venv -o /mnt/fuse4_data/tae/logs/setup-af3-venv-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000 /home/tae/resfold/benchmarks/cluster/setup_official_af3_venv_job.sh'
 
 set -euo pipefail
 
@@ -44,12 +44,12 @@ fi
 }
 
 # Symlink pinned AF3 CCD resources instead of regenerating CCD with build_data.
-AF3_CCD_RESOURCE_DIR="${AF3_CCD_RESOURCE_DIR:-$SCRATCH/alphafold3/resources/c0f97eda2f1f}"
+AF3_RESOURCE_DIR="${AF3_RESOURCE_DIR:-${AF3_CCD_RESOURCE_DIR:-$SCRATCH/alphafold3/resources/c0f97eda2f1f}}"
 CONVERTERS_DIR="$AF3_REPO/src/alphafold3/constants/converters"
-if [[ -d "$AF3_CCD_RESOURCE_DIR" && -d "$CONVERTERS_DIR" ]]; then
+if [[ -d "$AF3_RESOURCE_DIR" && -d "$CONVERTERS_DIR" ]]; then
   for pickle_name in ccd.pickle chemical_component_sets.pickle; do
-    if [[ -f "$AF3_CCD_RESOURCE_DIR/$pickle_name" ]]; then
-      ln -sfn "$AF3_CCD_RESOURCE_DIR/$pickle_name" "$CONVERTERS_DIR/$pickle_name"
+    if [[ -f "$AF3_RESOURCE_DIR/$pickle_name" ]]; then
+      ln -sfn "$AF3_RESOURCE_DIR/$pickle_name" "$CONVERTERS_DIR/$pickle_name"
     fi
   done
 fi
@@ -61,23 +61,50 @@ echo "AF3 repo: $AF3_REPO ($ACTUAL_COMMIT)"
 echo "AF3 venv: $AF3_VENV"
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,pci.bus_id,memory.total,driver_version --format=csv,noheader
 
-UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --project "$AF3_REPO"
+"$UV" venv --clear --python 3.12 "$AF3_VENV"
+
+CPP_SO_NAME="cpp.cpython-312-x86_64-linux-gnu.so"
+CPP_SO_CACHED="$AF3_RESOURCE_DIR/$CPP_SO_NAME"
+if [[ -n "${AF3_PREBUILT_CPP_SO:-}" && -f "$AF3_PREBUILT_CPP_SO" && ! -f "$CPP_SO_CACHED" ]]; then
+  mkdir -p "$AF3_RESOURCE_DIR"
+  cp -p "$AF3_PREBUILT_CPP_SO" "$CPP_SO_CACHED"
+fi
+if [[ -f "$CPP_SO_CACHED" ]]; then
+  CPP_SO_SRC="$CPP_SO_CACHED"
+elif [[ -n "${AF3_PREBUILT_CPP_SO:-}" && -f "$AF3_PREBUILT_CPP_SO" ]]; then
+  CPP_SO_SRC="$AF3_PREBUILT_CPP_SO"
+else
+  CPP_SO_SRC=""
+fi
+
+if [[ -n "$CPP_SO_SRC" ]]; then
+  echo "Using prebuilt AF3 C++ extension ($ACTUAL_COMMIT): $CPP_SO_SRC"
+  UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --python 3.12 --no-install-project --project "$AF3_REPO"
+  SITE_PKGS="$("$AF3_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+  printf '%s\n' "$AF3_REPO/src" > "$SITE_PKGS/alphafold3.pth"
+  ln -sfn "$CPP_SO_SRC" "$AF3_REPO/src/alphafold3/$CPP_SO_NAME"
+else
+  UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --python 3.12 --project "$AF3_REPO"
+fi
 
 # Verify alphafold3 (including compiled C++ ext), pinned CCD, and GPU JAX bf16 matmul.
-PYTHONPATH="$AF3_REPO" "$AF3_VENV/bin/python" - "$AF3_REPO" "$AF3_CCD_RESOURCE_DIR" <<'PY'
+PYTHONPATH="$AF3_REPO" "$AF3_VENV/bin/python" - "$AF3_REPO" "$AF3_RESOURCE_DIR" <<'PY'
 import inspect
 import sys
 from pathlib import Path
 
-import alphafold3.cpp  # noqa: F401
+assert sys.version_info[:2] == (3, 12), f"Expected Python 3.12, got {sys.version}"
+
+import alphafold3.cpp as af3_cpp
 import alphafold3.model.model as m
 import jax
 import jax.numpy as jnp
 
 af3_repo = Path(sys.argv[1]).resolve()
-ccd_resource_dir = Path(sys.argv[2])
+resource_dir = Path(sys.argv[2])
 mod_file = Path(inspect.getfile(m)).resolve()
 devs = jax.devices()
+print("python", sys.version.split()[0], "cpp", af3_cpp.__file__)
 print("jax", jax.__version__, devs)
 print("af3", mod_file)
 if not mod_file.is_relative_to(af3_repo):
@@ -86,7 +113,7 @@ if not any(d.platform == "gpu" for d in devs):
     raise SystemExit(f"ERROR: no GPU visible to JAX: {devs}")
 
 ccd_pickle = af3_repo / "src" / "alphafold3" / "constants" / "converters" / "ccd.pickle"
-if (ccd_resource_dir / "ccd.pickle").is_file() and not ccd_pickle.is_file():
+if (resource_dir / "ccd.pickle").is_file() and not ccd_pickle.is_file():
     raise SystemExit(f"ERROR: expected pinned ccd.pickle symlink at {ccd_pickle}")
 
 gpu_devs = [d for d in devs if d.platform == "gpu"]
