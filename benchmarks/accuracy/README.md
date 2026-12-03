@@ -1,13 +1,13 @@
 # Accuracy scoring and official baselines
 
-This folder scores protein structure predictions and runs unmodified official inference baselines for AlphaFold 3, Boltz-2, and OpenFold3. The official adapters execute native upstream repositories pinned in [.gitmodules](../../.gitmodules) under `benchmarks-models/` to establish compute time, peak memory, TM-score, CA lDDT, and local covalent geometry baselines against experimental structures.
+This folder scores protein structure predictions and runs unmodified official inference baselines for AlphaFold 3, Boltz-2, OpenFold3, and BioNeMo Inference Runtime (`bioir` for Boltz-2 and OpenFold3). The official adapters execute native upstream repositories pinned in [.gitmodules](../../.gitmodules) under `benchmarks-models/` to establish compute time, peak memory, TM-score, CA lDDT, and local covalent geometry baselines against experimental structures.
 
 ## Install
 
 Initialize the upstream model checkouts on the login or local workstation before submitting cluster jobs, and keep model weights and virtual environments on cluster scratch paths documented in [cluster README](../cluster/README.md):
 
 ```bash
-git submodule update --init benchmarks-models/alphafold3 benchmarks-models/boltz2 benchmarks-models/openfold3
+git submodule update --init benchmarks-models/alphafold3 benchmarks-models/boltz2 benchmarks-models/openfold3 benchmarks-models/bioir
 ```
 
 Each upstream runtime uses its own environment on `fuse`:
@@ -15,6 +15,7 @@ Each upstream runtime uses its own environment on `fuse`:
 - AlphaFold 3 uses `/mnt/fuse4_data/tae/venvs/bench_v2/alphafold3/bin/python` (built on `fuse3` via [setup_official_af3_venv_job.sh](../cluster/setup_official_af3_venv_job.sh)), checkout `benchmarks-models/alphafold3`, and weights directory `/mnt/fuse4_data/tae/alphafold3-weights` (holding `af3.bin.zst`).
 - Boltz-2 (`v2.2.1`) uses `/mnt/fuse4_data/tae/venvs/bench_v2/boltz2-sm120/bin/python` (built on `fuse3` via [setup_official_boltz2_venv_job.sh](../cluster/setup_official_boltz2_venv_job.sh) for Blackwell `sm_120`), checkout `benchmarks-models/boltz2`, and cache directory `/mnt/fuse4_data/tae/weights/bench_v2/boltz2`.
 - OpenFold3 (`0.4.3`) uses `/mnt/fuse4_data/tae/venvs/bench_v2/openfold3-p2-0.4.3/bin/python`, checkout `benchmarks-models/openfold3`, and weights directory `/mnt/fuse4_data/tae/weights/bench_v2/openfold3` (`of3-p2-155k.pt` and `components.bcif`).
+- BioNeMo Inference Runtime (`bioir v0.2.2`) uses `/mnt/fuse4_data/tae/venvs/bench_v2/bioir-0.2.2/bin/python` (built on `fuse3` via [setup_official_bioir_venv_job.sh](../cluster/setup_official_bioir_venv_job.sh) binding `_cutedsl_kernels` from `bionemo-ir==0.2.2` to `benchmarks-models/bioir` via `.pth`), shared offline Boltz-2 / OpenFold3 weights, and `/mnt/fuse4_data/tae/bioir-two-models-20261005-v011/assets/ccd.pkl` for Boltz-2 (`BOLTZ_CCD_PATH`).
 - CPU scoring and reference cropping use `/mnt/fuse4_data/tae/venvs/boltz-cp-scoring/bin/python` and `/mnt/fuse4_data/tae/tools/USalign/USalign`.
 
 ## How to run
@@ -33,7 +34,7 @@ ssh -n fuse 'sbatch -p Star --nodelist=fuse3 --cpus-per-task=8 --mem=64G -t 02:0
 
 ### Run
 
-Submit a GPU Slurm job on the `fuse3` RTX PRO 6000 (`pro6000-one`) so each `(model, target, seed)` cell runs in an isolated process via [af3.py](../../tools/official_baseline/af3.py), [boltz2.py](../../tools/official_baseline/boltz2.py), and [openfold3.py](../../tools/official_baseline/openfold3.py). When pre-featurized `*_seed-1_example.pkl.zst` files exist under `af3_features/`, seed `1` reuses them; other seeds featurize directly from `fold_input.json`. With `BASELINE_STOP_AFTER_OOM=1` (`--stop-after-oom`), a model stops launching larger targets for that seed after its first GPU OOM and records explicit `skipped_after_oom` rows.
+Submit a GPU Slurm job on the `fuse3` RTX PRO 6000 (`pro6000-one`) so each `(model, target, seed)` cell runs in an isolated process via [af3.py](../../tools/official_baseline/af3.py), [boltz2.py](../../tools/official_baseline/boltz2.py), [openfold3.py](../../tools/official_baseline/openfold3.py), and [bioir.py](../../tools/official_baseline/bioir.py). When pre-featurized `*_seed-1_example.pkl.zst` files exist under `af3_features/`, seed `1` reuses them; other seeds featurize directly from `fold_input.json`. With `BASELINE_STOP_AFTER_OOM=1` (`--stop-after-oom`), a model stops launching larger targets for that seed after its first GPU OOM and records explicit `skipped_after_oom` rows.
 
 ```bash
 ssh -n fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=256G --open-mode=append -t 12:00:00 -J baseline-fold -o /mnt/fuse4_data/tae/logs/baseline-fold-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-one,BASELINE_STAGE=fold,BASELINE_OUT=/mnt/fuse4_data/tae/runs/official_baseline_pro6000,BASELINE_PREPARED_DIR=/home/tae/protein-sequence-input-data,BASELINE_STOP_AFTER_OOM=1,BASELINE_ALLOW_PARTIAL=1 /home/tae/resfold/benchmarks/cluster/official_baseline_job.sh'
@@ -61,10 +62,12 @@ Official baselines run each upstream program in its own native default precision
 | `native-alphafold3` | [af3.py](../../tools/official_baseline/af3.py) | `official` (BF16 all) | `--af3-precision fp32` | `xla_peak_in_use_gib` (XLA `peak_bytes_in_use`) |
 | `native-boltz2` | [boltz2.py](../../tools/official_baseline/boltz2.py) | `bf16-mixed` | `--b2-precision 32-true` | `peak_allocated_gib` and `peak_reserved_gib` (PyTorch) |
 | `native-openfold3` | [openfold3.py](../../tools/official_baseline/openfold3.py) | `32-true` | `--of3-precision bf16-mixed` | `peak_allocated_gib` and `peak_reserved_gib` (PyTorch) |
+| `bioir-boltz2` | [bioir.py](../../tools/official_baseline/bioir.py) | `bf16-mixed` | `--bioir-precision 32-true` | `peak_allocated_gib` and `peak_reserved_gib` (PyTorch) |
+| `bioir-openfold3` | [bioir.py](../../tools/official_baseline/bioir.py) | `bf16-mixed` | `--bioir-precision 32-true` | `peak_allocated_gib` and `peak_reserved_gib` (PyTorch) |
 
 Measurement and safety guarantees:
 
-- Memory counters remain strictly separated in `record.json` and `baseline_summary.csv`: AlphaFold 3 records `xla_peak_in_use_gib` with PyTorch fields set to `null`, while Boltz-2 and OpenFold3 record PyTorch allocated and reserved peaks with `xla_peak_in_use_gib` set to `null`.
+- Memory counters remain strictly separated in `record.json` and `baseline_summary.csv`: AlphaFold 3 records `xla_peak_in_use_gib` with PyTorch fields set to `null`, while Boltz-2, OpenFold3, and BioIR Boltz-2 / OpenFold3 record PyTorch allocated and reserved peaks with `xla_peak_in_use_gib` set to `null`.
 - Compute timers start after input loading (`cold_s`, optional `warm_median_s`, and spread with `--warmup 1 --repeats 3`) inside each inference process, never from shell wall-clock wrappers.
 - Each `(model, target, seed)` cell writes `/mnt/fuse4_data/tae/runs/official_baseline_pro6000/af3/2k_30gd/seed-1/record.json`, `status.json` (`fit`, `oom`, `skipped_after_oom`, `nonfinite`, or `error`), and relaid `structures/`.
 - Passing `--stop-after-oom` halts launching larger targets for a `(model, seed)` once GPU OOM occurs and records `skipped_after_oom` rows so ceiling sweeps finish without wasted GPU hours.
@@ -83,7 +86,11 @@ Common baseline configuration flags and defaults in [run_official_baseline.sh](r
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `--models` | `af3,boltz2,openfold3` | Subset of the three pinned official programs |
+| `--models` | `af3,boltz2,openfold3` | Subset of `af3,boltz2,openfold3,bioir_boltz2,bioir_openfold3`, or `all` |
+| `--bioir-precision` | `bf16-mixed` | BioIR precision mode (`bf16-mixed` or `32-true`) |
+| `--bioir-cuda-graph` | `auto` | BioIR CUDA graph policy (`auto` or `off`) |
+| `--bioir-frame-reuse` | `auto` | BioIR diffusion frame-reuse policy (`auto` or `exact`) |
+| `--bioir-compact-confidence` | `1` | BioIR row-block confidence reduction (`0` or `1`) |
 | `--seeds` | `1` | Comma-separated seed list |
 | `--samples` | `5` | Diffusion samples generated per seed |
 | `--steps` | `200` | Diffusion denoising steps |
@@ -108,6 +115,6 @@ Run local linter, shell syntax, submodule pin, dry-run adapter, and scorer tests
 
 ```bash
 uv run ruff check tools/official_baseline/ tests/accuracy/test_official_baseline.py
-bash -n benchmarks/accuracy/run_official_baseline.sh benchmarks/cluster/official_baseline_job.sh benchmarks/cluster/setup_official_af3_venv_job.sh benchmarks/cluster/setup_official_boltz2_venv_job.sh
+bash -n benchmarks/accuracy/run_official_baseline.sh benchmarks/cluster/official_baseline_job.sh benchmarks/cluster/setup_official_af3_venv_job.sh benchmarks/cluster/setup_official_boltz2_venv_job.sh benchmarks/cluster/setup_official_bioir_venv_job.sh
 uv run pytest tests/accuracy/
 ```

@@ -80,7 +80,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--baseline-root", type=Path, help="Root folder containing <model>/<target>/seed-<s>/")
     parser.add_argument("--targets", type=Path, default=None, help="TSV: id fold_input.json reference.cif")
     parser.add_argument("--manifest", type=Path, default=None, help="Optional JSON target manifest")
-    parser.add_argument("--models", default="af3,boltz2,openfold3", help="Comma-separated models")
+    parser.add_argument("--models", default="af3,boltz2,openfold3", help="Comma-separated models or 'all'")
     parser.add_argument("--seeds", default="1", help="Comma-separated integer seeds")
     parser.add_argument("--usalign", default=DEFAULT_USALIGN, help="Path to USalign executable")
     parser.add_argument("--monlib", type=Path, default=None, help="Optional verified CCP4 monomer library directory")
@@ -451,8 +451,9 @@ def _render_markdown_summary(
         f"- **Hardware:** {hardware_line}",
         f"- **Workload:** {workload_line}",
         f"- **Commits:** {'; '.join(commit_bits)}",
-        "- **Memory note:** AF3 reports XLA `peak_bytes_in_use`; Boltz-2 and OpenFold3 report PyTorch "
-        "`max_memory_allocated` / `max_memory_reserved`. Do not form ratios across XLA and PyTorch counters.",
+        "- **Memory note:** AF3 reports XLA `peak_bytes_in_use`; Boltz-2, OpenFold3, "
+        "BioIR Boltz-2, and BioIR OpenFold3 report PyTorch `max_memory_allocated` / "
+        "`max_memory_reserved`. Do not form ratios across XLA and PyTorch counters.",
         "",
         "## Length Ceiling Summary",
         "",
@@ -763,11 +764,18 @@ def main(argv: list[str] | None = None) -> int:
         out = crop_reference_cif(args.crop_reference, args.fold_input, args.out_cif)
         print(f"cropped {out}")
         return EXIT_OK
-    models = [m.strip() for m in args.models.split(",") if m.strip()]
-    for m in models:
-        if m not in OFFICIAL_SOURCES:
+    raw_models = [m.strip() for m in args.models.split(",") if m.strip()]
+    models: list[str] = []
+    for m in raw_models:
+        if m == "all":
+            for known in OFFICIAL_SOURCES:
+                if known not in models:
+                    models.append(known)
+        elif m not in OFFICIAL_SOURCES:
             print(f"ERROR: unknown model {m!r}", file=sys.stderr)
             return EXIT_ERROR
+        elif m not in models:
+            models.append(m)
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     if not models or not seeds:
         print("ERROR: --models and --seeds must be non-empty", file=sys.stderr)

@@ -6,6 +6,7 @@ import configparser
 import csv
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from benchmarks.accuracy import score_structures
-from tools.official_baseline import _common, af3, boltz2, openfold3, score_baseline
+from tools.official_baseline import _common, af3, bioir, boltz2, openfold3, score_baseline
 
 REPO = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO / "tools" / "official_baseline"
@@ -21,6 +22,7 @@ RUNNER_SH = REPO / "benchmarks" / "accuracy" / "run_official_baseline.sh"
 JOB_SH = REPO / "benchmarks" / "cluster" / "official_baseline_job.sh"
 SETUP_JOB_SH = REPO / "benchmarks" / "cluster" / "setup_official_af3_venv_job.sh"
 SETUP_B2_JOB_SH = REPO / "benchmarks" / "cluster" / "setup_official_boltz2_venv_job.sh"
+SETUP_BIOIR_JOB_SH = REPO / "benchmarks" / "cluster" / "setup_official_bioir_venv_job.sh"
 
 
 def _git(repo_dir: Path, *args: str) -> str:
@@ -766,9 +768,18 @@ def test_defaults_point_to_resfold_submodules_without_boltz_cp() -> None:
     assert af3.DEFAULT_AF3_REPO == REPO / "benchmarks-models" / "alphafold3"
     assert boltz2.DEFAULT_B2_REPO == REPO / "benchmarks-models" / "boltz2"
     assert openfold3.DEFAULT_OF3_REPO == REPO / "benchmarks-models" / "openfold3"
+    assert bioir.DEFAULT_BIOIR_REPO == REPO / "benchmarks-models" / "bioir"
 
     syntax = subprocess.run(
-        ["bash", "-n", str(RUNNER_SH), str(JOB_SH), str(SETUP_JOB_SH), str(SETUP_B2_JOB_SH)],
+        [
+            "bash",
+            "-n",
+            str(RUNNER_SH),
+            str(JOB_SH),
+            str(SETUP_JOB_SH),
+            str(SETUP_B2_JOB_SH),
+            str(SETUP_BIOIR_JOB_SH),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -778,6 +789,7 @@ def test_defaults_point_to_resfold_submodules_without_boltz_cp() -> None:
     for path in (
         TOOLS_DIR / "_common.py",
         TOOLS_DIR / "af3.py",
+        TOOLS_DIR / "bioir.py",
         TOOLS_DIR / "boltz2.py",
         TOOLS_DIR / "openfold3.py",
         TOOLS_DIR / "score_baseline.py",
@@ -785,6 +797,7 @@ def test_defaults_point_to_resfold_submodules_without_boltz_cp() -> None:
         JOB_SH,
         SETUP_JOB_SH,
         SETUP_B2_JOB_SH,
+        SETUP_BIOIR_JOB_SH,
         REPO / "benchmarks" / "accuracy" / "README.md",
     ):
         assert "/home/tae/boltz-cp" not in path.read_text(encoding="utf-8"), f"Stale boltz-cp ref in {path}"
@@ -1041,4 +1054,564 @@ def test_score_baseline_markdown_report_and_overwrite_guard(tmp_path: Path) -> N
         check=False,
     )
     assert allow_overwrite.returncode == 0, allow_overwrite.stderr
+
+
+def test_bioir_dry_run_and_refusals(tmp_path: Path) -> None:
+    src_repo = tmp_path / "repo_bioir"
+    head = _init_temp_git_repo(src_repo)
+    b2_yaml = tmp_path / "t1.yaml"
+    b2_yaml.write_text(
+        "version: 1\nsequences:\n  - protein:\n      id: A\n      sequence: ACDE\n      msa: empty\n",
+        encoding="utf-8",
+    )
+    of3_json = tmp_path / "query.json"
+    of3_json.write_text(
+        json.dumps(
+            {
+                "queries": {
+                    "T1": {
+                        "chains": [{"molecule_type": "protein", "chain_ids": ["A"], "sequence": "ACDE"}],
+                        "use_msas": False,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for model_family, flag, inp in (
+        ("boltz2", "--input-yaml", b2_yaml),
+        ("openfold3", "--query-json", of3_json),
+    ):
+        out_dir = tmp_path / f"dry_{model_family}"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(TOOLS_DIR / "bioir.py"),
+                "--model",
+                model_family,
+                flag,
+                str(inp),
+                "--bioir-repo",
+                str(src_repo),
+                "--out-dir",
+                str(out_dir),
+                "--target",
+                "T1",
+                "--precision",
+                "32-true",
+                "--cuda-graph",
+                "off",
+                "--frame-reuse",
+                "exact",
+                "--compact-confidence",
+                "0",
+                "--warmup",
+                "1",
+                "--repeats",
+                "3",
+                "--allow-unpinned",
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        plan = json.loads(proc.stdout)
+        assert plan["dry_run"] is True
+        assert plan["model"] == f"bioir_{model_family}"
+        assert plan["program"] == f"bioir-{model_family}"
+        assert plan["precision"] == "32-true"
+        assert plan["cuda_graph"] == "off"
+        assert plan["frame_reuse"] == "exact"
+        assert plan["compact_confidence"] is False
+        assert plan["official_repo"]["commit"] == head
+        assert not out_dir.exists()
+
+    # Mismatched native input flag refuses.
+    bad_mismatch = subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS_DIR / "bioir.py"),
+            "--model",
+            "boltz2",
+            "--query-json",
+            str(of3_json),
+            "--bioir-repo",
+            str(src_repo),
+            "--out-dir",
+            str(tmp_path / "mismatch"),
+            "--target",
+            "T1",
+            "--allow-unpinned",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_mismatch.returncode != 0
+
+    # Pre-existing non-empty out-dir refuses.
+    nonempty = tmp_path / "nonempty"
+    nonempty.mkdir()
+    (nonempty / "stale.txt").write_text("keep\n", encoding="utf-8")
+    bad_dir = subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS_DIR / "bioir.py"),
+            "--model",
+            "boltz2",
+            "--input-yaml",
+            str(b2_yaml),
+            "--bioir-repo",
+            str(src_repo),
+            "--out-dir",
+            str(nonempty),
+            "--target",
+            "T1",
+            "--allow-unpinned",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_dir.returncode != 0
+
+
+def test_bioir_load_input_spec_conversions_and_refusals(tmp_path: Path) -> None:
+    a3m_a = tmp_path / "a.a3m"
+    a3m_a.write_text(">A\nACDE\n", encoding="utf-8")
+    a3m_paired = tmp_path / "paired.a3m"
+    a3m_paired.write_text(">A\nACDE\n", encoding="utf-8")
+
+    b2_yaml = tmp_path / "complex.yaml"
+    b2_yaml.write_text(
+        "\n".join(
+            [
+                "version: 1",
+                "sequences:",
+                "  - protein:",
+                "      id: [A, B]",
+                "      sequence: ACDE",
+                "      msa: a.a3m",
+                "  - protein:",
+                "      id: C",
+                "      sequence: GHI",
+                "      msa: empty",
+                "  - rna:",
+                "      id: R",
+                "      sequence: AUGC",
+                "  - ligand:",
+                "      id: L1",
+                "      ccd: ATP",
+                "  - ligand:",
+                "      id: L2",
+                "      smiles: CCO",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spec_b2 = bioir.load_input_spec("boltz2", input_yaml=b2_yaml)
+    assert spec_b2["input_id"] == "complex"
+    assert [p["polymer_type"] for p in spec_b2["polymers"]] == [
+        "protein",
+        "protein",
+        "rna",
+        "ccd_ligand",
+        "smiles_ligand",
+    ]
+    assert spec_b2["polymers"][0]["msas"] == [{"path": str(a3m_a.resolve()), "format": "a3m"}]
+    assert spec_b2["polymers"][1]["msas"] == [{"content": ">C\nGHI\n", "format": "a3m"}]
+    assert spec_b2["msa_files"] == [str(a3m_a.resolve())]
+
+    of3_json = tmp_path / "query.json"
+    of3_json.write_text(
+        json.dumps(
+            {
+                "queries": {
+                    "q_complex": {
+                        "chains": [
+                            {
+                                "molecule_type": "protein",
+                                "chain_ids": ["A"],
+                                "sequence": "ACDE",
+                                "main_msa_file_paths": ["a.a3m"],
+                                "paired_msa_file_paths": ["paired.a3m"],
+                            },
+                            {"molecule_type": "ligand", "chain_ids": ["L"], "ccd_codes": ["ATP", "FAD"]},
+                        ],
+                        "use_msas": True,
+                        "use_main_msas": True,
+                        "use_paired_msas": True,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec_of3 = bioir.load_input_spec("openfold3", query_json=of3_json)
+    assert spec_of3["input_id"] == "q_complex"
+    assert spec_of3["polymers"][0]["paired_msas"] == [{"path": str(a3m_paired.resolve()), "format": "a3m"}]
+    assert spec_of3["polymers"][1]["sequence"] == "ATP_FAD"
+
+    af3_json = tmp_path / "fold_input.json"
+    af3_json.write_text(
+        json.dumps(
+            [
+                {
+                    "name": "af3_case",
+                    "sequences": [
+                        {"proteinChain": {"id": ["A"], "sequence": "ACDE", "unpairedMsa": ">A\nACDE\n"}},
+                        {"ion": {"ion": "CCD_ZN", "count": 2}},
+                    ],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    spec_af3 = bioir.load_input_spec("openfold3", fold_input=af3_json)
+    assert spec_af3["input_id"] == "af3_case"
+    assert spec_af3["polymers"][1]["chain_id"] == ["I1", "I2"]
+    assert spec_af3["polymers"][1]["sequence"] == "ZN"
+
+    # Reject CSV MSA, modifications, invalid chain ID, duplicate chain ID, and bondedAtomPairs.
+    csv_msa = tmp_path / "bad.csv"
+    csv_msa.write_text("key,sequence\n", encoding="utf-8")
+    bad_csv = tmp_path / "bad_csv.yaml"
+    bad_csv.write_text(
+        "version: 1\nsequences:\n  - protein:\n      id: A\n      sequence: ACDE\n      msa: bad.csv\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"\.a3m"):
+        bioir.load_input_spec("boltz2", input_yaml=bad_csv)
+
+    bad_mod = tmp_path / "bad_mod.yaml"
+    bad_mod.write_text(
+        "version: 1\nsequences:\n  - protein:\n      id: A\n      sequence: ACDE\n"
+        "      modifications:\n        - position: 1\n          ccd: SEP\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="modifications"):
+        bioir.load_input_spec("boltz2", input_yaml=bad_mod)
+
+    bad_chain = tmp_path / "bad_chain.yaml"
+    bad_chain.write_text(
+        "version: 1\nsequences:\n  - protein:\n      id: A_1\n      sequence: ACDE\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Chain ID"):
+        bioir.load_input_spec("boltz2", input_yaml=bad_chain)
+
+    bad_bonds = tmp_path / "bad_bonds.json"
+    bad_bonds.write_text(
+        json.dumps(
+            {
+                "name": "bonded",
+                "sequences": [{"proteinChain": {"id": "A", "sequence": "ACDE"}}],
+                "bondedAtomPairs": [[["A", 1, "CB"], ["A", 2, "CB"]]],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="bondedAtomPairs"):
+        bioir.load_input_spec("boltz2", fold_input=bad_bonds)
+
+
+def test_bioir_sample_slicing_and_ranking_score() -> None:
+    import numpy as np
+
+    # Edge case: N_atoms == num_samples == 5 so 2D masks have shape (1, 5) matching sample count!
+    b2_raw = {
+        "coords": np.arange(1 * 5 * 5 * 3, dtype=np.float32).reshape(1, 5, 5, 3),
+        "masks": np.ones((1, 5), dtype=np.float32),
+        "token_masks": np.ones((1, 5), dtype=np.float32),
+        "confidence_score": np.array([[0.1, 0.4, 0.9, 0.3, 0.2]], dtype=np.float32),
+        "plddt": np.zeros((1, 5, 5), dtype=np.float32),
+        "pair_chains_iptm": {"0": {"1": np.array([[0.11, 0.22, 0.33, 0.44, 0.55]], dtype=np.float32)}},
+    }
+    b2_s2 = bioir.slice_sample_output("boltz2", b2_raw, 2, 5)
+    assert b2_s2["coords"].shape == (1, 1, 5, 3)
+    assert b2_s2["masks"].shape == (1, 5)
+    assert b2_s2["token_masks"].shape == (1, 5)
+    assert b2_s2["confidence_score"].shape == (1, 1)
+    assert float(b2_s2["confidence_score"][0, 0]) == pytest.approx(0.9)
+    assert b2_s2["pair_chains_iptm"]["0"]["1"].shape == (1, 1)
+    assert float(b2_s2["pair_chains_iptm"]["0"]["1"][0, 0]) == pytest.approx(0.33)
+    assert bioir.extract_sample_ranking_score("boltz2", b2_raw, 2) == pytest.approx(0.9)
+
+    # OpenFold3 bin-center pLDDT expectation check (50 bins, peaked on bin 49 => center 0.99 => 99.0).
+    logits = np.full((1, 3, 4, 50), -100.0, dtype=np.float32)
+    logits[0, 1, :, 49] = 100.0
+    logits[0, 0, :, 0] = 100.0
+    of3_raw = {
+        "atom_positions_predicted": np.zeros((1, 3, 4, 3), dtype=np.float32),
+        "plddt_logits": logits,
+        "valid_frame_mask": np.ones((1, 3, 2), dtype=np.float32),
+        "pae": np.zeros((1, 3, 2, 2), dtype=np.float32),
+        "ptm": np.array([[0.2, 0.8, 0.5]], dtype=np.float32),
+    }
+    of3_s1 = bioir.slice_sample_output("openfold3", of3_raw, 1, 3)
+    assert of3_s1["atom_positions_predicted"].shape == (1, 1, 4, 3)
+    assert of3_s1["plddt_logits"].shape == (1, 1, 4, 50)
+    assert of3_s1["valid_frame_mask"].shape == (1, 1, 2)
+    assert of3_s1["ptm"].shape == (1, 1)
+    assert bioir.extract_sample_ranking_score("openfold3", of3_raw, 0) == pytest.approx(1.0, abs=1e-4)
+    assert bioir.extract_sample_ranking_score("openfold3", of3_raw, 1) == pytest.approx(99.0, abs=1e-4)
+
+
+def test_cuda_measurement_preserves_peak_across_internal_resets() -> None:
+    import numpy as np
+
+    class _FakeCuda:
+        def __init__(self) -> None:
+            self.cur_alloc = 0
+            self.cur_resv = 0
+            self.peak_alloc = 0
+            self.peak_resv = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        def synchronize(self) -> None:
+            pass
+
+        def reset_peak_memory_stats(self, device: int | None = None) -> None:
+            self.peak_alloc = self.cur_alloc
+            self.peak_resv = self.cur_resv
+
+        def max_memory_allocated(self, device: int | None = None) -> int:
+            return self.peak_alloc
+
+        def max_memory_reserved(self, device: int | None = None) -> int:
+            return self.peak_resv
+
+    class _FakeTensor(np.ndarray):
+        pass
+
+    class _FakeTorch:
+        def __init__(self) -> None:
+            self.cuda = _FakeCuda()
+
+        def is_tensor(self, obj: object) -> bool:
+            return isinstance(obj, _FakeTensor)
+
+        def isfinite(self, tensor: np.ndarray) -> np.ndarray:
+            arr = np.isfinite(tensor)
+
+            class _Wrap:
+                def __init__(self, v: np.ndarray) -> None:
+                    self._v = v
+
+                def all(self) -> _Wrap:
+                    return self
+
+                def item(self) -> bool:
+                    return bool(np.all(self._v))
+
+            return _Wrap(arr)
+
+    class _CpuArr(np.ndarray):
+        def detach(self) -> _CpuArr:
+            return self
+
+        def cpu(self) -> _CpuArr:
+            return self
+
+        def numel(self) -> int:
+            return int(self.size)
+
+    fake_torch = _FakeTorch()
+    fake_torch.is_tensor = lambda obj: isinstance(obj, _CpuArr)  # type: ignore[method-assign]
+    orig_reset_fn = fake_torch.cuda.reset_peak_memory_stats
+
+    meas = _common.CudaMeasurement(
+        warmup=False,
+        repeats=1,
+        preserve_peak_across_internal_resets=True,
+        torch_mod=fake_torch,
+    )
+
+    def _call() -> dict[str, object]:
+        # Simulate high warmup/capture peak followed by BioIR mid-forward reset_peak_memory_stats(0).
+        fake_torch.cuda.peak_alloc = int(5 * _common.GIB)
+        fake_torch.cuda.peak_resv = int(7 * _common.GIB)
+        fake_torch.cuda.reset_peak_memory_stats(0)
+        fake_torch.cuda.peak_alloc = int(2 * _common.GIB)
+        fake_torch.cuda.peak_resv = int(3 * _common.GIB)
+        coords = np.ones((1, 2, 3), dtype=np.float32).view(_CpuArr)
+        return {"coords": coords}
+
+    meas.run(_call, lambda r: r["coords"])
+    assert fake_torch.cuda.reset_peak_memory_stats == orig_reset_fn
+    summary = meas.summary()
+    assert summary["peak_allocated_gib"] == pytest.approx(5.0)
+    assert summary["peak_reserved_gib"] == pytest.approx(7.0)
+
+
+def test_orchestrator_bioir_and_all_dry_run(tmp_path: Path) -> None:
+    cif_text = _build_protein_cif([("A", "ALA", 4)])
+    ref_cif = tmp_path / "ref.cif"
+    ref_cif.write_text(cif_text, encoding="utf-8")
+    fold_json = tmp_path / "t1.json"
+    fold_json.write_text(
+        json.dumps(
+            {
+                "name": "T1",
+                "dialect": "alphafold3",
+                "version": 4,
+                "sequences": [{"proteinChain": {"id": "A", "sequence": "AAAA", "unpairedMsa": ">A\nAAAA\n"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    targets_tsv = tmp_path / "targets.tsv"
+    targets_tsv.write_text(f"T1\t{fold_json}\t{ref_cif}\n", encoding="utf-8")
+
+    proc_bioir = subprocess.run(
+        [
+            "bash",
+            str(RUNNER_SH),
+            "--out",
+            str(tmp_path / "dry_bioir"),
+            "--targets",
+            str(targets_tsv),
+            "--models",
+            "bioir_boltz2,bioir_openfold3",
+            "--bioir-precision",
+            "32-true",
+            "--bioir-cuda-graph",
+            "off",
+            "--bioir-frame-reuse",
+            "exact",
+            "--bioir-compact-confidence",
+            "0",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bioir.returncode == 0, proc_bioir.stderr
+    assert "--pair boltz2" in proc_bioir.stderr
+    assert "--pair openfold3" in proc_bioir.stderr
+    assert "tools/official_baseline/bioir.py" in proc_bioir.stdout
+    assert "--model boltz2" in proc_bioir.stdout
+    assert "--model openfold3" in proc_bioir.stdout
+    assert "--cuda-graph off" in proc_bioir.stdout
+    assert "--frame-reuse exact" in proc_bioir.stdout
+    assert "--compact-confidence 0" in proc_bioir.stdout
+    score_lines = [ln for ln in proc_bioir.stdout.splitlines() if ln.startswith("[DRY-RUN][score]")]
+    assert len(score_lines) == 1
+    assert "--models" in shlex.split(score_lines[0])
+    assert "bioir_boltz2,bioir_openfold3" in shlex.split(score_lines[0])
+
+    proc_all = subprocess.run(
+        [
+            "bash",
+            str(RUNNER_SH),
+            "--out",
+            str(tmp_path / "dry_all"),
+            "--targets",
+            str(targets_tsv),
+            "--models",
+            "all",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_all.returncode == 0, proc_all.stderr
+    all_score_lines = [ln for ln in proc_all.stdout.splitlines() if ln.startswith("[DRY-RUN][score]")]
+    assert len(all_score_lines) == 1
+    assert "af3,boltz2,openfold3,bioir_boltz2,bioir_openfold3" in shlex.split(all_score_lines[0])
+
+
+def test_score_baseline_all_five_models_and_markdown(tmp_path: Path) -> None:
+    cif_text = _build_protein_cif([("A", "ALA", 4)])
+    ref_cif = tmp_path / "ref.cif"
+    ref_cif.write_text(cif_text, encoding="utf-8")
+    f1 = tmp_path / "t1.json"
+    f1.write_text(json.dumps({"name": "T1"}), encoding="utf-8")
+    targets_tsv = tmp_path / "targets.tsv"
+    targets_tsv.write_text(f"T1\t{f1}\t{ref_cif}\n", encoding="utf-8")
+    usalign_bin = _write_fake_usalign(tmp_path / "mock_usalign")
+    root = tmp_path / "baseline5"
+
+    for model in ("af3", "boltz2", "openfold3", "bioir_boltz2", "bioir_openfold3"):
+        sd = root / model / "T1" / "seed-1"
+        _write_structure_tree(sd, "T1", 1, cif_text)
+        is_af3 = model == "af3"
+        rec = _common.unified_record(
+            program=_common.OFFICIAL_SOURCES[model]["program"],
+            model=model,
+            target="T1",
+            seed=1,
+            status="fit",
+            failure_class=None,
+            first_error_line=None,
+            precision=_common.OFFICIAL_SOURCES[model]["default_precision"],
+            allocator="xla default" if is_af3 else "pytorch default",
+            memory_counter="xla.peak_bytes_in_use" if is_af3 else "torch.cuda.max_memory_allocated",
+            memory_region="forward",
+            gpu={"available": True, "name": "NVIDIA RTX PRO 6000", "pci_bus_id": "38:00.0"},
+            workload={"samples": 5, "steps": 200, "recycles": 3, "warmup": False, "repeats": 1},
+            tokens=4,
+            padded_tokens=8 if model == "bioir_openfold3" else 4,
+            atoms=12,
+            input_sha256="aaa",
+            weights_path="/w",
+            weights_sha256="bbb",
+            repo_root=str(REPO),
+            official_repo={"commit": _common.OFFICIAL_SOURCES[model]["commit"], "pinned_match": True},
+            timing_s=_common.timing_summary([10.0], warmup=False),
+            memory_gib=_common.unified_memory_block(
+                xla_peak_in_use_gib=11.0 if is_af3 else None,
+                peak_allocated_gib=None if is_af3 else 9.5,
+                peak_reserved_gib=None if is_af3 else 11.5,
+            ),
+            coords_finite=True,
+            structures=[],
+            ranking_csv=None,
+        )
+        _common.write_json_atomic(sd / "record.json", rec)
+        _common.write_json_atomic(sd / "status.json", _common.unified_status(rec))
+
+    out_dir = tmp_path / "summary5"
+    md_path = tmp_path / "summary5.md"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS_DIR / "score_baseline.py"),
+            "--baseline-root",
+            str(root),
+            "--targets",
+            str(targets_tsv),
+            "--models",
+            "all",
+            "--usalign",
+            str(usalign_bin),
+            "--out-dir",
+            str(out_dir),
+            "--markdown-out",
+            str(md_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with (out_dir / "baseline_summary.csv").open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [r["model"] for r in rows] == ["af3", "boltz2", "openfold3", "bioir_boltz2", "bioir_openfold3"]
+    assert all(r["status"] == "fit" for r in rows)
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "bioir-boltz2" in md_text
+    assert "bioir-openfold3" in md_text
+    assert "BioIR Boltz-2" in md_text
+
 

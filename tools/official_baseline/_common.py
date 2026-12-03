@@ -68,6 +68,34 @@ OFFICIAL_SOURCES: dict[str, dict[str, Any]] = {
         "default_samples": 5,
         "default_steps": 200,
     },
+    "bioir_boltz2": {
+        "submodule": "bioir",
+        "path": "benchmarks-models/bioir",
+        "program": "bioir-boltz2",
+        "model": "bioir_boltz2",
+        "release": "0.2.2",
+        "url": "https://github.com/NVIDIA-BioNeMo/BioNeMo-Inference-Runtime.git",
+        "commit": "a7ab1d6455c2776a6f0f790da798555ac5d80bdb",
+        "default_precision": "bf16-mixed",
+        "precisions": ("bf16-mixed", "32-true"),
+        "default_recycles": 3,
+        "default_samples": 5,
+        "default_steps": 200,
+    },
+    "bioir_openfold3": {
+        "submodule": "bioir",
+        "path": "benchmarks-models/bioir",
+        "program": "bioir-openfold3",
+        "model": "bioir_openfold3",
+        "release": "0.2.2",
+        "url": "https://github.com/NVIDIA-BioNeMo/BioNeMo-Inference-Runtime.git",
+        "commit": "a7ab1d6455c2776a6f0f790da798555ac5d80bdb",
+        "default_precision": "bf16-mixed",
+        "precisions": ("bf16-mixed", "32-true"),
+        "default_recycles": 3,
+        "default_samples": 5,
+        "default_steps": 200,
+    },
 }
 
 
@@ -333,16 +361,25 @@ def validate_finite_coordinates(torch_mod: Any, result: Any, coordinates_fn: Cal
 class CudaMeasurement:
     """Measure isolated GPU forward compute time and CUDA allocator peaks per forward."""
 
-    def __init__(self, *, warmup: bool = False, repeats: int = 1) -> None:
+    def __init__(
+        self,
+        *,
+        warmup: bool = False,
+        repeats: int = 1,
+        preserve_peak_across_internal_resets: bool = False,
+        torch_mod: Any | None = None,
+    ) -> None:
         if repeats < 1:
             raise ValueError(f"repeats must be >= 1, got {repeats}")
-        import torch
+        if torch_mod is None:
+            import torch as torch_mod
 
-        if not torch.cuda.is_available():
+        if not torch_mod.cuda.is_available():
             raise RuntimeError("CUDA GPU is required for official baseline timing")
-        self.torch = torch
+        self.torch = torch_mod
         self.warmup = bool(warmup)
         self.repeats = int(repeats)
+        self.preserve_peak_across_internal_resets = bool(preserve_peak_across_internal_resets)
         self.forwards: list[dict[str, Any]] = []
         self.error: tuple[str, str, int] | None = None
 
@@ -362,14 +399,28 @@ class CudaMeasurement:
                 prepare()
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
+            high_alloc = 0
+            high_resv = 0
+            orig_reset = torch.cuda.reset_peak_memory_stats
+            if self.preserve_peak_across_internal_resets:
+
+                def _guarded_reset(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal high_alloc, high_resv
+                    high_alloc = max(high_alloc, int(torch.cuda.max_memory_allocated(*args, **kwargs)))
+                    high_resv = max(high_resv, int(torch.cuda.max_memory_reserved(*args, **kwargs)))
+                    return orig_reset(*args, **kwargs)
+
+                torch.cuda.reset_peak_memory_stats = _guarded_reset
             t0 = time.perf_counter()
             entry: dict[str, Any] = {"index": idx, "kind": "cold" if idx == 0 else "warm"}
             try:
                 result = call()
                 torch.cuda.synchronize()
                 entry["execute_s"] = time.perf_counter() - t0
-                entry["allocated_peak_gib"] = torch.cuda.max_memory_allocated() / GIB
-                entry["reserved_peak_gib"] = torch.cuda.max_memory_reserved() / GIB
+                peak_alloc = max(high_alloc, int(torch.cuda.max_memory_allocated()))
+                peak_resv = max(high_resv, int(torch.cuda.max_memory_reserved()))
+                entry["allocated_peak_gib"] = peak_alloc / GIB
+                entry["reserved_peak_gib"] = peak_resv / GIB
                 validate_finite_coordinates(torch, result, coordinates_fn)
                 entry["coords_finite"] = True
             except BaseException as exc:
@@ -377,9 +428,13 @@ class CudaMeasurement:
                 entry["coords_finite"] = False
                 raise
             finally:
+                if self.preserve_peak_across_internal_resets:
+                    torch.cuda.reset_peak_memory_stats = orig_reset
                 if "allocated_peak_gib" not in entry:
-                    entry["allocated_peak_gib"] = torch.cuda.max_memory_allocated() / GIB
-                    entry["reserved_peak_gib"] = torch.cuda.max_memory_reserved() / GIB
+                    peak_alloc = max(high_alloc, int(torch.cuda.max_memory_allocated()))
+                    peak_resv = max(high_resv, int(torch.cuda.max_memory_reserved()))
+                    entry["allocated_peak_gib"] = peak_alloc / GIB
+                    entry["reserved_peak_gib"] = peak_resv / GIB
                 self.forwards.append(entry)
         return result
 

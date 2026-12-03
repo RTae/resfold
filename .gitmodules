@@ -10,3 +10,7 @@
 	path = benchmarks-models/openfold3
 	url = https://github.com/aqlaboratory/openfold-3.git
 	ignore = untracked
+[submodule "bioir"]
+	path = benchmarks-models/bioir
+	url = https://github.com/NVIDIA-BioNeMo/BioNeMo-Inference-Runtime.git
+	ignore = untracked

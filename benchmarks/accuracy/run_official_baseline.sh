@@ -9,7 +9,7 @@
 #
 # Stages:
 #   prep   (CPU): resolve/convert inputs, crop references if needed, write targets_resolved.tsv + prep_manifest.json
-#   fold   (GPU): run one fresh subprocess per (model, target, seed) via tools/official_baseline/{af3,boltz2,openfold3}.py
+#   fold   (GPU): run one fresh subprocess per (model, target, seed) via tools/official_baseline/{af3,boltz2,openfold3,bioir}.py
 #   score  (CPU): score TM-score, CA lDDT, local covalent geometry, and optional interfaces via score_baseline.py
 #   all         : prep -> fold -> score
 
@@ -31,7 +31,7 @@ Input selection (choose one):
 Run control:
   --out DIR                   Output root directory (required)
   --stage STAGE               prep | fold | score | all (default: all)
-  --models LIST               Comma-separated subset of af3,boltz2,openfold3 (default: af3,boltz2,openfold3)
+  --models LIST               Comma-separated subset of af3,boltz2,openfold3,bioir_boltz2,bioir_openfold3, or 'all' (default: af3,boltz2,openfold3)
   --seeds LIST                Comma-separated integer seeds (default: 1)
   --allow-partial             Keep going cleanly for scoring and exit 0 when partial results are expected
   --stop-after-oom            Stop running larger targets for a (model, seed) after its first GPU OOM
@@ -42,6 +42,10 @@ Precision and runtime options:
   --af3-precision MODE        official | fp32 (default: official)
   --b2-precision MODE         bf16-mixed | 32-true (default: bf16-mixed)
   --of3-precision MODE        32-true | bf16-mixed (default: 32-true)
+  --bioir-precision MODE      bf16-mixed | 32-true (default: bf16-mixed)
+  --bioir-cuda-graph MODE     auto | off (default: auto)
+  --bioir-frame-reuse MODE    auto | exact (default: auto)
+  --bioir-compact-confidence 0|1  Use BioIR compact confidence reduction (default: 1)
   --of3-deepspeed MODE        off | on | auto (default: off)
   --af3-memory MODE           docker | unified-docker (default: docker)
   --af3-flash-attention MODE  triton | xla | cudnn (default: triton)
@@ -94,6 +98,10 @@ SEEDS="1"
 AF3_PRECISION="official"
 B2_PRECISION="bf16-mixed"
 OF3_PRECISION="32-true"
+BIOIR_PRECISION="bf16-mixed"
+BIOIR_CUDA_GRAPH="auto"
+BIOIR_FRAME_REUSE="auto"
+BIOIR_COMPACT_CONFIDENCE=1
 OF3_DEEPSPEED="off"
 AF3_MEMORY="docker"
 AF3_FLASH_ATTENTION="triton"
@@ -137,6 +145,10 @@ while (( $# > 0 )); do
     --af3-precision) need_val "$@"; AF3_PRECISION="$2"; shift 2 ;;
     --b2-precision) need_val "$@"; B2_PRECISION="$2"; shift 2 ;;
     --of3-precision) need_val "$@"; OF3_PRECISION="$2"; shift 2 ;;
+    --bioir-precision) need_val "$@"; BIOIR_PRECISION="$2"; shift 2 ;;
+    --bioir-cuda-graph) need_val "$@"; BIOIR_CUDA_GRAPH="$2"; shift 2 ;;
+    --bioir-frame-reuse) need_val "$@"; BIOIR_FRAME_REUSE="$2"; shift 2 ;;
+    --bioir-compact-confidence) need_val "$@"; BIOIR_COMPACT_CONFIDENCE="$2"; shift 2 ;;
     --of3-deepspeed) need_val "$@"; OF3_DEEPSPEED="$2"; shift 2 ;;
     --af3-memory) need_val "$@"; AF3_MEMORY="$2"; shift 2 ;;
     --af3-flash-attention) need_val "$@"; AF3_FLASH_ATTENTION="$2"; shift 2 ;;
@@ -203,6 +215,10 @@ case "$AF3_PRECISION" in official|fp32) ;; *) fail "invalid --af3-precision '$AF
 case "$B2_PRECISION" in bf16-mixed|32-true) ;; *) fail "invalid --b2-precision '$B2_PRECISION'" ;; esac
 case "$OF3_PRECISION" in 32-true|bf16-mixed) ;; *) fail "invalid --of3-precision '$OF3_PRECISION'" ;; esac
 case "$OF3_DEEPSPEED" in off|on|auto) ;; *) fail "invalid --of3-deepspeed '$OF3_DEEPSPEED'" ;; esac
+case "$BIOIR_PRECISION" in bf16-mixed|32-true) ;; *) fail "invalid --bioir-precision '$BIOIR_PRECISION'" ;; esac
+case "$BIOIR_CUDA_GRAPH" in auto|off) ;; *) fail "invalid --bioir-cuda-graph '$BIOIR_CUDA_GRAPH'" ;; esac
+case "$BIOIR_FRAME_REUSE" in auto|exact) ;; *) fail "invalid --bioir-frame-reuse '$BIOIR_FRAME_REUSE'" ;; esac
+case "$BIOIR_COMPACT_CONFIDENCE" in 0|1) ;; *) fail "invalid --bioir-compact-confidence '$BIOIR_COMPACT_CONFIDENCE'" ;; esac
 case "$AF3_MEMORY" in docker|unified-docker) ;; *) fail "invalid --af3-memory '$AF3_MEMORY'" ;; esac
 case "$AF3_FLASH_ATTENTION" in triton|xla|cudnn) ;; *) fail "invalid --af3-flash-attention '$AF3_FLASH_ATTENTION'" ;; esac
 case "$ALLOCATOR" in default|expandable) ;; *) fail "invalid --allocator '$ALLOCATOR'" ;; esac
@@ -229,16 +245,29 @@ if [[ -n "$PREPARED_DIR" && ! -d "$PREPARED_DIR" ]]; then
 fi
 
 MODEL_LIST=()
+append_model_unique() {
+  local cand="$1" existing
+  for existing in ${MODEL_LIST[@]+"${MODEL_LIST[@]}"}; do
+    [[ "$existing" == "$cand" ]] && return 0
+  done
+  MODEL_LIST+=("$cand")
+}
 IFS=, read -r -a RAW_MODELS <<< "$MODELS"
 for m in ${RAW_MODELS[@]+"${RAW_MODELS[@]}"}; do
   m=${m//[[:space:]]/}
   [[ -n "$m" ]] || continue
   case "$m" in
-    af3|boltz2|openfold3) MODEL_LIST+=("$m") ;;
-    *) fail "unknown model '$m' in --models (expected subset of af3,boltz2,openfold3)" ;;
+    all)
+      for k in af3 boltz2 openfold3 bioir_boltz2 bioir_openfold3; do
+        append_model_unique "$k"
+      done
+      ;;
+    af3|boltz2|openfold3|bioir_boltz2|bioir_openfold3) append_model_unique "$m" ;;
+    *) fail "unknown model '$m' in --models (expected subset of af3,boltz2,openfold3,bioir_boltz2,bioir_openfold3, or 'all')" ;;
   esac
 done
 (( ${#MODEL_LIST[@]} > 0 )) || fail "--models must name at least one model"
+MODELS_RESOLVED=$(IFS=,; echo "${MODEL_LIST[*]}")
 
 SEED_LIST=()
 IFS=, read -r -a RAW_SEEDS <<< "$SEEDS"
@@ -280,6 +309,10 @@ OF3_REPO="${OF3_REPO:-}"
 OF3_PY="${OF3_PY:-/mnt/fuse4_data/tae/venvs/bench_v2/openfold3-p2-0.4.3/bin/python}"
 OF3_WEIGHTS_DIR="${OF3_WEIGHTS_DIR:-/mnt/fuse4_data/tae/weights/bench_v2/openfold3}"
 
+BIOIR_REPO="${BIOIR_REPO:-}"
+BIOIR_PY="${BIOIR_PY:-/mnt/fuse4_data/tae/venvs/bench_v2/bioir-0.2.2/bin/python}"
+BOLTZ_CCD_PATH="${BOLTZ_CCD_PATH:-/mnt/fuse4_data/tae/bioir-two-models-20261005-v011/assets/ccd.pkl}"
+
 if [[ -z "${SCORE_PY:-}" ]]; then
   if [[ -x "/mnt/fuse4_data/tae/venvs/boltz-cp-scoring/bin/python" ]]; then
     SCORE_PY="/mnt/fuse4_data/tae/venvs/boltz-cp-scoring/bin/python"
@@ -315,7 +348,7 @@ run_prep_plan() {
   BASELINE_PREPARED_DIR="$PREPARED_DIR" \
   BASELINE_CASES="$CASES" \
   BASELINE_CROPS="$CROPS" \
-  BASELINE_MODELS="$MODELS" \
+  BASELINE_MODELS="$MODELS_RESOLVED" \
   BASELINE_SEEDS="$SEEDS" \
   BASELINE_CONVERT_PY="$SF_PY" \
   BASELINE_CROP_PY="$crop_py" \
@@ -557,7 +590,7 @@ for item in entries:
 
     # Boltz-2 YAML.
     b2_yaml: Path | None = None
-    if "boltz2" in models:
+    if "boltz2" in models or "bioir_boltz2" in models:
         existing_yamls = sorted((case_dir / "boltz2").glob("*.yaml")) if case_dir is not None and (case_dir / "boltz2").is_dir() else []
         if len(existing_yamls) == 1:
             b2_yaml = existing_yamls[0].resolve()
@@ -589,7 +622,7 @@ for item in entries:
 
     # OpenFold3 query.json.
     of3_query: Path | None = None
-    if "openfold3" in models:
+    if "openfold3" in models or "bioir_openfold3" in models:
         if case_dir is not None and (case_dir / "openfold3" / "query.json").is_file():
             of3_query = (case_dir / "openfold3" / "query.json").resolve()
         else:
@@ -677,6 +710,7 @@ run_fold_stage() {
     has_model af3 && { [[ -x "$AF3_PY" ]] || fail "missing executable AF3_PY: $AF3_PY"; }
     has_model boltz2 && { [[ -x "$B2_PY" ]] || fail "missing executable B2_PY: $B2_PY"; }
     has_model openfold3 && { [[ -x "$OF3_PY" ]] || fail "missing executable OF3_PY: $OF3_PY"; }
+    ( has_model bioir_boltz2 || has_model bioir_openfold3 ) && { [[ -x "$BIOIR_PY" ]] || fail "missing executable BIOIR_PY: $BIOIR_PY"; }
 
     mkdir -p "$OUT/cache/xdg" "$OUT/cache/cuda" "$OUT/cache/triton" \
              "$OUT/cache/jax" "$OUT/cache/torch" "$OUT/cache/openfold3" "$OUT/cache/tmp"
@@ -687,6 +721,7 @@ run_fold_stage() {
     export TORCH_HOME="$OUT/cache/torch"
     export OPENFOLD_CACHE="$OUT/cache/openfold3"
     export TMPDIR="$OUT/cache/tmp"
+    export HF_HUB_OFFLINE=1
     export PYTHONDONTWRITEBYTECODE=1
   fi
 
@@ -745,7 +780,7 @@ PY
     "$SF_PY" - "$REPO" "$m" "$t" "$s" "$oom_t" "$out_d" "$in_f" \
       "$AF3_PRECISION" "$B2_PRECISION" "$OF3_PRECISION" "$ALLOCATOR" \
       "$AF3_MODEL_DIR" "$B2_WEIGHTS_DIR" "$OF3_WEIGHTS_DIR" \
-      "$SAMPLES" "$STEPS" "$AF3_RECYCLES" "$B2_RECYCLES" "$OF3_RECYCLES" "$WARMUP" "$REPEATS" <<'PY'
+      "$SAMPLES" "$STEPS" "$AF3_RECYCLES" "$B2_RECYCLES" "$OF3_RECYCLES" "$WARMUP" "$REPEATS" "$BIOIR_PRECISION" <<'PY'
 import sys
 from pathlib import Path
 
@@ -775,6 +810,7 @@ af3_w, b2_w, of3_w = sys.argv[12], sys.argv[13], sys.argv[14]
 samples, steps = int(sys.argv[15]), int(sys.argv[16])
 af3_r, b2_r, of3_r = int(sys.argv[17]), int(sys.argv[18]), int(sys.argv[19])
 warmup, repeats = bool(int(sys.argv[20])), int(sys.argv[21])
+bioir_prec = sys.argv[22]
 
 src = OFFICIAL_SOURCES[model]
 if model == "af3":
@@ -791,6 +827,20 @@ elif model == "boltz2":
     mem_region = "predict_step"
     weights_path = b2_w
     recycles = b2_r
+elif model == "bioir_boltz2":
+    precision = bioir_prec
+    allocator = "pytorch default" if allocator_arg == "default" else "expandable_segments:True"
+    mem_counter = "PyTorch max_memory_allocated / max_memory_reserved"
+    mem_region = "FoldingEngine.execute isolated forward"
+    weights_path = b2_w
+    recycles = b2_r
+elif model == "bioir_openfold3":
+    precision = bioir_prec
+    allocator = "pytorch default" if allocator_arg == "default" else "expandable_segments:True"
+    mem_counter = "PyTorch max_memory_allocated / max_memory_reserved"
+    mem_region = "FoldingEngine.execute isolated forward"
+    weights_path = of3_w
+    recycles = of3_r
 else:
     precision = of3_prec
     allocator = "pytorch default" if allocator_arg == "default" else "expandable_segments:True"
@@ -876,8 +926,8 @@ PY
         if (( STOP_AFTER_OOM )) && (( DRY_RUN == 0 )); then
           if oom_prev=$(oom_target_for "${model}:${seed}"); then
             local src_in="$af3_input"
-            [[ "$model" == boltz2 ]] && src_in="$b2_yaml"
-            [[ "$model" == openfold3 ]] && src_in="$of3_query"
+            [[ "$model" == boltz2 || "$model" == bioir_boltz2 ]] && src_in="$b2_yaml"
+            [[ "$model" == openfold3 || "$model" == bioir_openfold3 ]] && src_in="$of3_query"
             write_skipped_after_oom "$model" "$tid" "$seed" "$oom_prev" "$seed_dir" "$src_in"
             echo "SKIP (after OOM at $oom_prev): $model/$tid/seed-$seed"
             continue
@@ -949,6 +999,51 @@ PY
             )
             [[ -z "$OF3_REPO" ]] || cmd+=(--of3-repo "$OF3_REPO")
             ;;
+          bioir_boltz2)
+            cmd=(
+              "$BIOIR_PY" "$REPO/tools/official_baseline/bioir.py"
+              --model boltz2
+              --input-yaml "$b2_yaml"
+              --weights-dir "$B2_WEIGHTS_DIR"
+              --ccd-path "$BOLTZ_CCD_PATH"
+              --out-dir "$seed_dir"
+              --target "$tid"
+              --seed "$seed"
+              --precision "$BIOIR_PRECISION"
+              --recycles "$B2_RECYCLES"
+              --samples "$SAMPLES"
+              --steps "$STEPS"
+              --cuda-graph "$BIOIR_CUDA_GRAPH"
+              --frame-reuse "$BIOIR_FRAME_REUSE"
+              --compact-confidence "$BIOIR_COMPACT_CONFIDENCE"
+              --warmup "$WARMUP"
+              --repeats "$REPEATS"
+              --allocator "$ALLOCATOR"
+            )
+            [[ -z "$BIOIR_REPO" ]] || cmd+=(--bioir-repo "$BIOIR_REPO")
+            ;;
+          bioir_openfold3)
+            cmd=(
+              "$BIOIR_PY" "$REPO/tools/official_baseline/bioir.py"
+              --model openfold3
+              --query-json "$of3_query"
+              --weights-dir "$OF3_WEIGHTS_DIR"
+              --out-dir "$seed_dir"
+              --target "$tid"
+              --seed "$seed"
+              --precision "$BIOIR_PRECISION"
+              --recycles "$OF3_RECYCLES"
+              --samples "$SAMPLES"
+              --steps "$STEPS"
+              --cuda-graph "$BIOIR_CUDA_GRAPH"
+              --frame-reuse "$BIOIR_FRAME_REUSE"
+              --compact-confidence "$BIOIR_COMPACT_CONFIDENCE"
+              --warmup "$WARMUP"
+              --repeats "$REPEATS"
+              --allocator "$ALLOCATOR"
+            )
+            [[ -z "$BIOIR_REPO" ]] || cmd+=(--bioir-repo "$BIOIR_REPO")
+            ;;
         esac
         (( ALLOW_UNPINNED )) && cmd+=(--allow-unpinned)
 
@@ -996,7 +1091,7 @@ run_score_stage() {
     "$SCORE_PY" "$REPO/tools/official_baseline/score_baseline.py"
     --baseline-root "$OUT"
     --targets "$OUT/targets_resolved.tsv"
-    --models "$MODELS"
+    --models "$MODELS_RESOLVED"
     --seeds "$SEEDS"
     --out-dir "$OUT/summary"
   )
