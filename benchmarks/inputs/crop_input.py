@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
 MSA_KEYS = ("unpairedMsa", "pairedMsa")
 FORBIDDEN = ("unpairedMsaPath", "pairedMsaPath")
+DROP_INSERTIONS = str.maketrans("", "", "abcdefghijklmnopqrstuvwxyz")
 
 
 class CropError(ValueError):
@@ -54,7 +56,17 @@ def cut_a3m(text, columns, sequence):
     cut = [(header, cut_row(row, columns)) for header, row in records]
     if cut[0][1] != sequence:
         raise CropError(f"the query row of a cut alignment is {cut[0][1]!r}, not the cut sequence {sequence!r}")
-    return "".join(f"{line}\n" for line in comments) + "".join(f"{header}\n{row}\n" for header, row in cut)
+    seen = {cut[0][1].translate(DROP_INSERTIONS)}
+    kept = [cut[0]]
+    for header, row in cut[1:]:
+        if not any(ch.isupper() for ch in row):
+            continue
+        aligned = row.translate(DROP_INSERTIONS)
+        if aligned in seen:
+            continue
+        seen.add(aligned)
+        kept.append((header, row))
+    return "".join(f"{line}\n" for line in comments) + "".join(f"{header}\n{row}\n" for header, row in kept)
 
 
 def protein_entity(entity, ids, length=None):
@@ -131,24 +143,89 @@ def number(text):
     return int(text) if text and text.isdigit() else None
 
 
+def _read_status(path):
+    return json.loads(path.read_text()) if path and path.is_file() else None
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
 def manifest(args):
-    af3 = describe_fields(args.af3_describe.read_text())
     found = {"crop": args.crop, "fold_input_sha256": sha256(args.fold_input),
-             "ccd_sha256": sha256(args.ccd) if args.ccd else None,
-             "af3": {"tokens": number(af3.get("num_tokens")), "run_bucket": number(af3.get("seq_len")),
-                     "sha256": af3.get("file_sha256"), "features_sha256": af3.get("features_sha256")}}
+             "ccd_sha256": sha256(args.ccd) if args.ccd else None}
+    if args.af3_describe:
+        af3 = describe_fields(args.af3_describe.read_text())
+        found["af3"] = {"status": "ok", "tokens": number(af3.get("num_tokens")), "run_bucket": number(af3.get("seq_len")),
+                        "sha256": af3.get("file_sha256"), "features_sha256": af3.get("features_sha256")}
+    elif args.af3_status:
+        found["af3"] = _read_status(args.af3_status)
+
     if args.boltz2_batch_json:
         batch = json.loads(args.boltz2_batch_json.read_text())
-        found["boltz2"] = {"tokens": batch.get("tokens"), "sha256": batch.get("npz_sha256")}
+        found["boltz2"] = {"status": "ok", "tokens": batch.get("tokens"), "chains": batch.get("chains"),
+                           "sha256": batch.get("npz_sha256")}
+    elif args.boltz2_status:
+        found["boltz2"] = _read_status(args.boltz2_status)
+
+    if args.openfold3_batch_json:
+        batch = json.loads(args.openfold3_batch_json.read_text())
+        found["openfold3"] = {"status": "ok", "tokens": batch.get("tokens"), "chains": batch.get("chains"),
+                              "sha256": batch.get("npz_sha256")}
+    elif args.openfold3_status:
+        found["openfold3"] = _read_status(args.openfold3_status)
+
     if args.crop is not None:
-        counts = (found["af3"]["tokens"], (found.get("boltz2") or {}).get("tokens", found["af3"]["tokens"]))
-        if counts[0] != args.crop or counts[0] != counts[1]:
-            print(f"crop_input.py: the crop of {args.crop} tokens has {counts[0]} AF3 tokens and {counts[1]} Boltz-2 "
-                  "tokens; a crop needs the same count in both", file=sys.stderr)
+        mismatches = [f"{name}={found[name].get('tokens')}" for name in ("af3", "boltz2", "openfold3")
+                      if isinstance(found.get(name), dict) and found[name].get("status") == "ok"
+                      and found[name].get("tokens") != args.crop]
+        if mismatches:
+            print(f"crop_input.py: crop of {args.crop} tokens mismatched model counts ({', '.join(mismatches)})",
+                  file=sys.stderr)
             return 3
     path = args.folder / "manifest.json"
-    path.write_text(json.dumps(found, indent=2, sort_keys=True) + "\n")
+    _write_atomic(path, json.dumps(found, indent=2, sort_keys=True) + "\n")
     print(f"manifest {path}")
+    return 0
+
+
+def _file_entry(root: Path, rel_path: str, info: dict) -> dict:
+    entry = dict(info)
+    target = root / rel_path
+    if info.get("status") == "ok" and target.is_file():
+        entry["path"] = rel_path
+        entry["bytes"] = target.stat().st_size
+    return entry
+
+
+def summary(args):
+    root = args.root.resolve()
+    lengths = [int(part.strip()) for part in args.lengths.split(",") if part.strip()]
+    source = json.loads(args.source_meta.read_text()) if args.source_meta and args.source_meta.is_file() else None
+    cases = []
+    batch_files = {"af3": "af3_batch.pkl.zst", "boltz2": "boltz2/batch.npz", "openfold3": "openfold3/batch.npz"}
+    for n in lengths:
+        folder = root / f"n{n}"
+        manifest_path = folder / "manifest.json"
+        if not manifest_path.is_file():
+            raise SystemExit(f"crop_input.py summary: missing {manifest_path}")
+        case_manifest = json.loads(manifest_path.read_text())
+        models = {model: _file_entry(folder, rel, case_manifest[model])
+                  for model, rel in batch_files.items() if isinstance(case_manifest.get(model), dict)}
+        cases.append({
+            "tokens": n,
+            "dir": f"n{n}",
+            "fold_input": f"n{n}/fold_input.json",
+            "fold_input_sha256": case_manifest.get("fold_input_sha256"),
+            "manifest": f"n{n}/manifest.json",
+            "models": models,
+        })
+    doc = {"root": str(root), "source": source, "lengths": lengths, "cases": cases}
+    _write_atomic(args.out, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    print(f"summary {args.out}: {len(cases)} length(s)")
     return 0
 
 
@@ -162,20 +239,30 @@ def main(argv=None):
     two = sub.add_parser("manifest", help="write FOLDER/manifest.json")
     two.add_argument("--folder", type=Path, required=True)
     two.add_argument("--fold-input", type=Path, required=True)
-    two.add_argument("--af3-describe", type=Path, required=True, help="the output of prep_target.py describe")
+    two.add_argument("--af3-describe", type=Path, help="the output of prep_target.py describe")
+    two.add_argument("--af3-status", type=Path, help="status JSON if AF3 batch failed/skipped")
     two.add_argument("--boltz2-batch-json", type=Path, help="the batch.json of tools/port_accuracy/batch.py")
+    two.add_argument("--boltz2-status", type=Path, help="status JSON if Boltz-2 batch failed/skipped")
+    two.add_argument("--openfold3-batch-json", type=Path, help="the openfold3 batch.json of tools/port_accuracy/batch.py")
+    two.add_argument("--openfold3-status", type=Path, help="status JSON if OpenFold3 batch failed/skipped")
     two.add_argument("--crop", type=int)
     two.add_argument("--ccd", type=Path, help="the pinned CCD file of the AF3 featurizer")
+    three = sub.add_parser("summary", help="write top-level manifest.json across lengths")
+    three.add_argument("--root", type=Path, required=True)
+    three.add_argument("--lengths", required=True, help="comma-separated token lengths")
+    three.add_argument("--out", type=Path, required=True)
+    three.add_argument("--source-meta", type=Path, help="source_meta.json from fetch_pdb_assembly.py")
     args = parser.parse_args(argv)
     if args.command == "manifest":
         return manifest(args)
+    if args.command == "summary":
+        return summary(args)
     try:
         cropped = crop(json.loads(args.fold_input.read_text()), args.tokens)
     except CropError as exc:
         print(f"crop_input.py: {exc}", file=sys.stderr)
         return 2
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(cropped, indent=2) + "\n")
+    _write_atomic(args.out, json.dumps(cropped, indent=2) + "\n")
     print(f"crop {args.out}: {args.tokens} tokens in {len(cropped['sequences'])} entities")
     return 0
 

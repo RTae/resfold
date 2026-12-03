@@ -76,7 +76,7 @@ OF3_050_RELEASE = {
 VERSION_TENSOR = "model.version_tensor"
 
 FUSE = Path("/mnt/fuse4_data/tae")
-CCD = Path(os.environ.get("OF3_PARITY_CCD", FUSE / "weights/programs/openfold3/components.bcif"))
+CCD = Path(os.environ.get("OF3_PARITY_CCD", FUSE / "weights/bench_v2/openfold3/components.bcif"))
 THREADS = 8     # the login node's share (plan section 3.2)
 KERNEL_FLAGS = ("use_deepspeed_evo_attention", "use_cueq_triangle_kernels", "use_triton_triangle_kernels", "use_lma")
 
@@ -117,8 +117,8 @@ RELEASES = {
     # sampler, and both autocast on "cuda" (projects/of3_all_atom/model.py:384-406,418 there).
     "0.4.3": Release(
         name="0.4.3", tag=OF3_P2_RELEASE["release"], version="0.4.3",
-        commit=OF3_P2_RELEASE["commit"], env=FUSE / "venvs/openfold3-p2-0.4.3",
-        checkpoint=FUSE / "weights/programs/openfold3" / OF3_P2_RELEASE["model"],
+        commit=OF3_P2_RELEASE["commit"], env=FUSE / "venvs/bench_v2/openfold3-p2-0.4.3",
+        checkpoint=FUSE / "weights/bench_v2/openfold3" / OF3_P2_RELEASE["model"],
         checkpoint_sha256=OPENFOLD3_P2_SHA256["checkpoint"],
         checkpoint_bytes=2_287_928_196,     # of3-p2-155k.pt on fuse, whose SHA-256 the .sha256 file beside it records
         reference_dir=FUSE / "streamfold-reference-openfold3-p2", cache=FUSE / "cache/openfold3-parity-p2",
@@ -130,8 +130,8 @@ RELEASES = {
     # and benchmarks-models/openfold3/openfold3/projects/of3_all_atom/model.py:386-407,420-422.
     "0.5.0": Release(
         name="0.5.0", tag=OF3_050_RELEASE["release"], version=OF3_050_RELEASE["version"],
-        commit=OF3_050_RELEASE["commit"], env=FUSE / "venvs/openfold3-0.5.0",
-        checkpoint=FUSE / "weights/programs/openfold3" / OF3_050_RELEASE["model"],
+        commit=OF3_050_RELEASE["commit"], env=FUSE / "venvs/bench_v2/openfold3-0.5.0",
+        checkpoint=FUSE / "weights/bench_v2/openfold3" / OF3_050_RELEASE["model"],
         checkpoint_sha256=OF3_050_RELEASE["checkpoint_sha256"], checkpoint_bytes=OF3_050_RELEASE["checkpoint_bytes"],
         reference_dir=FUSE / "streamfold-reference-openfold3", cache=FUSE / "cache/openfold3-parity",
         load_state_dict="_load_state_dict_with_version_validation", tf32_option=True, transpose_bias=True,
@@ -226,31 +226,32 @@ def output_root(root: str | Path | None = None) -> Path:
     return check_data_path(Path(root or OUT_DIR).absolute(), "Parity dumps", {"the repository": REPO})
 
 
-def to_numpy(value: Any) -> np.ndarray:
+def to_numpy(value: Any, *, copy: bool = True) -> np.ndarray:
     import torch
 
     if value.dtype == torch.bfloat16:
         raise TypeError("The parity dumps hold float32 only, not bfloat16")
-    return value.detach().to("cpu").numpy().copy()
+    arr = value.detach().to("cpu").numpy()
+    return arr.copy() if copy else arr
 
 
 def flatten(value: Any, prefix: str, arrays: dict[str, np.ndarray], extra: dict[str, Any],
-            skip: tuple[str, ...] = ()) -> None:
+            skip: tuple[str, ...] = (), *, copy: bool = True) -> None:
     """Put every tensor of a nested value into ``arrays`` under ``prefix/key``, and every other leaf into ``extra``."""
     import torch
 
     if torch.is_tensor(value):
-        arrays[prefix] = to_numpy(value)
+        arrays[prefix] = to_numpy(value, copy=copy)
     elif isinstance(value, dict):
         for key, item in value.items():
             if key in skip:
                 extra[f"{prefix}/{key}" if prefix else str(key)] = "skipped"
             else:
-                flatten(item, f"{prefix}/{key}" if prefix else str(key), arrays, extra)
+                flatten(item, f"{prefix}/{key}" if prefix else str(key), arrays, extra, copy=copy)
     elif isinstance(value, (list, tuple)) and any(torch.is_tensor(item) or isinstance(item, (dict, list, tuple))
                                                   for item in value):
         for index, item in enumerate(value):
-            flatten(item, f"{prefix}/{index}" if prefix else str(index), arrays, extra)
+            flatten(item, f"{prefix}/{index}" if prefix else str(index), arrays, extra, copy=copy)
     else:
         plain = isinstance(value, (bool, int, float, str, type(None))) or (
             isinstance(value, list) and all(isinstance(v, (bool, int, float, str)) for v in value))
@@ -392,19 +393,19 @@ def import_openfold3(source: dict[str, Any]) -> Any:
     return openfold3
 
 
-def snapshot(value: Any, devices: dict, key: tuple = ()) -> Any:
-    """Return a CPU copy of tensors in ``value`` while recording original devices."""
+def snapshot(value: Any, devices: dict, key: tuple = (), *, copy: bool = True) -> Any:
+    """Return a CPU view or copy of tensors in ``value`` while recording original devices."""
     import torch
 
     if torch.is_tensor(value):
         devices[key] = value.device
-        return value.detach().to("cpu", copy=True)
+        return value.detach().to("cpu", copy=copy)
     if isinstance(value, dict):
-        return {k: snapshot(v, devices, (*key, k)) for k, v in value.items()}
+        return {k: snapshot(v, devices, (*key, k), copy=copy) for k, v in value.items()}
     if isinstance(value, list):
-        return [snapshot(v, devices, (*key, i)) for i, v in enumerate(value)]
+        return [snapshot(v, devices, (*key, i), copy=copy) for i, v in enumerate(value)]
     if isinstance(value, tuple):
-        return tuple(snapshot(v, devices, (*key, i)) for i, v in enumerate(value))
+        return tuple(snapshot(v, devices, (*key, i), copy=copy) for i, v in enumerate(value))
     return value
 
 

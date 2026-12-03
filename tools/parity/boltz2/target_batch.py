@@ -88,7 +88,7 @@ def main(argv=None) -> int:
             "converted_input": record, "checks": summary, "rows_per_chain": facts["rows_per_chain"],
             "unknown_protein_tokens": facts["unknown_protein_tokens"]}
     path = _common.savez("batch", record["target"], {f"feat/{key}": value for key, value in feats.items()}, meta,
-                         root=args.out.resolve())
+                         root=args.out.resolve(), compressed=True)
     sidecar = json.loads(path.with_suffix(".json").read_text())
     sidecar["npz_sha256"] = sha256(path)
     path.with_suffix(".json").write_text(json.dumps(sidecar, indent=1, default=str) + "\n")

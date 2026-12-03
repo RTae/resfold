@@ -9,7 +9,7 @@
     "approval": "owner, 2026-10-06: download of of3-p2-155k.pt and components.bcif to fuse",
     "license": "Apache-2.0, bioir/3rdparty/openfold-3/README.md:9 and LICENSE",
     "license_source": "https://github.com/aqlaboratory/openfold-3",
-    "path": "/mnt/fuse4_data/tae/weights/programs/openfold3/of3-p2-155k.pt",
+    "path": "/mnt/fuse4_data/tae/weights/bench_v2/openfold3/of3-p2-155k.pt",
     "sha256": "af09eac4f29cef856633af07558cb143226fe95ebbef2c20921769d4a5f4bee4",
     "bytes": 2287928196
   },
@@ -23,7 +23,7 @@
     "approval": "owner, 2026-10-06: download of of3-p2-155k.pt and components.bcif to fuse",
     "license": "Apache-2.0, bioir/3rdparty/openfold-3/README.md:9 and LICENSE",
     "license_source": "https://github.com/aqlaboratory/openfold-3",
-    "path": "/mnt/fuse4_data/tae/weights/programs/openfold3/components.bcif",
+    "path": "/mnt/fuse4_data/tae/weights/bench_v2/openfold3/components.bcif",
     "sha256": "473d845c8b250b188dbed9bf505ae206692a178a2a7c4869bf8f9de707ffcc0c",
     "bytes": 63393643
   },

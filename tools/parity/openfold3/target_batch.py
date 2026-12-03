@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         native, run = batch.featurize(Path(record["input_file"]), Path(folders["TMPDIR"]) / f"pacc_batch_{case}",
                                       settings)
         batch.refuse_unsupported(native)
-        arrays, fields = batch.split_batch(native)
+        arrays, fields = batch.split_batch(native, copy=False)
         facts = batch_facts(arrays, len(STANDARD_RESIDUES_WITH_GAP_1) - 1)
         summary = check_target_batch(PROGRAM, record, facts["tokens"], facts["chains"], facts["protein_depths"])
         files = (record["input_file"], *record["msa_files"])

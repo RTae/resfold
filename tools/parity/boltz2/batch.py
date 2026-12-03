@@ -129,7 +129,7 @@ def featurize(case: str, spec: dict, work: Path) -> tuple[dict, dict]:
     def predict_step(self, batch, *args, **kwargs):
         if saved:
             raise RuntimeError("one input makes one batch")
-        saved["feats"] = {key: value.detach().clone() for key, value in batch.items() if torch.is_tensor(value)}
+        saved["feats"] = {key: value.detach() for key, value in batch.items() if torch.is_tensor(value)}
         saved["other_keys"] = sorted(key for key, value in batch.items() if not torch.is_tensor(value))
         return {"exception": True}  # the writer skips it (benchmarks-models/boltz2/src/boltz/data/write/writer.py:60)
 

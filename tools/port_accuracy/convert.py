@@ -288,6 +288,46 @@ def write_program(target, name, program, items, folder, source, row):
     return record
 
 
+def _polymer_only_row(target, fold):
+    """Synthesize a targets-CSV-compatible row for clean polymer-only inputs absent from TARGETS_CSV."""
+    if fold.get("bondedAtomPairs"):
+        raise ValueError(f"{target}: not in {TARGETS_CSV} and holds bonds")
+    total = 0
+    chains = 0
+    for entry in fold["sequences"]:
+        kind, entity = next(iter(entry.items()))
+        if kind not in POLYMERS:
+            raise ValueError(f"{target}: not in {TARGETS_CSV}; fallback supports polymer-only inputs, got {kind}")
+        if entity.get("modifications"):
+            raise ValueError(f"{target}: not in {TARGETS_CSV} and polymer chain {entity['id']} has modifications")
+        count = len(as_list(entity["id"]))
+        total += len(entity["sequence"]) * count
+        chains += count
+    return {
+        "pdb_id": target,
+        "tokens": total,
+        "tokens_polymer": total,
+        "tokens_ligand": 0,
+        "ions_kept": "",
+        "n_bonds": 0,
+        "n_fold_chains": chains,
+    }
+
+
+def _resolve_row(target, fold, targets_csv):
+    is_default = targets_csv is None or Path(targets_csv) == TARGETS_CSV
+    if targets_csv is not None and Path(targets_csv).is_file():
+        try:
+            return target_row(target, targets_csv)
+        except ValueError:
+            if not is_default:
+                raise
+            return _polymer_only_row(target, fold)
+    if is_default:
+        return _polymer_only_row(target, fold)
+    return target_row(target, targets_csv)
+
+
 def convert_one(fold_input, program, folder, targets_csv=TARGETS_CSV, name=None):
     """Convert one fold input into one program's ``folder``, and return its record. ``name`` names the files and
     defaults to the fold input's own name."""
@@ -295,7 +335,7 @@ def convert_one(fold_input, program, folder, targets_csv=TARGETS_CSV, name=None)
     fold = json.loads(fold_input.read_text())
     target = fold_input.stem.upper()
     refuse(target, fold)
-    row = target_row(target, targets_csv)
+    row = _resolve_row(target, fold, targets_csv)
     if int(row.get("n_bonds") or 0):
         raise ValueError(f"{target}: the targets CSV lists {row['n_bonds']} bonds")
     items = entities(target, fold, row)

@@ -54,8 +54,12 @@ def native_env(pair, weights_dir, cache):
     if pair == "opendde":
         return {"OPENDDE_ROOT_DIR": str(weights_dir), "HF_HUB_OFFLINE": "1"}
     if pair == "openfold3":
-        return {"STREAMFOLD_OF3_WEIGHTS": str(weights_dir / "of3-p2-155k.pt"),
-                "OF3_PARITY_CCD": str(weights_dir / "components.bcif"), "OF3_PARITY_CACHE": str(cache)}
+        return {
+            "STREAMFOLD_OF3_WEIGHTS": str(weights_dir / "of3-p2-155k.pt"),
+            "OF3_PARITY_CCD": str(weights_dir / "components.bcif"),
+            "OF3_PARITY_CACHE": str(cache),
+            "OF3_PARITY_ENV": os.environ.get("OF3_PARITY_ENV", sys.prefix),
+        }
     raise ValueError(f"pair {pair!r} has no native tools")
 
 

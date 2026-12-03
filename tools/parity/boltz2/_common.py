@@ -52,7 +52,7 @@ if str(ROOT) not in sys.path:
 from tools.hashing import sha256  # noqa: E402
 
 NATIVE_COMMIT = "cb04aeccdd480fd4db707f0bbafde538397fa2ac"
-CACHE = Path(os.environ.get("BOLTZ2_CACHE", "/mnt/fuse4_data/tae/weights/programs/boltz2"))
+CACHE = Path(os.environ.get("BOLTZ2_CACHE", "/mnt/fuse4_data/tae/weights/bench_v2/boltz2"))
 CHECKPOINT = CACHE / "boltz2_conf.ckpt"
 REFERENCE_DIR = Path(os.environ.get("STREAMFOLD_BOLTZ2_REFERENCE_DIR", "/mnt/fuse4_data/tae/streamfold-reference-boltz2"))
 OUT_DIR = Path(os.environ.get("STREAMFOLD_BOLTZ2_REFERENCE_OUT", str(REFERENCE_DIR)))
@@ -237,13 +237,15 @@ class DrawRecorder:
         return {f"draw/{i:03d}/{kind}": value for i, (kind, value) in enumerate(self.draws)}
 
 
-def savez(group: str, case: str, arrays: dict, meta: dict | None = None, *, root: Path | None = None) -> Path:
+def savez(group: str, case: str, arrays: dict, meta: dict | None = None, *, root: Path | None = None,
+          compressed: bool = False) -> Path:
     """Write ``arrays`` (tensors or arrays) to ``<root>/<group>/<case>.npz`` and ``meta`` to ``<case>.json``."""
     path = output_path(group, case, root)
     path.parent.mkdir(parents=True, exist_ok=True)
     converted = {key: (value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else np.asarray(value))
                  for key, value in arrays.items()}
-    np.savez(path, **converted)
+    writer = np.savez_compressed if compressed else np.savez
+    writer(path, **converted)
     record = {"group": group, "case": case, "arrays": len(converted), "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
               **(meta or {})}
     path.with_suffix(".json").write_text(json.dumps(record, indent=1, default=str) + "\n")

@@ -6,7 +6,7 @@
     "access": "existing-authorized",
     "license": "MIT, boltz2/README.md:19,83",
     "license_source": "https://github.com/jwohlwend/boltz",
-    "path": "/mnt/fuse4_data/tae/weights/programs/boltz2/boltz2_conf.ckpt",
+    "path": "/mnt/fuse4_data/tae/weights/bench_v2/boltz2/boltz2_conf.ckpt",
     "sha256": "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1",
     "bytes": 2286561469
   },
@@ -28,11 +28,11 @@
     "access": "existing-authorized",
     "license": "MIT, boltz2/README.md:19,83",
     "license_source": "https://github.com/jwohlwend/boltz",
-    "path": "/mnt/fuse4_data/tae/weights/programs/boltz2/mols.tar",
+    "path": "/mnt/fuse4_data/tae/weights/bench_v2/boltz2/mols.tar",
     "sha256": "39e076d96dbec6b4e86982bbda16f3a53a2a60c9bdc17828d88f6f9a0c7d1fd7",
     "bytes": 1855662080
   },
-  "mol_dir": "/mnt/fuse4_data/tae/weights/programs/boltz2/mols",
+  "mol_dir": "/mnt/fuse4_data/tae/weights/bench_v2/boltz2/mols",
   "verification": {
     "all_archive_members_match": true,
     "molecule_files": 45227,

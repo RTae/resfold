@@ -170,11 +170,11 @@ def masked_msa_entries(arrays: dict[str, np.ndarray]) -> int:
     return int(((arrays["msa_mask"] == 0) & real).sum())
 
 
-def split_batch(batch: dict[str, Any]) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+def split_batch(batch: dict[str, Any], *, copy: bool = True) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """The tensors of a batch as arrays, and its other top-level fields for the meta."""
     arrays: dict[str, np.ndarray] = {}
     fields: dict[str, Any] = {}
-    _common.flatten(batch, "", arrays, fields)
+    _common.flatten(batch, "", arrays, fields, copy=copy)
     nested = [key for key in fields if "/" in key]
     if nested:
         raise RuntimeError(f"The batch holds nested fields that are not tensors: {nested}")
@@ -202,7 +202,7 @@ def featurize(query: Path, output: Path, settings: dict[str, Any]) -> tuple[dict
     seen: list[dict[str, Any]] = []
 
     def forward(self: Any, batch: dict) -> Any:
-        seen.append(_common.snapshot(batch, {}))   # before the forward, which pops a field and adds a sample axis
+        seen.append(_common.snapshot(batch, {}, copy=False))   # aborts immediately via Captured below
         raise Captured
 
     def log_exception(self: Any, error: BaseException, query_id: Any) -> None:
