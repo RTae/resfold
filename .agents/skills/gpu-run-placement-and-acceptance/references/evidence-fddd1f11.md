@@ -1,3 +1,0 @@
-  O=''; shots=0; run=0; while :; do H=$(date +%H%M); ... O=$(ssh -n fuse 'squeue -h -j 21788 -o "%T %r"' 2>/dev/null); ... if [[ "$O" == *BeginTime* ]] && [ $shots -lt 3 ]; then ssh -n fuse 'scontrol update JobId=21788 StartTime=now' 2>/dev/null; shots=$((shots+1)); ...
-
-Owner-log line: "F 8FNV-3 21775 done 23:52 ... 21788 landed on 38:00.0, guard requeued it (try 1 of 170) ... Watch loop resets 21788's begin time at once on a wrong-card requeue, 3 shots at most."

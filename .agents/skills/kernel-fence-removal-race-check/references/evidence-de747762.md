@@ -1,1 +1,0 @@
-Job 23572 confirms it: the first band at 1,001 tokens, all valid rows, failed, while the padded rows at 512 and 4,096 passed.

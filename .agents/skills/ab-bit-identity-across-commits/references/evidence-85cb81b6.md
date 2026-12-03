@@ -1,1 +1,0 @@
-assistant: The AF3 A/B run on ja completed cleanly—all 8 jobs succeeded with 17/17 arrays matching in every within-commit check. Now running the collector to compare base against candidate. ... VERDICT every array and every peak is the same, across the commits, within each commit and run to run

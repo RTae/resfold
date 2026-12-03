@@ -1,3 +1,0 @@
-cublas-bf16                cublas   bf16       acc fp32   torch.mm               m,n,k 8192,8192,8192 ok            med_ms 2.6438    rate 415.9     TFLOPS         perSMclk 3525    clk 1035.0  instr                              err 0.00272
-cublas-int8                cublas   int8       acc int32  torch._int_mm, b colum m,n,k 8192,8192,8192 ok            med_ms 2.003     rate 548.9     TOPS           perSMclk 3528    clk 1365.0  instr                              err 0
-cublas-fp8                 cublas   fp8-e4m3   acc fp32   torch._scaled_mm, one  m,n,k 8192,8192,8192 ok            med_ms 1.6788    rate 654.9     TFLOPS         perSMclk 6080    clk 945.0   instr                              err 0.00197

@@ -1,1 +1,0 @@
-The adapter always copies q, k and v inside the timed operation call. cuEquivariance 0.12.0's own wrapper does not copy them for SM120F and SM100F inference. It passes vectorizable views straight to the same operator. The extra traffic is 768 MiB per band, 24 GiB per operation call at 4,096 tokens. This inflates cueq's m and biases rule 8 against cueq.

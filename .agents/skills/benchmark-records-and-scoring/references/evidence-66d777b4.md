@@ -1,1 +1,0 @@
-B6b. `score_structures.py:83-86` has no `streamfold-cachebf16` entry, and `tier3_verdict.py:105,107` has no BF16-against-float32 pair.

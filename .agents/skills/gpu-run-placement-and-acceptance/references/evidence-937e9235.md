@@ -1,1 +1,0 @@
-{"review_handback": "With both cards held, the job's link probe would label the idle card 16:00.0 as the one it measured, while the copy rates come from 38:00.0. The f..."}

@@ -1,1 +1,0 @@
-{"parentUuid":"6f24ec88-6b5c-4332-9088-8227b3542647","type":"assistant","text":"It reported a rule breach, but there wasn't one. It ran `squeue`, `scontrol` and `df` on fuse0. My brief allowed it a narrower set of commands, but all three are on the login-node list."}

@@ -1,2 +1,0 @@
-b. No check compares a candidate's operation-level output with ours; CuTe's in-place output path (:415-418) runs only there; the CUDA test covers the kernel level only (tests/test_triattn_bench.py:679-703). Compare each adapter's grid after the operation with ours, next to :703-708.
-c. In BioIR's process allocated_peak_gib includes biases other adapters still hold (Adapter._bias :250-258, calls lambdas :674): 40*N^2 bytes, 0.625 GiB at 4096. Clear every adapter's cached bias at the end of each case.

@@ -1,1 +1,0 @@
-**The skip allowlist can turn a skip into job exit 0**, and a repeat ends with exit 8. So read `pytest.log`. Exports land in `$R/cudatests_j<job>/tmp/bias_decode_*`, on a failure only, so copy the run's Triton cache too.

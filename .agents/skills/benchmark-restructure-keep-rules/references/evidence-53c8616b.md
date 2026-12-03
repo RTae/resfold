@@ -1,3 +1,0 @@
-{"type":"user","message":{"role":"user","content":"161 a"}}
-{"type":"text","text":"**161: no, we don't throw everything away.** | Correctness and accuracy results (bit identity, matching official AF3, accuracy against real structures) | Kept as they are. Their scripts move to one clearly named folder and stay runnable. | Memory, time and length numbers | Measured again with the new scripts on real inputs, AF3 and Boltz-2 first. An old note moves to the archive only after the new numbers replace it. | Unfinished runs | Restart in the new scripts, as you said."}
-Owner request (2026-10-26): "focus a test that serve as a core also it's not organize at all ... don't try to think complicate."

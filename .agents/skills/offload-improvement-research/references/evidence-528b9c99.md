@@ -1,1 +1,0 @@
-{"type":"queue-operation","operation":"enqueue","timestamp":"2026-10-20T13:21:29.145Z"} ... "lastPrompt":"i don't think it quite a good compare, since most use case from what i understand people try to fold one squence faster and longer that the whole point i think the anlogy you should consider is this t…"

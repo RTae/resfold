@@ -1,1 +1,0 @@
- Gate 39: narrow the bit promise to the lengths AF3 uses. The promise covers lengths that are a multiple of 16, the only lengths AF3 runs. Kernel overflow is also counted only at those lengths. A variant that fails its bit test drops out on that card, and the job goes on with the rest. Boltz-2, which pads nothing, keeps today's kernel.

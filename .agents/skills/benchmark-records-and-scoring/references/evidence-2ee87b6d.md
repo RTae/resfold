@@ -1,1 +1,0 @@
-Fake TimeoutExpired with stdout '{"passed": true}' and nonempty stderr: the baseline helper retains stdout/stderr; the edited helper loses both. Other attention_process callers still omit out. Preserve those diagnostics in the returned timeout record and test this route.

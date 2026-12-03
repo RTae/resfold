@@ -1,1 +1,0 @@
-P1 is refuted. At 2048 the peak drops 1.0 GiB in recompute mode (predicted 1.4 to 1.8) and 3.0 GiB in store mode (predicted 3.7 to 4.2). The call-peak drop equals exactly the cache's halved bytes, so the super-block logits (gate :41) save nothing at the measured call peak.

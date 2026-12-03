@@ -1,1 +1,0 @@
-Checks: each of 7N5D_core, 9CAP_core, 9QX1_core has 26 non-empty mmCIF files and a ranking_scores.csv of 25 rows + header. Logs 19826, 19827, 19828 line 1: `git 7ae0d55 (0 modified tracked files)`.

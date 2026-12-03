@@ -1,1 +1,0 @@
-At 2,048 and 4,096 a node call (~0.05, ~0.46 s; gate :175) mostly misses the 1-s samples, so `join_monitor` takes the nearest, unmarked, often a neighbour's (triattn_bench.py:1731-1734). No rule reads it (:1621-1679).

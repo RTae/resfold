@@ -1,1 +1,0 @@
-5. **Time (estimate).** The OpenFold3 cap of 3:00 is tight: a cold compile per side and length (`commit_bits.sh:265`), with A100 data. Split the port jobs by length.

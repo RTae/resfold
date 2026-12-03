@@ -1,1 +1,0 @@
-OpenFold3 identifies an entity's alignment by the name of the folder holding the file (`openfold3/core/data/io/sequence/msa.py:620-622,642-650`). Both complex entities sat under a folder named `main/`, so chain C read entity 1's main and paired rows. Each entity now has its own folder and a different main row count (8 and 5).

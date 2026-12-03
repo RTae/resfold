@@ -1,1 +1,0 @@
-Name every earlier result that pairs with the cu130 stack: block A of the port benchmark, today's prefetch time runs, the BF16 levels, the triangle attention screen, the CPU partner run and the accuracy floors. Say which later runs must pair with them: block C pairs with block A, so a switch before block C breaks its pairing unless the controls rerun.

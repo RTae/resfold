@@ -1,1 +1,0 @@
-The comparison was empty: those records hold no field by that name, so "SAME" meant nothing.

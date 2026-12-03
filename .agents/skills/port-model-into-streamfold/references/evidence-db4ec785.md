@@ -1,1 +1,0 @@
-compare (2026-10-11T18:27:14+08:00): /home/tae/boltz-cp/.venv/bin/python benchmarks/compare_outputs.py of3-smoke-preview2 ... SUMMARY of3-smoke-preview2: 8/8 arrays bit identical; atom positions missing == compare: exit 0, 7 s

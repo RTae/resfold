@@ -1,1 +1,0 @@
-benchmarks/figures/plot_memory_switches.py:80 unpacks three return values into two. The rebuild command at how-to:557 crashes on main and on the branch. Fix: `rows, profiled, _ =`.

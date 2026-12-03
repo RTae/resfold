@@ -1,1 +1,0 @@
-assistant: "I found the exact command that collected set A. I'm extending it for the final collection, and looking up the matching verdict command." Agent prompt: "TM-score did not change since set A, so D must equal set A's values exactly. If one differs, say so first"

@@ -1,1 +1,0 @@
-**Rule break (stated first):** several ssh calls to fuse0 left out `-o ServerAliveInterval=10 -o ServerAliveCountMax=2`. Each call was still one read-only command. Nothing was submitted, committed or pushed.

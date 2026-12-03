@@ -1,1 +1,0 @@
-In recompute mode at 200 steps, its extra time over the diffusion offload falls from `13.8%` at `1024` tokens to `0.6%` at `9472`. With 20 steps, the extra time falls from `10.4%` to `5.0%`.

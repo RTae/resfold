@@ -1,1 +1,0 @@
-1. `benchmarks/collect.py:290`: `ratio` ignores the drop rule, so it would accept a pair that `runs` drops. Fix: pass `card_not_clear(a) or card_not_clear(b)` as `dropped`, and add a test.

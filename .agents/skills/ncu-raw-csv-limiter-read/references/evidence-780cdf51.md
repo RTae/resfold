@@ -1,1 +1,0 @@
-3. **"Unverified" sits only in the code comment.** The `flash` output and its JSON carry no caveat (low; fix before the read). 2. **The ncu names fit gb202.** Checked against J1a's gb202 list, every metric is kept or renamed to `dram__bytes_op_*`. The pass check reads either DRAM name.

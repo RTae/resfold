@@ -1,1 +1,0 @@
-`real_build` near triattn_bench.py:3310-3314 takes one build row per process, so a real-example job with both rows gets no cell verdict: plan the bits check outside that stage

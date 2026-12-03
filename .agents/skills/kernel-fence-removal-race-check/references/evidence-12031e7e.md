@@ -1,3 +1,0 @@
-{'kernel': 'sm90-fab1-n8-pv-pr', 'n_tokens': '1001', 'orientation': 'starting-first', 'band_rows': '128', 'status': 'ok', 'max_abs_diff_valid': '1.851e-03', 'max_abs_diff_ours': '1.502e-04', 'verdict': 'fail', 'reason': 'difference 1.851e-03 above 1'}
-{'kernel': 'sm90-fab1-n8-pv-pr', 'n_tokens': '1001', 'orientation': 'starting-last', 'band_rows': '105', 'status': 'ok', 'max_abs_diff_valid': '1.526e-03', 'max_abs_diff_ours': '1.478e-04', 'verdict': 'fail', 'reason': 'difference 1.526e-03 above 1'}
-rule 1 cute020 sm90-fab1-n8-pv-pr: fail (8 cases pass, 4 fail, 0 not supported)

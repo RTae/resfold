@@ -1,1 +1,0 @@
-both sockets give PyTorch 5.68 / 5.64, a bound only, because the rule reads one socket with near memory, the realistic partner.

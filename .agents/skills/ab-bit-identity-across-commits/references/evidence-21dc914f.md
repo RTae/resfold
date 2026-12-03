@@ -1,1 +1,0 @@
-Across these 16 runs, reserved memory took the same two states in both commits: trunk 7.766 GiB with a 9.836 GiB peak, or trunk 7.668 GiB with a 9.992 GiB peak. The old commit also showed one trunk reading of 8.234 GiB.

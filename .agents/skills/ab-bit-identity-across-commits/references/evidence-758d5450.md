@@ -1,1 +1,0 @@
-The difference was seen on fuse1, so a SAME on fuse2 needs a control to mean anything: old against unfixed `54b0412be` at 1,024, 0.1 GPU-h, not yet approved. With no fix, the approved rerun has nothing to check.

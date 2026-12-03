@@ -1,3 +1,0 @@
-There the bias is 3.6 times the L2 cache, the operation holds about 0.6 of an 11-pass run, and no screen has run. A ratio of 0.92 or less there puts the trunk's bound at 5%.
-
-- Its order with groups of one sample, `g1`, also read the bias about once at 4,096 tokens, 1.24 blocks, and took 0.929 times today's time. At 7,808 tokens it does: `g1` read 3.73 blocks and took 1.041 times today's time, and the group of 5 took 0.960.

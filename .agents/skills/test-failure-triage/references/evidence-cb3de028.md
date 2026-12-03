@@ -1,1 +1,0 @@
-full-run-only-test-failure [project]: Use when a test fails only in the full pytest run. | gpu-peak-bytes-test-isolation [project]: Use when a GPU peak-memory test fails only in the full run. | gpu-test-job-pass-rule [project]: Use when a GPU pytest pass or skip count gates a merge. | mutant-check-new-tests [project]: Use when proving a new test fails on the bug it guards.

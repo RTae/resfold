@@ -1,1 +1,0 @@
-Another Claude session sent a message: <agent-message from="ad63166795e152dee"> ... **Fix first:** the last line pipes squeue into `sort -n` on fuse0, and sort is off the login-node list. Use `squeue -h -u tae -o "%i %j %T %E %N" --sort=i` instead.

@@ -1,1 +1,0 @@
-Fix collector: benchmarks/collect.py:101-114 keeps time rows from traced runs (runs with --memory-history; the trace dump sits inside the phase timer, benchmarks/run/official_model.py:446-449). Reject or mark such time rows so no time figure or table can use them; memory rows stay.

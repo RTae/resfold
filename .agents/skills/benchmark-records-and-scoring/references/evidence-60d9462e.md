@@ -1,1 +1,0 @@
-benchmarks/collect.py:49-50 has no template-band column, so rows with the template-band switch cannot be told apart from older rows with the whole template product. Add the column from the run record (the switch is on by default now; read how the record names it), with old rows read as the whole product.

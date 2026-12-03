@@ -1,1 +1,0 @@
-gpu-profiler-cuda-version-match [project]: Use when running ncu or Nsight Compute on a CUDA build. / gpu-kernel-timing-under-ncu-clocks [project]: Use when comparing ncu kernel times across clock levels. / kernel-change-verdict-by-paired-cycles [project]: Use when judging if a GPU kernel change got faster.

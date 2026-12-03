@@ -1,2 +1,0 @@
-The SM clock was 1.020 to 1.050 GHz on the math rows and 1.095 to 1.125 on the feed row. The monitor shows the power cap between ncu passes.
-Rows here claim cycles, not time. Launches of one row at the two clock steps differ by at most 0.4%.

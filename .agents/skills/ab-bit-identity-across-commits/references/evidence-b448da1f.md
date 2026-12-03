@@ -1,1 +1,0 @@
-The 1,920 run's other arrays were deleted, and compare_outputs.py:46-51 hides NaN.

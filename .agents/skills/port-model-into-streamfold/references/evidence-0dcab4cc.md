@@ -1,1 +1,0 @@
-Recorded output: "stop rule 2 holds on complex: [{'sample': 0, 'native': 0.7597544193267822, 'recomputed': 0.7597544193267822}, {'sample': 1, 'native': 0.7167137861251831, 'recomputed': 0.7167137861251831}] exit=0". Note appended to ranking_checks.txt: "Stop rule 2 (ranking check) of the port accuracy test, per pair."

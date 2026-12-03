@@ -1,1 +1,0 @@
-"310 a": 310 step A's OpenDDE difference: a) Find the cause in step A's OpenDDE path first (suspect: the shared whole move to host memory that replaced OpenDDE's own copy). Fix it so the reserved memory matches, then rerun OpenDDE's checks at both lengths

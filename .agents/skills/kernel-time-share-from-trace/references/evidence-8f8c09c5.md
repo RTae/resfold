@@ -1,1 +1,0 @@
-No saved file holds the cited DRAM shares (46.1% read, 33.4% write). They imply about 290 GB per call, several times what a desk byte model gives. A byte-closure check now comes before any attribution.

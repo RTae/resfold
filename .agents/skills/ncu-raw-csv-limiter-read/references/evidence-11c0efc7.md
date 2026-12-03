@@ -1,1 +1,0 @@
-Without --chip, the ncu of fuse1's H100 lists none of the ncu stage's metrics, so the stage stopped at its check. The query now names the chip of the guard's card, and the log keeps ncu's stderr when the query fails.

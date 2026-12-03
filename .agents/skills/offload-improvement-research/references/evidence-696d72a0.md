@@ -1,1 +1,0 @@
-The rest is the first load and last store of each pass, which a deeper prefetch inside a pass cannot reach either, so we predict no measurable gain, and stage 1 measures it.

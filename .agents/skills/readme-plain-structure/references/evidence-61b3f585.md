@@ -1,1 +1,0 @@
-The owner's words tonight: "try to not complicate a thing in readme, you can use general structure of readme and how to run script for normal run and benchmark". Target structure: StreamFold, Install, Run a prediction, Run the benchmark, Tests, Repository layout, Documentation, References and notices. The README holds no measured numbers.

@@ -1,1 +1,0 @@
-same_phases reads an empty phase column in the run log as all five phases, but tier1_timing.sh:74 defines an empty column as the configuration's own phases. S-recompute-sampler-bands is the first arm whose own set ('diffusion') is not all five. So a Part B run with no :PHASES token, the form build_plan.md:178-179 asks for, joins no probe record on the shared verdict path.

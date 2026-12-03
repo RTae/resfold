@@ -1,1 +1,0 @@
-DRAM reads 6.2x (87 vs 14 GB/launch) -> likely lost L2 reuse (unproven); -q3 ~200x fence timeouts at 8064 (649k vs 3k), block skew 7.3 tiles vs 0.1

@@ -1,1 +1,0 @@
-"Start: 23,040. The gate's form (64 B/pair from the shapes, B/token and fixed part fitted through W2 and W4) crosses 77.71 GiB at 23,040.2 (start_lines.py). F + c·N² drops the atom-attention term: 22,144 is wrong."

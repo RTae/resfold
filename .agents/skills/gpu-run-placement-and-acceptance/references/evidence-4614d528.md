@@ -1,1 +1,0 @@
-The stage runs `-q -rfEs` (triattn_job.sh:361), which prints no PASSED lines, and j23680's log has none. Read the summary line instead: `4 passed, N deselected[, W warnings] in S s`.

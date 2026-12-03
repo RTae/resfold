@@ -1,1 +1,0 @@
-`cpu_partner_desk.py:128-130` (cpu-notes) has no variant filter. Fed the 21112 CSV, it silently returns `alone` rates (`all` 6.39). Fix: keep `variant==\"\"` and take the LayerNorm from the same run.

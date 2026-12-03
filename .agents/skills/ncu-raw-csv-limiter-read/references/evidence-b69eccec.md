@@ -1,1 +1,0 @@
-A full-set page holds all 17 stall columns, but the reader prints only long scoreboard (`triattn_floors.py:637`).

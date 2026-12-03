@@ -1,2 +1,0 @@
-record /mnt/fuse4_data/tae/run/atom_packing_20261108/pairs/r1/ref-af3-query_only_official_n1024_c0f97eda2f1f.pkl.zst/record.json: error (ValueError: cache profile=official does not match --feature-profile=fold_input)
-record /mnt/fuse4_data/tae/run/atom_packing_20261108/pairs/r1/S-query_only_official_n1024_c0f97eda2f1f.pkl.zst-o0/record.json: fit

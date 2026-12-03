@@ -1,2 +1,0 @@
-The kernel compile 21497 FAILED, so C4b will not run. The C2 rows are queued on hold.
-- The compile ended at 09:31 with exit 9. The 12 earlier probes compiled. All 7 attention builds failed with `AttributeError: module 'cute_sm90_kernels' has no attribute 'Attention'`, raised at cute_sm90_probe.py:397 at 65d846806. At that commit `class Attention` sits in src/kernels/_triattn_sm90_cute.py:922, not in benchmarks/kernels/cute_sm90_kernels.py. All 7 `seconds` read 0.0 because nothing compiled, so the release rule is not met.

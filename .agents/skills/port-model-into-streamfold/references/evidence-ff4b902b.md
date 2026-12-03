@@ -1,1 +1,0 @@
-Recheck report: "the raw comparison fails, with 20 missing and 20 extra keys. Both lists are cut at 20 (`p2.py` `compare_keys`), so the true counts may be higher." and "Hooked load: 4936 model keys and 4935 checkpoint keys. The only missing key is `model.version_tensor`. There are 0 unexpected keys, 0 size mismatches and 0 errors."

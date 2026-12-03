@@ -1,1 +1,0 @@
-A least-squares line through the three points leaves residuals of +3.6%, -11.7% and +8.0%. No line fits. The slopes between pairs differ by a factor of 8. So a cycle is not a unit of time at the cap. (addendum section 3, measured tonight)

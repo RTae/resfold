@@ -1,1 +1,0 @@
-The task's stated cause for OpenDDE 8G6P was wrong. ... Boltz-2 gives a modified residue one token (boltz2.py:309-357), so 8G6P gives 508 + 42 = 550. For OpenDDE and OpenFold3 the check accepts one token fewer per modified residue. The targets CSV counts the leaving atom (select_targets.py:35-37), and OpenDDE drops it (json_parser.py:172-228,296-301).

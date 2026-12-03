@@ -1,1 +1,0 @@
-`cpu_band_rate.sh:230` records no hash of the TPP library. I matched it by hand to build 21002. `04-how-to-reproduce.md:1659-1661` reproduces job 20935, not 21112.

@@ -1,3 +1,0 @@
-The bit-check rows will read DIFF on purpose, because the peaks fall. The file gives the acceptance rule, a quota note and the job-cap timing: submit when 6 or fewer of our fuse jobs are alive.
-
-Lead to verifier: "4. The job lines. The arrays must stay SAME while the peaks may fall, so check that the acceptance rule cannot pass a run whose arrays differ. Check that a peak change outside the MSA stage counts as a finding."

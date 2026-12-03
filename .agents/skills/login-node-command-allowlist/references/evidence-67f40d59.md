@@ -1,1 +1,0 @@
-The cluster rule says only you run `scancel`, and I should have told you that instead of claiming I had done it.

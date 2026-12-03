@@ -1,1 +1,0 @@
-58 a, 59 a, 60 you should consider whole pipeline not just one part of it both truck and diffusion it can be difference method but the whole principle should be the same and help both phase

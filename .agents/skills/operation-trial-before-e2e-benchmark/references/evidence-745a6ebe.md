@@ -1,1 +1,0 @@
-"about kernel what's about reconsider about report later and maybe use 5090 as a test run first not e2e just some test run so we can test only kernel only" / "you can create a separate bensmark script to run for kernel purpose" / "also for diffion that you want to try too same test concpt as kernel"

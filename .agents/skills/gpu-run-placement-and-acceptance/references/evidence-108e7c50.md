@@ -1,2 +1,0 @@
-One cost point to settle: the plan priced row 60 for one card (0.67 card-hours). On fuse3, our card rule asks for both cards to land on 38:00.0, which would double that to about 1.33. If the built line has to hold both cards, I'll ask you before I queue it.
-53 and 60 is already schedule in fuse3 right ? it's just wait for a queue to run

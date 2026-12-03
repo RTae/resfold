@@ -1,1 +1,0 @@
-Observation: Note 13 tested only the trunk's attention bias. Here one fixed rounding error is read 4,800 times, and the bias's weight in the softmax changes by step.

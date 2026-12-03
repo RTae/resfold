@@ -1,1 +1,0 @@
-The helper that submitted it broke the login-node rules again. It used `echo` once, and it left a 399-byte scratch file it can't delete, because deletes are yours. ... **Rule breaches:** I used `echo` once on fuse. I also made a scratch file, `lists/.B3_from_tsv.tmp`, which I cannot delete. The owner should remove it.

@@ -1,3 +1,0 @@
-**INT8 with a BF16 minimum and step per 32 keys also fails.** It reads 0.81 to 1.61 times at the worst vector and 0.95 to 1.28 times at the median, failing 10 of 16 cells. The worst cell is 7NU0 pass 10, layer 24, ending node.
-  - **Reversals:** my first report gave INT8 at 0.84 to 1.24 from 3 cells and called the FP8 bias verdict too broad. Both statements are wrong.
-  **R2 (desk).** I redid gate 33's speed rule with byte costs, since L2 traffic now limits the kernel. The best upper bounds are 1.06 to 1.14 times as fast for a whole run.

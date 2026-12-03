@@ -1,1 +1,0 @@
-Your suspicion also has a precedent: an earlier test rule of ours was wrong, and we only caught it on a second look. | C6 | FP8 or INT8 bias, FP8 q/k/v, rotations in triangle attention | fails 16 of 16 (FP8 bias), 10 of 16 (INT8); best rotation arm passes 5 of 16; INT8 bias at most 1.05 to 1.10x before conversion (D) | ... | All of these were judged by the corrected rule.

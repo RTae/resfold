@@ -1,1 +1,0 @@
-"Possibly redundant: on the H100, `cueq-generic` likely runs the same code as `cueq`, since its flag only turns off a family the H100 lacks."

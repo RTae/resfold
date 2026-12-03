@@ -1,1 +1,0 @@
-The records hold no `--time` or `--mem` line, and `scontrol` no longer knows job 20221.

@@ -1,1 +1,0 @@
-The Edit to CLAUDE.md, new_string: "- **Use the login nodes only to control jobs.** On fuse0 (`ssh fuse`) and on ja's login node `yes`, run only git, file listings and copies, `squeue`, `scontrol` and `sbatch`, and the read-only file readers `cat`, `head`, `tail`, `grep`, `wc` and `df`. A reader never writes a file or feeds an interpreter."

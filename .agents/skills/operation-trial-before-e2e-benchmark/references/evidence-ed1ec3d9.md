@@ -1,1 +1,0 @@
-Wave spread: the fence lets a wave drift about 6 key steps (4 from the fence, 2 from the ring). That is most of a tile at 1,001 tokens but about 0.1 of a tile at 8,064, so the 1.4 to 9.2 µs seen here does not predict R1's skew. This run recorded no tile time, so the gate gives the spread in µs; R1 records it in tiles.

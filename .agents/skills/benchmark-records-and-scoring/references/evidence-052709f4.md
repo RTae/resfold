@@ -1,1 +1,0 @@
-254 keep (2026-10-15 ~23:15, owner: "it's ok right to keep that for 254", the lead confirmed): the scorer keeps US-align's chain map. A measured entity-keeping rescore of 9C3T and 9W26 (tmp/check_254/) changes no pair's outcome. The notes state the limit with those numbers, and the 10-seed OpenFold3 verdict reports the rescore beside it (if they disagree, it reads unresolved).

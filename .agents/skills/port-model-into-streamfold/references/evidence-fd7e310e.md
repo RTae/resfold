@@ -1,1 +1,0 @@
-"'20 missing, 20 extra' ... The rename happens in the PR's load hooks: `model.py:132-138`, plus two more sites. The hooks only rename keys, with no reshape." and "Only the untimed key check does its own hooked load (`pr.py:747`)".

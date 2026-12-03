@@ -1,1 +1,0 @@
-you can use fuse3 89 but try to poritize fuse1 or fuse2 first if we have a room to run

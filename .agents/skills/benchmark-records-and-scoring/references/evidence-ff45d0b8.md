@@ -1,1 +1,0 @@
-Finding, not blocking: `--residue-match align` moves 134 of 1,900 residues. Seed 1 lDDT recomputes 0.681, against 0.754 with `number`. TM-score unaffected. Before citing lDDT, rescore with `number` into a second CSV.

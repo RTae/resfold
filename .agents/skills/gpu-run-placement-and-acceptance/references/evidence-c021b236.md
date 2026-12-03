@@ -1,3 +1,0 @@
-**The dry run's claim is wrong.** Gate 39 says at line 329 that `RECORD_DRY_RUN=1` checks that both batches exist. It does not: the dry run (:152-167) only prints the plan and exits before the input step (:195-248). The batches were checked only by my `ls`.
-
-**L1 hash is new.** The line names no `RECORD_L1_SUMS`, so the job writes a new L1 hash at its start (:237-244). An earlier hash for this batch is in `four_passes_record_20261103/SHA256SUMS.L1` (849e5154…). Whether to pin to it is for you or the verifier.

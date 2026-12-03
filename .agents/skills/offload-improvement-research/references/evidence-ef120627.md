@@ -1,1 +1,0 @@
-Owner, last message in the window: "about rename i think it's we can rename everything code note figure, sine we will rerun agaun later for bensmarking so i think it's fine. we need to make sure that our deisng is soild enough"

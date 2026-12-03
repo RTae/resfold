@@ -1,1 +1,0 @@
-Subagent hand-back (builder, CPU rule-6 fix): "- Rows written before a kernel's first void still read pass. Treat the whole row and precision as void." and "- At the early check, `near` should show about 30 team threads and `all` about 56. If it still shows 59 and 111, the setting did not take."

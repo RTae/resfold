@@ -1,1 +1,0 @@
-FAIL: card guard: 00000000:98:00.0, NVIDIA GeForce RTX 5090, GPU-6b784753-a0de-7599-3f52-d13a7d514088 is not on an allowed bus (SF_REQUIRE_PCI_BUS=D8:00.0 A8:00.0), job 24085 (Slurm GPU index 1,2), try 1 of 1. That was the last try (SF_REQUIRE_PCI_BUS_TRIES), so the job stops before any work.

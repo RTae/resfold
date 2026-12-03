@@ -1,1 +1,0 @@
-The installed CuTe DSL does have 8-bit product operations for Hopper (FP8 and INT8), so the compile probe can be written after all. The rate probe's refusal was false, as suspected. On the H100 the FP8 and FP16 products it refused are native tensor-core instructions.

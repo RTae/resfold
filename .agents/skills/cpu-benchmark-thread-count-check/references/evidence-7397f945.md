@@ -1,1 +1,0 @@
-The CPU test's cause is confirmed. The bundled OpenMP library pinned the program to one CPU when it started, so all 130 rows measured one core.

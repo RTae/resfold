@@ -1,1 +1,0 @@
-**`benchmarks/run/sm_idle.py:637,649` (confirmed).** The trunk verdict for a length uses a run whose block check failed, and its row says `pass`. My probe with 47 blocks gave "trunk_verdict … checks: pass". This breaks stop rule 5. Fix: filter `trunk_run` on `not checks.get("blocks")`, and pass that run's result to `row()`.

@@ -1,1 +1,0 @@
-subagent hand-back: "Bits: 2,048 against 2,048 gives 17 of 17 arrays identical. The 1,920 run gives 4 of 17, with the distogram unchanged and the atom positions different. ... Not settled: how far the atom positions moved. The 1,920 run deleted its arrays after comparing (`streamfold_run.py:543-561`)."

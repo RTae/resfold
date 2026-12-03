@@ -1,1 +1,0 @@
-3. **The audit's S6a and k8 numbers flatter the arm.** They divide by a null that adds noise to every input. S6a's own bias code fails corrected rule B, passing 10 of 16. Carry S6a forward with the max-anchored bias instead.

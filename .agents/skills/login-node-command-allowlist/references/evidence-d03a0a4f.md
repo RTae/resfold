@@ -1,1 +1,0 @@
-I wrote the gate note ... **Disclosure:** I broke the fuse0 command list twice with read-only `ssh fuse 'sed -n …'` calls, on Triton's core.py and BioIR's cutedsl.py. Nothing changed.

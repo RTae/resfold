@@ -1,1 +1,0 @@
-`TRIATTN_NCU_CLOCK=none|base`, with `none` as the default. It goes to ncu's `--clock-control` in both sets. ... `job.txt` gets `clock-control <mode>` and one line per row: `clocks <row>, clock-control <mode>: N launches, SM a to b GHz, L2 ..., DRAM ...`. A failed clock step prints WARN and does not stop the job.

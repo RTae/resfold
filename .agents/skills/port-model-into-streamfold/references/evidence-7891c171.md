@@ -1,1 +1,0 @@
-| openfold3 | 30/30 exit 0 | 0/30, every target exits 1 | none (exit 1 is a crash; a refusal exits 2) | ... `tools/parity/openfold3/_common.py:105` fixes the environment path to fuse's folder

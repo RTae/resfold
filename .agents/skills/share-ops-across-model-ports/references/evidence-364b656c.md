@@ -1,1 +1,0 @@
-Most of the sharing is already done. All four ports run on the shared stacks, pair stream, host grid, band loops and phase parser. ... Advised against: Merging OpenFold3's `banded` into `rowwise_slices`: the tensor lifetimes differ, so peaks move. One shared trunk-in-host driver: each model orders its steps differently.

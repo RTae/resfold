@@ -1,1 +1,0 @@
-The old `commit_bits.sh` gave both sides the same flags, so it cannot compare old against new across a flag rename. If a flag is dropped on the new side, the bit check still reads SAME, because the offload changes no value. Only a status check of each fold catches that.

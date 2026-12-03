@@ -1,3 +1,0 @@
-RuntimeError: hooked modules never ran: pairformer_block (pairformer_stack.blocks.0), refiner_block (structural_token_refiner.blocks.0), template_block (template_embedder.pairformer_stack.blocks.0)
-  File "/mnt/fuse4_data/tae/checkouts/odde_66ca8cba/tools/parity/opendde/_common.py", line 256, in require_all
-    raise RuntimeError(f"hooked modules never ran: {', '.join(f'{lb} ({self.names[lb]})' for lb in idle)}")

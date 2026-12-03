@@ -1,1 +1,0 @@
-Slurm job 23063 on fuse1's H100 at 27:00.0 printed "FAIL: .../cuda-12.9.0-.../bin/ncu --query-metrics lists none of the stage's metrics for the visible card" and exited 2. The check is benchmarks/kernels/triattn_job.sh:515-540. Line 523 runs `"$NCU" --query-metrics 2>/dev/null`, so the profiler's error text is lost. The same check passed on fuse3's RTX PRO 6000 in job 22402.

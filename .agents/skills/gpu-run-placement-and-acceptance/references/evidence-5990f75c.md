@@ -1,1 +1,0 @@
-Acceptance, on each card: the Slurm log shows `== spack CUDA cuda@12.9.0: nvcc .../cuda-12.9.0-.../bin/nvcc`. `tests_<job>.log` lacks it. "nvcc none" fails acceptance, though the job exits 0.

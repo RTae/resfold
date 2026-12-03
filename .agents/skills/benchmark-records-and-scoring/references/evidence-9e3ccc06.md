@@ -1,1 +1,0 @@
-Figure maker: the plot still reads the 20935 file, so 04's Draw bullet is wrong; also 04:1769. Notes writer: the old file's data line and 05:105-107.

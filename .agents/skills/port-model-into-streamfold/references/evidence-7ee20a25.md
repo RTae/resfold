@@ -1,1 +1,0 @@
-Another builder works on branch port-openfold3 (K1-K4 and the stacks layer), so touch none of its files: src/kernels, src/ops, src/stacks, src/models/af3, CLAUDE.md.

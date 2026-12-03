@@ -1,1 +1,0 @@
-i think the problem is the method is not go the same way it's like we try differnce method togather but i don't think it's work here i feel does it need to be a same abstract that can we apply with a

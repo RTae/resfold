@@ -1,1 +1,0 @@
-The comparison reader can label records as matching despite different jobs or launch settings, or missing identity fields (`../real-examples-time/benchmarks/kernels/triattn_floors.py:811`).

@@ -1,1 +1,0 @@
-- Exit 8 comes only from the peak rule: a row is marked different only when a peak differs (`commit_bits.sh:407,435`).

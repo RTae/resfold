@@ -1,1 +1,0 @@
-Owner, 2026-10-22 ~20:20, after the lead listed the gains and costs: "ok 104a" (104 a = drop row 28; keep torch 2.14 with CUDA 13 on both clusters; use spack's CUDA 12.9 tools with it). Job 20261 (fuse1 H100 38:00.0): spack ncu 2025.2 profiled torch 2.14.0+cu130 / Triton 3.8.0 with 97 of 97 launches and nonzero dram__bytes_read.sum, verdict pass.

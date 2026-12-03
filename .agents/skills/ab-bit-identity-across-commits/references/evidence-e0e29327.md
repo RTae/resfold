@@ -1,1 +1,0 @@
-In 21582, run 1 of each side reserved 9.836 GiB and run 2 reserved 9.992 GiB. Run 1 compiled two Triton kernels about 45 s in, and run 2 compiled none. The rerun starts with empty caches, so the floor difference may repeat. The cause is unproven: store and store-offload also compiled in run 1 and matched.

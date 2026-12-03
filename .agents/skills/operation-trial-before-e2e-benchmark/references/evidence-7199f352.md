@@ -1,1 +1,0 @@
-"in tonight's trial, our kernel took 12.7 ms in one environment and 10.9 ms in the other, in the same job on the same card. So on that card, a gap smaller than about 15% is not resolved. The CuTe result is outside that band, but not by much."

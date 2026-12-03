@@ -1,3 +1,0 @@
-The decode draft found something that may bear on the CUDA test job now waiting in Slurm: "the skip allowlist CAN turn a skip into…". ... On that branch's job script, a test that skips for lack of resources would pass the job's skip rule, so a "pass" could hide a run that checked nothing.
-
-(the plan says the skip allowlist can turn a skip into exit 0, so the reading must require four PASSED lines in pytest.log)

@@ -1,1 +1,0 @@
-| 6 | "FP8 E4M3 is the 8-bit format to test on this card" | the vault's precision note, which I had not read: "No FP8 code passes." INT8 codes of `q` and `k` pass rule 7 in every cell (`02-results/13-attention-input-precision.md:81-83`) | **refuted by accuracy**

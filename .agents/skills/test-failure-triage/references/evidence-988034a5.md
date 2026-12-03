@@ -1,1 +1,0 @@
-The lead reproduced three focused-suite failures in the frozen export: the job-script tests require a checkout-local .venv that the export correctly does not have.

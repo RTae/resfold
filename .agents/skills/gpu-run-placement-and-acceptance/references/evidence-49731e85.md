@@ -1,1 +1,0 @@
-i think to not hold 5090 with a wate why not use fuse1 — agent: "You're right, and it can move. fuse1 has been idle all evening, and the job code already supports it. ... I should have rechecked this when F restarted tonight."

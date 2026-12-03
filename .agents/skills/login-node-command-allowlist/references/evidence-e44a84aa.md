@@ -1,1 +1,0 @@
-I broke the fuse0 rules twice, with read-only calls only: one call used a `for` loop with `tr` and `echo`, another used `echo` and `date`. No state changed.

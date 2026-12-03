@@ -1,1 +1,0 @@
-Prerequisite acceptance now precedes every dependent GPU submission, including held submission. Holds and `afterany` provide ordering only.

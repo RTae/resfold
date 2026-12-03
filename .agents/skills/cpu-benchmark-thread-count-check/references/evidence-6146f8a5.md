@@ -1,1 +1,0 @@
-A verifier showed the extra threads of job 20935 (59 at a 30-thread binding, 111 at 56) are PyTorch's own idle pool workers: torch.set_num_threads starts threads-1 pthreadpool workers (fuse build -DUSE_PTHREADPOOL); torch 2.14 on the Mac holds the same 59 and 111 with no OpenBLAS loaded.

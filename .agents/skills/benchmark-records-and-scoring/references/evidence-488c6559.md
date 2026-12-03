@@ -1,1 +1,0 @@
-FAIL: /Users/rtae/.claude/jobs/2f824e0a/tmp/kernel_step1/phase2/e3_read/cudatests_j21771 holds 8 cases of job C6b in 9 records, not 8. And the copied listing: test_each_build_of_phase_2_keecurrent -> /mnt/fuse4_data/tae/run/triattn_sm90/checks/cudatests_j21771/tmp/test_each_build_of_phase_2

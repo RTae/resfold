@@ -1,1 +1,0 @@
-Rows with the CuTe class as the yardstick give ours 1.121 and 1.210, which does not follow from the ClaudeKit rows; find out why (case sets, means) before any cross-ratio is used.

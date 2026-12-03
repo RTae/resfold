@@ -1,1 +1,0 @@
-Subagent report: "A port row now fails unless its recorded mode and precision match the arm's --mode and --precision in entry_args. ... Caveat: the allocated peak is identical in every phase of both modes. So at 2048 the mode does not lower the allocated peak." Session note: "OpenDDE port's store/recompute bit mismatch fixed (attention-mask strides), re-smoke 18834."

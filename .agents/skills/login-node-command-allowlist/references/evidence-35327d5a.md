@@ -1,1 +1,0 @@
-The lead's brief to a builder, verbatim: "- Never use `ssh fuse 'bash -s' < file`, in any form or inside a wrapper. Never ssh into fuse1, fuse2 or fuse3." Also: "- Submit no job. The only sbatch allowed is `sbatch --test-only --begin=now+1day ...`."

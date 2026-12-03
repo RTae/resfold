@@ -1,3 +1,0 @@
-Answers (lead's calls within 243 a):
-1. Rule 6: implement the owner's wording exactly: ONE bound per process = the count right after the team starts + 8, checked after each kernel's calls. No per-kernel rebasing. To keep a FlexAttention rise from voiding the key rows, order the kernels in each process so FlexAttention runs LAST (PyTorch attention and TPP first); say so in the gate's Method in one sentence.
-2. libgomp: the lead checked on fuse: torch/lib holds libgomp.so.1 (the same SONAME as the system library, so a later -fopenmp object binds to the copy already loaded); job 20935's Inductor .so files do NEED libgomp; 20935's counts equal one team + torch's pool exactly (59 = 30 + 29, 111 = 56 + 55).

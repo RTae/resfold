@@ -1,1 +1,0 @@
-Rows that decide (both are the (14, 8) fence row, ClaudeKit's bytes from the same job): | 8,064 | 0.4184 | 1.1771 | 0.8115 | 0.355 times | 0.342 (needed at most 0.683) | ... - **Rule 5 caveat:** every replica row takes 1.51 to 1.53 times ClaudeKit's SM cycles, over the 1.25 limit. ... **Verdict: ACCEPT WITH CAVEATS.** R1 passes at both lengths, so M2 (the consumers) starts.

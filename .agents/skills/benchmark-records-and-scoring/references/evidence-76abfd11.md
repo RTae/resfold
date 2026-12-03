@@ -1,2 +1,0 @@
-**1. `score_job` is empty in every row.** The reader takes it from `ROOT/logs/all_samples_<job>.out`. The audit copy has no `logs/` folder, so this column of plan (c) is still to fill. It fills when the reader runs on the run root.
-**2. The data shows 8 near ties of 42, not 7.** The rule is a lead of at most 0.0005 on the scorer's 4-decimal ranking scores, and under it L1 four-passes seed 7 also counts.

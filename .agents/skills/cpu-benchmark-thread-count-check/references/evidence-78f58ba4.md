@@ -1,1 +1,0 @@
-CSV rows: "1 near 0-29 30 triattn 8192 128 median_s 1.48337 tflops 3.081 amx not_proven linear=amx/2.58;sdpa=none/1.09" and "1 near 0-29 30 triattn_flex 8192 128 median_s 16.5665 tflops 0.2758 amx not_probed". Summary line from the run: "The run found AMX only in the linear layers, not inside PyTorch's attention path."

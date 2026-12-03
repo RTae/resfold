@@ -1,1 +1,0 @@
-The sm_120 cubins in `libcue_ops.so` on fuse (read-only `cuobjdump`) show the SM120F kernels are `cudnn_fmha::fwd::warp_tiled::fprop` and the generic ones `sm80_fprop`. None hold "sm120", so the first classifier would have read GENERIC everywhere.

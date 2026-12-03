@@ -1,1 +1,0 @@
-Four reproduced acceptance defects: unrelated main/helper artifact identity, hash-valid evidence contradicting accepted counters/target, positive native spills leaving controls usable, nested boolean counters accepted as integers.

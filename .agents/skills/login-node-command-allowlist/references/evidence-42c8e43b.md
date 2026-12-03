@@ -1,3 +1,0 @@
-cd /Users/rtae/.claude/projects/-Users-rtae-workspace-thu-lab-boltz-cp/memory && cat >> owner-decisions-2026-10-11.md <<'EOF'
-- 2026-10-21 ~19:55 [new series] Three workflows DONE ... Speed planner broke the login-node rule earlier (read-only text tools and python3 on fuse0): tell the owner. zhangyh 20066 holds fuse1's other H100 until ~03:07 (8 h limit). bf16-cache-build NOT pushed (BF16 trial needs a push yes). Next free: 39.
-EOF

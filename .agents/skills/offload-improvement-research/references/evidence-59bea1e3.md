@@ -1,1 +1,0 @@
-**Prefetch:** one band ahead, with 3 buffers and separate load and store streams. Every pass starts by loading a band and ends by waiting for a store (`host_grid.py:567-609`). ... A per-pass model (about ±30%) puts 84–93% of the exposed time in copy-bound passes. That is link time, so deeper prefetch cannot recover it.

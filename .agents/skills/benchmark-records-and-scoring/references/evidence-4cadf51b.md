@@ -1,2 +1,0 @@
-2. **Low.** `benchmarks/accuracy/commit_bits.sh:252-263` accepts two lists that the driver refuses: a port's `recompute-offload`, and an item that the list already holds. Both dry runs exit 0.
-     - Fix: refuse unless `MODEL == af3`, and refuse a second item of the same tensor. The exact bash is in the file. It passes 30/30 tests in the scratch copy.

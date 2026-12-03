@@ -1,1 +1,0 @@
-On fuse's login node (ssh fuse) run only ls, cat, head, grep, wc, cp/scp of small text files, mkdir only if the lead says so (not now), squeue, scontrol, sbatch --test-only, and the chain script's dry run. Never compute there, never ssh into fuse1/fuse2/fuse3, never pass StrictHostKeyChecking=no.

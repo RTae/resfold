@@ -1,2 +1,0 @@
-The race trial's control (a planted early release) needs one more switch, which I did not build.
-Estimate. The change removes 8 instructions per key step per consumer warp: 4 MEMBAR.ALL.CTA and 4 FENCE.VIEW.ASYNC.S, from the opcode counts in the plan's fence_ops_out.txt. The wait it removes is the fence's drain before each chunk's Q K^T. The 570 cycles are the plan's desk estimate. I cannot tell from the code whether the NOP rows go too.

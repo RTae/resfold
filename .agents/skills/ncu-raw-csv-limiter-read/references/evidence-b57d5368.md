@@ -1,1 +1,0 @@
-Prediction 0.985 to 1.005 at 8,064 and 0.97 to 1.005 at 4,096: refuted, toward a larger gain. A taken growth branch costs far more time than its 29 instructions suggest.

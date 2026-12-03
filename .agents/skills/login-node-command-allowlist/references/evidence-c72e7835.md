@@ -1,1 +1,0 @@
-Small rule slip: I used `sed -n` on the login node to pull out one line for `--test-only`. It is outside the allowlist, though it only reads text.

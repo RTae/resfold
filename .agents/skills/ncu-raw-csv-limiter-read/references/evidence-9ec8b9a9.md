@@ -1,1 +1,0 @@
-Every round of every row ran with throttle `0x4`, the software power cap, at about 347 W. So the clock follows the power that a build draws per cycle, and time follows energy, not cycles.

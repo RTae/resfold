@@ -1,4 +1,0 @@
-- **M1.** A `--resume` with another configuration reuses the old records and still reports "bracket" (length_search.sh:141-145).
-- **M2.** When the check fails at the cap and fits one step down, the search still labels the bracket open (length_search.sh:217,241 and collect.py:157-164).
-- **M4.** collect.py ratio joins cold times of two scopes: ours includes the compile and official AF3's does not.
-- **M5.** Complexes above 5,120 tokens run at two sizes in the two programs.

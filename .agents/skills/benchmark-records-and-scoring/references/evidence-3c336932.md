@@ -1,5 +1,0 @@
-- Rejects conflicting record/diagnostic artifacts before launching the child, preserving existing bytes.
-  - Permits disk fallback only for a fresh attention-case record whose input/build identity matches this invocation. Bits cannot use disk fallback.
-  - Preserves native JSON and writes the judged wrapper record separately as `<tag>_result.json`.
-  - Restores stdout/stderr in legacy timeout returns, including valid JSON stdout.
-  - Adds stale/foreign-file negatives and fresh-native-record positives. Both CUDA assertion bodies, strict mask judge, case inventory and skip mark remain unchanged.

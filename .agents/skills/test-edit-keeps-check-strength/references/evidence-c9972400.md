@@ -1,3 +1,0 @@
-All 83 saved fixture wrappers match the frozen wrapper. Their sentinel files survive, their logged children are contained, and none installs an rm interceptor.
-
-Distinct CPU probes ran with /Users/rtae/workspace/thu/lab/boltz-cp/.venv/bin/python using isolated stdlib readers. Two unchanged-wrapper dry controls exercised spaces, metacharacters and a parent alias without creating output. Four fake-profiler controls passed. Twelve single-fault probes rejected symlink escapes, symlinks to the parent and nested-prefix paths before logging work.

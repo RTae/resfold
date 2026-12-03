@@ -1,1 +1,0 @@
-Owner: "Yes. Porting Boltz-2 and OpenFold3 is what makes the comparison fair... Plan: three sequential port jobs... 85 Port order... OpenFold3 → Boltz-2 → OpenDDE... yes do like what you suggest"
