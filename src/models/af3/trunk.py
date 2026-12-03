@@ -25,6 +25,7 @@ import torch
 
 from src.kernels.constants import ADDITIVE_MASK_VALUE
 from src.kernels.primitives import attention, gated_linear_unit, layer_norm, linear
+from src.kernels.residual_pair import RESIDUAL_PAIR_FORMATS
 from src.models.af3.blocks import self_attention
 from src.models.af3.weights import OfficialParams, ParamScope
 from src.ops.constants import OUTER_PRODUCT_MEAN_EPS
@@ -364,6 +365,9 @@ class TrunkOps:
     trimul_tiles: bool = False
     template_sum_in_host: bool = False
     template_slots: str = "each"
+    residual_pair_format: str | None = None
+    residual_pair_backend: str = "triton"
+    residual_read_only_hi_bypass: bool | None = None
 
     def __post_init__(self):
         if self.template_slots not in TEMPLATE_SLOTS:
@@ -388,6 +392,17 @@ class TrunkOps:
         if self.template_sum_in_host and not self.offload_whole_trunk:
             raise ValueError("template_sum_in_host keeps the sum of the streamed template module of "
                              "offload_whole_trunk, which is not set")
+        if self.residual_pair_format is not None:
+            if self.residual_pair_format not in RESIDUAL_PAIR_FORMATS:
+                raise ValueError(f"residual_pair_format must be one of {tuple(RESIDUAL_PAIR_FORMATS)}, "
+                                 f"got {self.residual_pair_format!r}")
+            if not self.offload_whole_trunk:
+                raise ValueError("residual_pair_format streams trunk bands via offload_whole_trunk, which is not set")
+            if self.trimul_tiles:
+                raise ValueError("residual_pair_format does not support trimul_tiles")
+            if self.residual_pair_backend not in ("torch", "triton"):
+                raise ValueError(f"residual_pair_backend must be 'torch' or 'triton', "
+                                 f"got {self.residual_pair_backend!r}")
 
 
 REFERENCE_TRUNK_OPS = TrunkOps()

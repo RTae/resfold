@@ -21,11 +21,11 @@ The fuse paths were checked on 2026-11-17. The ja paths come from `gpu_env.sh` a
 
 | What | fuse | ja |
 |---|---|---|
-| Repository and main `.venv` | `/home/tae/boltz-cp`, with `.venv` inside it | the same path |
+| Repository (`resfold`) and shared `.venv` | `/home/tae/resfold` (`PY=/home/tae/boltz-cp/.venv/bin/python`) | the same path |
 | Official AF3 environment | `/home/tae/boltz-cp/benchmarks-models/alphafold3/.venv` | the same path |
 | Data root, `SF_DATA` | `/mnt/fuse4_data/tae` | `/home/tae/sf_data` |
 | Weights, `STREAMFOLD_AF3_WEIGHTS` | `/mnt/fuse4_data/tae/alphafold3-weights/af3.bin.zst` | `/home/tae/alphafold3-weights/af3.bin.zst` |
-| Triton cache | `$SF_DATA/cache/triton-streamfold` | the same |
+| Triton cache | `$SF_DATA/cache/triton-resfold` | the same |
 | Reference dumps | `$SF_DATA/streamfold-reference` | the same |
 | Test batches of 1024 to 8192 tokens | `/mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n<N>_c0f97eda2f1f.pkl.zst`, with N = 1024, 2048, 3072, 4096, 6144 or 8192 | `$SF_DATA/inputs`, comparison profile, see `batch_for` in `gpu_env.sh` |
 | Real complexes, featurised, seed 1 | `/mnt/fuse4_data/tae/run/accuracy_20260924`, `run/accuracy_long_20260924`, `bench_v2/tier1_inputs_20261002/complexes` and `long_input/run_whole`. The [real complexes](#real-complexes) table lists each batch | not checked |

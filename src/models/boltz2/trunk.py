@@ -31,13 +31,16 @@ from collections.abc import Sequence
 
 import torch
 
+from src.kernels.residual_pair import RESIDUAL_PAIR_FORMATS
 from src.models.boltz2 import bind, embedders
 from src.models.boltz2.config import Boltz2Config
 from src.models.boltz2.weights import ParamScope
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
 from src.runtime.host_grid import HostGrid, lockstep
+from src.runtime.memory import release_cached_blocks
 from src.runtime.pair_stream import PairStream
 from src.runtime.policy import FastPolicy
+from src.runtime.residual_pair_stream import ResidualPairStream
 from src.stacks import gpu, host
 from src.stacks.conventions import TrunkConventions
 from src.stacks.weights import MSABlockWeights, PairformerBlockWeights, PairUpdateWeights
@@ -193,7 +196,9 @@ def trunk(params, feats, s_inputs, s_init, z_init, msa_indices: Sequence[torch.T
 @torch.no_grad()
 def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_indices: Sequence[torch.Tensor], *,
                          policy: FastPolicy = PARITY_POLICY, config: Boltz2Config = Boltz2Config(),
-                         chained: bool = False, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH):
+                         chained: bool = False, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
+                         residual_pair_format: str | None = None,
+                         residual_read_only_hi_bypass: bool | None = None):
     """The passes of :func:`trunk` with the pair grid in host memory: the trunk phase of the whole-run offload.
 
     Two host grids, page-locked on a GPU, hold the pair. Grid A keeps each pass's pair before the MSA module in
@@ -215,15 +220,38 @@ def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_
     if embedders.has_template(feats):
         raise NotImplementedError("the trunk in host memory runs no template module: a template input needs the "
                                   "streamed template module, which the port defers (decision D5)")
+    if residual_pair_format is not None:
+        if residual_pair_format not in RESIDUAL_PAIR_FORMATS:
+            raise ValueError(
+                f"unsupported residual_pair_format {residual_pair_format!r}: expected one of "
+                f"{sorted(RESIDUAL_PAIR_FORMATS)}"
+            )
+        if policy.dtype != torch.bfloat16:
+            raise ValueError(f"ResidualPairStream requires torch.bfloat16 policy.dtype, got {policy.dtype}")
     mask = feats["token_pad_mask"].float()
     pair_mask = mask[:, :, None] * mask[:, None, :]
     device, n, band = s_inputs.device, init.n, policy.band_rows
     pin = device.type == "cuda"
-    pair = HostGrid(n, config.token_z, policy.dtype, pin=pin)
+    pair = None
+    stream = None
     before = None
     try:
+        if residual_pair_format is not None:
+            stream = ResidualPairStream(
+                n,
+                device,
+                band,
+                fmt=residual_pair_format,
+                backend=policy.backend,
+                prefetch_depth=prefetch_depth,
+                read_only_hi_bypass=residual_read_only_hi_bypass,
+            )
+            if stream.channels != config.token_z:
+                raise ValueError(f"ResidualPairStream requires {stream.channels} channels, got {config.token_z}")
+        else:
+            pair = HostGrid(n, config.token_z, policy.dtype, pin=pin)
+            stream = PairStream(pair, device, band, prefetch_depth=prefetch_depth)
         before = HostGrid(n, config.token_z, torch.float32, pin=pin)
-        stream = PairStream(pair, device, band, prefetch_depth=prefetch_depth)
         kept = PairStream(before, device, band, prefetch_depth=prefetch_depth)
         s = torch.zeros_like(init.s_init)
         zeros = torch.zeros((min(band, n), n, config.token_z), dtype=torch.float32, device=device)
@@ -244,10 +272,16 @@ def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_
             s, stream = streamed_pairformer(params, s, stream, mask, pair_mask, num_blocks=config.pairformer_blocks,
                                             policy=policy, chained=chained)
             s = s.float()
+        if residual_pair_format is not None:
+            pair = stream.export_to_host_grid(pin=pin)
         return s, pair
     except BaseException:
-        pair.close()
+        if pair is not None:
+            pair.close()
         raise
     finally:
         if before is not None:
             before.close()
+        if stream is not None and residual_pair_format is not None:
+            stream.close()
+            release_cached_blocks(device)

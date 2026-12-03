@@ -27,6 +27,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F  # noqa: N812
 
+from src.kernels.packed_bias_attention import PackedBlockBias, packed_bias_attention
 from src.models.boltz2.weights import ParamScope
 from src.ops.bands import rowwise_gather
 
@@ -45,6 +46,13 @@ def _linear(p: ParamScope, sub: str, x, bias: bool = False):
 
 def _ln(p: ParamScope, sub: str, x, bias: bool = True):
     return F.layer_norm(x, x.shape[-1:], p.get(f"{sub}.weight"), p.get(f"{sub}.bias") if bias else None)
+
+
+def _tf32_allowed() -> bool:
+    try:
+        return torch.get_float32_matmul_precision() != "highest"
+    except RuntimeError:
+        return False
 
 
 @dataclass(frozen=True, eq=False)
@@ -180,20 +188,29 @@ def conditioned_transition(p: ParamScope, a, s):
     return torch.sigmoid(_linear(p, "output_projection.0", s, bias=True)) * _linear(p, "b_to_a", b)
 
 
-def attention_pair_bias(p: ParamScope, s, bias, key_mask, k_in, *, num_heads: int, multiplicity: int = 1):
+def attention_pair_bias(p: ParamScope, s, bias, key_mask, k_in, *, num_heads: int, multiplicity: int = 1,
+                        attention_backend: str = "torch"):
     """``AttentionPairBias.forward`` with ``compute_pair_bias=False`` (``attentionv2.py:62-111``).
 
-    ``bias`` is ``[B, Q, K, H]`` before the repeat over samples, ``key_mask`` ``[B * M, K]``. The scale follows
-    the product, and masked keys get ``-1e6``. The scale, the bias and the mask go into the scores in place, and
-    the bias reaches the ``M`` samples of its input by broadcast, not by a copy per sample. Each score gets the
-    same float32 operations on the same operands as native's ``repeat_interleave`` and out-of-place adds, so every
-    bit is kept."""
+    ``bias`` is ``[B, Q, K, H]`` before the repeat over samples (or a :class:`PackedBlockBias`), ``key_mask``
+    ``[B * M, K]``. The scale follows the product, and masked keys get ``-1e6``. The scale, the bias and the mask
+    go into the scores in place, and the bias reaches the ``M`` samples of its input by broadcast, not by a copy per
+    sample. Each score gets the same float32 operations on the same operands as native's ``repeat_interleave`` and
+    out-of-place adds, so every bit is kept."""
     batch, width = s.shape[0], s.shape[-1]
     head_dim = width // num_heads
     q = _linear(p, "proj_q", s, bias=True).view(batch, -1, num_heads, head_dim)
     k = _linear(p, "proj_k", k_in).view(batch, -1, num_heads, head_dim)
     v = _linear(p, "proj_v", k_in).view(batch, -1, num_heads, head_dim)
     g = torch.sigmoid(_linear(p, "proj_g", s))
+    if isinstance(bias, PackedBlockBias):
+        qh, kh, vh = q.permute(0, 2, 1, 3), k.permute(0, 2, 1, 3), v.permute(0, 2, 1, 3)
+        o = packed_bias_attention(
+            qh, kh, vh, bias, key_mask=(key_mask != 0), mask_mode="additive",
+            scale=head_dim**-0.5, mask_value=ATTENTION_MASK_VALUE, allow_tf32=_tf32_allowed(),
+            rows=1, backend=attention_backend,
+        ).permute(0, 2, 1, 3).to(v.dtype).reshape(batch, -1, width)
+        return _linear(p, "proj_o", g * o)
     attn = torch.einsum("bihd,bjhd->bhij", q.float(), k.float())
     attn.div_(head_dim**0.5)
     attn.unflatten(0, (bias.shape[0], multiplicity)).add_(bias.permute(0, 3, 1, 2).unsqueeze(1).float())
@@ -204,7 +221,7 @@ def attention_pair_bias(p: ParamScope, s, bias, key_mask, k_in, *, num_heads: in
 
 
 def diffusion_transformer_layer(p: ParamScope, a, s, bias, mask, *, num_heads: int, to_keys=None,
-                                multiplicity: int = 1):
+                                multiplicity: int = 1, attention_backend: str = "torch"):
     """``DiffusionTransformerLayer.forward`` (``transformersv2.py:175-208``) without a post LayerNorm. The AdaLN-zero
     gate reads ``output_projection_linear``, the twin of ``output_projection.0``."""
     b = adaln(p.child("adaln"), a, s)
@@ -213,7 +230,7 @@ def diffusion_transformer_layer(p: ParamScope, a, s, bias, mask, *, num_heads: i
         k_in = to_keys(b)
         key_mask = to_keys(mask.unsqueeze(-1)).squeeze(-1)
     b = attention_pair_bias(p.child("pair_bias_attn"), b, bias, key_mask, k_in, num_heads=num_heads,
-                            multiplicity=multiplicity)
+                            multiplicity=multiplicity, attention_backend=attention_backend)
     b = torch.sigmoid(_linear(p, "output_projection_linear", s, bias=True)) * b
     a = a + b
     return a + conditioned_transition(p.child("transition"), a, s)

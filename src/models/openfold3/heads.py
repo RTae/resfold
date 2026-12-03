@@ -124,8 +124,8 @@ def _pair_head_to_host(stream: PairStream, p: ParamScope, band_rows: int | None)
     """:func:`_pair_head` of the pair grid of ``stream``, each band read on the stream's device and its logits moved
     to host memory."""
     with PairRows(stream.grid, band_rows, stream.device) as z_rows:
-        return banded(lambda rows: _linear(layer_norm(z_rows(rows), p, "layer_norm"), p, "linear").cpu(), stream.n,
-                      band_rows, empty=offload.host_empty)
+        return banded(lambda rows: _linear(layer_norm(z_rows(rows).float(), p, "layer_norm"), p, "linear").cpu(),
+                      stream.n, band_rows, empty=offload.host_empty)
 
 
 def _per_atom(logits, num_atoms, channels: int):

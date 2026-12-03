@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 import torch
 import torch.nn.functional as F
 
+from src.kernels.residual_pair import RESIDUAL_PAIR_FORMATS
 from src.models.openfold3 import bind
 from src.models.openfold3.atom_attention import _linear
 from src.models.openfold3.atom_attention import layer_norm as _layer_norm
@@ -28,8 +29,10 @@ from src.models.openfold3.offload import PairRows
 from src.models.openfold3.weights import OpenFold3Params, ParamScope
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
 from src.runtime.host_grid import HostGrid, lockstep
+from src.runtime.memory import release_cached_blocks
 from src.runtime.pair_stream import PairStream
 from src.runtime.policy import FastPolicy
+from src.runtime.residual_pair_stream import ResidualPairStream
 from src.stacks import gpu, host
 from src.stacks.conventions import TrunkConventions
 
@@ -217,7 +220,7 @@ def _template_embedding_streamed(params: OpenFold3Params, batch: dict, pair: Pai
     count = batch["template_restype"].shape[0]
     for index in range(count):
         for (start, stop, z_band), (_, _, t_band) in lockstep(pair.read(), act.write()):
-            t_band.copy_(_template_input(params, batch, embedder, index, z_band, slice(start, stop)))
+            t_band.copy_(_template_input(params, batch, embedder, index, z_band.float(), slice(start, stop)))
         for w in blocks:
             host.pairformer_iteration(w, act, pair_mask, policy=policy, conventions=conventions, chained=chained)
         for (_, _, t_band), (_, _, s_band) in lockstep(act.read(), total.write() if index == 0 else total.update()):
@@ -228,7 +231,7 @@ def _template_embedding_streamed(params: OpenFold3Params, batch: dict, pair: Pai
                 torch.add(s_band, normed, out=s_band)
             del normed
     for (_, _, s_band), (_, _, z_band) in lockstep(total.read(), pair.update()):
-        torch.add(z_band, _linear(torch.relu(s_band / count), p, "linear_t"), out=z_band)
+        z_band.copy_(z_band.float() + _linear(torch.relu(s_band / count), p, "linear_t"))
 
 
 class Draws:
@@ -309,7 +312,8 @@ def pairformer_blocks(params: OpenFold3Params, scope: str = "pairformer_stack"):
 def trunk(params: OpenFold3Params, batch: dict, s_input: torch.Tensor, *, num_passes: int | None = None,
           draws: Draws | None = None, policy: FastPolicy = FLOAT32_POLICY, config: OpenFold3Config = OpenFold3Config(),
           on_stage: Callable[[str, int, object], None] | None = None, offload: tuple = (),
-          prefetch_depth: int = DEFAULT_PREFETCH_DEPTH) -> tuple:
+          prefetch_depth: int = DEFAULT_PREFETCH_DEPTH, residual_pair_format: str | None = None,
+          residual_read_only_hi_bypass: bool | None = None) -> tuple:
     """``OpenFold3.run_trunk`` after the input embedder (``model.py:208-325``). Returns ``(s, z)`` in float32.
 
     ``num_passes`` is ``num_recycles + 1`` by default (``model.py:226``, ``model_config.py:178``). ``on_stage`` sees
@@ -326,12 +330,15 @@ def trunk(params: OpenFold3Params, batch: dict, s_input: torch.Tensor, *, num_pa
     draws = draws or Draws()
     conventions = trunk_conventions(params.release)
     pair_mask = (token_mask[:, None] * token_mask[None, :]).float()
-    if "trunk" in offload:
+    if "trunk" in offload or residual_pair_format is not None:
         if on_stage:
             raise NotImplementedError("on_stage reads whole pairs, which the trunk phase keeps in host memory")
-        return _trunk_in_host_memory(params, batch, s_input, pair_mask, num_passes=num_passes, draws=draws,
-                                     policy=policy, config=config, chained="chained" in offload,
-                                     prefetch_depth=prefetch_depth)
+        return _trunk_in_host_memory(
+            params, batch, s_input, pair_mask, num_passes=num_passes, draws=draws, policy=policy,
+            config=config, chained=(residual_pair_format is not None) or ("chained" in offload),
+            prefetch_depth=prefetch_depth, residual_pair_format=residual_pair_format,
+            residual_read_only_hi_bypass=residual_read_only_hi_bypass,
+        )
     s_init, z_init = embed_tokens(params, s_input, batch, band_rows=policy.band_rows)
     if on_stage:
         on_stage("input_embedder", 0, (s_init, z_init))
@@ -376,19 +383,30 @@ def trunk(params: OpenFold3Params, batch: dict, s_input: torch.Tensor, *, num_pa
 
 def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.Tensor, pair_mask, *, num_passes: int,
                           draws: Draws, policy: FastPolicy, config: OpenFold3Config, chained: bool,
-                          prefetch_depth: int = DEFAULT_PREFETCH_DEPTH):
-    """:func:`trunk` with the pair in a ``HostGrid`` for the whole trunk (the offload's ``trunk`` phase). Returns
+                          prefetch_depth: int = DEFAULT_PREFETCH_DEPTH, residual_pair_format: str | None = None,
+                          residual_read_only_hi_bypass: bool | None = None):
+    """:func:`trunk` with the pair in a ``HostGrid`` or ``ResidualPairStream`` for the whole trunk. Returns
     ``(s, grid)``; the caller closes the grid.
 
     Each pass loads each band of the recycled pair, builds the band's ``z_init`` again (``token_pair_rows``) and
     stores the band's new pair over it. The first pass reads a band of zeros, as :func:`trunk` reads its zero pair.
     The template module, the MSA stack and the pairformer then update the grid on the streamed stacks
     (``src/stacks/host.py``). Each band runs the operations of :func:`trunk` on the same rows, so the pair gets the
-    same values. It needs a float32 pair: :func:`trunk` adds the template embedding and the recycled pair in float32.
+    same values. Without ``residual_pair_format`` it needs a float32 pair; with ``residual_pair_format`` it streams
+    in BF16 over residual host bands and exports a float32 ``HostGrid`` at trunk end.
     """
-    if policy.dtype != torch.float32:
-        raise NotImplementedError(f"the trunk phase keeps a float32 pair in host memory, the policy computes in "
-                                  f"{policy.dtype}: a BF16 stack would need a second grid")
+    if residual_pair_format is None:
+        if policy.dtype != torch.float32:
+            raise NotImplementedError(f"the trunk phase keeps a float32 pair in host memory, the policy computes in "
+                                      f"{policy.dtype}: a BF16 stack would need a second grid")
+    else:
+        if residual_pair_format not in RESIDUAL_PAIR_FORMATS:
+            raise ValueError(
+                f"unsupported residual_pair_format {residual_pair_format!r}: expected one of "
+                f"{sorted(RESIDUAL_PAIR_FORMATS)}"
+            )
+        if policy.dtype != torch.bfloat16:
+            raise ValueError(f"ResidualPairStream requires torch.bfloat16 policy.dtype, got {policy.dtype}")
     conventions = trunk_conventions(params.release)
     token_mask = batch["token_mask"]
     root = params.scope("")
@@ -400,18 +418,33 @@ def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.T
     n, device, band_rows = s_input.shape[0], s_input.device, policy.band_rows
     pin = device.type == "cuda"
     channels, template_channels = p.get("linear_z_i.weight").shape[0], embedder.get("linear_z.weight").shape[0]
-    grid = HostGrid(n, channels, torch.float32, pin=pin)
+    grid = None
+    pair = None
     returned, held = False, []
     try:
         held.append(HostGrid(n, template_channels, policy.dtype, pin=pin))  # one slot's activations
         held.append(HostGrid(n, template_channels, torch.float32, pin=pin))  # the slots' sum
-        pair = PairStream(grid, device, band_rows, prefetch_depth=prefetch_depth)
+        if residual_pair_format is not None:
+            pair = ResidualPairStream(
+                n,
+                device,
+                band_rows,
+                fmt=residual_pair_format,
+                backend=policy.backend,
+                prefetch_depth=prefetch_depth,
+                read_only_hi_bypass=residual_read_only_hi_bypass,
+            )
+            if pair.channels != channels:
+                raise ValueError(f"ResidualPairStream requires {pair.channels} channels, got {channels}")
+        else:
+            grid = HostGrid(n, channels, torch.float32, pin=pin)
+            pair = PairStream(grid, device, band_rows, prefetch_depth=prefetch_depth)
         act, total = (PairStream(g, device, band_rows, prefetch_depth=prefetch_depth) for g in held)
         s = torch.zeros_like(s_init)
         zeros = torch.zeros((min(band_rows, n), n, channels), dtype=torch.float32, device=device)
         for cycle in range(num_passes):
             for start, stop, band in pair.write() if cycle == 0 else pair.update():
-                prev = zeros[:stop - start] if cycle == 0 else band
+                prev = zeros[:stop - start] if cycle == 0 else band.float()
                 band.copy_(z_init_rows(slice(start, stop))
                            + _linear(_layer_norm(prev, root, "layer_norm_z"), root, "linear_z"))
                 del prev
@@ -425,10 +458,15 @@ def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.T
             _, s = host.pairformer_stack(blocks_pf, pair, s, pair_mask, token_mask.float(), policy=policy,
                                          conventions=conventions, chained=chained)
             s = s.float()
+        if residual_pair_format is not None:
+            grid = pair.export_to_host_grid(dtype=torch.float32, band_rows=band_rows, pin=pin)
         returned = True
     finally:
         for g in held:
             g.close()
-        if not returned:
+        if residual_pair_format is not None and pair is not None:
+            pair.close()
+            release_cached_blocks(device)
+        if not returned and grid is not None:
             grid.close()
     return s, grid

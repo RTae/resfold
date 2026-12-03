@@ -250,61 +250,116 @@ def _pack_u2max_and_residual_rows_kernel(
 
 
 @triton.jit
-def _unpack_base_l2(
+def _unpack_u2_tile(
     BASE_CODES, BASE_P0, BASE_P1,
-    h, start,
+    slot_h, start,
     offs_q64, q_valid,
     sbc_h, sbc_q, sbs_h, sbs_q,
+    N,
+    EVEN_K: tl.constexpr,
+):
+    """Load contiguous ``u2_max (1x32)`` base and unpack to ``[64, 64]`` log2 logits."""
+    bc_base = BASE_CODES + slot_h * sbc_h
+    bp0_base = BASE_P0 + slot_h * sbs_h
+    bp1_base = BASE_P1 + slot_h * sbs_h
+    grp0 = start >> 5
+    has_g1 = ((start + 32) < N) | EVEN_K
+    offs_b = (start >> 2) + tl.arange(0, 16)
+    b_valid = ((offs_b << 2) < N) | EVEN_K
+    packed = tl.load(
+        bc_base + offs_q64[:, None] * sbc_q + offs_b.to(tl.int64)[None, :],
+        mask=q_valid[:, None] & b_valid[None, :],
+        other=0,
+    )
+    hi0 = tl.load(bp0_base + offs_q64 * sbs_q + grp0, mask=q_valid, other=0.0).to(tl.float32) * LOG2_E
+    hi1 = tl.load(bp0_base + offs_q64 * sbs_q + grp0 + 1, mask=q_valid & has_g1, other=0.0).to(tl.float32) * LOG2_E
+    st0 = tl.load(bp1_base + offs_q64 * sbs_q + grp0, mask=q_valid, other=0.0).to(tl.float32) * LOG2_E
+    st1 = tl.load(bp1_base + offs_q64 * sbs_q + grp0 + 1, mask=q_valid & has_g1, other=0.0).to(tl.float32) * LOG2_E
+    in_g0 = (tl.arange(0, 16) < 8)[None, :]
+    hi = tl.where(in_g0, hi0[:, None], hi1[:, None])
+    st = tl.where(in_g0, st0[:, None], st1[:, None])
+    pi = packed.to(tl.int32)
+    b0 = hi - (pi & 3).to(tl.float32) * st
+    b1 = hi - ((pi >> 2) & 3).to(tl.float32) * st
+    b2 = hi - ((pi >> 4) & 3).to(tl.float32) * st
+    b3 = hi - ((pi >> 6) & 3).to(tl.float32) * st
+    return tl.interleave(tl.interleave(b0, b2), tl.interleave(b1, b3))
+
+
+@triton.jit
+def _unpack_int4_tile(
+    I4_CODES, I4_SCALE,
+    slot_h, start,
+    offs_q64, q_valid,
+    sbc_h, sbc_q, sbs_h, sbs_q,
+    N,
+    EVEN_K: tl.constexpr,
+):
+    """Load contiguous ``INT4 (1x32)`` base and unpack to ``[64, 64]`` log2 logits."""
+    bc_base = I4_CODES + slot_h * sbc_h
+    bp0_base = I4_SCALE + slot_h * sbs_h
+    grp0 = start >> 5
+    has_g1 = ((start + 32) < N) | EVEN_K
+    offs_b = (start >> 1) + tl.arange(0, 32)
+    b_valid = ((offs_b << 1) < N) | EVEN_K
+    packed = tl.load(
+        bc_base + offs_q64[:, None] * sbc_q + offs_b.to(tl.int64)[None, :],
+        mask=q_valid[:, None] & b_valid[None, :],
+        other=0,
+    )
+    sc0 = tl.load(bp0_base + offs_q64 * sbs_q + grp0, mask=q_valid, other=0.0).to(tl.float32) * LOG2_E
+    sc1 = tl.load(bp0_base + offs_q64 * sbs_q + grp0 + 1, mask=q_valid & has_g1, other=0.0).to(tl.float32) * LOG2_E
+    in_g0 = (tl.arange(0, 32) < 16)[None, :]
+    sc = tl.where(in_g0, sc0[:, None], sc1[:, None])
+    pi = packed.to(tl.int32)
+    b0 = ((pi & 15).to(tl.float32) - INT4_BIAS) * sc
+    b1 = (((pi >> 4) & 15).to(tl.float32) - INT4_BIAS) * sc
+    return tl.interleave(b0, b1)
+
+
+@triton.jit
+def _unpack_base_l2(
+    BASE_CODES, BASE_P0, BASE_P1,
+    I4_CODES, I4_SCALE,
+    slot_h, use_int4, start,
+    offs_q64, q_valid,
+    sbc_h, sbc_q, sbs_h, sbs_q,
+    si4c_h, si4c_q, si4s_h, si4s_q,
     N,
     BASE_MODE: tl.constexpr,
     EVEN_K: tl.constexpr,
 ):
-    """Load contiguous packed low-bit base and unpack to ``[64, 64]`` log2 logits."""
-    bc_base = BASE_CODES + h * sbc_h
-    bp0_base = BASE_P0 + h * sbs_h
-    bp1_base = BASE_P1 + h * sbs_h
-    grp0 = start >> 5
-    has_g1 = ((start + 32) < N) | EVEN_K
-
+    """Dispatch contiguous ``u2_max``, ``INT4``, or scalar-tiered mixed-base unpack."""
     if BASE_MODE == 0:
-        # u2_max_1x32: 16 contiguous uint8/row (single LDG.128) -> 64 FP32 logits via tl.interleave
-        offs_b = (start >> 2) + tl.arange(0, 16)
-        b_valid = ((offs_b << 2) < N) | EVEN_K
-        packed = tl.load(
-            bc_base + offs_q64[:, None] * sbc_q + offs_b.to(tl.int64)[None, :],
-            mask=q_valid[:, None] & b_valid[None, :],
-            other=0,
+        out = _unpack_u2_tile(
+            BASE_CODES, BASE_P0, BASE_P1,
+            slot_h, start, offs_q64, q_valid,
+            sbc_h, sbc_q, sbs_h, sbs_q,
+            N, EVEN_K,
         )
-        hi0 = tl.load(bp0_base + offs_q64 * sbs_q + grp0, mask=q_valid, other=0.0).to(tl.float32) * LOG2_E
-        hi1 = tl.load(bp0_base + offs_q64 * sbs_q + grp0 + 1, mask=q_valid & has_g1, other=0.0).to(tl.float32) * LOG2_E
-        st0 = tl.load(bp1_base + offs_q64 * sbs_q + grp0, mask=q_valid, other=0.0).to(tl.float32) * LOG2_E
-        st1 = tl.load(bp1_base + offs_q64 * sbs_q + grp0 + 1, mask=q_valid & has_g1, other=0.0).to(tl.float32) * LOG2_E
-        in_g0 = (tl.arange(0, 16) < 8)[None, :]
-        hi = tl.where(in_g0, hi0[:, None], hi1[:, None])
-        st = tl.where(in_g0, st0[:, None], st1[:, None])
-        pi = packed.to(tl.int32)
-        b0 = hi - (pi & 3).to(tl.float32) * st
-        b1 = hi - ((pi >> 2) & 3).to(tl.float32) * st
-        b2 = hi - ((pi >> 4) & 3).to(tl.float32) * st
-        b3 = hi - ((pi >> 6) & 3).to(tl.float32) * st
-        return tl.interleave(tl.interleave(b0, b2), tl.interleave(b1, b3))
+    elif BASE_MODE == 1:
+        out = _unpack_int4_tile(
+            BASE_CODES, BASE_P0,
+            slot_h, start, offs_q64, q_valid,
+            sbc_h, sbc_q, sbs_h, sbs_q,
+            N, EVEN_K,
+        )
     else:
-        # int4_1x32: 32 contiguous uint8/row (2x LDG.128) -> 64 FP32 logits via tl.interleave
-        offs_b = (start >> 1) + tl.arange(0, 32)
-        b_valid = ((offs_b << 1) < N) | EVEN_K
-        packed = tl.load(
-            bc_base + offs_q64[:, None] * sbc_q + offs_b.to(tl.int64)[None, :],
-            mask=q_valid[:, None] & b_valid[None, :],
-            other=0,
-        )
-        sc0 = tl.load(bp0_base + offs_q64 * sbs_q + grp0, mask=q_valid, other=0.0).to(tl.float32) * LOG2_E
-        sc1 = tl.load(bp0_base + offs_q64 * sbs_q + grp0 + 1, mask=q_valid & has_g1, other=0.0).to(tl.float32) * LOG2_E
-        in_g0 = (tl.arange(0, 32) < 16)[None, :]
-        sc = tl.where(in_g0, sc0[:, None], sc1[:, None])
-        pi = packed.to(tl.int32)
-        b0 = ((pi & 15).to(tl.float32) - INT4_BIAS) * sc
-        b1 = (((pi >> 4) & 15).to(tl.float32) - INT4_BIAS) * sc
-        return tl.interleave(b0, b1)
+        if use_int4:
+            out = _unpack_int4_tile(
+                I4_CODES, I4_SCALE,
+                slot_h, start, offs_q64, q_valid,
+                si4c_h, si4c_q, si4s_h, si4s_q,
+                N, EVEN_K,
+            )
+        else:
+            out = _unpack_u2_tile(
+                BASE_CODES, BASE_P0, BASE_P1,
+                slot_h, start, offs_q64, q_valid,
+                sbc_h, sbc_q, sbs_h, sbs_q,
+                N, EVEN_K,
+            )
+    return out
 
 
 @triton.jit
@@ -395,7 +450,8 @@ def _sample_step(
 def _packed_bias_fwd(
     Q, K, V, MASK, OUT,
     BASE_CODES, BASE_P0, BASE_P1,
-    RES_CODES, RES_SCALES, SLOT_MAP, BLK_HAS_RES,
+    I4_CODES, I4_SCALE, HEAD_TIER, HEAD_SLOT,
+    RES_CODES, RES_SCALES, SLOT_MAP, BLK_HAS_RES, HEAD_RES_SLOT,
     sqb, sqh, sqt, sqd,
     skb, skh, skt, skd,
     svb, svh, svt, svd,
@@ -403,6 +459,8 @@ def _packed_bias_fwd(
     sob, soh, sot, sod,
     sbc_h, sbc_q,
     sbs_h, sbs_q,
+    si4c_h, si4c_q,
+    si4s_h, si4s_q,
     srs_s, srs_h,
     srsc_s, srsc_h,
     B, H, N, NT, NQ_BLKS, NK_BLKS, RBLKS, scale, mask_value,
@@ -413,11 +471,12 @@ def _packed_bias_fwd(
     R: tl.constexpr,
     BASE_MODE: tl.constexpr,
     HAS_RES: tl.constexpr,
+    HAS_HEAD_RES_MAP: tl.constexpr,
     HAS_MASK: tl.constexpr,
     IEEE: tl.constexpr,
     EVEN_K: tl.constexpr,
 ):
-    """Vectorized low-bit + sparse-residual FlashAttention serving ``R`` samples sharing one bias tile."""
+    """Vectorized low-bit + tiered + sparse-residual FlashAttention serving ``R`` samples sharing one bias tile."""
     # L2-grouped launch order: head slowest, then pid_q, then row-block fastest.
     pid = tl.program_id(0)
     per_head = NQ_BLKS * RBLKS
@@ -426,6 +485,25 @@ def _packed_bias_fwd(
     pid_q = rem // RBLKS
     rb = rem - pid_q * RBLKS
     h = h_i32.to(tl.int64)
+
+    if BASE_MODE == 2:
+        tier_h = tl.load(HEAD_TIER + h).to(tl.int32)
+        slot_h = tl.load(HEAD_SLOT + h).to(tl.int64)
+        use_int4 = tier_h == 2
+    else:
+        slot_h = h
+        use_int4 = False
+
+    if HAS_RES:
+        if HAS_HEAD_RES_MAP:
+            res_h = tl.load(HEAD_RES_SLOT + h).to(tl.int64)
+            head_has_res = res_h >= 0
+        else:
+            res_h = h
+            head_has_res = True
+    else:
+        res_h = h
+        head_has_res = False
 
     b0_i32 = rb * R
     count = tl.minimum(B - b0_i32, R)
@@ -479,22 +557,25 @@ def _packed_bias_fwd(
                 s = tl.dot(q0, tl.trans(k)) * qk_scale
             s = s + _unpack_base_l2(
                 BASE_CODES, BASE_P0, BASE_P1,
-                h, start,
+                I4_CODES, I4_SCALE,
+                slot_h, use_int4, start,
                 offs_q64, q_valid,
                 sbc_h, sbc_q, sbs_h, sbs_q,
+                si4c_h, si4c_q, si4s_h, si4s_q,
                 N,
                 BASE_MODE, EVEN_K,
             )
             if HAS_RES:
-                s = _add_sparse_res_l2(
-                    s,
-                    RES_CODES, RES_SCALES, SLOT_MAP, BLK_HAS_RES,
-                    h, pid_q, k_blk_idx, start,
-                    offs_q, q_valid,
-                    srs_s, srs_h, srsc_s, srsc_h,
-                    N, NT, NK_BLKS,
-                    EVEN_K,
-                )
+                if head_has_res:
+                    s = _add_sparse_res_l2(
+                        s,
+                        RES_CODES, RES_SCALES, SLOT_MAP, BLK_HAS_RES,
+                        res_h, pid_q, k_blk_idx, start,
+                        offs_q, q_valid,
+                        srs_s, srs_h, srsc_s, srsc_h,
+                        N, NT, NK_BLKS,
+                        EVEN_K,
+                    )
             if HAS_MASK:
                 keep = tl.load(MASK + b0 * smb + offs_k64 * smk, mask=k_valid, other=0) != 0
                 s = s - add_mask * (1.0 - keep.to(tl.float32))[None, :]
@@ -518,22 +599,25 @@ def _packed_bias_fwd(
         else:
             bias_l2 = _unpack_base_l2(
                 BASE_CODES, BASE_P0, BASE_P1,
-                h, start,
+                I4_CODES, I4_SCALE,
+                slot_h, use_int4, start,
                 offs_q64, q_valid,
                 sbc_h, sbc_q, sbs_h, sbs_q,
+                si4c_h, si4c_q, si4s_h, si4s_q,
                 N,
                 BASE_MODE, EVEN_K,
             )
             if HAS_RES:
-                bias_l2 = _add_sparse_res_l2(
-                    bias_l2,
-                    RES_CODES, RES_SCALES, SLOT_MAP, BLK_HAS_RES,
-                    h, pid_q, k_blk_idx, start,
-                    offs_q, q_valid,
-                    srs_s, srs_h, srsc_s, srsc_h,
-                    N, NT, NK_BLKS,
-                    EVEN_K,
-                )
+                if head_has_res:
+                    bias_l2 = _add_sparse_res_l2(
+                        bias_l2,
+                        RES_CODES, RES_SCALES, SLOT_MAP, BLK_HAS_RES,
+                        res_h, pid_q, k_blk_idx, start,
+                        offs_q, q_valid,
+                        srs_s, srs_h, srsc_s, srsc_h,
+                        N, NT, NK_BLKS,
+                        EVEN_K,
+                    )
 
             m0, l0, acc0 = _sample_step(
                 q0, m0, l0, acc0, bias_l2,
@@ -661,6 +745,7 @@ def launch_attention(
     mask_value: float,
     *,
     is_u2max: bool,
+    is_tiered: bool = False,
     allow_tf32: bool = False,
     rows: int = 1,
     out: torch.Tensor | None = None,
@@ -676,26 +761,80 @@ def launch_attention(
     rblks = triton.cdiv(b, rows)
     warps = constants.PACKED_BIAS_ROWS3_WARPS if rows == 3 else constants.PACKED_BIAS_WARPS
     has_res = sparse_res is not None and sparse_res.k_active > 0
-    # R==1 base-only (int4 and high-noise u2_max) matches _flash_fwd's 2 pipeline stages;
-    # FP32 with sparse residuals (HAS_RES) or R >= 2 keeps 1 stage to avoid register spills and stay
-    # well under RTX_4090_SHARED_MEMORY.
-    stages = (
-        constants.FLASH_NUM_STAGES
-        if (q.dtype != torch.float32 or (rows == 1 and not has_res))
-        else constants.FP32_NUM_STAGES
-    )
 
-    base_codes = base.codes.contiguous()
-    if is_u2max:
-        base_mode = 0
-        bp0 = base.hi.contiguous()
-        bp1 = base.step.contiguous()
+    if is_tiered:
+        u2_b, i4_b = base.u2_base, base.int4_base
+        if i4_b is None and getattr(base, "_u2_identity", False):
+            assert u2_b is not None
+            base_mode = 0
+            base_codes = u2_b.codes.contiguous()
+            bp0 = u2_b.hi.contiguous()
+            bp1 = u2_b.step.contiguous()
+            i4_codes = base_codes
+            i4_scale = bp0
+            head_tier = base_codes
+            head_slot = base_codes
+            si4c_h = si4c_q = si4s_h = si4s_q = 0
+        elif u2_b is None and getattr(base, "_i4_identity", False):
+            assert i4_b is not None
+            base_mode = 1
+            base_codes = i4_b.codes.contiguous()
+            bp0 = i4_b.scale.contiguous()
+            bp1 = bp0
+            i4_codes = base_codes
+            i4_scale = bp0
+            head_tier = base_codes
+            head_slot = base_codes
+            si4c_h = si4c_q = si4s_h = si4s_q = 0
+        else:
+            base_mode = 2
+            head_tier = base.head_tier.contiguous()
+            head_slot = base.head_slot.contiguous()
+            if u2_b is not None:
+                base_codes = u2_b.codes.contiguous()
+                bp0 = u2_b.hi.contiguous()
+                bp1 = u2_b.step.contiguous()
+            else:
+                assert i4_b is not None
+                base_codes = i4_b.codes.contiguous()
+                bp0 = i4_b.scale.contiguous()
+                bp1 = bp0
+            if i4_b is not None:
+                i4_codes = i4_b.codes.contiguous()
+                i4_scale = i4_b.scale.contiguous()
+                si4c_h, si4c_q = i4_codes.stride(0), i4_codes.stride(1)
+                si4s_h, si4s_q = i4_scale.stride(0), i4_scale.stride(1)
+            else:
+                i4_codes = base_codes
+                i4_scale = bp0
+                si4c_h = si4c_q = si4s_h = si4s_q = 0
     else:
-        base_mode = 1
-        bp0 = base.scale.contiguous()
-        bp1 = bp0
+        base_codes = base.codes.contiguous()
+        if is_u2max:
+            base_mode = 0
+            bp0 = base.hi.contiguous()
+            bp1 = base.step.contiguous()
+        else:
+            base_mode = 1
+            bp0 = base.scale.contiguous()
+            bp1 = bp0
+        i4_codes = base_codes
+        i4_scale = bp0
+        head_tier = base_codes
+        head_slot = base_codes
+        si4c_h = si4c_q = si4s_h = si4s_q = 0
+
     sbc_h, sbc_q = base_codes.stride(0), base_codes.stride(1)
     sbs_h, sbs_q = bp0.stride(0), bp0.stride(1)
+
+    # R==1 base-only (int4 and high-noise u2_max) matches _flash_fwd's 2 pipeline stages;
+    # FP32 with sparse residuals (HAS_RES), mixed tiering (BASE_MODE == 2), or R >= 2 keeps
+    # 1 stage to avoid register spilling and stay well under RTX_4090_SHARED_MEMORY.
+    stages = (
+        constants.FLASH_NUM_STAGES
+        if (q.dtype != torch.float32 or (rows == 1 and not has_res and base_mode != 2))
+        else constants.FP32_NUM_STAGES
+    )
 
     if has_res:
         r_codes = sparse_res.codes.contiguous()
@@ -705,6 +844,12 @@ def launch_attention(
         nt = sparse_res.nt
         srs_s, srs_h = r_codes.stride(0), r_codes.stride(1)
         srsc_s, srsc_h = r_scales.stride(0), r_scales.stride(1)
+        if sparse_res.head_to_res_slot is not None:
+            has_head_res_map = True
+            head_res_slot = sparse_res.head_to_res_slot.contiguous()
+        else:
+            has_head_res_map = False
+            head_res_slot = slot_map
     else:
         r_codes = base_codes
         r_scales = bp0
@@ -712,6 +857,8 @@ def launch_attention(
         blk_has = base_codes
         nt = 1
         srs_s = srs_h = srsc_s = srsc_h = 0
+        has_head_res_map = False
+        head_res_slot = base_codes
 
     has_mask = key_mask is not None
     if has_mask:
@@ -728,17 +875,19 @@ def launch_attention(
         q.device,
         q, k, v, mask_arg, out,
         base_codes, bp0, bp1,
-        r_codes, r_scales, slot_map, blk_has,
+        i4_codes, i4_scale, head_tier, head_slot,
+        r_codes, r_scales, slot_map, blk_has, head_res_slot,
         *q.stride(),
         *k.stride(),
         *v.stride(),
         smb, smk,
         *out.stride(),
         sbc_h, sbc_q, sbs_h, sbs_q,
+        si4c_h, si4c_q, si4s_h, si4s_q,
         srs_s, srs_h, srsc_s, srsc_h,
         b, h, n, nt, nq_blks, nk_blks, rblks, float(scale), float(mask_value),
         D=d, BLOCK_D=block_d, BLOCK_Q=block_q, BLOCK_K=block_k, R=rows,
-        BASE_MODE=base_mode, HAS_RES=has_res, HAS_MASK=has_mask,
+        BASE_MODE=base_mode, HAS_RES=has_res, HAS_HEAD_RES_MAP=has_head_res_map, HAS_MASK=has_mask,
         IEEE=(q.dtype == torch.float32 and not allow_tf32),
         EVEN_K=(n % block_k == 0),
         num_warps=warps,

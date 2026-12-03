@@ -1,0 +1,241 @@
+"""Tests for residual-pruned and head-tiered ``PackedLogitWriter`` / ``PackedLogitSession`` runtime."""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+
+import pytest
+import torch
+
+from src.kernels.packed_bias_attention import (
+    BIAS_TIER_INT4,
+    BIAS_TIER_U2_3D,
+    BIAS_TIER_U2_ONLY,
+    SparseResidualTiles,
+    pack_int4_bias,
+    pack_u2max_and_residuals,
+    packed_bias_attention,
+    unpack_int4_bias,
+    unpack_tiered_bias,
+    unpack_u2max_bias,
+)
+from src.runtime.offload_events import Recorder, set_recorder
+from src.runtime.packed_logits import (
+    PackedLogitSession,
+    PackedLogitWriter,
+    build_sparse_tile_tables,
+    prune_active_tiles_by_residual,
+    rank_head_tiers,
+)
+
+_TRITON = importlib.util.find_spec("triton") is not None
+needs_cuda_triton = pytest.mark.skipif(
+    not (_TRITON and torch.cuda.is_available()),
+    reason="needs CUDA and Triton",
+)
+
+
+def test_rank_head_tiers_deterministic_and_validated():
+    scores = [
+        [0.1, 0.9, 0.5, 0.5],
+        [0.8, 0.2, 0.5, 0.4],
+    ]
+    grid, counts = rank_head_tiers(scores, int4_frac=0.25, u2_3d_frac=0.375)
+    assert counts == {"int4": 2, "u2_3d": 3, "u2_only": 3, "total": 8}
+    # Top 2 scores are (0,1)=0.9 and (1,0)=0.8 -> INT4.
+    assert grid[0][1] == BIAS_TIER_INT4 and grid[1][0] == BIAS_TIER_INT4
+    # Next 3 are the three 0.5 ties -> (0,2), (0,3), (1,2) deterministically.
+    assert grid[0][2] == BIAS_TIER_U2_3D and grid[0][3] == BIAS_TIER_U2_3D and grid[1][2] == BIAS_TIER_U2_3D
+    assert grid[0][0] == BIAS_TIER_U2_ONLY and grid[1][1] == BIAS_TIER_U2_ONLY and grid[1][3] == BIAS_TIER_U2_ONLY
+
+    grid0, counts0 = rank_head_tiers(scores, int4_frac=0.0, u2_3d_frac=0.0)
+    assert counts0 == {"int4": 0, "u2_3d": 0, "u2_only": 8, "total": 8}
+    assert all(cell == BIAS_TIER_U2_ONLY for row in grid0 for cell in row)
+
+    with pytest.raises(ValueError, match="at least 1 block"):
+        rank_head_tiers([])
+    with pytest.raises(ValueError, match="tier fractions"):
+        rank_head_tiers(scores, int4_frac=0.7, u2_3d_frac=0.5)
+    with pytest.raises(ValueError, match="non-finite"):
+        rank_head_tiers([[1.0, float("nan")]])
+
+
+def test_prune_active_tiles_by_residual():
+    ids = torch.tensor([1, 3, 5, 7, 9], dtype=torch.long)
+    res_max = torch.tensor([0.0, 2.0, 0.0, 5.0, 0.0, 5.0, 0.0, 1.0, 0.0, 4.0])
+    kept = prune_active_tiles_by_residual(ids, res_max, keep_frac=0.5)  # ceil(2.5) = 3 -> ids {3, 5, 9} sorted
+    assert torch.equal(kept, torch.tensor([3, 5, 9], dtype=torch.long))
+    assert torch.equal(prune_active_tiles_by_residual(torch.empty(0, dtype=torch.long), res_max, keep_frac=0.3), torch.empty(0, dtype=torch.long))
+    assert torch.equal(prune_active_tiles_by_residual(ids, res_max, keep_frac=1.0), ids)
+    with pytest.raises(ValueError, match="keep_frac"):
+        prune_active_tiles_by_residual(ids, res_max, keep_frac=0.0)
+
+
+def test_u2max_3d_res_prunes_active_tiles_and_reports_telemetry():
+    g = torch.Generator().manual_seed(77)
+    num_blocks, h, n = 2, 4, 48
+    biases = [(torch.randn((h, n, n), generator=g) * 2.0).to(torch.bfloat16) for _ in range(num_blocks)]
+    valid_k = torch.ones(n, dtype=torch.bool)
+    coords = torch.arange(n, dtype=torch.float32)[:, None] * torch.tensor([1.0, 0.0, 0.0])
+
+    def _build(fmt: str):
+        w = PackedLogitWriter(num_blocks, h, n, fmt, "cpu", band_rows=16)
+        for r0 in range(0, n, 16):
+            for b in range(num_blocks):
+                w.write_band(b, r0, biases[b][:, r0 : r0 + 16, :], valid_k=valid_k)
+        return w.finish()
+
+    with _build("u2max-3d") as c_full, _build("u2max-3d-res") as c_pruned:
+        with PackedLogitSession(c_full) as s_full, PackedLogitSession(c_pruned, res_keep_frac=0.4) as s_pruned:
+            assert s_full.telemetry()["steps_total"] == 0
+            s_full.update_centroids(coords, valid_k)
+            s_pruned.update_centroids(coords, valid_k)
+            blk_full = list(s_full.blocks_for_step(4.0))
+            blk_pruned = list(s_pruned.blocks_for_step(4.0))
+            assert blk_full[0].sparse_res is not None and blk_pruned[0].sparse_res is not None
+            assert blk_pruned[0].sparse_res.k_active < blk_full[0].sparse_res.k_active
+            t_full = s_full.telemetry()
+            t_pruned = s_pruned.telemetry()
+            assert t_full["fmt"] == "u2max-3d" and t_pruned["fmt"] == "u2max-3d-res"
+            assert t_pruned["pcie_h2d_bytes"] < t_full["pcie_h2d_bytes"]
+            assert t_pruned["mean_active_tile_frac"] < t_full["mean_active_tile_frac"]
+
+
+def test_u2max_3d_tiered_writer_and_session_cpu():
+    g = torch.Generator().manual_seed(88)
+    num_blocks, h, n = 3, 4, 45
+    biases = []
+    # Give heads visibly distinct magnitudes so auto-ranking and custom tensor scores both exercise cleanly.
+    for b in range(num_blocks):
+        blk = (torch.randn((h, n, n), generator=g) * 0.5).to(torch.bfloat16)
+        blk[b % h] *= 8.0
+        biases.append(blk)
+    valid_k = torch.arange(n) < (n - 3)
+    custom_scores = torch.arange(num_blocks * h, dtype=torch.float32).reshape(num_blocks, h)
+
+    w = PackedLogitWriter(
+        num_blocks, h, n, "u2max-3d-tiered", "cpu", band_rows=32,
+        tier_int4_frac=0.25, tier_u2_3d_frac=0.25, tier_scores=custom_scores,
+    )
+    for r0 in range(0, n, 32):
+        r1 = min(n, r0 + 32)
+        for b in range(num_blocks):
+            w.write_band(b, r0, biases[b][:, r0:r1, :], valid_k=valid_k)
+    with w.finish() as cache:
+        assert cache.fmt == "u2max-3d-tiered"
+        assert cache.tier_counts == {"int4": 3, "u2_3d": 3, "u2_only": 6, "total": 12}
+        # Only u2+3D heads remain in host_res_codes: block 0 has 0, block 1 has 2 (h=2,3), block 2 has 1 (h=0).
+        assert cache.host_res_codes[0] is None
+        assert cache.host_res_codes[1] is not None and cache.host_res_codes[1].shape[1] == 2
+        assert cache.host_res_codes[2] is not None and cache.host_res_codes[2].shape[1] == 1
+        # INT4 heads in block 2 match whole-tensor repack bit-for-bit and preserve INT4 SNR.
+        u2_b2, rc_b2, rs_b2 = pack_u2max_and_residuals(biases[2][1:], valid_k=valid_k)
+        nt_b2 = math.ceil(n / 16)
+        all_ids = torch.arange(nt_b2 * nt_b2, dtype=torch.long)
+        sm_b2, bh_b2 = build_sparse_tile_tables(all_ids, nt=nt_b2)
+        u2_res_b2 = unpack_u2max_bias(
+            u2_b2, SparseResidualTiles(rc_b2, rs_b2, sm_b2, bh_b2, int(all_ids.numel()), nt_b2),
+        ).to(torch.bfloat16)
+        want_i4 = pack_int4_bias(u2_res_b2, valid_k=valid_k)
+        assert torch.equal(cache.bases[2].int4_base.codes, want_i4.codes)
+        assert torch.equal(cache.bases[2].int4_base.scale, want_i4.scale)
+
+        raw_b2_i4 = biases[2][1:, :, : n - 3].float()
+        dense_b2_i4 = unpack_int4_bias(pack_int4_bias(biases[2][1:], valid_k=valid_k))[:, :, : n - 3]
+        banded_b2_i4 = unpack_int4_bias(cache.bases[2].int4_base)[:, :, : n - 3]
+        rel_dense = float((dense_b2_i4 - raw_b2_i4).norm().item() / raw_b2_i4.norm().clamp_min(1e-12).item())
+        rel_banded = float((banded_b2_i4 - raw_b2_i4).norm().item() / raw_b2_i4.norm().clamp_min(1e-12).item())
+        assert rel_banded < rel_dense * 1.15
+
+        coords = torch.arange(n, dtype=torch.float32)[:, None] * torch.tensor([1.0, 0.0, 0.0])
+        with PackedLogitSession(cache, res_keep_frac=0.5) as sess:
+            sess.update_centroids(coords, valid_k)
+            blocks = list(sess.blocks_for_step(4.0))
+            assert blocks[0].sparse_res is None  # block 0 has zero u2_3D heads -> skipped completely
+            assert blocks[1].sparse_res is not None
+            assert blocks[2].sparse_res is not None
+            assert torch.isfinite(unpack_tiered_bias(blocks[1].base, blocks[1].sparse_res)).all()
+            assert torch.isfinite(unpack_tiered_bias(blocks[2].base, blocks[2].sparse_res)).all()
+            tel = sess.telemetry()
+            assert tel["tier_counts"] == {"int4": 3, "u2_3d": 3, "u2_only": 6, "total": 12}
+            assert tel["steps_with_res"] == 1 and tel["pcie_h2d_bytes"] > 0
+
+    # Auto MSE ranking + zero u2+3D fraction edge case.
+    w0 = PackedLogitWriter(
+        2, h, 32, "u2max-3d-tiered", "cpu", band_rows=16, tier_int4_frac=0.5, tier_u2_3d_frac=0.0,
+    )
+    for r0 in range(0, 32, 16):
+        for b in range(2):
+            w0.write_band(b, r0, biases[b][:, r0 : r0 + 16, :32])
+    with w0.finish() as cache0, PackedLogitSession(cache0) as sess0:
+        assert cache0.host_nbytes == 0
+        sess0.update_centroids(torch.zeros((32, 3)), torch.ones(32, dtype=torch.bool))
+        assert all(blk.sparse_res is None for blk in sess0.blocks_for_step(1.0))
+
+
+@pytest.mark.cuda
+@needs_cuda_triton
+@pytest.mark.parametrize("fmt", ["u2max-3d-res", "u2max-3d-tiered"])
+def test_cuda_tiered_and_pruned_session_match_cpu_and_zero_leak(fmt):
+    device = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(1500 + (0 if fmt == "u2max-3d-res" else 1))
+    num_blocks, h, n, b_sz, d = 4, 8, 45, 2, 48
+    biases_cpu = [(torch.randn((h, n, n), generator=g) * 2.5).to(torch.bfloat16) for _ in range(num_blocks)]
+    valid_k_cpu = torch.arange(n) < (n - 4)
+    scores = [[float((blk * h + head) % 11) for head in range(h)] for blk in range(num_blocks)] if fmt == "u2max-3d-tiered" else None
+
+    w_cpu = PackedLogitWriter(
+        num_blocks, h, n, fmt, "cpu", band_rows=32, tier_int4_frac=0.25, tier_u2_3d_frac=0.25, tier_scores=scores,
+    )
+    w_gpu = PackedLogitWriter(
+        num_blocks, h, n, fmt, device, band_rows=32, tier_int4_frac=0.25, tier_u2_3d_frac=0.25, tier_scores=scores,
+    )
+    for r0 in range(0, n, 32):
+        r1 = min(n, r0 + 32)
+        for blk in range(num_blocks):
+            w_cpu.write_band(blk, r0, biases_cpu[blk][:, r0:r1, :], valid_k=valid_k_cpu, backend="torch")
+            w_gpu.write_band(blk, r0, biases_cpu[blk][:, r0:r1, :].to(device), valid_k=valid_k_cpu.to(device), backend="triton")
+
+    with w_cpu.finish() as cache_cpu, w_gpu.finish() as cache_gpu:
+        for blk in range(num_blocks):
+            if fmt == "u2max-3d-res":
+                assert torch.equal(cache_gpu.bases[blk].codes.cpu(), cache_cpu.bases[blk].codes)
+            else:
+                assert torch.equal(cache_gpu.bases[blk].head_tier.cpu(), cache_cpu.bases[blk].head_tier)
+                if cache_cpu.host_res_codes[blk] is not None:
+                    assert torch.equal(cache_gpu.host_res_codes[blk], cache_cpu.host_res_codes[blk])
+                    assert torch.equal(cache_gpu.host_res_scales[blk], cache_cpu.host_res_scales[blk])
+
+        q = (torch.randn((b_sz, h, n, d), generator=g) * 0.4).to(device=device, dtype=torch.float32)
+        k = (torch.randn((b_sz, h, n, d), generator=g) * 0.4).to(device=device, dtype=torch.float32)
+        v = (torch.randn((b_sz, h, n, d), generator=g) * 0.4).to(device=device, dtype=torch.float32)
+        key_mask = valid_k_cpu[None].expand(b_sz, n).contiguous().to(device)
+        coords = torch.arange(n, dtype=torch.float32)[:, None] * torch.tensor([1.5, 0.0, 0.0])
+
+        rec = Recorder()
+        prev = set_recorder(rec)
+        try:
+            rec.phase("tiered")
+            with PackedLogitSession(cache_cpu, res_keep_frac=0.5) as s_cpu, PackedLogitSession(
+                cache_gpu, res_keep_frac=0.5
+            ) as s_gpu:
+                s_cpu.update_centroids(coords, valid_k_cpu)
+                s_gpu.update_centroids(coords.to(device), valid_k_cpu.to(device))
+                cpu_blocks = list(s_cpu.blocks_for_step(4.0))
+                for blk_idx, gpu_blk in enumerate(s_gpu.blocks_for_step(4.0)):
+                    want = packed_bias_attention(
+                        q.cpu(), k.cpu(), v.cpu(), cpu_blocks[blk_idx], key_mask=key_mask.cpu(),
+                        mask_mode="additive", backend="torch",
+                    )
+                    got = packed_bias_attention(
+                        q, k, v, gpu_blk, key_mask=key_mask, mask_mode="additive",
+                        allow_tf32=False, rows=1, backend="triton",
+                    )
+                    torch.testing.assert_close(got.cpu(), want, atol=5e-5, rtol=5e-5)
+            torch.cuda.synchronize(device)
+            assert rec.summary()["tiered"]["loads"] > 0
+        finally:
+            set_recorder(prev)
+        assert s_gpu.closed and s_cpu.closed
+    assert cache_gpu.closed and cache_cpu.closed

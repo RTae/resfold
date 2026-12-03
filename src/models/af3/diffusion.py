@@ -64,7 +64,7 @@ Inference only, float32 reference path, no autograd graph.
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -89,6 +89,11 @@ from src.runtime.cuda_graph import graphed_denoiser
 from src.runtime.host_grid import HostGrid, HostStack, SliceWriter, read_bands, read_slices, slice_buffers
 from src.runtime.memory import offload_pair_to_host, pair_bands, pair_to_host_grid
 from src.runtime.packed_logits import (
+    DEFAULT_CONTACT_RADIUS,
+    DEFAULT_SIGMA_CUT,
+    DEFAULT_TIER_INT4_FRAC,
+    DEFAULT_TIER_U2_3D_FRAC,
+    DYNAMIC_3D_FORMATS,
     PACKED_LOGIT_FORMATS,
     PackedLogitCache,
     PackedLogitSession,
@@ -668,7 +673,10 @@ def diffusion_static(p, batch: Mapping, embeddings: Mapping, *, use_conditioning
                      attention_backend: str | None = None, gather_in_bands: bool = False,
                      cache_in_bands: bool = False, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
                      cache_dtype: torch.dtype = torch.float32, host_logits: bool = False,
-                     packed_cache: str | None = None) -> DiffusionStatic:
+                     packed_cache: str | None = None,
+                     packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+                     packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+                     packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None) -> DiffusionStatic:
     """Build :class:`DiffusionStatic` for one sampling run. ``pair_cond`` may be given already built.
 
     ``cache_pair_logits=False`` keeps the normalized pair conditioning instead of the token
@@ -729,8 +737,8 @@ def diffusion_static(p, batch: Mapping, embeddings: Mapping, *, use_conditioning
             raise ValueError("packed_cache builds packed pair logits in bands: it needs band_rows")
         pair = embeddings["pair"]
         n = pair.n if isinstance(pair, HostGrid) else pair.shape[0]
-        if packed_cache == "u2max-3d" and band_rows < n and band_rows % PACKED_BIAS_TILE != 0:
-            raise ValueError(f"packed_cache='u2max-3d' needs band_rows to be a multiple of {PACKED_BIAS_TILE} "
+        if packed_cache in DYNAMIC_3D_FORMATS and band_rows < n and band_rows % PACKED_BIAS_TILE != 0:
+            raise ValueError(f"packed_cache={packed_cache!r} needs band_rows to be a multiple of {PACKED_BIAS_TILE} "
                              f"(or >= N={n}), got {band_rows}")
         if pair_cond is not None or keep_pair_cond or after_pair_cond is not None:
             raise ValueError("packed_cache builds the pair conditioning one band at a time and keeps none: it takes "
@@ -738,7 +746,9 @@ def diffusion_static(p, batch: Mapping, embeddings: Mapping, *, use_conditioning
         return _diffusion_static_in_bands(p, batch, embeddings, use_conditioning=use_conditioning, gathers=gathers,
                                           band_rows=band_rows, token_bias_projection=token_bias_projection,
                                           attention_backend=attention_backend, prefetch_depth=prefetch_depth,
-                                          packed_cache=packed_cache)
+                                          packed_cache=packed_cache, packed_tier_int4_frac=packed_tier_int4_frac,
+                                          packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
+                                          packed_tier_scores=packed_tier_scores)
     if host_logits and not cache_in_bands:
         raise ValueError("host_logits keeps the logits of the banded cache build in host memory: it needs "
                          "cache_in_bands")
@@ -807,7 +817,10 @@ def _diffusion_static_in_bands(p: ParamScope, batch: Mapping, embeddings: Mappin
                                gathers: AtomCrossAtt | None, band_rows: int, token_bias_projection: str,
                                attention_backend: str | None, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
                                cache_pair_logits: bool = True, cache_dtype: torch.dtype = torch.float32,
-                               host_logits: bool = False, packed_cache: str | None = None) -> DiffusionStatic:
+                               host_logits: bool = False, packed_cache: str | None = None,
+                               packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+                               packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+                               packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None) -> DiffusionStatic:
     """The banded cache build of store mode (``diffusion_static``'s ``cache_in_bands``), and the one-pass build of
     recompute mode's BF16 cache (``cache_pair_logits=False``).
 
@@ -874,7 +887,11 @@ def _diffusion_static_in_bands(p: ParamScope, batch: Mapping, embeddings: Mappin
     if host_logits:
         stack = HostStack(NUM_BLOCKS * heads, n, cache_dtype, pin=device.type == "cuda")
     if packed_cache is not None:
-        packed_writer = PackedLogitWriter(NUM_BLOCKS, heads, n, packed_cache, device, band_rows=band_rows)
+        packed_writer = PackedLogitWriter(
+            NUM_BLOCKS, heads, n, packed_cache, device, band_rows=band_rows,
+            tier_int4_frac=packed_tier_int4_frac, tier_u2_3d_frac=packed_tier_u2_3d_frac,
+            tier_scores=packed_tier_scores,
+        )
         valid_k = batch["seq_mask"].to(device=device, dtype=torch.bool)
     else:
         valid_k = None
@@ -1215,7 +1232,14 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
                      release_cache: bool = True, offload_pair: bool = False, token_bias_projection: str | None = None,
                      offload_whole: bool = False, host_pair: bool | None = None,
                      prefetch_depth: int = DEFAULT_PREFETCH_DEPTH, cache_dtype: torch.dtype = torch.float32,
-                     host_logits: bool = False, packed_cache: str | None = None, **sample_kwargs) -> dict[str, torch.Tensor]:
+                     host_logits: bool = False, packed_cache: str | None = None,
+                     packed_r_cut: float = DEFAULT_CONTACT_RADIUS,
+                     packed_sigma_cut: float = DEFAULT_SIGMA_CUT,
+                     packed_res_keep_frac: float | None = None,
+                     packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+                     packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+                     packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+                     packed_telemetry_out: dict | None = None, **sample_kwargs) -> dict[str, torch.Tensor]:
     """``Model._sample_diffusion`` (``model.py:249-270``): the sampler around the denoiser.
 
     ``p`` is the head's ``ParamScope``, or the ``OfficialParams``. ``embeddings`` holds the trunk
@@ -1353,17 +1377,17 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
                              "must be 'triton'")
         if not (cache_pair_cond and cache_static):
             raise ValueError("packed_cache is part of the static build: it needs cache_pair_cond and cache_static")
-        if cuda_graph and packed_cache == "u2max-3d":
-            raise ValueError("packed_cache='u2max-3d' uses dynamic 3D-contact residual tiles per step and refuses "
-                             "cuda_graph=True; use packed_cache='int4' or cuda_graph=False")
+        if cuda_graph and packed_cache in DYNAMIC_3D_FORMATS:
+            raise ValueError(f"packed_cache={packed_cache!r} uses dynamic 3D-contact residual tiles per step and "
+                             f"refuses cuda_graph=True; use packed_cache='int4' or cuda_graph=False")
         if eff_band_rows is None:
             eff_band_rows = QUERY_BLOCK_ROWS
         if eff_band_rows < 1:
             raise ValueError(f"band_rows must be positive, got {eff_band_rows}")
         pair = embeddings["pair"]
         n = pair.n if isinstance(pair, HostGrid) else pair.shape[0]
-        if packed_cache == "u2max-3d" and eff_band_rows < n and eff_band_rows % PACKED_BIAS_TILE != 0:
-            raise ValueError(f"packed_cache='u2max-3d' needs band_rows to be a multiple of {PACKED_BIAS_TILE} "
+        if packed_cache in DYNAMIC_3D_FORMATS and eff_band_rows < n and eff_band_rows % PACKED_BIAS_TILE != 0:
+            raise ValueError(f"packed_cache={packed_cache!r} needs band_rows to be a multiple of {PACKED_BIAS_TILE} "
                              f"(or >= N={n}), got {eff_band_rows}")
     bf16 = _bf16_cache(cache_dtype, token_bias_projection)
     p = _head_scope(p)
@@ -1397,7 +1421,9 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
                                   token_bias_projection=token_bias_projection, attention_backend=attention_backend,
                                   gather_in_bands=offload_whole, cache_in_bands=cache_in_bands,
                                   prefetch_depth=prefetch_depth, cache_dtype=cache_dtype, host_logits=host_logits,
-                                  packed_cache=packed_cache)
+                                  packed_cache=packed_cache, packed_tier_int4_frac=packed_tier_int4_frac,
+                                  packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
+                                  packed_tier_scores=packed_tier_scores)
     elif cache_pair_cond:
         pair_cond = pair_conditioning(p, batch, embeddings["pair"], use_conditioning=use_conditioning,
                                       band_rows=band_rows, prefetch_depth=prefetch_depth)
@@ -1412,7 +1438,9 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
     session = None
     try:
         if packed is not None:
-            session = PackedLogitSession(packed)
+            session = PackedLogitSession(
+                packed, r_cut=packed_r_cut, sigma_cut=packed_sigma_cut, res_keep_frac=packed_res_keep_frac,
+            )
             seq_mask = batch["seq_mask"]
             atom_mask = batch["pred_dense_atom_mask"]
             call_index = [0]
@@ -1454,6 +1482,8 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
                       draws=draws, generator=generator, **sample_kwargs)
     finally:
         if session is not None:
+            if packed_telemetry_out is not None:
+                packed_telemetry_out.update(session.telemetry())
             session.close()
         if packed is not None:
             packed.close()

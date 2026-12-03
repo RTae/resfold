@@ -1,4 +1,4 @@
-"""Tests for AF3 packed low-bit diffusion pair-logit caches (``int4`` and ``u2max-3d``)."""
+"""Tests for AF3 packed low-bit diffusion pair-logit caches (``int4``, ``u2max-3d*``)."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def test_flash_self_attention_with_packed_block_bias():
 # ------------------------------------------------------------------ CPU End-to-End Sampler & Zero-Leak Tests
 
 
-@pytest.mark.parametrize("packed_cache", ["int4", "u2max-3d"])
+@pytest.mark.parametrize("packed_cache", ["int4", "u2max-3d", "u2max-3d-res", "u2max-3d-tiered"])
 @pytest.mark.parametrize("batch_samples", [True, False])
 @pytest.mark.parametrize("offload_whole", [False, True])
 def test_sample_diffusion_packed_cache_cpu_end_to_end(random_head, packed_cache, batch_samples, offload_whole):
@@ -120,7 +120,7 @@ def test_u2max_3d_exercises_sparse_residuals_on_low_sigma_steps(random_head, mon
     assert any(seen_sparse[1:])     # low-sigma steps attach 3D-contact sparse residuals
 
 
-@pytest.mark.parametrize("packed_cache", ["int4", "u2max-3d"])
+@pytest.mark.parametrize("packed_cache", ["int4", "u2max-3d", "u2max-3d-res", "u2max-3d-tiered"])
 def test_sampler_and_build_always_close_packed_cache_and_session(random_head, monkeypatch, packed_cache):
     batch, emb, kwargs = _sampler_case()
     kwargs.update(band_rows=16, batch_samples=True, packed_cache=packed_cache)
@@ -198,7 +198,10 @@ def test_packed_cache_refusals_in_diffusion_api(random_head):
         (dict(sampling, packed_cache="int4", token_bias_projection="cublas"), "token_bias_projection"),
         (dict(sampling, packed_cache="int4", cache_static=False), "cache_pair_cond and cache_static"),
         (dict(sampling, packed_cache="u2max-3d", cuda_graph=True), "cuda_graph=True"),
+        (dict(sampling, packed_cache="u2max-3d-res", cuda_graph=True), "cuda_graph=True"),
+        (dict(sampling, packed_cache="u2max-3d-tiered", cuda_graph=True), "cuda_graph=True"),
         (dict(sampling, packed_cache="u2max-3d", band_rows=5), "multiple of 16"),
+        (dict(sampling, packed_cache="u2max-3d-tiered", band_rows=5), "multiple of 16"),
     ]
     for kw, match in cases:
         with pytest.raises(ValueError, match=match):
@@ -219,10 +222,12 @@ def test_packed_cache_refusals_in_diffusion_api(random_head):
 
 def test_modes_and_residency_wiring_for_packed_caches():
     assert DIFFUSION_CACHES == {"float32": torch.float32, "bf16": torch.bfloat16}
-    assert DIFFUSION_CACHE_CHOICES == ("float32", "bf16", "int4", "u2max-3d")
+    assert DIFFUSION_CACHE_CHOICES == (
+        "float32", "bf16", "int4", "u2max-3d", "u2max-3d-res", "u2max-3d-tiered",
+    )
 
     model = linear_model({1: LINEAR})
-    for cache in ("int4", "u2max-3d"):
+    for cache in ("int4", "u2max-3d", "u2max-3d-res", "u2max-3d-tiered"):
         req = _parse_mode(["--mode", "store", "--diffusion-cache", cache])
         assert req.diffusion_cache == cache
         assert req.cache_settings() == {"packed_cache": cache}

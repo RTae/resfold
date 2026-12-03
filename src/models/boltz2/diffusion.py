@@ -40,6 +40,7 @@ from math import pi, sqrt
 import torch
 import torch.nn.functional as F  # noqa: N812
 
+from src.kernels.constants import PACKED_BIAS_TILE
 from src.models.boltz2 import bands, bind
 from src.models.boltz2.atom_attention import (
     AtomWindows,
@@ -56,11 +57,19 @@ from src.ops import attention as attention_ops
 from src.ops import transition as transition_ops
 from src.runtime.host_grid import band_bounds
 from src.runtime.modes import MODES, check_mode
+from src.runtime.packed_logits import (
+    DEFAULT_TIER_INT4_FRAC,
+    DEFAULT_TIER_U2_3D_FRAC,
+    DYNAMIC_3D_FORMATS,
+    PACKED_LOGIT_FORMATS,
+    PackedLogitCache,
+    PackedLogitWriter,
+)
 
 __all__ = [
     "DiffusionConditioning", "SamplerDraws", "c_noise", "denoise", "diffusion_conditioning", "fourier_embedding",
     "pairwise_conditioning", "pairwise_input_rows", "random_rotations", "sample", "sample_schedule", "score_model",
-    "single_conditioning", "token_transformer", "weighted_rigid_align",
+    "single_conditioning", "token_centroids_3d", "token_transformer", "weighted_rigid_align",
 ]
 
 CONDITIONING = "diffusion_conditioning"
@@ -153,13 +162,20 @@ class DiffusionConditioning:
     token_bias: torch.Tensor | None = None
     pair_norm: torch.Tensor | None = None
     band_rows: int | None = None
+    token_logits_packed: PackedLogitCache | None = None
 
     @property
     def num_heads(self) -> int:
         return self.fold.projection.shape[1] // self.fold.num_layers
 
+    def close(self) -> None:
+        if self.token_logits_packed is not None:
+            self.token_logits_packed.close()
+
     def layer_bias(self, layer: int) -> torch.Tensor:
         """The pair logits of token-transformer layer ``layer``, ``[1, N, N, H]``, without the per-head constant."""
+        if self.token_logits_packed is not None:
+            raise RuntimeError("packed cache biases must be read from a PackedLogitSession")
         cols = slice(layer * self.num_heads, (layer + 1) * self.num_heads)
         if self.mode == "store":
             return self.token_bias[..., cols]
@@ -185,7 +201,12 @@ def _projected(p: ParamScope, x, depth: int):
 def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding, feats, *, mode: str = "store",
                            backend: str = "torch", config: Boltz2Config = Boltz2Config(),
                            probe: Callable[[str], None] | None = None,
-                           band_rows: int | None = None) -> DiffusionConditioning:
+                           band_rows: int | None = None,
+                           packed_cache: str | None = None,
+                           packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+                           packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+                           packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+                           ) -> DiffusionConditioning:
     """``DiffusionConditioning.forward`` (``diffusion_conditioning.py:83-116``). ``params`` is the whole parameter
     set. ``z_trunk`` is the trunk pair ``[1, N, N, Cz]`` or a host grid of it, ``relative_position_encoding`` a tensor,
     a one-item list that is emptied, or a function of a slice of rows (:func:`pairwise_conditioning`).
@@ -206,6 +227,28 @@ def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding,
     fold = bind.token_bias_fold(params.scope(""))
     heads = fold.projection.shape[1] // fold.num_layers
     n = bands.size(z_trunk)
+    writer: PackedLogitWriter | None = None
+    valid_k: torch.Tensor | None = None
+    if packed_cache is not None:
+        if packed_cache not in PACKED_LOGIT_FORMATS:
+            raise ValueError(f"packed_cache must be one of {PACKED_LOGIT_FORMATS}, got {packed_cache!r}")
+        if mode != "store":
+            raise ValueError(f"packed_cache={packed_cache!r} stores packed pair logits and requires mode='store', "
+                             f"got {mode!r}")
+        if backend not in ("torch", "triton"):
+            raise ValueError(f"packed_cache requires backend 'triton' or 'torch', got {backend!r}")
+        writer_band_rows = band_rows if band_rows is not None else n
+        if writer_band_rows < 1:
+            raise ValueError(f"band_rows must be positive, got {writer_band_rows}")
+        if packed_cache in DYNAMIC_3D_FORMATS and writer_band_rows < n and writer_band_rows % PACKED_BIAS_TILE != 0:
+            raise ValueError(f"packed_cache={packed_cache!r} needs band_rows to be a multiple of {PACKED_BIAS_TILE} "
+                             f"(or >= N={n}), got {writer_band_rows}")
+        valid_k = feats["token_pad_mask"][0].to(device=s_trunk.device, dtype=torch.bool)
+        writer = PackedLogitWriter(
+            fold.num_layers, heads, n, packed_cache, s_trunk.device,
+            band_rows=writer_band_rows, tier_int4_frac=packed_tier_int4_frac,
+            tier_u2_3d_frac=packed_tier_u2_3d_frac, tier_scores=packed_tier_scores,
+        )
     source = bands.rows(z_trunk, band_rows, s_trunk.device)
     built = {}
 
@@ -222,6 +265,13 @@ def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding,
         if start == 0:
             mark("pairwise_transitions")
         norm = F.layer_norm(z, z.shape[-1:]).float().contiguous()
+        if writer is not None:
+            for layer in range(fold.num_layers):
+                cols = slice(layer * heads, (layer + 1) * heads)
+                layer_band = attention_ops.project_pair_bias(norm, fold.projection[:, cols], backend=backend)
+                writer.write_band(layer, start, layer_band, valid_k=valid_k, backend=backend)
+                del layer_band
+            return z
         if mode == "recompute":
             if "pair_norm" not in built:
                 built["pair_norm"] = norm.new_empty((1, n, n, norm.shape[-1]))
@@ -236,13 +286,21 @@ def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding,
         return z
 
     try:
-        enc = atom_encoder(p.child("atom_encoder"), feats, s_trunk=s_trunk, z_rows=conditioned_rows,
-                           structure_prediction=True, queries=config.atoms_per_window_queries,
-                           keys=config.atoms_per_window_keys, band_rows=band_rows)
-    finally:
-        source.close()
-    atom_enc_bias = _projected(p.child("atom_enc_proj_z"), enc.p, config.atom_encoder_depth)
-    atom_dec_bias = _projected(p.child("atom_dec_proj_z"), enc.p, config.atom_decoder_depth)
+        try:
+            enc = atom_encoder(p.child("atom_encoder"), feats, s_trunk=s_trunk, z_rows=conditioned_rows,
+                               structure_prediction=True, queries=config.atoms_per_window_queries,
+                               keys=config.atoms_per_window_keys, band_rows=band_rows)
+        finally:
+            source.close()
+        atom_enc_bias = _projected(p.child("atom_enc_proj_z"), enc.p, config.atom_encoder_depth)
+        atom_dec_bias = _projected(p.child("atom_dec_proj_z"), enc.p, config.atom_decoder_depth)
+        if writer is not None:
+            built["token_logits_packed"] = writer.finish()
+            writer = None
+    except BaseException:
+        if writer is not None:
+            writer.close()
+        raise
     mark("atom_encoder")
     mark("pair_norm")
     if mode == "store":
@@ -268,17 +326,21 @@ def single_conditioning(p: ParamScope, times, s_trunk, s_inputs, *, backend: str
     return _transitions(p, s, 2, backend), normed_fourier
 
 
-def token_transformer(p: ParamScope, a, s, cond: DiffusionConditioning, mask, *, multiplicity: int):
+def token_transformer(p: ParamScope, a, s, cond: DiffusionConditioning, mask, *, multiplicity: int,
+                      packed_logit_blocks=None):
     """``DiffusionTransformer`` over tokens (``transformersv2.py:97-137``) with the cached pair logits."""
+    blocks = None if packed_logit_blocks is None else iter(packed_logit_blocks)
     for layer in range(cond.fold.num_layers):
-        a = diffusion_transformer_layer(p.child(f"layers.{layer}"), a, s, cond.layer_bias(layer), mask,
-                                        num_heads=cond.num_heads, multiplicity=multiplicity)
+        bias = next(blocks) if blocks is not None else cond.layer_bias(layer)
+        a = diffusion_transformer_layer(p.child(f"layers.{layer}"), a, s, bias, mask,
+                                        num_heads=cond.num_heads, multiplicity=multiplicity,
+                                        attention_backend=cond.backend)
     return a
 
 
 @torch.no_grad()
 def score_model(params, s_inputs, s_trunk, r_noisy, times, feats, cond: DiffusionConditioning, *,
-                multiplicity: int, config: Boltz2Config = Boltz2Config()):
+                multiplicity: int, config: Boltz2Config = Boltz2Config(), packed_logit_blocks=None):
     """``DiffusionModule.forward`` (``diffusionv2.py:115-176``). Returns the position update ``[M, A, 3]``."""
     p = params.scope(SCORE_MODEL)
     s, _ = single_conditioning(p.child("single_conditioner"), times, s_trunk.repeat_interleave(multiplicity, 0),
@@ -289,7 +351,8 @@ def score_model(params, s_inputs, s_trunk, r_noisy, times, feats, cond: Diffusio
                                                num_heads=config.atom_heads)
     a = a + _linear(p, "s_to_a_linear.1", _ln(p, "s_to_a_linear.0", s))
     mask = feats["token_pad_mask"].repeat_interleave(multiplicity, 0).float()
-    a = token_transformer(p.child("token_transformer"), a, s, cond, mask, multiplicity=multiplicity)
+    a = token_transformer(p.child("token_transformer"), a, s, cond, mask, multiplicity=multiplicity,
+                          packed_logit_blocks=packed_logit_blocks)
     a = _ln(p, "a_norm", a)
     return atom_attention_decoder(p.child("atom_attention_decoder"), a, q_skip, c_skip, cond.atom_dec_bias.float(),
                                   feats, cond.windows, multiplicity=multiplicity, depth=config.atom_decoder_depth,
@@ -301,16 +364,33 @@ def c_noise(sigma, sigma_data: float = 16.0):
     return torch.log((sigma / sigma_data).clamp(min=LOG_EPS)) * 0.25
 
 
+def token_centroids_3d(atom_positions: torch.Tensor, feats) -> tuple[torch.Tensor, torch.Tensor]:
+    """Masked per-token 3D atom centroids for ``[M, A, 3]`` (or ``[A, 3]``) denoised Boltz-2 coordinates."""
+    am = feats["atom_pad_mask"][0].to(device=atom_positions.device, dtype=torch.float32)
+    a2t = feats["atom_to_token"][0].to(device=atom_positions.device, dtype=torch.float32) * am[:, None]
+    counts = a2t.sum(dim=0)
+    tok_valid = feats["token_pad_mask"][0].to(device=atom_positions.device, dtype=torch.bool) & (counts > 0.0)
+    pos_f = atom_positions.float()
+    if pos_f.ndim == 2:
+        centroids = torch.matmul(a2t.t(), pos_f) / counts.clamp_min(1.0)[:, None]
+    elif pos_f.ndim == 3:
+        centroids = torch.einsum("an,mad->mnd", a2t, pos_f) / counts.clamp_min(1.0)[None, :, None]
+    else:
+        raise ValueError(f"atom_positions must be 2D or 3D, got {tuple(atom_positions.shape)}")
+    return centroids, tok_valid
+
+
 @torch.no_grad()
 def denoise(params, noised, sigma: float, s_inputs, s_trunk, feats, cond: DiffusionConditioning, *,
-            config: Boltz2Config = Boltz2Config()):
+            config: Boltz2Config = Boltz2Config(), packed_logit_blocks=None):
     """``preconditioned_network_forward`` (``diffusionv2.py:251-274``) for one float noise level, every sample
     in one call. No atom mask on the input or the output."""
     sd = config.sigma_data
     sigma = torch.full((noised.shape[0],), sigma, device=noised.device)
     padded = sigma[:, None, None]
     r_update = score_model(params, s_inputs, s_trunk, 1 / torch.sqrt(padded**2 + sd**2) * noised,
-                           c_noise(sigma, sd), feats, cond, multiplicity=noised.shape[0], config=config)
+                           c_noise(sigma, sd), feats, cond, multiplicity=noised.shape[0], config=config,
+                           packed_logit_blocks=packed_logit_blocks)
     return (sd**2) / (padded**2 + sd**2) * noised + padded * sd / torch.sqrt(sd**2 + padded**2) * r_update
 
 

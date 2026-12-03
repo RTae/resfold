@@ -11,10 +11,12 @@ the pair grid to host memory and changes no value (``offload.residency_from_offl
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 
 import torch
 
+from src.kernels.residual_pair import RESIDUAL_PAIR_FORMATS
 from src.models.openfold3.atom_attention import atom_encoder
 from src.models.openfold3.config import OpenFold3Config
 from src.models.openfold3.diffusion import DiffusionCache, sample
@@ -25,6 +27,12 @@ from src.models.openfold3.weights import OpenFold3Params
 from src.runtime.host_grid import HostGrid
 from src.runtime.memory import release_cached_blocks
 from src.runtime.offload_list import Offload
+from src.runtime.packed_logits import (
+    DEFAULT_CONTACT_RADIUS,
+    DEFAULT_SIGMA_CUT,
+    DEFAULT_TIER_INT4_FRAC,
+    DEFAULT_TIER_U2_3D_FRAC,
+)
 from src.runtime.policy import FastPolicy
 from src.runtime.residency import CopyPlan, Residency
 
@@ -60,7 +68,16 @@ def fold(params: OpenFold3Params, batch: dict, *, policy: FastPolicy = FLOAT32_P
          num_recycles: int | None = None, num_samples: int | None = None, steps: int | None = None,
          draws: Draws | None = None, config: OpenFold3Config = OpenFold3Config(), heads: bool = True,
          on_phase=None, confidence_probe=None, offload: Offload = Offload(),
-         copy_plan: CopyPlan = CopyPlan()) -> dict:
+         copy_plan: CopyPlan = CopyPlan(), residual_pair_format: str | None = None,
+         residual_read_only_hi_bypass: bool | None = None,
+         packed_cache: str | None = None,
+         packed_r_cut: float = DEFAULT_CONTACT_RADIUS,
+         packed_sigma_cut: float = DEFAULT_SIGMA_CUT,
+         packed_res_keep_frac: float | None = None,
+         packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+         packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+         packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+         packed_telemetry_out: dict | None = None) -> dict:
     """One inference forward. Returns the native output names: ``si_trunk``, ``zij_trunk``,
     ``atom_positions_predicted`` and, with ``heads``, the head logits. ``on_phase(name)`` marks each phase's end, and
     ``confidence_probe`` each stage of the heads (``heads.confidence_heads``).
@@ -82,15 +99,36 @@ def fold(params: OpenFold3Params, batch: dict, *, policy: FastPolicy = FLOAT32_P
     residency = residency_from_offload(offload)
     replace(residency, copy=copy_plan).check(PLANS, banded=("sampler",), stages=STAGES)   # the copy plan's stages
     on = _switches(residency)
-    if "trunk" in on and policy.trimul_band_rows is None:
+    use_residual = residual_pair_format is not None
+    if use_residual:
+        if residual_pair_format not in RESIDUAL_PAIR_FORMATS:
+            raise ValueError(
+                f"unsupported residual_pair_format {residual_pair_format!r}: expected one of "
+                f"{sorted(RESIDUAL_PAIR_FORMATS)}"
+            )
+        if policy.dtype != torch.bfloat16:
+            raise ValueError(f"ResidualPairStream requires torch.bfloat16 policy.dtype, got {policy.dtype}")
+    if (use_residual or "trunk" in on) and policy.trimul_band_rows is None:
         raise ValueError("the trunk phase streams triangle multiplication in bands: set FastPolicy.trimul_band_rows")
     if heads:
         check_supported(params.release, batch)  # before the trunk and the sampler spend the run's GPU time
     draws = draws or Draws()
     num_recycles = config.num_recycles if num_recycles is None else num_recycles
+    on_trunk = tuple(dict.fromkeys([*on, "trunk", "chained"])) if use_residual else on
     s_input = input_embedding(params, batch, config)
-    s, z = trunk(params, batch, s_input, num_passes=num_recycles + 1, draws=draws, policy=policy, config=config,
-                 offload=on, prefetch_depth=copy_plan.depth("trunk"))
+    s, z = trunk(
+        params,
+        batch,
+        s_input,
+        num_passes=num_recycles + 1,
+        draws=draws,
+        policy=policy,
+        config=config,
+        offload=on_trunk,
+        prefetch_depth=copy_plan.depth("trunk"),
+        residual_pair_format=residual_pair_format,
+        residual_read_only_hi_bypass=residual_read_only_hi_bypass,
+    )
     if on_phase:
         on_phase("trunk")
     host = z if isinstance(z, HostGrid) else None  # the trunk phase's grid
@@ -99,16 +137,29 @@ def fold(params: OpenFold3Params, batch: dict, *, policy: FastPolicy = FLOAT32_P
             host = to_host_grid(z)
             z = host
             release_cached_blocks(s.device)  # the trunk pair's blocks, so the sampler can reserve them
-        cache = DiffusionCache(params, batch, s_input, s, z, mode=mode, config=config, band_rows=policy.band_rows,
-                               in_bands="diffusion" in on)
-        x = sample(cache, num_samples=num_samples, steps=steps, draws=draws)
+        cache = DiffusionCache(
+            params, batch, s_input, s, z, mode=mode, config=config, band_rows=policy.band_rows,
+            in_bands=use_residual or (packed_cache is not None) or ("diffusion" in on),
+            packed_cache=packed_cache, attention_backend=policy.backend,
+            packed_tier_int4_frac=packed_tier_int4_frac, packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
+            packed_tier_scores=packed_tier_scores,
+        )
+        try:
+            x = sample(
+                cache, num_samples=num_samples, steps=steps, draws=draws,
+                packed_r_cut=packed_r_cut, packed_sigma_cut=packed_sigma_cut,
+                packed_res_keep_frac=packed_res_keep_frac, packed_telemetry_out=packed_telemetry_out,
+            )
+        finally:
+            cache.close()
         del cache
         if on_phase:
             on_phase("diffusion")
         head_out = {}
         if heads:
             head_out = confidence_heads(params, batch, s_input, s, z, x, policy=policy, probe=confidence_probe,
-                                        stream_pairformer="trunk" in on, chained="chained" in on,
+                                        stream_pairformer=use_residual or ("trunk" in on),
+                                        chained=use_residual or ("chained" in on),
                                         prefetch_depth=copy_plan.depth("confidence"))
             if on_phase:
                 on_phase("heads")

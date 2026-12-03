@@ -15,6 +15,7 @@ import torch
 
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
 from src.runtime.host_grid import HostGrid, band_bounds, lockstep, read_bands
+from src.runtime.residual_pair_stream import ResidualPairStream
 
 __all__ = ["close_pair", "offload_pair_to_host", "pair_bands", "pair_row_and_column_bands", "pair_to_host_grid", "pair_tokens",
            "release_cached_blocks", "restore_pair", "to_host_grid", "working_copy"]
@@ -28,7 +29,9 @@ def working_copy(t, dtype, inplace: bool):
 
 def offload_pair_to_host(embeddings: MutableMapping) -> None:
     """Replace a GPU ``embeddings['pair']`` by a host copy, in the caller's dict, and return the freed blocks.
-    A pair already in host memory, a tensor or a :class:`~.host_grid.HostGrid`, stays where it is.
+    A pair already in host memory, a tensor or a :class:`~.host_grid.HostGrid`, stays where it is. A
+    :class:`~.residual_pair_stream.ResidualPairStream` exports its packed pair to a pageable :class:`HostGrid` and closes
+    itself.
 
     The copy goes to ordinary pageable host memory. It is synchronous and keeps every byte. The GPU tensor
     is freed only if no other reference holds it. The cache release matters because reserved memory, not
@@ -39,6 +42,14 @@ def offload_pair_to_host(embeddings: MutableMapping) -> None:
     ``benchmarks/kernels/offload_copy_bench.py`` measures both kinds.
     """
     pair = embeddings["pair"]
+    if isinstance(pair, ResidualPairStream):
+        cuda = pair.device.type == "cuda"
+        embeddings["pair"] = pair.export_to_host_grid(pin=False)
+        pair.close()
+        del pair
+        if cuda:
+            torch.cuda.empty_cache()
+        return
     if isinstance(pair, HostGrid) or not pair.is_cuda:
         return
     embeddings["pair"] = pair.to("cpu")
@@ -89,6 +100,14 @@ def pair_to_host_grid(embeddings: MutableMapping, *, layout: str = "rows") -> No
     :func:`close_pair` unlocks the pages after the pair's last read.
     """
     pair = embeddings["pair"]
+    if isinstance(pair, ResidualPairStream):
+        cuda = pair.device.type == "cuda"
+        embeddings["pair"] = pair.export_to_host_grid(layout=layout, pin=cuda)
+        pair.close()
+        del pair
+        if cuda:
+            torch.cuda.empty_cache()
+        return
     if isinstance(pair, HostGrid) or not pair.is_cuda:
         return
     embeddings["pair"] = to_host_grid(pair, layout=layout)
@@ -101,6 +120,10 @@ def pair_bands(pair, band_rows: int, device, *, prefetch_depth: int = DEFAULT_PR
     on ``device``, a copy of a host tensor's band (the diffusion offload), or a copy of a host grid's band
     (:func:`~src.runtime.host_grid.read_bands`, ``prefetch_depth`` bands ahead). ``prefetch_depth`` acts on a
     host grid only."""
+    if isinstance(pair, ResidualPairStream):
+        for start, stop, band in pair.read(band_rows, exact=True):
+            yield start, stop, band.to(device)
+        return
     if isinstance(pair, HostGrid):
         yield from read_bands(pair, "rows", band_rows, device, prefetch_depth=prefetch_depth)
         return
@@ -115,7 +138,7 @@ def restore_pair(embeddings: MutableMapping, device) -> None:
     the whole pair's size. A :class:`~.host_grid.HostGrid` pair stays in host memory: the heads read it in
     bands.
     """
-    if isinstance(embeddings["pair"], HostGrid):
+    if isinstance(embeddings["pair"], (HostGrid, ResidualPairStream)):
         return
     device = torch.device(device)
     if embeddings["pair"].device == device:
@@ -129,13 +152,14 @@ def close_pair(embeddings: MutableMapping) -> None:
     """Close a :class:`~.host_grid.HostGrid` pair after its last read: wait for its copies and unlock its
     pages. A tensor pair, or none, stays as it is."""
     pair = embeddings.get("pair")
-    if isinstance(pair, HostGrid):
+    if isinstance(pair, (HostGrid, ResidualPairStream)):
         pair.close()
 
 
 def pair_tokens(pair) -> int:
-    """The token count ``N`` of a pair ``[N, N, C]``, a tensor or a :class:`~.host_grid.HostGrid`."""
-    return pair.n if isinstance(pair, HostGrid) else pair.shape[0]
+    """The token count ``N`` of a pair ``[N, N, C]``, a tensor, :class:`~.host_grid.HostGrid`, or
+    :class:`~.residual_pair_stream.ResidualPairStream`."""
+    return pair.n if isinstance(pair, (HostGrid, ResidualPairStream)) else pair.shape[0]
 
 
 def pair_row_and_column_bands(pair, band_rows: int | None, device):
@@ -144,6 +168,15 @@ def pair_row_and_column_bands(pair, band_rows: int | None, device):
     gives one band of all ``N`` rows. A band of a tensor on ``device`` is a view, and any other band is a copy. A host
     grid moves both bands through rings that run side by side (:func:`~.host_grid.lockstep`)."""
     band = band_rows or pair_tokens(pair)
+    if isinstance(pair, ResidualPairStream):
+        for start, stop in band_bounds(pair.n, band):
+            yield (
+                start,
+                stop,
+                pair.read_band("rows", start, stop, exact=True).to(device),
+                pair.read_band("columns", start, stop, exact=True).to(device),
+            )
+        return
     if isinstance(pair, HostGrid):
         both = lockstep(read_bands(pair, "rows", band, device), read_bands(pair, "columns", band, device))
         try:

@@ -47,6 +47,7 @@ from src.models.af3.trunk import REFERENCE_TRUNK_OPS, TrunkOps
 from src.models.af3.weights import ParamScope
 from src.runtime.host_grid import HostGrid, HostSlabs
 from src.runtime.pair_stream import PairStream
+from src.runtime.residual_pair_stream import ResidualPairStream
 
 __all__ = [
     "EVOFORMER_SCOPE", "EvoformerEmbedding", "embed_pair_to_host", "embed_prev_pair", "embed_process_msa",
@@ -215,7 +216,8 @@ def evoformer_embedding(p: ParamScope, batch: Mapping, prev: Mapping, target_fea
                         ops: TrunkOps = REFERENCE_TRUNK_OPS, release_prev: bool = False,
                         host_grid: HostGrid | None = None, template_grid: HostGrid | None = None,
                         template_sum_grid: HostGrid | None = None,
-                        slabs: HostSlabs | None = None) -> EvoformerEmbedding:
+                        slabs: HostSlabs | None = None,
+                        pair_stream: ResidualPairStream | None = None) -> EvoformerEmbedding:
     """``Evoformer.__call__`` up to the pairformer stack (``evoformer.py:252-317``).
 
     ``prev`` holds the previous pass's ``pair`` ``(N, N, 128)`` and ``single`` ``(N, 384)``, zeros
@@ -247,7 +249,7 @@ def evoformer_embedding(p: ParamScope, batch: Mapping, prev: Mapping, target_fea
                                             max_relative_chain=max_relative_chain, ops=ops,
                                             release_prev=release_prev, host_grid=host_grid,
                                             template_grid=template_grid, template_sum_grid=template_sum_grid,
-                                            slabs=slabs)
+                                            slabs=slabs, pair_stream=pair_stream)
     dtype = target_feat.dtype
     pair, pair_mask = seq_pair_embedding(p, target_feat, batch["seq_mask"])
     # seq_pair_embedding made pair, so the banded embeddings may add into it in place.
@@ -278,7 +280,8 @@ def _evoformer_embedding_to_host(p: ParamScope, batch: Mapping, prev: Mapping, t
                                  num_msa: int, max_relative_idx: int, max_relative_chain: int, ops: TrunkOps,
                                  release_prev: bool, host_grid: HostGrid | None, template_grid: HostGrid | None,
                                  template_sum_grid: HostGrid | None = None,
-                                 slabs: HostSlabs | None = None) -> EvoformerEmbedding:
+                                 slabs: HostSlabs | None = None,
+                                 pair_stream: ResidualPairStream | None = None) -> EvoformerEmbedding:
     """:func:`evoformer_embedding` with the pair grid in host memory (``ops.offload_whole_trunk``).
 
     ``host_grid`` is the pass's ``[N, N, 128]`` grid of the target features' dtype. ``prev['pair']`` is that
@@ -286,10 +289,33 @@ def _evoformer_embedding_to_host(p: ParamScope, batch: Mapping, prev: Mapping, t
     first written into the grid. The input embedding stores its bands over the recycled pair
     (:func:`embed_pair_to_host`). The template module, with ``template_grid`` for its activations, and the MSA
     stack then update the grid. Without ``host_grid`` the call makes a grid, and the embedding's pair holds it:
-    the caller closes it.
+    the caller closes it. When ``pair_stream`` (:class:`~src.runtime.residual_pair_stream.ResidualPairStream`) is
+    supplied, it holds the pair across passes directly instead of a ``HostGrid``.
     """
     n, dtype, device = target_feat.shape[0], target_feat.dtype, target_feat.device
     pair_channels = p.get("left_single", "weights").shape[-1]
+    if pair_stream is not None:
+        if (pair_stream.n, pair_stream.channels, pair_stream.dtype) != (n, pair_channels, dtype):
+            raise ValueError(f"the pair stream must be [{n}, {n}, {pair_channels}] {dtype}, got "
+                             f"[{pair_stream.n}, {pair_stream.n}, {pair_stream.channels}] {pair_stream.dtype}")
+        prev_pair = prev.pop("pair") if release_prev else prev["pair"]
+        if isinstance(prev_pair, ResidualPairStream) and prev_pair is not pair_stream:
+            raise ValueError("a recycled residual stream must be the pass's own stream")
+        if isinstance(prev_pair, torch.Tensor):
+            pair_stream.initialize_from_tensor(prev_pair, band_rows=ops.band_rows)
+        recycled = prev_pair is not None
+        del prev_pair
+        stream = pair_stream
+        embed_pair_to_host(p, batch, target_feat, stream, recycled=recycled, max_relative_idx=max_relative_idx,
+                           max_relative_chain=max_relative_chain)
+        mask = batch["seq_mask"].to(torch.bool)
+        pair_mask = (mask[:, None] & mask[None, :]).to(dtype)
+        embed_template_pair(p, batch, stream, pair_mask, ops=ops, template_grid=template_grid,
+                            template_sum_grid=template_sum_grid)
+        embed_process_msa(p, MSA.from_batch(batch), stream, pair_mask, target_feat, permutation=permutation,
+                          num_msa=num_msa, ops=ops)
+        single = embed_single(p, target_feat, prev["single"])
+        return EvoformerEmbedding(stream, single, pair_mask, batch["seq_mask"].to(dtype))
     grid = host_grid if host_grid is not None else HostGrid(n, pair_channels, dtype, pin=device.type == "cuda")
     try:
         if (grid.n, grid.channels, grid.dtype) != (n, pair_channels, dtype):
@@ -325,30 +351,34 @@ def evoformer(p: ParamScope, batch: Mapping, prev: Mapping, target_feat, *, perm
               max_relative_idx: int = 32, max_relative_chain: int = 2,
               num_pairformer_layers: int | None = None, ops: TrunkOps = REFERENCE_TRUNK_OPS,
               release_prev: bool = False, host_grid: HostGrid | None = None, template_grid: HostGrid | None = None,
-              template_sum_grid: HostGrid | None = None, slabs: HostSlabs | None = None) -> dict[str, torch.Tensor]:
+              template_sum_grid: HostGrid | None = None, slabs: HostSlabs | None = None,
+              pair_stream: ResidualPairStream | None = None) -> dict[str, torch.Tensor]:
     """``Evoformer.__call__`` (``evoformer.py:252-356``): one trunk pass.
 
     Returns ``{'single', 'pair', 'target_feat'}`` in the activation dtype. ``p`` is the
     ``diffuser/evoformer`` scope. ``num_pairformer_layers`` runs only the first layers, for tests.
     ``release_prev``, ``host_grid``, ``template_grid``, ``template_sum_grid`` and ``slabs`` are those of
     :func:`evoformer_embedding`. With ``ops.offload_whole_trunk`` the pair is the pass's
-    :class:`~src.runtime.host_grid.HostGrid`.
+    :class:`~src.runtime.host_grid.HostGrid` (or ``pair_stream`` when given).
     """
     emb = evoformer_embedding(p, batch, prev, target_feat, permutation=permutation, num_msa=num_msa,
                               max_relative_idx=max_relative_idx, max_relative_chain=max_relative_chain, ops=ops,
                               release_prev=release_prev, host_grid=host_grid, template_grid=template_grid,
-                              template_sum_grid=template_sum_grid, slabs=slabs)
+                              template_sum_grid=template_sum_grid, slabs=slabs, pair_stream=pair_stream)
     try:
         pair, single = ops.pairformer_stack(p.params, emb.pair, emb.single, emb.pair_mask, emb.seq_mask,
                                             scope=p.full_scope(PAIRFORMER_SUBSCOPE), num_layers=num_pairformer_layers)
     except BaseException:
-        if isinstance(emb.pair, PairStream) and host_grid is None:
+        if isinstance(emb.pair, ResidualPairStream):
+            if pair_stream is None:
+                emb.pair.close()
+        elif isinstance(emb.pair, PairStream) and host_grid is None:
             emb.pair.grid.close()
         raise
-    if isinstance(pair, PairStream):
+    if isinstance(pair, PairStream) and not isinstance(pair, ResidualPairStream):
         pair = pair.grid  # the stream's ring buffers go with the stream
     num_residues = target_feat.shape[0]
-    shape = (pair.n, pair.n) if isinstance(pair, HostGrid) else tuple(pair.shape[:2])
+    shape = (pair.n, pair.n) if isinstance(pair, (HostGrid, ResidualPairStream)) else tuple(pair.shape[:2])
     if shape != (num_residues, num_residues) or single.shape[0] != num_residues:
         raise ValueError(f"unexpected trunk shapes {shape} and {tuple(single.shape)}")
     return {"single": single, "pair": pair, "target_feat": target_feat}

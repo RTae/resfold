@@ -13,13 +13,14 @@ from __future__ import annotations
 
 from src.runtime.host_grid import HostGrid
 from src.runtime.memory import pair_bands, pair_row_and_column_bands
+from src.runtime.residual_pair_stream import ResidualPairStream
 
 __all__ = ["channels", "grid_of", "rows", "rows_and_columns", "size"]
 
 
 def grid_of(pair):
     """The pair as a host grid or as a tensor ``[N, N, C]``, without the batch axis of one."""
-    if isinstance(pair, HostGrid):
+    if isinstance(pair, (HostGrid, ResidualPairStream)):
         return pair
     if pair.ndim == 4:
         if pair.shape[0] != 1:
@@ -33,13 +34,13 @@ def grid_of(pair):
 def size(pair) -> int:
     """The token count ``N`` of a pair."""
     pair = grid_of(pair)
-    return pair.n if isinstance(pair, HostGrid) else pair.shape[0]
+    return pair.n if isinstance(pair, (HostGrid, ResidualPairStream)) else pair.shape[0]
 
 
 def channels(pair) -> int:
     """The channel count ``C`` of a pair."""
     pair = grid_of(pair)
-    return pair.channels if isinstance(pair, HostGrid) else pair.shape[-1]
+    return pair.channels if isinstance(pair, (HostGrid, ResidualPairStream)) else pair.shape[-1]
 
 
 def rows(pair, band_rows: int | None, device):

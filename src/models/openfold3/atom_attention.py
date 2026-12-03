@@ -15,17 +15,28 @@ Native files, all under ``benchmarks-models/openfold3/openfold3/core/``: ``utils
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 import torch.nn.functional as F
 
+from src.kernels.constants import PACKED_BIAS_TILE
+from src.kernels.packed_bias_attention import PackedBlockBias, packed_bias_attention
 from src.models.openfold3.bands import row_bands
 from src.models.openfold3.weights import ParamScope
 from src.ops.bands import rowwise_gather
+from src.runtime.packed_logits import (
+    DEFAULT_TIER_INT4_FRAC,
+    DEFAULT_TIER_U2_3D_FRAC,
+    DYNAMIC_3D_FORMATS,
+    PACKED_LOGIT_FORMATS,
+    PackedLogitCache,
+    PackedLogitWriter,
+)
 
 __all__ = ["AtomFeatures", "AtomWindows", "adaln", "atom_decoder", "atom_encoder", "atom_features", "attention", "broadcast_to_atoms",
            "conditioned_transition", "diffusion_transformer", "MAX_ATOMS_PER_TOKEN", "mean_to_tokens",
-           "token_pair_bias_blocks", "token_pair_biases"]
+           "pack_token_pair_biases", "token_pair_bias_blocks", "token_pair_biases"]
 
 INF = 1e9
 MAX_ATOMS_PER_TOKEN = 23  # benchmarks-models/openfold3/openfold3/projects/of3_all_atom/config/model_config.py:54
@@ -34,6 +45,13 @@ MAX_ATOMS_PER_TOKEN = 23  # benchmarks-models/openfold3/openfold3/projects/of3_a
 def _linear(x, p: ParamScope, name: str):
     bias = p.get(f"{name}.bias") if p.has(f"{name}.bias") else None
     return F.linear(x, p.get(f"{name}.weight"), bias)
+
+
+def _tf32_allowed() -> bool:
+    try:
+        return torch.get_float32_matmul_precision() != "highest"
+    except RuntimeError:
+        return False
 
 
 def layer_norm(x, p: ParamScope | None = None, name: str = ""):
@@ -162,10 +180,30 @@ def conditioned_transition(p: ParamScope, a, s, mask):
     return torch.sigmoid(_linear(s, p, "linear_g")) * _linear(b, p, "linear_out") * mask[..., None]
 
 
-def token_attention(p: ParamScope, a, s, bias, mask, num_heads: int):
+def token_attention(p: ParamScope, a, s, bias, mask, num_heads: int, *, attention_backend: str = "torch"):
     """``DiffusionAttentionPairBias`` (``model/layers/attention_pair_bias.py:212-394``) with its pair bias
-    ``[H, N, N]`` already projected."""
+    ``[H, N, N]`` already projected, or a :class:`PackedBlockBias`."""
     x = adaln(a, s, p.child("layer_norm_a"))
+    if isinstance(bias, PackedBlockBias):
+        mha = p.child("mha")
+        q, k, v = _linear(x, mha, "linear_q"), _linear(x, mha, "linear_k"), _linear(x, mha, "linear_v")
+        split = lambda t: t.unflatten(-1, (num_heads, -1)).transpose(-2, -3)  # noqa: E731
+        qh, kh, vh = split(q), split(k), split(v)
+        lead = qh.shape[:-3]
+        n, d = qh.shape[-2], qh.shape[-1]
+        qh_4 = qh.reshape(-1, num_heads, n, d)
+        kh_4 = kh.reshape(-1, num_heads, n, d)
+        vh_4 = vh.reshape(-1, num_heads, n, d)
+        key_mask = (mask != 0).reshape(-1, n).expand(qh_4.shape[0], n)
+        o = packed_bias_attention(
+            qh_4, kh_4, vh_4, bias, key_mask=key_mask, mask_mode="additive",
+            scale=1.0 / math.sqrt(d), mask_value=INF, allow_tf32=_tf32_allowed(),
+            rows=1, backend=attention_backend,
+        )
+        o = o.reshape(*lead, num_heads, n, d).transpose(-2, -3).flatten(-2)
+        o = o * torch.sigmoid(_linear(x, mha, "linear_g"))
+        out = _linear(o, mha, "linear_o")
+        return torch.sigmoid(_linear(s, p, "linear_ada_out")) * out
     mask_bias = (INF * (mask - 1))[None, None, :]
     out = attention(p.child("mha"), x, x, [mask_bias, bias], num_heads)
     return torch.sigmoid(_linear(s, p, "linear_ada_out")) * out
@@ -188,7 +226,7 @@ def num_heads(p: ParamScope) -> int:
 
 
 def diffusion_transformer(p: ParamScope, a, s, z, mask, *, windows: AtomWindows | None = None,
-                          biases=None):
+                          biases=None, attention_backend: str = "torch"):
     """``DiffusionTransformer`` (``model/layers/diffusion_transformer.py:187-332``).
 
     With ``windows`` it is an atom transformer over ``z`` ``[B, n_query, n_key, C]``. Without, it is the token
@@ -210,7 +248,7 @@ def diffusion_transformer(p: ParamScope, a, s, z, mask, *, windows: AtomWindows 
         if windows is not None:
             a = a + window_attention(attn, a, s, z, windows, heads)
         else:
-            a = a + token_attention(attn, a, s, next(biases), mask, heads)
+            a = a + token_attention(attn, a, s, next(biases), mask, heads, attention_backend=attention_backend)
         a = a + conditioned_transition(b.child("conditioned_transition"), a, s, mask)
     return a
 
@@ -253,6 +291,55 @@ def token_pair_bias_blocks(p: ParamScope, pair, band_rows: int | None = None):
         for rows in row_bands(n, band_rows):
             _bias_band(out, 0, n, rows, pair[rows] if shared else layer_norm(pair[rows], attn, "layer_norm_z"), attn)
         yield out.pop()
+
+
+def pack_token_pair_biases(
+    p: ParamScope,
+    z_rows,
+    n: int,
+    *,
+    fmt: str,
+    device,
+    band_rows: int | None = None,
+    valid_k: torch.Tensor | None = None,
+    backend: str = "torch",
+    tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+    tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+    tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+) -> PackedLogitCache:
+    """Pack token-transformer pair biases row-band by row-band into :class:`PackedLogitCache`."""
+    if fmt not in PACKED_LOGIT_FORMATS:
+        raise ValueError(f"packed_cache must be one of {PACKED_LOGIT_FORMATS}, got {fmt!r}")
+    if backend not in ("torch", "triton"):
+        raise ValueError(f"packed_cache requires attention_backend 'triton' or 'torch', got {backend!r}")
+    writer_band_rows = band_rows if band_rows is not None else n
+    if writer_band_rows < 1:
+        raise ValueError(f"band_rows must be positive, got {writer_band_rows}")
+    if fmt in DYNAMIC_3D_FORMATS and writer_band_rows < n and writer_band_rows % PACKED_BIAS_TILE != 0:
+        raise ValueError(
+            f"packed_cache={fmt!r} needs band_rows to be a multiple of {PACKED_BIAS_TILE} "
+            f"(or >= N={n}), got {writer_band_rows}"
+        )
+    shared = p.has("layer_norm_z.weight")
+    attns = [p.child(f"blocks.{k}.attention_pair_bias") for k in range(p.count("blocks"))]
+    heads = num_heads(p)
+    writer = PackedLogitWriter(
+        len(attns), heads, n, fmt, device, band_rows=writer_band_rows,
+        tier_int4_frac=tier_int4_frac, tier_u2_3d_frac=tier_u2_3d_frac, tier_scores=tier_scores,
+    )
+    try:
+        for rows in row_bands(n, writer_band_rows):
+            z = z_rows(rows)
+            zn = layer_norm(z, p, "layer_norm_z") if shared else None
+            for k, attn in enumerate(attns):
+                band = _linear(zn if shared else layer_norm(z, attn, "layer_norm_z"), attn, "linear_z")
+                writer.write_band(k, rows.start, band.permute(2, 0, 1), valid_k=valid_k, backend=backend)
+                del band
+            del z, zn
+        return writer.finish()
+    except BaseException:
+        writer.close()
+        raise
 
 
 def ref_atom_features(p: ParamScope, batch: dict, windows: AtomWindows):

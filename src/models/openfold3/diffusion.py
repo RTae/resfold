@@ -18,6 +18,8 @@ the pair grid runs in bands of ``band_rows`` rows (``bands``).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
 from src.models.openfold3.atom_attention import (
@@ -28,6 +30,8 @@ from src.models.openfold3.atom_attention import (
     atom_features,
     diffusion_transformer,
     layer_norm,
+    mean_to_tokens,
+    pack_token_pair_biases,
     swiglu,
     token_pair_bias_blocks,
     token_pair_biases,
@@ -38,8 +42,18 @@ from src.models.openfold3.offload import PairRows
 from src.models.openfold3.trunk import Draws, relative_encoding
 from src.models.openfold3.weights import OpenFold3Params, ParamScope
 from src.runtime.modes import check_mode
+from src.runtime.packed_logits import (
+    DEFAULT_CONTACT_RADIUS,
+    DEFAULT_SIGMA_CUT,
+    DEFAULT_TIER_INT4_FRAC,
+    DEFAULT_TIER_U2_3D_FRAC,
+    DYNAMIC_3D_FORMATS,
+    PACKED_LOGIT_FORMATS,
+    PackedLogitSession,
+)
 
-__all__ = ["DiffusionCache", "centre_random_augmentation", "denoise", "noise_schedule", "quat_to_rot", "sample"]
+__all__ = ["DiffusionCache", "centre_random_augmentation", "denoise", "noise_schedule", "quat_to_rot", "sample",
+           "token_centroids_3d"]
 
 
 def noise_schedule(steps: int, config: OpenFold3Config = OpenFold3Config(), *, dtype=torch.float32, device=None):
@@ -87,10 +101,20 @@ class DiffusionCache:
     """
 
     def __init__(self, params: OpenFold3Params, batch: dict, s_input, s_trunk, z_trunk, *, mode: str = "store",
-                 config: OpenFold3Config = OpenFold3Config(), band_rows: int | None = None, in_bands: bool = False):
+                 config: OpenFold3Config = OpenFold3Config(), band_rows: int | None = None, in_bands: bool = False,
+                 packed_cache: str | None = None, attention_backend: str = "torch",
+                 packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+                 packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+                 packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None):
         check_mode(mode)
+        if packed_cache is not None:
+            if packed_cache not in PACKED_LOGIT_FORMATS:
+                raise ValueError(f"packed_cache must be one of {PACKED_LOGIT_FORMATS}, got {packed_cache!r}")
+            if mode != "store":
+                raise ValueError(f"packed_cache={packed_cache!r} requires mode='store', got {mode!r}")
         self.params, self.batch, self.mode, self.config = params, batch, mode, config
         self.band_rows, self.device = band_rows, s_trunk.device
+        self.attention_backend = attention_backend
         p = params.scope("diffusion_module")
         c = p.child("diffusion_conditioning")
         t = p.child("diffusion_transformer")
@@ -100,7 +124,8 @@ class DiffusionCache:
         self.token_mask = batch["token_mask"].to(s_trunk.dtype)
         self.s_trunk = s_trunk
         self.shared_norm = t.has("layer_norm_z.weight")
-        self.biases = self.pair = None
+        self.biases = self.pair = self.token_logits_packed = None
+        valid_k = (batch["token_mask"].to(device=self.device) != 0) if packed_cache is not None else None
 
         def zij_pass():
             return PairRows(z_trunk, band_rows, self.device)
@@ -114,7 +139,14 @@ class DiffusionCache:
                 self.atoms: AtomFeatures = atoms(conditioned_pair_rows(params, batch, z_rows))
             with zij_pass() as z_rows:
                 zij_rows = conditioned_pair_rows(params, batch, z_rows)
-                if mode == "store":
+                if packed_cache is not None:
+                    self.token_logits_packed = pack_token_pair_biases(
+                        t, zij_rows, n, fmt=packed_cache, device=self.device, band_rows=band_rows,
+                        valid_k=valid_k, backend=attention_backend,
+                        tier_int4_frac=packed_tier_int4_frac, tier_u2_3d_frac=packed_tier_u2_3d_frac,
+                        tier_scores=packed_tier_scores,
+                    )
+                elif mode == "store":
                     self.biases = token_pair_biases(t, zij_rows, n, band_rows)
                 else:
                     self.pair = banded(lambda rows: self._normed(zij_rows(rows), t), n, band_rows)
@@ -122,10 +154,22 @@ class DiffusionCache:
         with zij_pass() as z_rows:
             zij = banded(conditioned_pair_rows(params, batch, z_rows), n, band_rows)
         self.atoms = atoms(zij)
-        if mode == "store":
+        if packed_cache is not None:
+            self.token_logits_packed = pack_token_pair_biases(
+                t, lambda rows: zij[rows], n, fmt=packed_cache, device=self.device, band_rows=band_rows,
+                valid_k=valid_k, backend=attention_backend,
+                tier_int4_frac=packed_tier_int4_frac, tier_u2_3d_frac=packed_tier_u2_3d_frac,
+                tier_scores=packed_tier_scores,
+            )
+        elif mode == "store":
             self.biases = token_pair_biases(t, lambda rows: zij[rows], n, band_rows)
         else:
             self.pair = banded(lambda rows: self._normed(zij[rows], t), n, band_rows) if self.shared_norm else zij
+
+    def close(self) -> None:
+        if self.token_logits_packed is not None:
+            self.token_logits_packed.close()
+            self.token_logits_packed = None
 
     def _normed(self, zij, t: ParamScope):
         """Recompute mode's pair rows: normalized by the shared pair LayerNorm, when the checkpoint has one."""
@@ -134,6 +178,8 @@ class DiffusionCache:
     def token_biases(self):
         """The pair bias ``[H, N, N]`` of each token transformer block, in block order: the stored list, or in
         recompute mode a generator that projects each block's bias when the block reads it."""
+        if self.token_logits_packed is not None:
+            raise RuntimeError("packed cache biases must be read from a PackedLogitSession")
         if self.biases is not None:
             return self.biases
         return token_pair_bias_blocks(self.params.scope("diffusion_module.diffusion_transformer"), self.pair,
@@ -151,7 +197,16 @@ class DiffusionCache:
         return si
 
 
-def denoise(cache: DiffusionCache, xl_noisy, t):
+def token_centroids_3d(atom_positions: torch.Tensor, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    """Masked per-token 3D atom centroids for ``[S, n_atom, 3]`` (or ``[n_atom, 3]``) OpenFold3 coordinates."""
+    atom_mask = batch["atom_mask"].to(device=atom_positions.device, dtype=torch.float32)
+    num_atoms = batch["num_atoms_per_token"].to(device=atom_positions.device)
+    centroids = mean_to_tokens(atom_positions.float(), num_atoms, atom_mask)
+    tok_valid = (batch["token_mask"].to(device=atom_positions.device) != 0) & (num_atoms > 0)
+    return centroids, tok_valid
+
+
+def denoise(cache: DiffusionCache, xl_noisy, t, *, packed_logit_blocks=None):
     """``DiffusionModule.forward`` (``structure/diffusion_module.py:135-253``) on ``xl_noisy`` ``[S, n_atom, 3]`` at
     the noise level ``t``: the denoised positions."""
     p = cache.params.scope("diffusion_module")
@@ -164,8 +219,9 @@ def denoise(cache: DiffusionCache, xl_noisy, t):
     rl = xl_noisy / torch.sqrt(tt ** 2 + sigma ** 2)
     ai, ql, _ = atom_encoder(p.child("atom_attn_enc"), batch, cache.atoms, rl=rl)
     ai = ai + _linear(layer_norm(si, p, "layer_norm_s"), p, "linear_s")
+    biases = packed_logit_blocks if packed_logit_blocks is not None else cache.token_biases()
     ai = diffusion_transformer(p.child("diffusion_transformer"), ai, si, None, cache.token_mask,
-                               biases=cache.token_biases())
+                               biases=biases, attention_backend=cache.attention_backend)
     ai = layer_norm(ai, p, "layer_norm_a")
     r_update = atom_decoder(p.child("atom_attn_dec"), batch, ai, ql, cache.atoms)
     out = sigma ** 2 / (sigma ** 2 + tt ** 2) * xl_noisy + sigma * tt / torch.sqrt(sigma ** 2 + tt ** 2) * r_update
@@ -196,7 +252,11 @@ def centre_random_augmentation(xl, atom_mask, draws: Draws):
 
 
 def sample(cache: DiffusionCache, *, num_samples: int | None = None, steps: int | None = None,
-           draws: Draws | None = None, on_step=None):
+           draws: Draws | None = None, on_step=None,
+           packed_r_cut: float = DEFAULT_CONTACT_RADIUS,
+           packed_sigma_cut: float = DEFAULT_SIGMA_CUT,
+           packed_res_keep_frac: float | None = None,
+           packed_telemetry_out: dict | None = None):
     """``SampleDiffusion`` (``structure/diffusion_module.py:256-482``) without pocket sampling: ``[S, n_atom, 3]``.
 
     The draws follow native's order: the initial positions, then per step the quaternions, the translations and
@@ -212,17 +272,33 @@ def sample(cache: DiffusionCache, *, num_samples: int | None = None, steps: int 
     schedule = noise_schedule(steps, config, device=device)
     n_atom = atom_mask.shape[-1]
     xl = schedule[0] * draws.randn((1, num_samples, n_atom, 3), device=device)[0]
-    for tau, c_tau in enumerate(schedule[1:]):
-        xl = centre_random_augmentation(xl, atom_mask, draws)
-        gamma = config.gamma_0 if c_tau > config.gamma_min else 0
-        t = schedule[tau] * (gamma + 1)
-        noise = config.noise_scale * torch.sqrt(t ** 2 - schedule[tau] ** 2) * draws.randn(
-            (1, *xl.shape), device=device)[0]
-        xl_noisy = xl + noise
-        xl_denoised = denoise(cache, xl_noisy, t)
-        delta = (xl_noisy - xl_denoised) / t
-        xl = xl_noisy + config.step_scale * (c_tau - t) * delta
-        if on_step is not None:
-            on_step(tau, xl)
+    session: PackedLogitSession | None = None
+    if cache.token_logits_packed is not None:
+        session = PackedLogitSession(
+            cache.token_logits_packed, r_cut=packed_r_cut, sigma_cut=packed_sigma_cut,
+            res_keep_frac=packed_res_keep_frac,
+        )
+    try:
+        for tau, c_tau in enumerate(schedule[1:]):
+            xl = centre_random_augmentation(xl, atom_mask, draws)
+            gamma = config.gamma_0 if c_tau > config.gamma_min else 0
+            t = schedule[tau] * (gamma + 1)
+            noise = config.noise_scale * torch.sqrt(t ** 2 - schedule[tau] ** 2) * draws.randn(
+                (1, *xl.shape), device=device)[0]
+            xl_noisy = xl + noise
+            blocks = None if session is None else session.blocks_for_step(t)
+            xl_denoised = denoise(cache, xl_noisy, t, packed_logit_blocks=blocks)
+            if session is not None and cache.token_logits_packed is not None and cache.token_logits_packed.fmt in DYNAMIC_3D_FORMATS:
+                centroids, tok_valid = token_centroids_3d(xl_denoised, batch)
+                session.update_centroids(centroids, tok_valid)
+            delta = (xl_noisy - xl_denoised) / t
+            xl = xl_noisy + config.step_scale * (c_tau - t) * delta
+            if on_step is not None:
+                on_step(tau, xl)
+    finally:
+        if session is not None:
+            if packed_telemetry_out is not None:
+                packed_telemetry_out.update(session.telemetry())
+            session.close()
     return xl
 

@@ -32,10 +32,12 @@ band when the token count is a multiple of 16 (``src/runtime/policy.py``, ``Fast
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 import torch
 
+from src.kernels.residual_pair import RESIDUAL_PAIR_FORMATS
 from src.models.boltz2 import bands, embedders, heads, trunk
 from src.models.boltz2 import diffusion as dm
 from src.models.boltz2.config import Boltz2Config
@@ -44,6 +46,14 @@ from src.runtime.constants import DEFAULT_BAND_ROWS
 from src.runtime.host_grid import HostGrid
 from src.runtime.memory import offload_pair_to_host, release_cached_blocks, restore_pair, to_host_grid
 from src.runtime.offload_list import Offload, parse, run_id
+from src.runtime.packed_logits import (
+    DEFAULT_CONTACT_RADIUS,
+    DEFAULT_SIGMA_CUT,
+    DEFAULT_TIER_INT4_FRAC,
+    DEFAULT_TIER_U2_3D_FRAC,
+    DYNAMIC_3D_FORMATS,
+    PackedLogitSession,
+)
 from src.runtime.policy import FastPolicy
 from src.runtime.residency import CopyPlan, Residency, TensorPlan
 
@@ -222,7 +232,16 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
          msa_indices: list[torch.Tensor] | None = None, draws: dm.SamplerDraws | None = None,
          mode: str = "store", precision: Boltz2Precision = Boltz2Precision(), config: Boltz2Config = Boltz2Config(),
          offload: Offload = Offload(), phase_hook=None, confidence_probe=None, diffusion_probe=None,
-         copy_plan: CopyPlan = CopyPlan()) -> dict:
+         copy_plan: CopyPlan = CopyPlan(), residual_pair_format: str | None = None,
+         residual_read_only_hi_bypass: bool | None = None,
+         packed_cache: str | None = None,
+         packed_r_cut: float = DEFAULT_CONTACT_RADIUS,
+         packed_sigma_cut: float = DEFAULT_SIGMA_CUT,
+         packed_res_keep_frac: float | None = None,
+         packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
+         packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
+         packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+         packed_telemetry_out: dict | None = None) -> dict:
     """One forward on ``feats``, a native batch with a batch axis of 1. Returns native's output names.
 
     ``msa_indices`` holds the MSA rows of each of the ``recycling_steps + 1`` passes, and ``draws`` the sampler's
@@ -239,18 +258,28 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
     the sampler (``"sampler"``). ``copy_plan`` sets the bands that each pair stream loads ahead, per stage of
     :data:`STAGES` (``src/runtime/residency.py``); every depth keeps every bit."""
     check_supported(feats)
+    if residual_pair_format is not None and residual_pair_format not in RESIDUAL_PAIR_FORMATS:
+        raise ValueError(
+            f"unsupported residual_pair_format {residual_pair_format!r}: expected one of "
+            f"{sorted(RESIDUAL_PAIR_FORMATS)}"
+        )
     residency = residency_from_offload(offload)
     replace(residency, copy=copy_plan).check(PLANS, stages=STAGES)   # the stages of the copy plan
     on = _switches(residency)
+    use_residual = residual_pair_format is not None
+    trunk_streamed = use_residual or ("trunk" in on)
+    trunk_chained = use_residual or ("chained" in on)
     offload_diffusion = residency.placement("pair", "diffusion") == "pageable"   # pair:diffusion
-    if "template" in on and embedders.has_template(feats):
+    if ("template" in on or use_residual) and embedders.has_template(feats):
         raise NotImplementedError("the pair in host memory in the template module needs the streamed template "
                                   "module, which the port defers (decision D5): run a template input without "
                                   "pair:trunk+diffusion+confidence")
-    moved = bool({"diffusion", "confidence"} & set(on))  # the switches that move the pair to host memory
+    moved = use_residual or bool({"diffusion", "confidence"} & set(on))  # the switches that move the pair to host memory
     policy = precision.policy()
-    if "trunk" in on:
-        policy = replace(policy, trimul_band_rows=trimul_band_rows(offload))
+    if use_residual and policy.dtype != torch.bfloat16:
+        raise ValueError(f"ResidualPairStream requires torch.bfloat16 policy.dtype, got {policy.dtype}")
+    if trunk_streamed:
+        policy = replace(policy, trimul_band_rows=policy.trimul_band_rows or trimul_band_rows(offload) or TRUNK_TRIMUL_BAND_ROWS)
     hook = phase_hook or (lambda name: None)
     passes = recycling_steps + 1
     if msa_indices is None:
@@ -263,11 +292,14 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
     init = embedders.PairInit(params, s_inputs, feats)
     device, grids = s_inputs.device, []
     try:
-        if "trunk" in on:
+        if trunk_streamed:
             hook("embedding")
-            s, pair = trunk.trunk_in_host_memory(params, feats, s_inputs, init, msa_indices, policy=policy,
-                                                 config=config, chained="chained" in on,
-                                                 prefetch_depth=copy_plan.depth("trunk"))
+            s, pair = trunk.trunk_in_host_memory(
+                params, feats, s_inputs, init, msa_indices, policy=policy, config=config,
+                chained=trunk_chained, prefetch_depth=copy_plan.depth("trunk"),
+                residual_pair_format=residual_pair_format,
+                residual_read_only_hi_bypass=residual_read_only_hi_bypass,
+            )
             grids.append(pair)
         else:
             s_init, z_init = init.s_init, init.whole(band)
@@ -284,28 +316,56 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
         hook("trunk")
 
         # The conditioning computes each band of the relative encoding again, so no encoding waits through the trunk.
-        cond = dm.diffusion_conditioning(params, s, pair, init.rel, feats, mode=mode, backend=policy.backend,
-                                         config=config, probe=diffusion_probe, band_rows=band)
-        if "confidence" in on and not isinstance(pair, HostGrid):
-            pair = to_host_grid(pair)
-            grids.append(pair)
-            release_cached_blocks(device)
-        store = {"pair": pair}
-        del pair
-        if offload_diffusion:
-            offload_pair_to_host(store)
+        cond = dm.diffusion_conditioning(
+            params, s, pair, init.rel, feats, mode=mode, backend=policy.backend,
+            config=config, probe=diffusion_probe, band_rows=band,
+            packed_cache=packed_cache, packed_tier_int4_frac=packed_tier_int4_frac,
+            packed_tier_u2_3d_frac=packed_tier_u2_3d_frac, packed_tier_scores=packed_tier_scores,
+        )
+        session: PackedLogitSession | None = None
+        try:
+            if "confidence" in on and not isinstance(pair, HostGrid):
+                pair = to_host_grid(pair)
+                grids.append(pair)
+                release_cached_blocks(device)
+            store = {"pair": pair}
+            del pair
+            if offload_diffusion:
+                offload_pair_to_host(store)
 
-        def denoiser(noised, t_hat):
-            return dm.denoise(params, noised, t_hat, s_inputs, s, feats, cond, config=config)
+            if cond.token_logits_packed is not None:
+                session = PackedLogitSession(
+                    cond.token_logits_packed, r_cut=packed_r_cut, sigma_cut=packed_sigma_cut,
+                    res_keep_frac=packed_res_keep_frac,
+                )
 
-        if diffusion_probe is not None:
-            denoiser = _first_call_marked(denoiser, lambda: diffusion_probe("sampler_step0"))
-        if draws is None:
-            draws = dm.SamplerDraws()
-        coords = dm.sample(denoiser, feats["atom_pad_mask"].float(), num_steps=sampling_steps, multiplicity=samples,
-                           draws=draws, config=config)
-        if diffusion_probe is not None:
-            diffusion_probe("sampler")
+                def denoiser(noised, t_hat):
+                    denoised = dm.denoise(
+                        params, noised, t_hat, s_inputs, s, feats, cond, config=config,
+                        packed_logit_blocks=session.blocks_for_step(t_hat),
+                    )
+                    if cond.token_logits_packed is not None and cond.token_logits_packed.fmt in DYNAMIC_3D_FORMATS:
+                        centroids, tok_valid = dm.token_centroids_3d(denoised, feats)
+                        session.update_centroids(centroids, tok_valid)
+                    return denoised
+            else:
+                def denoiser(noised, t_hat):
+                    return dm.denoise(params, noised, t_hat, s_inputs, s, feats, cond, config=config)
+
+            if diffusion_probe is not None:
+                denoiser = _first_call_marked(denoiser, lambda: diffusion_probe("sampler_step0"))
+            if draws is None:
+                draws = dm.SamplerDraws()
+            coords = dm.sample(denoiser, feats["atom_pad_mask"].float(), num_steps=sampling_steps,
+                               multiplicity=samples, draws=draws, config=config)
+            if diffusion_probe is not None:
+                diffusion_probe("sampler")
+        finally:
+            if session is not None:
+                if packed_telemetry_out is not None:
+                    packed_telemetry_out.update(session.telemetry())
+                session.close()
+            cond.close()
         cond = None  # frees the conditioning cache before the confidence module
         restore_pair(store, device)
         pair = store.pop("pair")
@@ -313,8 +373,8 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
         out = {"pdistogram": pdistogram, "s": s, "z": None, "sample_atom_coords": coords,
                "pbfactor": embedders.bfactor(params.scope("bfactor_module"), s)}
         pairformer = heads.confidence_pairformer(params, num_blocks=config.confidence_pairformer_blocks,
-                                                 policy=policy, streamed="trunk" in on,
-                                                 chained="chained" in on)
+                                                 policy=policy, streamed=trunk_streamed,
+                                                 chained=trunk_chained)
         out |= heads.confidence(params, s_inputs, s, pair, coords, feats, None, pairformer, probe=confidence_probe,
                                 contact=contact, band_rows=band, prefetch_depth=copy_plan.depth("confidence"))
         out["z"] = pair.release().float()[None] if isinstance(pair, HostGrid) else pair[None]

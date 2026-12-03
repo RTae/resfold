@@ -17,6 +17,7 @@ from pathlib import Path
 from src import __version__
 
 BENCH = Path(__file__).resolve().parents[1] / "benchmarks" / "bench.py"
+E2E = Path(__file__).resolve().parents[1] / "benchmarks/run/resfold_e2e.py"
 RUN = Path(__file__).resolve().parents[1] / "benchmarks/run/streamfold_run.py"
 
 
@@ -46,6 +47,10 @@ def _bench(argv):
     return _script(BENCH, "streamfold_bench").main(argv)
 
 
+def _e2e(argv):
+    return _script(E2E, "resfold_e2e").main(argv)
+
+
 def _run(argv):
     return _script(RUN, "streamfold_run").main(argv)
 
@@ -54,6 +59,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ["bench"]:     # before argparse, which would read bench's own options
         return _bench(argv[1:])
+    if argv[:1] == ["e2e"]:       # the same for e2e
+        return _e2e(argv[1:])
     if argv[:1] == ["run"]:       # the same for run
         return _run(argv[1:])
     parser = argparse.ArgumentParser(
@@ -63,6 +70,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="Report the environment and hardware without running a model")
     sub.add_parser("bench", help="Rerun one memory or length measurement: benchmarks/bench.py --help")
+    sub.add_parser("e2e", help="Compare ResFold arms end-to-end against BF16 offload: resfold e2e --help")
     sub.add_parser("run", help="Measure one configuration on one input and write its record: resfold run --help")
     parser.parse_args(argv)
     _emit(_doctor())

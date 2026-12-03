@@ -51,8 +51,9 @@ from src.models.af3.trunk import REFERENCE_TRUNK_OPS, TrunkOps
 from src.models.af3.weights import OfficialParams, ParamScope
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
 from src.runtime.host_grid import HostGrid, HostSlabs
-from src.runtime.memory import close_pair, restore_pair
+from src.runtime.memory import close_pair, release_cached_blocks, restore_pair
 from src.runtime.residency import Residency
+from src.runtime.residual_pair_stream import ResidualPairStream
 
 __all__ = [
     "CONFIDENCE_OUTPUT_KEYS", "MODEL_SCOPE", "Model", "gumbel_noise", "msa_pass_permutations", "recycle_trunk",
@@ -158,7 +159,22 @@ def recycle_trunk(p: ParamScope, batch: Mapping, target_feat, permutations: Sequ
         "target_feat": target_feat,
     }
     # A pass's pair takes the dtype of the target features (evoformer.seq_pair_embedding).
-    grid = HostGrid(num_res, pair_channel, target_feat.dtype, pin=pin) if ops.offload_whole_template else None
+    residual_stream = (
+        ResidualPairStream(
+            num_res,
+            device,
+            ops.band_rows,
+            fmt=ops.residual_pair_format,
+            backend=ops.residual_pair_backend,
+            prefetch_depth=ops.copy.depth("trunk"),
+            read_only_hi_bypass=ops.residual_read_only_hi_bypass,
+        )
+        if ops.residual_pair_format is not None
+        else None
+    )
+    grid = HostGrid(num_res, pair_channel, target_feat.dtype, pin=pin) if (
+        ops.offload_whole_template and residual_stream is None
+    ) else None
     template_grid = sum_grid = slabs = None
     returned = False
     try:
@@ -175,16 +191,21 @@ def recycle_trunk(p: ParamScope, batch: Mapping, target_feat, permutations: Sequ
             embeddings = evoformer(p, batch, prev, target_feat, permutation=permutation, num_msa=num_msa,
                                    max_relative_idx=max_relative_idx, max_relative_chain=max_relative_chain,
                                    ops=ops, release_prev=True, host_grid=grid, template_grid=template_grid,
-                                   template_sum_grid=sum_grid, slabs=slabs)
+                                   template_sum_grid=sum_grid, slabs=slabs, pair_stream=residual_stream)
             del prev
             pair = embeddings["pair"]
-            if not isinstance(pair, HostGrid) and not (ops.keep_16bit_pair
-                                                       and pair.dtype in (torch.bfloat16, torch.float16)):
+            if not isinstance(pair, (HostGrid, ResidualPairStream)) and not (
+                    ops.keep_16bit_pair and pair.dtype in (torch.bfloat16, torch.float16)):
                 embeddings["pair"] = pair.to(torch.float32)
             del pair
             embeddings["single"] = embeddings["single"].to(torch.float32)
             if on_pass is not None:
                 on_pass(index, embeddings)
+        if residual_stream is not None:
+            embeddings["pair"] = residual_stream.export_to_host_grid(pin=pin)
+            residual_stream.close()
+            residual_stream = None
+            release_cached_blocks(device)
         returned = ops.offload_whole_trunk
     finally:
         if slabs is not None:
@@ -193,6 +214,8 @@ def recycle_trunk(p: ParamScope, batch: Mapping, target_feat, permutations: Sequ
             sum_grid.close()
         if template_grid is not None:
             template_grid.close()
+        if residual_stream is not None:
+            residual_stream.close()
         if grid is not None and not returned:
             grid.close()  # waits for its copies, then unlocks its pages
     return embeddings
@@ -271,9 +294,10 @@ class Model:
 
     def __init__(self, params: OfficialParams, config: OfficialAF3Config | None = None,
                  policy: PrecisionPolicy | None = None, fast_policy=None, *, offload_whole_template: bool = False,
-                 offload_whole_trunk: bool = False, offload_whole_chained: bool = False,
+                 offload_whole_trunk: bool = False, offload_whole_chained: bool | None = None,
                  prefetch_depth: int = DEFAULT_PREFETCH_DEPTH, residency: Residency | None = None,
-                 atom_layout: str = ATOM_LAYOUTS[0], template_slots: str = "each"):
+                 atom_layout: str = ATOM_LAYOUTS[0], template_slots: str = "each",
+                 residual_pair_format: str | None = None, residual_read_only_hi_bypass: bool | None = None):
         if atom_layout not in ATOM_LAYOUTS:
             raise ValueError(f"atom_layout is one of {', '.join(ATOM_LAYOUTS)}, not {atom_layout!r}")
         self.atom_layout = atom_layout
@@ -303,6 +327,15 @@ class Model:
         self.scope = ParamScope(params, MODEL_SCOPE)
         self.trunk_ops = REFERENCE_TRUNK_OPS
         self.fast_policy = fast_policy
+        if residual_pair_format is not None:
+            if fast_policy is None:
+                raise ValueError("residual_pair_format needs a fast_policy: the streamed stacks are the fused ones")
+            offload_whole_trunk = True
+            offload_whole_template = True
+            if offload_whole_chained is None:
+                offload_whole_chained = True
+        else:
+            offload_whole_chained = bool(offload_whole_chained)
         if offload_whole_template and fast_policy is None:
             raise ValueError("offload_whole_template needs a fast_policy: the template module runs in its bands")
         if (offload_whole_trunk or offload_whole_chained) and fast_policy is None:
@@ -328,7 +361,9 @@ class Model:
                                             offload_whole_trunk=offload_whole_trunk,
                                             offload_whole_chained=offload_whole_chained,
                                             prefetch_depth=prefetch_depth, copy=copy, msa_placement=msa_placement,
-                                            trimul_tiles=trimul_tiles, template_sum_in_host=template_sum_in_host)
+                                            trimul_tiles=trimul_tiles, template_sum_in_host=template_sum_in_host,
+                                            residual_pair_format=residual_pair_format,
+                                            residual_read_only_hi_bypass=residual_read_only_hi_bypass)
         if template_slots != self.trunk_ops.template_slots:
             self.trunk_ops = dataclasses.replace(self.trunk_ops, template_slots=template_slots)
 

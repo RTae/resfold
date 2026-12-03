@@ -189,3 +189,26 @@ PACKED_BIAS_INT4_BIAS = 7
 PACKED_BIAS_SCALE_FLOOR = 1e-30
 # Largest finite float16 value; clamps INT4 base and residual scales so extreme inputs saturate without inf/NaN.
 PACKED_BIAS_FP16_MAX = 65504.0
+
+# ------------------------------------------------------------------ trunk residual pair quantization
+
+# Trunk pair grid channel width (C = 128 = 4 groups of 32 channels).
+RESIDUAL_PAIR_CHANNELS = 128
+RESIDUAL_PAIR_GROUP = 32
+RESIDUAL_PAIR_NUM_GROUPS = 4
+# Finite max representable magnitude in FP8 E4M3FN, FP16, symmetric INT4 (+-7), and symmetric INT8 (+-127).
+RESIDUAL_PAIR_E4M3_MAX = 448.0
+RESIDUAL_PAIR_FP16_MAX = 65504.0
+RESIDUAL_PAIR_INT4_QMAX = 7.0
+RESIDUAL_PAIR_INT8_QMAX = 127.0
+# Non-negative storage biases for nibble-packed INT4 (+7 -> 0..14) and uint8-stored INT8 (+128 -> 1..255).
+RESIDUAL_PAIR_INT4_BIAS = 7
+RESIDUAL_PAIR_INT8_BIAS = 128
+# Clamped IEEE FP32 biased exponent bounds for UE8M0 micro-scaling (2^-126 .. 2^+127).
+RESIDUAL_PAIR_UE8M0_MIN = 1
+RESIDUAL_PAIR_UE8M0_MAX = 254
+# Positive scale/amax floors preventing zero division and FP16 subnormal underflow on residuals.
+RESIDUAL_PAIR_SCALE_FLOOR_LO = 1e-8
+RESIDUAL_PAIR_AMAX_FLOOR_MXFP8 = 1e-12
+# Pairs processed per Triton program along flattened [D0 * D1].
+RESIDUAL_PAIR_BLOCK_P = 32
