@@ -42,12 +42,16 @@ else
   export JAX_PLATFORMS=cpu
 fi
 
+SCRATCH="${SF_DATA:-/mnt/fuse4_data/tae}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$SCRATCH/cache/triton-resfold}"
+mkdir -p "$TRITON_CACHE_DIR"
+
 # ResFold submodule and fuse scratch venv defaults (respect caller overrides via :-).
 export AF3_REPO="${AF3_REPO:-$REPO/benchmarks-models/alphafold3}"
 export AF3_PY="${AF3_PY:-/mnt/fuse4_data/tae/venvs/bench_v2/alphafold3/bin/python}"
 export AF3_MODEL_DIR="${AF3_MODEL_DIR:-/mnt/fuse4_data/tae/alphafold3-weights}"
 export B2_REPO="${B2_REPO:-$REPO/benchmarks-models/boltz2}"
-export B2_PY="${B2_PY:-/mnt/fuse4_data/tae/venvs/bench_v2/boltz2/bin/python}"
+export B2_PY="${B2_PY:-/mnt/fuse4_data/tae/venvs/bench_v2/boltz2-sm120/bin/python}"
 export B2_WEIGHTS_DIR="${B2_WEIGHTS_DIR:-/mnt/fuse4_data/tae/weights/bench_v2/boltz2}"
 export OF3_REPO="${OF3_REPO:-$REPO/benchmarks-models/openfold3}"
 export OF3_PY="${OF3_PY:-/mnt/fuse4_data/tae/venvs/bench_v2/openfold3-p2-0.4.3/bin/python}"

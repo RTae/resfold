@@ -13,7 +13,7 @@ git submodule update --init benchmarks-models/alphafold3 benchmarks-models/boltz
 Each upstream runtime uses its own environment on `fuse`:
 
 - AlphaFold 3 uses `/mnt/fuse4_data/tae/venvs/bench_v2/alphafold3/bin/python` (built on `fuse3` via [setup_official_af3_venv_job.sh](../cluster/setup_official_af3_venv_job.sh)), checkout `benchmarks-models/alphafold3`, and weights directory `/mnt/fuse4_data/tae/alphafold3-weights` (holding `af3.bin.zst`).
-- Boltz-2 (`v2.2.1`) uses `/mnt/fuse4_data/tae/venvs/bench_v2/boltz2/bin/python`, checkout `benchmarks-models/boltz2`, and cache directory `/mnt/fuse4_data/tae/weights/bench_v2/boltz2`.
+- Boltz-2 (`v2.2.1`) uses `/mnt/fuse4_data/tae/venvs/bench_v2/boltz2-sm120/bin/python` (built on `fuse3` via [setup_official_boltz2_venv_job.sh](../cluster/setup_official_boltz2_venv_job.sh) for Blackwell `sm_120`), checkout `benchmarks-models/boltz2`, and cache directory `/mnt/fuse4_data/tae/weights/bench_v2/boltz2`.
 - OpenFold3 (`0.4.3`) uses `/mnt/fuse4_data/tae/venvs/bench_v2/openfold3-p2-0.4.3/bin/python`, checkout `benchmarks-models/openfold3`, and weights directory `/mnt/fuse4_data/tae/weights/bench_v2/openfold3` (`of3-p2-155k.pt` and `components.bcif`).
 - CPU scoring and reference cropping use `/mnt/fuse4_data/tae/venvs/boltz-cp-scoring/bin/python` and `/mnt/fuse4_data/tae/tools/USalign/USalign`.
 
@@ -108,6 +108,6 @@ Run local linter, shell syntax, submodule pin, dry-run adapter, and scorer tests
 
 ```bash
 uv run ruff check tools/official_baseline/ tests/accuracy/test_official_baseline.py
-bash -n benchmarks/accuracy/run_official_baseline.sh benchmarks/cluster/official_baseline_job.sh benchmarks/cluster/setup_official_af3_venv_job.sh
+bash -n benchmarks/accuracy/run_official_baseline.sh benchmarks/cluster/official_baseline_job.sh benchmarks/cluster/setup_official_af3_venv_job.sh benchmarks/cluster/setup_official_boltz2_venv_job.sh
 uv run pytest tests/accuracy/
 ```

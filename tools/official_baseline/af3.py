@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import importlib.util
 import inspect
 import json
 import os
@@ -255,9 +256,12 @@ def main(argv: list[str] | None = None) -> int:
     weights_sha = file_sha256(weight_file)
 
     env_updates = _configure_xla_env(args, args.out_dir / "cache")
-    sys.path.insert(0, str(af3_repo / "src"))
     if str(af3_repo) not in sys.path:
         sys.path.insert(0, str(af3_repo))
+    af3_spec = importlib.util.find_spec("alphafold3")
+    af3_origin = Path(af3_spec.origin).resolve() if af3_spec and af3_spec.origin else None
+    if af3_origin is None or not af3_origin.is_relative_to(af3_repo.resolve()):
+        sys.path.insert(0, str(af3_repo / "src"))
 
     import haiku as hk  # noqa: E402
     import jax  # noqa: E402

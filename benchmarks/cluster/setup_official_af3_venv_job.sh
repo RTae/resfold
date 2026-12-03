@@ -34,24 +34,48 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$SCRATCH/cache/xdg}"
 
 mkdir -p "$(dirname "$AF3_VENV")" "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR" "$TMPDIR" "$XDG_CACHE_HOME" "$SCRATCH/logs"
 
+UV="${UV:-/home/tae/.local/bin/uv}"
+if [[ ! -x "$UV" ]]; then
+  UV="$(command -v uv || true)"
+fi
+[[ -n "$UV" && -x "$UV" ]] || {
+  echo "ERROR: uv executable not found (checked /home/tae/.local/bin/uv and PATH)" >&2
+  exit 2
+}
+
+# Symlink pinned AF3 CCD resources instead of regenerating CCD with build_data.
+AF3_CCD_RESOURCE_DIR="${AF3_CCD_RESOURCE_DIR:-$SCRATCH/alphafold3/resources/c0f97eda2f1f}"
+CONVERTERS_DIR="$AF3_REPO/src/alphafold3/constants/converters"
+if [[ -d "$AF3_CCD_RESOURCE_DIR" && -d "$CONVERTERS_DIR" ]]; then
+  for pickle_name in ccd.pickle chemical_component_sets.pickle; do
+    if [[ -f "$AF3_CCD_RESOURCE_DIR/$pickle_name" ]]; then
+      ln -sfn "$AF3_CCD_RESOURCE_DIR/$pickle_name" "$CONVERTERS_DIR/$pickle_name"
+    fi
+  done
+fi
+
 echo "=== Setup Official AlphaFold 3 Venv ==="
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  Job: ${SLURM_JOB_ID:-local}"
+echo "uv: $UV ($("$UV" --version))"
 echo "AF3 repo: $AF3_REPO ($ACTUAL_COMMIT)"
 echo "AF3 venv: $AF3_VENV"
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,pci.bus_id,memory.total,driver_version --format=csv,noheader
 
-UV_PROJECT_ENVIRONMENT="$AF3_VENV" uv sync --locked --project "$AF3_REPO"
+UV_PROJECT_ENVIRONMENT="$AF3_VENV" "$UV" sync --locked --project "$AF3_REPO"
 
-# Verify alphafold3 resolves inside the pinned submodule and JAX sees the allocated GPU.
-PYTHONPATH="$AF3_REPO/src:$AF3_REPO" "$AF3_VENV/bin/python" - "$AF3_REPO" <<'PY'
+# Verify alphafold3 (including compiled C++ ext), pinned CCD, and GPU JAX bf16 matmul.
+PYTHONPATH="$AF3_REPO" "$AF3_VENV/bin/python" - "$AF3_REPO" "$AF3_CCD_RESOURCE_DIR" <<'PY'
 import inspect
 import sys
 from pathlib import Path
 
+import alphafold3.cpp  # noqa: F401
 import alphafold3.model.model as m
 import jax
+import jax.numpy as jnp
 
 af3_repo = Path(sys.argv[1]).resolve()
+ccd_resource_dir = Path(sys.argv[2])
 mod_file = Path(inspect.getfile(m)).resolve()
 devs = jax.devices()
 print("jax", jax.__version__, devs)
@@ -60,6 +84,16 @@ if not mod_file.is_relative_to(af3_repo):
     raise SystemExit(f"ERROR: alphafold3 resolved outside pinned repo: {mod_file}")
 if not any(d.platform == "gpu" for d in devs):
     raise SystemExit(f"ERROR: no GPU visible to JAX: {devs}")
+
+ccd_pickle = af3_repo / "src" / "alphafold3" / "constants" / "converters" / "ccd.pickle"
+if (ccd_resource_dir / "ccd.pickle").is_file() and not ccd_pickle.is_file():
+    raise SystemExit(f"ERROR: expected pinned ccd.pickle symlink at {ccd_pickle}")
+
+gpu_devs = [d for d in devs if d.platform == "gpu"]
+with jax.default_device(gpu_devs[0]):
+    a = jnp.ones((4, 4), dtype=jnp.bfloat16)
+    c = (a @ a).block_until_ready()
+print("jax_bf16_matmul", c.dtype, c.shape, float(c[0, 0]))
 PY
 
 echo "DONE: $AF3_VENV ready"

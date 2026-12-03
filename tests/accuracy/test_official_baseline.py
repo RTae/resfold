@@ -20,6 +20,7 @@ TOOLS_DIR = REPO / "tools" / "official_baseline"
 RUNNER_SH = REPO / "benchmarks" / "accuracy" / "run_official_baseline.sh"
 JOB_SH = REPO / "benchmarks" / "cluster" / "official_baseline_job.sh"
 SETUP_JOB_SH = REPO / "benchmarks" / "cluster" / "setup_official_af3_venv_job.sh"
+SETUP_B2_JOB_SH = REPO / "benchmarks" / "cluster" / "setup_official_boltz2_venv_job.sh"
 
 
 def _git(repo_dir: Path, *args: str) -> str:
@@ -767,7 +768,7 @@ def test_defaults_point_to_resfold_submodules_without_boltz_cp() -> None:
     assert openfold3.DEFAULT_OF3_REPO == REPO / "benchmarks-models" / "openfold3"
 
     syntax = subprocess.run(
-        ["bash", "-n", str(RUNNER_SH), str(JOB_SH), str(SETUP_JOB_SH)],
+        ["bash", "-n", str(RUNNER_SH), str(JOB_SH), str(SETUP_JOB_SH), str(SETUP_B2_JOB_SH)],
         capture_output=True,
         text=True,
         check=False,
@@ -783,6 +784,7 @@ def test_defaults_point_to_resfold_submodules_without_boltz_cp() -> None:
         RUNNER_SH,
         JOB_SH,
         SETUP_JOB_SH,
+        SETUP_B2_JOB_SH,
         REPO / "benchmarks" / "accuracy" / "README.md",
     ):
         assert "/home/tae/boltz-cp" not in path.read_text(encoding="utf-8"), f"Stale boltz-cp ref in {path}"

@@ -273,7 +273,7 @@ AF3_PY="${AF3_PY:-/mnt/fuse4_data/tae/venvs/bench_v2/alphafold3/bin/python}"
 AF3_MODEL_DIR="${AF3_MODEL_DIR:-/mnt/fuse4_data/tae/alphafold3-weights}"
 
 B2_REPO="${B2_REPO:-}"
-B2_PY="${B2_PY:-/mnt/fuse4_data/tae/venvs/bench_v2/boltz2/bin/python}"
+B2_PY="${B2_PY:-/mnt/fuse4_data/tae/venvs/bench_v2/boltz2-sm120/bin/python}"
 B2_WEIGHTS_DIR="${B2_WEIGHTS_DIR:-/mnt/fuse4_data/tae/weights/bench_v2/boltz2}"
 
 OF3_REPO="${OF3_REPO:-}"
