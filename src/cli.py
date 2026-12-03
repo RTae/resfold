@@ -61,7 +61,7 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="Report the environment and hardware without running a model")
-    sub.add_parser("e2e", help="Compare ResFold arms end-to-end against BF16 offload: resfold e2e --help")
+    sub.add_parser("e2e", help="Verify ResFold arms end-to-end across token lengths (default 2048,4096,8192): resfold e2e --help")
     sub.add_parser("run", help="Measure one configuration on one input and write its record: resfold run --help")
     parser.parse_args(argv)
     _emit(_doctor())

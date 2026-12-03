@@ -1,9 +1,9 @@
-"""Unified end-to-end benchmark & accuracy comparison driver for ResFold across AF3, Boltz-2, and OpenFold3.
+"""End-to-end verification driver for ResFold across AF3, Boltz-2, and OpenFold3.
 
-Measures ``control_bf16`` (StreamFold BF16 pair offload baseline) alongside ResFold arms combining Layer 1/3
-``ResidualPairStream`` trunk compression and native packed low-bit / tiered / 3D-pruned diffusion caches on a shared
-input batch and deterministic random draws. Reports synchronized phase latencies, primary allocated/reserved memory
-peaks, packed diffusion PCIe & tiering telemetry, and paired coordinate drift against ``control_bf16``.
+Verifies ``control_bf16`` (StreamFold BF16 pair offload baseline) alongside ResFold arms combining Layer 1/3
+``ResidualPairStream`` trunk compression and native packed low-bit / tiered / 3D-pruned diffusion caches across
+multiple sequence lengths (default ``2048,4096,8192``). Runs one forward pass per arm at each length and verifies
+finite coordinates, packed diffusion telemetry parity, and drift relative to ``control_bf16``.
 """
 
 import os
@@ -14,11 +14,11 @@ if not any(name in os.environ for name in VARIABLES):
     os.environ[VARIABLES[0]] = SCRIPT_DEFAULT
 
 import argparse
+import gc
 import json
 import math
 import pickle
 import re
-import statistics
 import subprocess
 import time
 from pathlib import Path
@@ -58,6 +58,8 @@ from src.models.openfold3 import model as openfold3_model
 from src.models.openfold3.config import DEFAULT_RELEASE as OF3_DEFAULT_RELEASE
 from src.models.openfold3.config import RELEASES as OF3_RELEASES
 from src.models.openfold3.config import OpenFold3Config
+from src.models.openfold3.offload import PAIR_INPUTS as OF3_PAIR_INPUTS
+from src.models.openfold3.offload_rules import RULES as OF3_RULES
 from src.models.openfold3.trunk import Draws as OF3Draws
 from src.models.openfold3.trunk import unbatch as of3_unbatch
 from src.models.openfold3.weights import (
@@ -83,6 +85,7 @@ from src.runtime.policy import FastPolicy
 
 GIB = float(2**30)
 MODELS = ("af3", "boltz2", "openfold3")
+DEFAULT_TOKENS = "2048,4096,8192"
 
 
 class ArmSpec(NamedTuple):
@@ -268,14 +271,16 @@ def _synthetic_boltz2_batch(num_tokens: int, *, seed: int = 0) -> dict[str, torc
     real = n * atoms_per_token
     atoms = -(-real // 32) * 32
     token_of_atom = torch.arange(real) // atoms_per_token
-    atom_to_token = torch.zeros(1, atoms, n, dtype=torch.long)
+    atom_to_token = torch.zeros(1, atoms, n, dtype=torch.uint8)
     atom_to_token[0, torch.arange(real), token_of_atom] = 1
     atom_mask = torch.zeros(1, atoms)
     atom_mask[0, :real] = 1
-    rep = torch.zeros(1, n, atoms, dtype=torch.long)
+    rep = torch.zeros(1, n, atoms, dtype=torch.uint8)
     rep[0, torch.arange(n), torch.arange(n) * atoms_per_token + 1] = 1
     first = torch.arange(n) * atoms_per_token
     zeros_t = torch.zeros(1, 1, n)
+    contact_conditioning = torch.zeros(1, n, n, 5, dtype=torch.uint8)
+    contact_conditioning[..., 0] = 1
     return {
         "token_index": torch.arange(n)[None],
         "residue_index": torch.arange(n)[None],
@@ -284,11 +289,11 @@ def _synthetic_boltz2_batch(num_tokens: int, *, seed: int = 0) -> dict[str, torc
         "sym_id": torch.zeros(1, n, dtype=torch.long),
         "mol_type": torch.zeros(1, n, dtype=torch.long),
         "res_type": torch.nn.functional.one_hot(torch.randint(2, 22, (1, n), generator=g), 33),
-        "token_bonds": torch.zeros(1, n, n, 1),
-        "type_bonds": torch.zeros(1, n, n, dtype=torch.long),
+        "token_bonds": torch.zeros(1, n, n, 1, dtype=torch.bfloat16),
+        "type_bonds": torch.zeros(1, n, n, dtype=torch.uint8),
         "token_pad_mask": torch.ones(1, n),
-        "contact_conditioning": torch.nn.functional.one_hot(torch.zeros(1, n, n, dtype=torch.long), 5),
-        "contact_threshold": torch.zeros(1, n, n),
+        "contact_conditioning": contact_conditioning,
+        "contact_threshold": torch.zeros(1, n, n, dtype=torch.bfloat16),
         "contact_pair_index": torch.zeros(1, 2, 0, dtype=torch.long),
         "method_feature": torch.zeros(1, n, dtype=torch.long),
         "modified": torch.zeros(1, n, dtype=torch.long),
@@ -324,7 +329,7 @@ def _synthetic_boltz2_batch(num_tokens: int, *, seed: int = 0) -> dict[str, torc
 
 def _synthetic_of3_batch(num_tokens: int, *, seed: int = 0) -> dict[str, torch.Tensor]:
     g = torch.Generator().manual_seed(seed)
-    atoms_per_tok, n_msa, n_templ = 8, 9, 2
+    atoms_per_tok, n_msa, n_templ = 8, 9, 1
     n_atom = num_tokens * atoms_per_tok
     oh = lambda shape, k: torch.nn.functional.one_hot(torch.randint(0, k, shape, generator=g), k).int()  # noqa: E731
     chain = (torch.arange(num_tokens) >= num_tokens // 2).int()
@@ -344,7 +349,7 @@ def _synthetic_of3_batch(num_tokens: int, *, seed: int = 0) -> dict[str, torch.T
         "asym_id": chain + 1,
         "entity_id": chain + 1,
         "sym_id": torch.ones(num_tokens).int(),
-        "token_bonds": torch.zeros(num_tokens, num_tokens).int(),
+        "token_bonds": torch.zeros(num_tokens, num_tokens, dtype=torch.int8),
         "atom_to_token_index": torch.arange(num_tokens).repeat_interleave(atoms_per_tok).int(),
         "cyclic_mask": torch.zeros(num_tokens, dtype=torch.bool),
         "ref_pos": torch.randn(n_atom, 3, generator=g),
@@ -362,9 +367,9 @@ def _synthetic_of3_batch(num_tokens: int, *, seed: int = 0) -> dict[str, torch.T
         "msa_mask": torch.ones(n_msa, num_tokens),
         "template_pseudo_beta_mask": torch.zeros(n_templ, num_tokens),
         "template_backbone_frame_mask": torch.zeros(n_templ, num_tokens),
-        "template_restype": torch.zeros(n_templ, num_tokens, 32).int(),
-        "template_distogram": torch.zeros(n_templ, num_tokens, num_tokens, 39),
-        "template_unit_vector": torch.zeros(n_templ, num_tokens, num_tokens, 3),
+        "template_restype": torch.zeros(n_templ, num_tokens, 32, dtype=torch.int8),
+        "template_distogram": torch.zeros(n_templ, num_tokens, num_tokens, 39, dtype=torch.float32),
+        "template_unit_vector": torch.zeros(n_templ, num_tokens, num_tokens, 3, dtype=torch.float32),
     }
 
 
@@ -422,7 +427,18 @@ def _load_boltz2_input(path: Path, device: torch.device) -> dict[str, torch.Tens
 def _load_of3_input(path: Path, device: torch.device) -> dict[str, torch.Tensor]:
     with np.load(path, allow_pickle=False) as data:
         arrays = {k: torch.from_numpy(np.array(data[k])) for k in data.files if k != "meta"}
-    return {k: v.to(device) for k, v in of3_unbatch(arrays).items()}
+    return {
+        k: (v if (device.type == "cuda" and k in OF3_PAIR_INPUTS) else v.to(device))
+        for k, v in of3_unbatch(arrays).items()
+    }
+
+
+def _place_batch(model: str, batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    keep_host = OF3_PAIR_INPUTS if (model == "openfold3" and device.type == "cuda") else ()
+    return {
+        k: (v if k in keep_host else v.to(device)) if isinstance(v, torch.Tensor) else v
+        for k, v in batch.items()
+    }
 
 
 # ------------------------------------------------------------------ Per-Model Arm Execution
@@ -565,10 +581,11 @@ def _run_boltz2_once(
     device: torch.device,
 ) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
     precision = boltz2_model.Boltz2Precision("native", backend=backend, band_rows=band_rows)
+    mode = "recompute" if arm.packed_cache is None else "store"
     offload = (
-        parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode="store")
+        parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode=mode)
         if arm.residual_pair_format is None
-        else parse_offload("none", BOLTZ2_RULES, mode="store")
+        else parse_offload("none", BOLTZ2_RULES, mode=mode)
     )
     msa_indices = boltz2_model.msa_indices_for_passes(feats, recycles + 1, torch.Generator().manual_seed(seed))
     draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(seed + 1))
@@ -583,7 +600,7 @@ def _run_boltz2_once(
         samples=samples,
         msa_indices=msa_indices,
         draws=draws,
-        mode="store",
+        mode=mode,
         precision=precision,
         config=config,
         offload=offload,
@@ -628,6 +645,12 @@ def _run_of3_once(
         band_rows=band_rows,
         trimul_band_rows=trimul_band,
     )
+    mode = "recompute" if arm.packed_cache is None else "store"
+    offload = (
+        parse_offload("pair:diffusion+confidence", OF3_RULES, mode=mode)
+        if arm.residual_pair_format is None
+        else parse_offload("none", OF3_RULES, mode=mode)
+    )
     draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(seed + 1))
     telemetry: dict[str, Any] = {}
     tracker = _PhaseTracker(device)
@@ -636,7 +659,8 @@ def _run_of3_once(
         params,
         batch,
         policy=policy,
-        mode="store",
+        mode=mode,
+        offload=offload,
         num_recycles=recycles,
         num_samples=samples,
         steps=steps,
@@ -661,45 +685,21 @@ def _run_of3_once(
 # ------------------------------------------------------------------ CLI & Orchestration
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description=__doc__.split("\n\n")[0],
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    p.add_argument("--model", required=True, choices=MODELS, help="Model family to evaluate")
-    p.add_argument(
-        "--arms",
-        default=",".join(DEFAULT_ARMS),
-        help=f"Comma-separated arms from: {', '.join(ARM_SPECS)}",
-    )
-    src_group = p.add_mutually_exclusive_group(required=True)
-    src_group.add_argument("--input", type=Path, help="Input batch (.pkl.zst for af3, .npz for boltz2/openfold3)")
-    src_group.add_argument("--synthetic", action="store_true", help="Generate a deterministic synthetic batch")
-    p.add_argument("--tokens", type=int, default=16, help="Synthetic token count (ignored with --input)")
-    p.add_argument("--weights", type=Path, default=None, help="Checkpoint file path (defaults to cluster env vars)")
-    p.add_argument("--release", default=OF3_DEFAULT_RELEASE.name, choices=sorted(OF3_RELEASES), help="OpenFold3 release")
-    p.add_argument("--recycles", type=int, default=0, help="Recycling steps (0 => 1 trunk pass)")
-    p.add_argument("--steps", type=int, default=5, help="Diffusion steps")
-    p.add_argument("--samples", type=int, default=1, help="Diffusion samples")
-    p.add_argument("--band-rows", type=int, default=64, help="Pair-row band size")
-    p.add_argument("--trimul-band", type=int, default=256, help="Triangle-multiplication band size (AF3 & OpenFold3)")
-    p.add_argument("--seed", type=int, default=42, help="Shared PRNG seed across arms")
-    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu", help="Target torch device")
-    p.add_argument("--backend", default="auto", choices=("auto", "torch", "triton"), help="Attention & kernel backend")
-    p.add_argument("--warmup", type=int, default=0, help="Untimed warmup forwards per arm")
-    p.add_argument("--repeats", type=int, default=1, help="Timed repeats per arm")
-    p.add_argument("--r-cut", type=float, default=DEFAULT_CONTACT_RADIUS, help="3D contact radius in Angstrom")
-    p.add_argument("--sigma-cut", type=float, default=DEFAULT_SIGMA_CUT, help="Noise threshold for sparse residuals")
-    p.add_argument(
-        "--res-keep-frac",
-        type=float,
-        default=None,
-        help=f"Top residual tile keep fraction (default {DEFAULT_RES_KEEP_FRAC} for u2max-3d-res, 1.0 otherwise)",
-    )
-    p.add_argument("--tier-int4-frac", type=float, default=DEFAULT_TIER_INT4_FRAC, help="Fraction of heads in INT4")
-    p.add_argument("--tier-u2-3d-frac", type=float, default=DEFAULT_TIER_U2_3D_FRAC, help="Fraction of heads in u2+3D")
-    p.add_argument("--out", type=Path, required=True, help="JSON output report path")
-    return p
+def parse_tokens(text: str) -> list[int]:
+    """Parse a comma-separated list of positive token counts."""
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    if not parts:
+        raise ValueError("--tokens must name at least one positive integer")
+    out: list[int] = []
+    for part in parts:
+        try:
+            n = int(part)
+        except ValueError as exc:
+            raise ValueError(f"invalid token count {part!r}: expected positive integer") from exc
+        if n <= 0:
+            raise ValueError(f"token count must be positive, got {n}")
+        out.append(n)
+    return out
 
 
 def parse_arms(text: str) -> list[ArmSpec]:
@@ -710,6 +710,50 @@ def parse_arms(text: str) -> list[ArmSpec]:
     if unknown:
         raise ValueError(f"unknown arm(s) {unknown}; valid options: {tuple(ARM_SPECS)}")
     return [ARM_SPECS[name] for name in names]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--model", required=True, choices=MODELS, help="Model family to verify")
+    p.add_argument(
+        "--arms",
+        default=",".join(DEFAULT_ARMS),
+        help=f"Comma-separated arms from: {', '.join(ARM_SPECS)}",
+    )
+    src_group = p.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--input", type=Path, help="Single input batch (.pkl.zst for af3, .npz for boltz2/openfold3)")
+    src_group.add_argument(
+        "--input-template",
+        type=str,
+        help="Input batch path template with {tokens} placeholder (formatted for each entry in --tokens)",
+    )
+    src_group.add_argument("--synthetic", action="store_true", help="Generate deterministic synthetic batches for --tokens")
+    p.add_argument("--tokens", default=DEFAULT_TOKENS, help="Comma-separated token lengths (ignored with --input)")
+    p.add_argument("--weights", type=Path, default=None, help="Checkpoint file path (defaults to cluster env vars)")
+    p.add_argument("--release", default=OF3_DEFAULT_RELEASE.name, choices=sorted(OF3_RELEASES), help="OpenFold3 release")
+    p.add_argument("--recycles", type=int, default=0, help="Recycling steps (0 => 1 trunk pass)")
+    p.add_argument("--steps", type=int, default=3, help="Diffusion steps")
+    p.add_argument("--samples", type=int, default=1, help="Diffusion samples")
+    p.add_argument("--band-rows", type=int, default=64, help="Pair-row band size")
+    p.add_argument("--trimul-band", type=int, default=256, help="Triangle-multiplication band size (AF3 & OpenFold3)")
+    p.add_argument("--seed", type=int, default=42, help="Shared PRNG seed across arms")
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu", help="Target torch device")
+    p.add_argument("--backend", default="auto", choices=("auto", "torch", "triton"), help="Attention & kernel backend")
+    p.add_argument("--r-cut", type=float, default=DEFAULT_CONTACT_RADIUS, help="3D contact radius in Angstrom")
+    p.add_argument("--sigma-cut", type=float, default=DEFAULT_SIGMA_CUT, help="Noise threshold for sparse residuals")
+    p.add_argument(
+        "--res-keep-frac",
+        type=float,
+        default=None,
+        help=f"Top residual tile keep fraction (default {DEFAULT_RES_KEEP_FRAC} for u2max-3d-res, 1.0 otherwise)",
+    )
+    p.add_argument("--tier-int4-frac", type=float, default=DEFAULT_TIER_INT4_FRAC, help="Fraction of heads in INT4")
+    p.add_argument("--tier-u2-3d-frac", type=float, default=DEFAULT_TIER_U2_3D_FRAC, help="Fraction of heads in u2+3D")
+    p.add_argument("--out", type=Path, required=True, help="JSON verification report path")
+    return p
 
 
 def _resolve_weights_path(model: str, explicit: Path | None, *, synthetic: bool = False) -> Path | None:
@@ -729,6 +773,98 @@ def _resolve_weights_path(model: str, explicit: Path | None, *, synthetic: bool 
     return path
 
 
+def _load_model_params(args, device: torch.device, weights_path: Path | None):
+    if args.model == "af3":
+        if weights_path is not None:
+            return load_af3_params(weights_path).to(device=device), OfficialAF3Config()
+        return random_af3_params(seed=args.seed).to(device=device), OfficialAF3Config(num_msa=4)
+    if args.model == "boltz2":
+        if weights_path is not None:
+            return load_boltz2_params(weights_path).to(device=device), Boltz2Config()
+        return (
+            _boltz2_reduced_params(seed=args.seed).to(device=device),
+            Boltz2Config(pairformer_blocks=2, msa_blocks=1, confidence_pairformer_blocks=2),
+        )
+    rel = OF3_RELEASES[args.release]
+    if weights_path is not None:
+        return load_of3_params(weights_path, release=rel).to(device=device), OpenFold3Config(release=rel)
+    return _of3_reduced_params(rel, seed=args.seed, blocks=2).to(device=device), OpenFold3Config(release=rel)
+
+
+def _batch_tokens(model: str, batch: dict[str, torch.Tensor]) -> int:
+    if model == "af3":
+        return int(batch["seq_mask"].shape[0])
+    if model == "boltz2":
+        return int(batch["token_pad_mask"].shape[1])
+    return int(batch["token_mask"].shape[0])
+
+
+def _load_batch_for_case(
+    args,
+    n_tokens: int | None,
+    device: torch.device,
+) -> tuple[dict[str, torch.Tensor], int, str]:
+    if args.input is not None:
+        path = args.input
+        if args.model == "af3":
+            batch = _load_af3_input(path, device)
+        elif args.model == "boltz2":
+            batch = _load_boltz2_input(path, device)
+        else:
+            batch = _load_of3_input(path, device)
+        batch = _place_batch(args.model, batch, device)
+        return batch, _batch_tokens(args.model, batch), str(path)
+
+    assert n_tokens is not None
+    if args.input_template is not None:
+        path = Path(args.input_template.format(tokens=n_tokens))
+        if args.model == "af3":
+            batch = _load_af3_input(path, device)
+        elif args.model == "boltz2":
+            batch = _load_boltz2_input(path, device)
+        else:
+            batch = _load_of3_input(path, device)
+        batch = _place_batch(args.model, batch, device)
+        return batch, _batch_tokens(args.model, batch), str(path)
+
+    if args.model == "af3":
+        batch = _synthetic_af3_batch(n_tokens, seed=args.seed)
+    elif args.model == "boltz2":
+        batch = _synthetic_boltz2_batch(n_tokens, seed=args.seed)
+    else:
+        batch = _synthetic_of3_batch(n_tokens, seed=args.seed)
+    batch = _place_batch(args.model, batch, device)
+    return batch, n_tokens, f"synthetic_n{n_tokens}"
+
+
+def _verify_arm(arm: ArmSpec, steps: int, coords: torch.Tensor, telemetry: dict[str, Any]) -> tuple[dict[str, bool], bool]:
+    coords_finite = bool(coords.isfinite().all().item())
+    if arm.packed_cache is None:
+        checks = {
+            "coords_finite": coords_finite,
+            "telemetry_present": True,
+            "telemetry_fmt_match": True,
+            "telemetry_steps_ok": True,
+            "telemetry_gpu_base_positive": True,
+            "telemetry_tier_counts_ok": True,
+        }
+    else:
+        telemetry_present = bool(telemetry)
+        fmt_match = telemetry.get("fmt") == arm.packed_cache
+        steps_ok = int(telemetry.get("steps_total", 0)) >= steps
+        gpu_base_ok = int(telemetry.get("gpu_base_nbytes", 0)) > 0
+        tier_ok = isinstance(telemetry.get("tier_counts"), dict) if arm.packed_cache == "u2max-3d-tiered" else True
+        checks = {
+            "coords_finite": coords_finite,
+            "telemetry_present": telemetry_present,
+            "telemetry_fmt_match": fmt_match,
+            "telemetry_steps_ok": steps_ok,
+            "telemetry_gpu_base_positive": gpu_base_ok,
+            "telemetry_tier_counts_ok": tier_ok,
+        }
+    return checks, all(checks.values())
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -737,67 +873,33 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    if args.input is None:
+        try:
+            token_list = parse_tokens(args.tokens)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        token_list = [None]
+
+    if args.input_template is not None and "{tokens}" not in args.input_template:
+        parser.error("--input-template must contain '{tokens}' placeholder")
+
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         parser.error("--device cuda requested, but CUDA is unavailable")
     backend = ("triton" if device.type == "cuda" else "torch") if args.backend == "auto" else args.backend
     if backend == "triton" and device.type != "cuda":
         parser.error("--backend triton requires a CUDA device")
-    if args.warmup < 0 or args.repeats < 1:
-        parser.error("--warmup must be >= 0 and --repeats >= 1")
-    if args.steps < 2:
-        parser.error("--steps must be >= 2")
+    if args.recycles < 0 or args.steps < 2 or args.samples < 1:
+        parser.error("--recycles must be >= 0, --steps >= 2, and --samples >= 1")
 
     weights_path = _resolve_weights_path(args.model, args.weights, synthetic=args.synthetic)
     if not args.synthetic and weights_path is None:
-        parser.error(f"real --input requires --weights or the {args.model} weights environment variable")
+        parser.error(f"real input requires --weights or the {args.model} weights environment variable")
 
-    # Load model weights + shared batch once before running arms.
-    if args.model == "af3":
-        if weights_path is not None:
-            params = load_af3_params(weights_path).to(device=device)
-            config = OfficialAF3Config()
-        else:
-            params = random_af3_params(seed=args.seed).to(device=device)
-            config = OfficialAF3Config(num_msa=4)
-        batch = (
-            _synthetic_af3_batch(args.tokens, seed=args.seed)
-            if args.synthetic
-            else _load_af3_input(args.input, device)
-        )
-        batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-        tokens = int(batch["seq_mask"].shape[0])
-    elif args.model == "boltz2":
-        if weights_path is not None:
-            params = load_boltz2_params(weights_path).to(device=device)
-            config = Boltz2Config()
-        else:
-            params = _boltz2_reduced_params(seed=args.seed).to(device=device)
-            config = Boltz2Config(pairformer_blocks=2, msa_blocks=1, confidence_pairformer_blocks=2)
-        batch = (
-            _synthetic_boltz2_batch(args.tokens, seed=args.seed)
-            if args.synthetic
-            else _load_boltz2_input(args.input, device)
-        )
-        batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-        tokens = int(batch["token_pad_mask"].shape[1])
-    else:
-        rel = OF3_RELEASES[args.release]
-        if weights_path is not None:
-            params = load_of3_params(weights_path, release=rel).to(device=device)
-            config = OpenFold3Config(release=rel)
-        else:
-            params = _of3_reduced_params(rel, seed=args.seed, blocks=2).to(device=device)
-            config = OpenFold3Config(release=rel)
-        batch = (
-            _synthetic_of3_batch(args.tokens, seed=args.seed)
-            if args.synthetic
-            else _load_of3_input(args.input, device)
-        )
-        batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-        tokens = int(batch["token_mask"].shape[0])
+    params, config = _load_model_params(args, device, weights_path)
 
-    def run_arm(arm: ArmSpec) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
+    def run_arm(arm: ArmSpec, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
         if device.type == "cuda":
             torch.cuda.empty_cache()
         if args.model == "af3":
@@ -827,98 +929,89 @@ def main(argv: list[str] | None = None) -> int:
             packed_tier_u2_3d_frac=args.tier_u2_3d_frac, device=device,
         )
 
-    mask = _coord_mask(args.model, batch, args.samples)
-    ctrl_coords: torch.Tensor | None = None
-    arm_results: dict[str, dict[str, Any]] = {}
+    lengths_report: dict[str, dict[str, Any]] = {}
+    actual_tokens: list[int] = []
 
-    for arm in arms:
-        for _ in range(args.warmup):
-            w_coords, _, _ = run_arm(arm)
-            del w_coords
-        runs: list[dict[str, Any]] = []
-        first_coords: torch.Tensor | None = None
-        last_telemetry: dict[str, Any] = {}
-        for rep in range(args.repeats):
-            coords, telemetry, tracker = run_arm(arm)
-            if first_coords is None:
-                first_coords = coords
-            last_telemetry = telemetry
-            runs.append({
-                "repeat": rep,
+    for req_tokens in token_list:
+        batch, tokens, input_desc = _load_batch_for_case(args, req_tokens, device)
+        actual_tokens.append(tokens)
+        mask = _coord_mask(args.model, batch, args.samples)
+        ctrl_coords: torch.Tensor | None = None
+        arm_results: dict[str, dict[str, Any]] = {}
+
+        for arm in arms:
+            coords, telemetry, tracker = run_arm(arm, batch)
+            checks, passed = _verify_arm(arm, args.steps, coords, telemetry)
+            if arm.name == "control_bf16":
+                ctrl_coords = coords
+            arm_results[arm.name] = {
+                "residual_pair_format": arm.residual_pair_format,
+                "packed_cache": arm.packed_cache,
                 "wall_s": tracker.wall_seconds(),
-                "phases": tracker.phases,
+                "phase_seconds": {k: v["seconds"] for k, v in tracker.phases.items()},
                 "peak_allocated_gib": tracker.max_peak("peak_allocated_gib"),
                 "peak_reserved_gib": tracker.max_peak("peak_reserved_gib"),
-                "coords_finite": bool(coords.isfinite().all().item()),
-            })
-        assert first_coords is not None
-        if arm.name == "control_bf16":
-            ctrl_coords = first_coords
-        walls = [r["wall_s"] for r in runs]
-        allocs = [r["peak_allocated_gib"] for r in runs if r["peak_allocated_gib"] is not None]
-        resvs = [r["peak_reserved_gib"] for r in runs if r["peak_reserved_gib"] is not None]
-        arm_results[arm.name] = {
-            "residual_pair_format": arm.residual_pair_format,
-            "packed_cache": arm.packed_cache,
-            "wall_s_median": round(statistics.median(walls), 6),
-            "wall_s_min": min(walls),
-            "wall_s_max": max(walls),
-            "phase_seconds": {k: v["seconds"] for k, v in runs[-1]["phases"].items()},
-            "peak_allocated_gib": max(allocs) if allocs else None,
-            "peak_reserved_gib": max(resvs) if resvs else None,
-            "coords_finite": all(r["coords_finite"] for r in runs),
-            "diffusion_telemetry": last_telemetry if last_telemetry else None,
-            "repeats": runs,
-            "_first_coords": first_coords,
+                "coords_finite": checks["coords_finite"],
+                "checks": checks,
+                "passed": passed,
+                "diffusion_telemetry": telemetry if telemetry else None,
+                "_coords": coords,
+            }
+
+        for name, entry in arm_results.items():
+            coords = entry.pop("_coords")
+            if ctrl_coords is not None and name != "control_bf16":
+                entry["drift_vs_control_bf16"] = _drift_metrics(coords, ctrl_coords, mask)
+            else:
+                entry["drift_vs_control_bf16"] = None
+
+        lengths_report[str(tokens)] = {
+            "tokens": tokens,
+            "input": input_desc,
+            "all_passed": all(entry["passed"] for entry in arm_results.values()),
+            "arms": arm_results,
         }
+        del batch, mask, ctrl_coords
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-    for name, entry in arm_results.items():
-        first_coords = entry.pop("_first_coords")
-        if ctrl_coords is not None and name != "control_bf16":
-            entry["drift_vs_control_bf16"] = _drift_metrics(first_coords, ctrl_coords, mask)
-        else:
-            entry["drift_vs_control_bf16"] = None
-
-    ctrl_wall = arm_results.get("control_bf16", {}).get("wall_s_median")
-    if ctrl_wall and ctrl_wall > 0:
-        for entry in arm_results.values():
-            w = entry["wall_s_median"]
-            entry["speedup_vs_control_bf16"] = round(ctrl_wall / w, 4) if w > 0 else None
-
+    overall_passed = bool(lengths_report) and all(item["all_passed"] for item in lengths_report.values())
     report = {
         "provenance": {
             "program": "resfold_e2e",
+            "mode": "e2e_test",
             "commit": _git_commit(),
             "model": args.model,
             "release": args.release if args.model == "openfold3" else None,
             "synthetic": bool(args.synthetic),
             "input": None if args.input is None else str(args.input),
+            "input_template": args.input_template,
             "weights": None if weights_path is None else str(weights_path),
             "device": str(device),
             "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
             "backend": backend,
             "allocator": allocator_in_effect(),
-            "tokens": tokens,
+            "tokens_requested": actual_tokens,
             "recycles": int(args.recycles),
             "steps": int(args.steps),
             "samples": int(args.samples),
             "band_rows": int(args.band_rows),
             "trimul_band": int(args.trimul_band) if args.model != "boltz2" else boltz2_model.TRUNK_TRIMUL_BAND_ROWS,
             "seed": int(args.seed),
-            "warmup": int(args.warmup),
-            "repeats": int(args.repeats),
             "r_cut": float(args.r_cut),
             "sigma_cut": float(args.sigma_cut),
             "res_keep_frac": args.res_keep_frac,
             "tier_int4_frac": float(args.tier_int4_frac),
             "tier_u2_3d_frac": float(args.tier_u2_3d_frac),
         },
-        "arms": arm_results,
+        "all_passed": overall_passed,
+        "lengths": lengths_report,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0
+    return 0 if overall_passed else 1
 
 
 if __name__ == "__main__":

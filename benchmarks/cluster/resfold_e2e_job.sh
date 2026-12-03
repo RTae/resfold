@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ready-to-submit Slurm verification & E2E benchmark job for ResFold on fuse3 RTX PRO 6000 (or fuse1 H100).
+# Ready-to-submit Slurm E2E verification job for ResFold (2k, 4k, 8k) on fuse3 RTX PRO 6000 (or fuse1 H100).
 #
 # Generate sbatch prefix locally (never run python on login node fuse0):
 #   uv run python benchmarks/cluster/node_cards.py head --node fuse3 --card pro6000 --mem 240G
@@ -10,17 +10,15 @@
 # Optional environment overrides:
 #   RESFOLD_MODEL=af3|boltz2|openfold3|all   (default: all)
 #   RESFOLD_ARMS=control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered
-#   RESFOLD_SYNTHETIC=0|1                   (default: 0 for N=1024 real inputs when present)
-#   RESFOLD_TOKENS=1024                     (synthetic or selected N for AF3 synthetic pkl.zst)
-#   RESFOLD_RECYCLES=1                      (default: 1)
-#   RESFOLD_STEPS=20                        (default: 20)
+#   RESFOLD_SYNTHETIC=0|1                   (default: 0; uses real AF3 2k/4k/8k batches when present)
+#   RESFOLD_TOKENS=2048,4096,8192           (comma-separated token lengths to test)
+#   RESFOLD_RECYCLES=0                      (default: 0 => 1 trunk pass)
+#   RESFOLD_STEPS=3                         (default: 3 diffusion steps for E2E functional check)
 #   RESFOLD_SAMPLES=1                       (default: 1)
-#   RESFOLD_WARMUP=1                        (default: 1)
-#   RESFOLD_REPEATS=1                       (default: 1)
 #   RESFOLD_RUN_TESTS=1                     (also run CUDA Triton kernel + runtime tests first)
-#   RESFOLD_AF3_INPUT=...                   (explicit .pkl.zst path)
-#   RESFOLD_BOLTZ2_INPUT=...                (explicit .npz path)
-#   RESFOLD_OF3_INPUT=...                   (explicit .npz path)
+#   RESFOLD_AF3_INPUT=...                   (explicit single .pkl.zst path)
+#   RESFOLD_BOLTZ2_INPUT=...                (explicit single .npz path)
+#   RESFOLD_OF3_INPUT=...                   (explicit single .npz path)
 
 set -euo pipefail
 
@@ -37,12 +35,10 @@ mkdir -p "$OUT_DIR"
 
 RESFOLD_MODEL="${RESFOLD_MODEL:-all}"
 RESFOLD_ARMS="${RESFOLD_ARMS:-control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered}"
-RESFOLD_TOKENS="${RESFOLD_TOKENS:-1024}"
-RESFOLD_RECYCLES="${RESFOLD_RECYCLES:-1}"
-RESFOLD_STEPS="${RESFOLD_STEPS:-20}"
+RESFOLD_TOKENS="${RESFOLD_TOKENS:-2048,4096,8192}"
+RESFOLD_RECYCLES="${RESFOLD_RECYCLES:-0}"
+RESFOLD_STEPS="${RESFOLD_STEPS:-3}"
 RESFOLD_SAMPLES="${RESFOLD_SAMPLES:-1}"
-RESFOLD_WARMUP="${RESFOLD_WARMUP:-1}"
-RESFOLD_REPEATS="${RESFOLD_REPEATS:-1}"
 RESFOLD_BAND_ROWS="${RESFOLD_BAND_ROWS:-64}"
 RESFOLD_TRIMUL_BAND="${RESFOLD_TRIMUL_BAND:-256}"
 
@@ -50,7 +46,7 @@ echo "=== ResFold E2E Verification ($RUN_TAG) ==="
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  Job: ${SLURM_JOB_ID:-local}"
 echo "Commit: $(git -C "$SF_REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 echo "Card bus: ${SF_CARD_BUS:-unset}  CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-unset}"
-echo "Output dir: $OUT_DIR"
+echo "Tokens: $RESFOLD_TOKENS  Output dir: $OUT_DIR"
 if [[ -n "${SF_CARD_BUS:-}" ]]; then
   nvidia-smi -i "$SF_CARD_BUS" --query-gpu=name,pci.bus_id,pcie.link.gen.current,pcie.link.width.current,memory.total,driver_version --format=csv,noheader || true
 else
@@ -71,10 +67,22 @@ if [[ "${RESFOLD_RUN_TESTS:-1}" == "1" ]]; then
     tests/core/runtime/test_packed_logits_tiered.py
 fi
 
+af3_inputs_exist() {
+  local tmpl="$1" tokens="$2"
+  local -a lens=()
+  IFS=, read -r -a lens <<< "$tokens"
+  for n in "${lens[@]}"; do
+    local p="${tmpl//\{tokens\}/$n}"
+    [[ -e "$p" ]] || return 1
+  done
+  return 0
+}
+
 run_one_model() {
   local model="$1"
-  local input_path="$2"
+  local explicit_input="$2"
   local out_json="$OUT_DIR/${model}_e2e.json"
+  local af3_template="$SF_DATA/bench_v2/tier1_inputs_20261002/query_only_official_n{tokens}_c0f97eda2f1f.pkl.zst"
   local -a cmd=(
     "$PY" benchmarks/run/resfold_e2e.py
     --model "$model"
@@ -84,42 +92,29 @@ run_one_model() {
     --samples "$RESFOLD_SAMPLES"
     --band-rows "$RESFOLD_BAND_ROWS"
     --trimul-band "$RESFOLD_TRIMUL_BAND"
-    --warmup "$RESFOLD_WARMUP"
-    --repeats "$RESFOLD_REPEATS"
     --device cuda
     --backend triton
     --out "$out_json"
   )
-  if [[ -n "$input_path" && -e "$input_path" ]]; then
-    cmd+=(--input "$input_path")
+  if [[ -n "$explicit_input" && -e "$explicit_input" ]]; then
+    cmd+=(--input "$explicit_input")
+  elif [[ "$model" == "af3" && "${RESFOLD_SYNTHETIC:-0}" != "1" ]] && af3_inputs_exist "$af3_template" "$RESFOLD_TOKENS"; then
+    cmd+=(--input-template "$af3_template" --tokens "$RESFOLD_TOKENS")
   else
     cmd+=(--synthetic --tokens "$RESFOLD_TOKENS")
   fi
-  echo "=== Running model=$model -> $out_json ==="
+  echo "=== Verifying model=$model tokens=$RESFOLD_TOKENS -> $out_json ==="
   "${cmd[@]}"
 }
 
-DEFAULT_AF3_INPUT=""
-DEFAULT_BOLTZ2_INPUT=""
-DEFAULT_OF3_INPUT=""
-if [[ "${RESFOLD_SYNTHETIC:-0}" != "1" ]]; then
-  if [[ "$RESFOLD_TOKENS" == "1024" ]]; then
-    DEFAULT_AF3_INPUT="$SF_DATA/bench_v2/tier1_inputs_20261002/query_only_official_n1024_c0f97eda2f1f.pkl.zst"
-    DEFAULT_BOLTZ2_INPUT="$SF_DATA/streamfold-reference-boltz2/batch/smoke_n1024.npz"
-    DEFAULT_OF3_INPUT="$SF_DATA/streamfold-reference-openfold3-p2/batch/smoke_n1024.npz"
-  elif [[ -e "$SF_DATA/bench_v2/tier1_inputs_20261002/query_only_official_n${RESFOLD_TOKENS}_c0f97eda2f1f.pkl.zst" ]]; then
-    DEFAULT_AF3_INPUT="$SF_DATA/bench_v2/tier1_inputs_20261002/query_only_official_n${RESFOLD_TOKENS}_c0f97eda2f1f.pkl.zst"
-  fi
-fi
-
 if [[ "$RESFOLD_MODEL" == "af3" || "$RESFOLD_MODEL" == "all" ]]; then
-  run_one_model af3 "${RESFOLD_AF3_INPUT:-$DEFAULT_AF3_INPUT}"
+  run_one_model af3 "${RESFOLD_AF3_INPUT:-}"
 fi
 if [[ "$RESFOLD_MODEL" == "boltz2" || "$RESFOLD_MODEL" == "all" ]]; then
-  run_one_model boltz2 "${RESFOLD_BOLTZ2_INPUT:-$DEFAULT_BOLTZ2_INPUT}"
+  run_one_model boltz2 "${RESFOLD_BOLTZ2_INPUT:-}"
 fi
 if [[ "$RESFOLD_MODEL" == "openfold3" || "$RESFOLD_MODEL" == "all" ]]; then
-  run_one_model openfold3 "${RESFOLD_OF3_INPUT:-$DEFAULT_OF3_INPUT}"
+  run_one_model openfold3 "${RESFOLD_OF3_INPUT:-}"
 fi
 
 echo "=== Completed ResFold E2E Verification ($OUT_DIR) ==="
