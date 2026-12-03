@@ -37,10 +37,21 @@ class FastPolicy:
     trimul_contraction: Literal["cublas", "triton"] = "triton"
     single_dtype: torch.dtype | None = None
     transition_band_rows: int | None = None
+    triangle_attention_cute: str | dict | None = None
+    stream_pair_logits: bool = False
+    trimul_tile_a_budget_gib: float | None = None
 
     def __post_init__(self):
         if self.backend not in ("torch", "triton"):
             raise ValueError("backend must be 'torch' or 'triton'")
+        if self.triangle_attention_cute is not None and not isinstance(
+            self.triangle_attention_cute, (str, dict)
+        ):
+            raise ValueError("triangle_attention_cute must be a preset name, config dict, or None")
+        if isinstance(self.triangle_attention_cute, str) and not self.triangle_attention_cute.strip():
+            raise ValueError("triangle_attention_cute string must be non-empty")
+        if self.trimul_tile_a_budget_gib is not None and self.trimul_tile_a_budget_gib <= 0.0:
+            raise ValueError("trimul_tile_a_budget_gib must be positive")
         if self.dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("dtype must be float32 or bfloat16")
         if self.single_dtype is not None and self.single_dtype not in (torch.float32, torch.bfloat16):

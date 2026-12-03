@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from typing import Literal
 
 import torch
 
@@ -22,7 +23,15 @@ from src.kernels.residual_pair import (
     unpack_residual_pair_hi_band,
 )
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
-from src.runtime.host_grid import BandRing, HostGrid, band_bounds, ring_buffers
+from src.runtime.host_grid import (
+    BandRing,
+    BlockRing,
+    HostGrid,
+    HostSlabs,
+    band_bounds,
+    lockstep,
+    ring_buffers,
+)
 from src.runtime.resfold import BandStream
 
 __all__ = ["ResidualPairStream"]
@@ -47,6 +56,8 @@ class ResidualPairStream(BandStream):
         backend: str = "triton",
         prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
         read_only_hi_bypass: bool | None = None,
+        hi_placement: str = "gpu",
+        slabs: HostSlabs | None = None,
     ) -> None:
         if isinstance(n, bool) or n < 1:
             raise ValueError(f"n must be positive, got {n!r}")
@@ -56,43 +67,63 @@ class ResidualPairStream(BandStream):
             raise ValueError(f"residual pair fmt must be one of {tuple(RESIDUAL_PAIR_FORMATS)}, got {fmt!r}")
         if backend not in ("torch", "triton", "cute"):
             raise ValueError(f"backend must be 'torch', 'triton', or 'cute', got {backend!r}")
-        if backend == "cute":
-            raise NotImplementedError(
-                "CUTLASS CuTe backend for ResidualPairStream is not yet implemented; "
-                "use backend='triton' on CUDA or 'torch' on CPU"
-            )
+        if hi_placement not in ("gpu", "host"):
+            raise ValueError(f"hi_placement must be 'gpu' or 'host', got {hi_placement!r}")
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
-        if backend == "triton" and dev.type != "cuda" and os.environ.get("TRITON_INTERPRET") != "1":
-            raise RuntimeError(f"ResidualPairStream(backend='triton') requires a CUDA device, got {dev}; no fallback")
+        if backend == "cute":
+            if dev.type != "cuda" or torch.cuda.get_device_capability(dev) != (9, 0):
+                raise RuntimeError(
+                    f"ResidualPairStream(backend='cute') requires a CUDA SM90 (9, 0) device, got {dev}; no fallback"
+                )
+            kernel_backend = "triton"
+        else:
+            kernel_backend = backend
+        if kernel_backend == "triton" and dev.type != "cuda" and os.environ.get("TRITON_INTERPRET") != "1":
+            raise RuntimeError(f"ResidualPairStream(backend={backend!r}) requires a CUDA device, got {dev}; no fallback")
+        if slabs is not None and (slabs.n != int(n) or slabs.channels != _C):
+            raise ValueError(
+                f"slabs must have n={n} and channels={_C}, got n={slabs.n}, channels={slabs.channels}"
+            )
 
         hi_bytes, lo_bytes = RESIDUAL_PAIR_FORMATS[fmt]
         self._n = int(n)
         self.fmt = fmt
         self.backend = backend
+        self._kernel_backend = kernel_backend
         self.hi_bytes = hi_bytes
         self.lo_bytes = lo_bytes
+        self.hi_placement = hi_placement
         self.read_only_hi_bypass = (fmt == "mxfp8_i4lo") if read_only_hi_bypass is None else bool(read_only_hi_bypass)
         self.device = dev
         self.band_rows = int(band_rows)
         self.prefetch_depth = int(prefetch_depth)
-        self.slabs = None
+        self.slabs = slabs
         self._active = False
 
-        self.lo_grid = HostGrid(self._n, lo_bytes, torch.uint8, pin=(dev.type == "cuda"))
+        pin = dev.type == "cuda"
+        self.lo_grid = HostGrid(self._n, lo_bytes, torch.uint8, pin=pin)
+        self.z_hi: torch.Tensor | None = None
+        self.hi_grid: HostGrid | None = None
         try:
-            self.z_hi: torch.Tensor | None = torch.empty((self._n, self._n, hi_bytes), dtype=torch.uint8, device=dev)
+            if hi_placement == "gpu":
+                self.z_hi = torch.empty((self._n, self._n, hi_bytes), dtype=torch.uint8, device=dev)
+            else:
+                self.hi_grid = HostGrid(self._n, hi_bytes, torch.uint8, pin=pin)
         except BaseException:
             self.lo_grid.close()
             raise
 
         self._lo_buffers: list[torch.Tensor] = []
+        self._hi_buffers: list[torch.Tensor] = []
         self._work_buf: torch.Tensor | None = None
         self._closed = False
         self.pcie_h2d_bands = 0
         self.pcie_d2h_bands = 0
         self.gpu_hi_only_read_bands = 0
+        self.host_hi_h2d_bands = 0
+        self.host_hi_d2h_bands = 0
 
     @property
     def n(self) -> int:
@@ -108,7 +139,7 @@ class ResidualPairStream(BandStream):
 
     @property
     def closed(self) -> bool:
-        return self._closed or self.lo_grid.closed
+        return self._closed or self.lo_grid.closed or (self.hi_grid is not None and self.hi_grid.closed)
 
     @property
     def gpu_z_nbytes(self) -> int:
@@ -116,30 +147,297 @@ class ResidualPairStream(BandStream):
 
     @property
     def host_z_nbytes(self) -> int:
-        return int(self.lo_grid.nbytes)
+        return int(self.lo_grid.nbytes) + (0 if self.hi_grid is None else int(self.hi_grid.nbytes))
 
-    def _lo_pool(self, band_rows: int) -> list[torch.Tensor]:
+    def copy_stream(self, kind: Literal["load", "store"]):
+        """Return the asynchronous CUDA copy stream for ``'load'`` or ``'store'`` transfers."""
+        if kind not in ("load", "store"):
+            raise ValueError(f"copy stream kind must be 'load' or 'store', got {kind!r}")
+        return self.lo_grid.stream(kind, self.device)
+
+    def _ensure_pool(self, attr: str, numel: int, count: int) -> list[torch.Tensor]:
+        pool: list[torch.Tensor] = getattr(self, attr)
+        if len(pool) < count or any(buf.numel() < numel for buf in pool[:count]):
+            setattr(self, attr, [])
+            pool = [torch.empty(numel, dtype=torch.uint8, device=self.device) for _ in range(count)]
+            setattr(self, attr, pool)
+        return pool[:count]
+
+    def _lo_pool(self, band_rows: int, *, write_back: bool = True) -> list[torch.Tensor]:
         numel = min(band_rows, self._n) * self._n * self.lo_bytes
-        if not self._lo_buffers or self._lo_buffers[0].numel() < numel:
-            self._lo_buffers = []
-            self._lo_buffers = [
-                torch.empty(numel, dtype=torch.uint8, device=self.device)
-                for _ in range(ring_buffers(write_back=True, prefetch_depth=self.prefetch_depth))
-            ]
-        return self._lo_buffers
+        return self._ensure_pool("_lo_buffers", numel, ring_buffers(write_back=write_back, prefetch_depth=self.prefetch_depth))
 
-    def _work_view(self, axis: str, start: int, stop: int) -> torch.Tensor:
-        width = stop - start
-        shape = (width, self._n, _C) if axis == "rows" else (self._n, width, _C)
-        numel = width * self._n * _C
+    def _hi_pool(self, band_rows: int, *, write_back: bool = True) -> list[torch.Tensor]:
+        numel = min(band_rows, self._n) * self._n * self.hi_bytes
+        return self._ensure_pool("_hi_buffers", numel, ring_buffers(write_back=write_back, prefetch_depth=self.prefetch_depth))
+
+    def _work_tensor(self, shape: tuple[int, int, int]) -> torch.Tensor:
+        numel = shape[0] * shape[1] * shape[2]
         if self._work_buf is None or self._work_buf.numel() < numel:
             self._work_buf = None
             self._work_buf = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
         return self._work_buf[:numel].view(shape)
 
+    def _work_view(self, axis: str, start: int, stop: int) -> torch.Tensor:
+        width = stop - start
+        shape = (width, self._n, _C) if axis == "rows" else (self._n, width, _C)
+        return self._work_tensor(shape)
+
     def _hi_slice(self, axis: str, start: int, stop: int) -> torch.Tensor:
         assert self.z_hi is not None
         return self.z_hi[start:stop] if axis == "rows" else self.z_hi[:, start:stop]
+
+    def _ensure_open(self) -> None:
+        if self.closed or (self.z_hi is None and self.hi_grid is None):
+            raise RuntimeError("ResidualPairStream is closed")
+
+    def _iter_items(
+        self,
+        items: list[tuple[int, ...]],
+        *,
+        axis: str | None,
+        band_rows: int | None,
+        load: bool,
+        write_back: bool,
+        hi_only: bool,
+    ) -> Iterator[tuple]:
+        def work_shape(item: tuple[int, ...]) -> tuple[int, int, int]:
+            if axis is not None:
+                start, stop = item
+                width = stop - start
+                return (width, self._n, _C) if axis == "rows" else (self._n, width, _C)
+            r0, r1, c0, c1 = item
+            return (r1 - r0, c1 - c0, _C)
+
+        def gpu_hi_slice(item: tuple[int, ...]) -> torch.Tensor:
+            if axis is not None:
+                return self._hi_slice(axis, item[0], item[1])
+            r0, r1, c0, c1 = item
+            assert self.z_hi is not None
+            return self.z_hi[r0:r1, c0:c1]
+
+        def host_grid_shape(grid: HostGrid, item: tuple[int, ...]) -> tuple[int, int, int]:
+            if axis is not None:
+                return grid.band_shape(axis, item[0], item[1])
+            return grid.block_shape(*item)
+
+        def host_grid_load(grid: HostGrid, item: tuple[int, ...], out: torch.Tensor) -> None:
+            if axis is not None:
+                grid.load(axis, item[0], item[1], out)
+            else:
+                grid.load_block(*item, out)
+
+        def host_grid_store(grid: HostGrid, item: tuple[int, ...], band: torch.Tensor) -> None:
+            if axis is not None:
+                grid.store(axis, item[0], item[1], band)
+            else:
+                grid.store_block(*item, band)
+
+        if not items:
+            return
+
+        if hi_only:
+            if self.hi_grid is None:
+                for item in items:
+                    work = self._work_tensor(work_shape(item))
+                    unpack_residual_pair_hi_band(
+                        gpu_hi_slice(item), out=work, fmt=self.fmt, backend=self._kernel_backend
+                    )
+                    self.gpu_hi_only_read_bands += 1
+                    yield (*item, work)
+                return
+
+            if self.device.type == "cuda":
+                max_hi = max(
+                    host_grid_shape(self.hi_grid, it)[0]
+                    * host_grid_shape(self.hi_grid, it)[1]
+                    * self.hi_bytes
+                    for it in items
+                )
+                hi_bufs = self._ensure_pool("_hi_buffers", max_hi, ring_buffers(False, self.prefetch_depth))
+                hi_ring = (
+                    BandRing(
+                        self.hi_grid,
+                        axis,
+                        band_rows,
+                        self.device,
+                        write_back=False,
+                        load=True,
+                        buffers=hi_bufs,
+                        prefetch_depth=self.prefetch_depth,
+                    )
+                    if axis is not None
+                    else BlockRing(
+                        self.hi_grid,
+                        items,
+                        self.device,
+                        write_back=False,
+                        load=True,
+                        buffers=hi_bufs,
+                        prefetch_depth=self.prefetch_depth,
+                    )
+                )
+                hi_iter = iter(hi_ring)
+                try:
+                    for *item_parts, z_hi_band in hi_iter:
+                        work = self._work_tensor(work_shape(tuple(item_parts)))
+                        unpack_residual_pair_hi_band(
+                            z_hi_band, out=work, fmt=self.fmt, backend=self._kernel_backend
+                        )
+                        self.gpu_hi_only_read_bands += 1
+                        self.host_hi_h2d_bands += 1
+                        yield (*item_parts, work)
+                finally:
+                    hi_iter.close()
+                return
+
+            if self.device.type != "cpu":
+                raise ValueError(f"a pair stream moves bands to the CPU or to a CUDA device, not {self.device}")
+            for item in items:
+                z_hi_band = torch.empty(host_grid_shape(self.hi_grid, item), dtype=torch.uint8)
+                host_grid_load(self.hi_grid, item, z_hi_band)
+                work = self._work_tensor(work_shape(item))
+                unpack_residual_pair_hi_band(z_hi_band, out=work, fmt=self.fmt, backend=self._kernel_backend)
+                self.gpu_hi_only_read_bands += 1
+                self.host_hi_h2d_bands += 1
+                yield (*item, work)
+            return
+
+        if self.device.type == "cuda":
+            count = ring_buffers(write_back=write_back, prefetch_depth=self.prefetch_depth)
+            max_lo = max(
+                host_grid_shape(self.lo_grid, it)[0]
+                * host_grid_shape(self.lo_grid, it)[1]
+                * self.lo_bytes
+                for it in items
+            )
+            lo_bufs = self._ensure_pool("_lo_buffers", max_lo, count)
+            lo_ring = (
+                BandRing(
+                    self.lo_grid,
+                    axis,
+                    band_rows,
+                    self.device,
+                    write_back=write_back,
+                    load=load,
+                    buffers=lo_bufs,
+                    prefetch_depth=self.prefetch_depth,
+                )
+                if axis is not None
+                else BlockRing(
+                    self.lo_grid,
+                    items,
+                    self.device,
+                    write_back=write_back,
+                    load=load,
+                    buffers=lo_bufs,
+                    prefetch_depth=self.prefetch_depth,
+                )
+            )
+            if self.hi_grid is None:
+                lo_iter = iter(lo_ring)
+                try:
+                    for *item_parts, z_lo_band in lo_iter:
+                        item = tuple(item_parts)
+                        z_hi_slice = gpu_hi_slice(item)
+                        work = self._work_tensor(work_shape(item))
+                        if load:
+                            unpack_residual_pair_band(
+                                z_hi_slice, z_lo_band, out=work, fmt=self.fmt, backend=self._kernel_backend
+                            )
+                            self.pcie_h2d_bands += 1
+                        yield (*item, work)
+                        if write_back:
+                            pack_residual_pair_band(
+                                work, z_hi_slice, z_lo_band, fmt=self.fmt, backend=self._kernel_backend
+                            )
+                            self.pcie_d2h_bands += 1
+                finally:
+                    lo_iter.close()
+                return
+
+            max_hi = max(
+                host_grid_shape(self.hi_grid, it)[0]
+                * host_grid_shape(self.hi_grid, it)[1]
+                * self.hi_bytes
+                for it in items
+            )
+            hi_bufs = self._ensure_pool("_hi_buffers", max_hi, count)
+            hi_ring = (
+                BandRing(
+                    self.hi_grid,
+                    axis,
+                    band_rows,
+                    self.device,
+                    write_back=write_back,
+                    load=load,
+                    buffers=hi_bufs,
+                    prefetch_depth=self.prefetch_depth,
+                )
+                if axis is not None
+                else BlockRing(
+                    self.hi_grid,
+                    items,
+                    self.device,
+                    write_back=write_back,
+                    load=load,
+                    buffers=hi_bufs,
+                    prefetch_depth=self.prefetch_depth,
+                )
+            )
+            hi_iter = iter(hi_ring)
+            lo_iter = iter(lo_ring)
+            try:
+                for hi_entry, lo_entry in lockstep(hi_iter, lo_iter):
+                    item = tuple(lo_entry[:-1])
+                    z_hi_slice = hi_entry[-1]
+                    z_lo_band = lo_entry[-1]
+                    work = self._work_tensor(work_shape(item))
+                    if load:
+                        unpack_residual_pair_band(
+                            z_hi_slice, z_lo_band, out=work, fmt=self.fmt, backend=self._kernel_backend
+                        )
+                        self.pcie_h2d_bands += 1
+                        self.host_hi_h2d_bands += 1
+                    yield (*item, work)
+                    if write_back:
+                        pack_residual_pair_band(
+                            work, z_hi_slice, z_lo_band, fmt=self.fmt, backend=self._kernel_backend
+                        )
+                        self.pcie_d2h_bands += 1
+                        self.host_hi_d2h_bands += 1
+            finally:
+                try:
+                    hi_iter.close()
+                finally:
+                    lo_iter.close()
+            return
+
+        if self.device.type != "cpu":
+            raise ValueError(f"a pair stream moves bands to the CPU or to a CUDA device, not {self.device}")
+        for item in items:
+            z_lo_band = torch.empty(host_grid_shape(self.lo_grid, item), dtype=torch.uint8)
+            if self.hi_grid is None:
+                z_hi_slice = gpu_hi_slice(item)
+            else:
+                z_hi_slice = torch.empty(host_grid_shape(self.hi_grid, item), dtype=torch.uint8)
+                if load:
+                    host_grid_load(self.hi_grid, item, z_hi_slice)
+            work = self._work_tensor(work_shape(item))
+            if load:
+                host_grid_load(self.lo_grid, item, z_lo_band)
+                unpack_residual_pair_band(z_hi_slice, z_lo_band, out=work, fmt=self.fmt, backend=self._kernel_backend)
+                self.pcie_h2d_bands += 1
+                if self.hi_grid is not None:
+                    self.host_hi_h2d_bands += 1
+            yield (*item, work)
+            if write_back:
+                pack_residual_pair_band(work, z_hi_slice, z_lo_band, fmt=self.fmt, backend=self._kernel_backend)
+                host_grid_store(self.lo_grid, item, z_lo_band)
+                self.pcie_d2h_bands += 1
+                if self.hi_grid is not None:
+                    host_grid_store(self.hi_grid, item, z_hi_slice)
+                    self.host_hi_d2h_bands += 1
 
     def bands(
         self,
@@ -152,16 +450,17 @@ class ResidualPairStream(BandStream):
     ) -> Iterator[tuple[int, int, torch.Tensor]]:
         """Yield ``(start, stop, work)`` bands of ``axis`` on ``self.device``.
 
-        Read-only passes (``load=True, write_back=False``) unpack only GPU ``z_hi`` with zero
-        PCIe traffic when ``read_only_hi_bypass`` is enabled unless ``include_residual=True``.
+        Read-only passes (``load=True, write_back=False``) unpack only ``z_hi``
+        when ``read_only_hi_bypass`` is enabled unless ``include_residual=True``.
         """
         band_rows = self.band_rows if band_rows is None else band_rows
         if band_rows < 1:
             raise ValueError(f"band_rows must be positive, got {band_rows}")
+        if axis not in ("rows", "columns"):
+            raise ValueError(f"axis must be 'rows' or 'columns', got {axis!r}")
         if not (load or write_back):
             raise ValueError("a pass that neither loads nor writes back moves nothing")
-        if self.closed or self.z_hi is None:
-            raise RuntimeError("ResidualPairStream is closed")
+        self._ensure_open()
         if self._active:
             raise RuntimeError("a pass of this pair stream is already running: the passes share their buffers")
         self._active = True
@@ -171,62 +470,10 @@ class ResidualPairStream(BandStream):
                 and not write_back
                 and (not include_residual if include_residual is not None else self.read_only_hi_bypass)
             )
-            if hi_only:
-                if axis not in ("rows", "columns"):
-                    raise ValueError(f"axis must be 'rows' or 'columns', got {axis!r}")
-                for start, stop in band_bounds(self._n, band_rows):
-                    work = self._work_view(axis, start, stop)
-                    unpack_residual_pair_hi_band(
-                        self._hi_slice(axis, start, stop), out=work, fmt=self.fmt, backend=self.backend
-                    )
-                    self.gpu_hi_only_read_bands += 1
-                    yield start, stop, work
-                return
-
-            if self.device.type == "cuda":
-                ring = BandRing(
-                    self.lo_grid,
-                    axis,
-                    band_rows,
-                    self.device,
-                    write_back=write_back,
-                    load=load,
-                    buffers=self._lo_pool(band_rows),
-                    prefetch_depth=self.prefetch_depth,
-                )
-                ring_iter = iter(ring)
-                try:
-                    for start, stop, z_lo_band in ring_iter:
-                        z_hi_slice = self._hi_slice(axis, start, stop)
-                        work = self._work_view(axis, start, stop)
-                        if load:
-                            unpack_residual_pair_band(
-                                z_hi_slice, z_lo_band, out=work, fmt=self.fmt, backend=self.backend
-                            )
-                            self.pcie_h2d_bands += 1
-                        yield start, stop, work
-                        if write_back:
-                            pack_residual_pair_band(work, z_hi_slice, z_lo_band, fmt=self.fmt, backend=self.backend)
-                            self.pcie_d2h_bands += 1
-                finally:
-                    ring_iter.close()
-                return
-
-            if self.device.type != "cpu":
-                raise ValueError(f"a pair stream moves bands to the CPU or to a CUDA device, not {self.device}")
-            for start, stop in band_bounds(self._n, band_rows):
-                z_lo_band = torch.empty(self.lo_grid.band_shape(axis, start, stop), dtype=torch.uint8)
-                z_hi_slice = self._hi_slice(axis, start, stop)
-                work = self._work_view(axis, start, stop)
-                if load:
-                    self.lo_grid.load(axis, start, stop, z_lo_band)
-                    unpack_residual_pair_band(z_hi_slice, z_lo_band, out=work, fmt=self.fmt, backend=self.backend)
-                    self.pcie_h2d_bands += 1
-                yield start, stop, work
-                if write_back:
-                    pack_residual_pair_band(work, z_hi_slice, z_lo_band, fmt=self.fmt, backend=self.backend)
-                    self.lo_grid.store(axis, start, stop, z_lo_band)
-                    self.pcie_d2h_bands += 1
+            items = band_bounds(self._n, band_rows)
+            yield from self._iter_items(
+                items, axis=axis, band_rows=band_rows, load=load, write_back=write_back, hi_only=hi_only
+            )
         finally:
             self._active = False
 
@@ -237,23 +484,33 @@ class ResidualPairStream(BandStream):
     @torch.no_grad()
     def read_band(self, axis: str, start: int, stop: int, *, exact: bool = True) -> torch.Tensor:
         """Read one band ``[start, stop)`` along ``axis`` into a fresh contiguous BF16 tensor on ``self.device``."""
-        if self.closed or self.z_hi is None:
-            raise RuntimeError("ResidualPairStream is closed")
+        self._ensure_open()
         if self._active:
             raise RuntimeError("a pass of this pair stream is already running: the passes share their buffers")
         band_shape = self.lo_grid.band_shape(axis, start, stop)
         out_shape = (stop - start, self._n, _C) if axis == "rows" else (self._n, stop - start, _C)
         out = torch.empty(out_shape, dtype=torch.bfloat16, device=self.device)
-        z_hi_slice = self._hi_slice(axis, start, stop)
+        if self.hi_grid is None:
+            z_hi_slice = self._hi_slice(axis, start, stop)
+            hi_done = None
+        else:
+            z_hi_slice = torch.empty(self.hi_grid.band_shape(axis, start, stop), dtype=torch.uint8, device=self.device)
+            hi_done = self.hi_grid.load(axis, start, stop, z_hi_slice)
         if not exact and self.read_only_hi_bypass:
-            unpack_residual_pair_hi_band(z_hi_slice, out=out, fmt=self.fmt, backend=self.backend)
+            if hi_done is not None:
+                torch.cuda.current_stream(self.device).wait_event(hi_done)
+                self.host_hi_h2d_bands += 1
+            unpack_residual_pair_hi_band(z_hi_slice, out=out, fmt=self.fmt, backend=self._kernel_backend)
             self.gpu_hi_only_read_bands += 1
             return out
         z_lo_band = torch.empty(band_shape, dtype=torch.uint8, device=self.device)
         done = self.lo_grid.load(axis, start, stop, z_lo_band)
+        if hi_done is not None:
+            torch.cuda.current_stream(self.device).wait_event(hi_done)
+            self.host_hi_h2d_bands += 1
         if done is not None:
             torch.cuda.current_stream(self.device).wait_event(done)
-        unpack_residual_pair_band(z_hi_slice, z_lo_band, out=out, fmt=self.fmt, backend=self.backend)
+        unpack_residual_pair_band(z_hi_slice, z_lo_band, out=out, fmt=self.fmt, backend=self._kernel_backend)
         self.pcie_h2d_bands += 1
         return out
 
@@ -264,8 +521,33 @@ class ResidualPairStream(BandStream):
             out[start:stop].copy_(band)
         return out
 
-    def blocks(self, blocks, *, load: bool = True, write_back: bool = True):
-        raise NotImplementedError("ResidualPairStream does not support block or tile schedules")
+    def blocks(
+        self,
+        blocks,
+        *,
+        load: bool = True,
+        write_back: bool = True,
+        include_residual: bool | None = None,
+    ):
+        """Yield ``(r0, r1, c0, c1, block)`` sub-blocks of the residual pair grid."""
+        if not (load or write_back):
+            raise ValueError("a pass that neither loads nor writes back moves nothing")
+        self._ensure_open()
+        if self._active:
+            raise RuntimeError("a pass of this pair stream is already running: the passes share their buffers")
+        block_list = [tuple(block) for block in blocks]
+        self._active = True
+        try:
+            hi_only = bool(
+                load
+                and not write_back
+                and (not include_residual if include_residual is not None else self.read_only_hi_bypass)
+            )
+            yield from self._iter_items(
+                block_list, axis=None, band_rows=None, load=load, write_back=write_back, hi_only=hi_only
+            )
+        finally:
+            self._active = False
 
     @torch.no_grad()
     def initialize_from_zeros(self, band_rows: int | None = None) -> None:
@@ -321,10 +603,15 @@ class ResidualPairStream(BandStream):
         try:
             self.lo_grid.close()
         finally:
-            self.z_hi = None
-            self._lo_buffers = []
-            self._work_buf = None
-            self._closed = True
+            try:
+                if self.hi_grid is not None:
+                    self.hi_grid.close()
+            finally:
+                self.z_hi = None
+                self._lo_buffers = []
+                self._hi_buffers = []
+                self._work_buf = None
+                self._closed = True
 
     def __enter__(self) -> ResidualPairStream:
         return self

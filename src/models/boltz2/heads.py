@@ -36,7 +36,7 @@ from src.models.boltz2.embedders import contact_conditioning, relative_position_
 from src.models.boltz2.trunk import PARITY_POLICY, pairformer, streamed_pairformer
 from src.models.boltz2.weights import native_boundaries
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
-from src.runtime.host_grid import HostGrid, lockstep
+from src.runtime.host_grid import HostGrid, HostSlabs, lockstep
 from src.runtime.pair_stream import PairStream
 from src.runtime.policy import FastPolicy
 
@@ -66,7 +66,16 @@ def confidence_init(params, s_inputs, s, z, x_pred, feats, *, band_rows: int | N
     p = params.scope(CONFIDENCE)
     s_inputs = _ln(p, "s_inputs_norm", s_inputs)
     s = _ln(p, "s_norm", s) + _linear(p, "s_input_to_s", s_inputs)
-    x_repr = torch.bmm(feats["token_to_rep_atom"].float(), x_pred)
+    rep_mat = feats["token_to_rep_atom"]
+    n_tok = rep_mat.shape[1]
+    x_repr = torch.empty(
+        (rep_mat.shape[0], n_tok, x_pred.shape[-1]),
+        dtype=torch.promote_types(torch.float32, x_pred.dtype),
+        device=x_pred.device,
+    )
+    for t0 in range(0, n_tok, 256):
+        t1 = min(t0 + 256, n_tok)
+        x_repr[:, t0:t1, :] = torch.bmm(rep_mat[:, t0:t1, :].float(), x_pred)
     d = torch.cdist(x_repr, x_repr)
     boundaries = native_boundaries().to(d.device)
     to_z = _linear(p, "s_to_z", s_inputs)[0]
@@ -131,7 +140,13 @@ def frame_mask(pred_atom_coords, feats, multiplicity: int = 1):
     chain of 3 or more atoms takes each atom's two nearest atoms as its frame. Returns ``[B, M, N]``."""
     frames_idx_true = feats["frames_idx"]
     asym_id_token = feats["asym_id"]
-    asym_id_atom = torch.bmm(feats["atom_to_token"].float(), asym_id_token.unsqueeze(-1).float()).squeeze(-1)
+    a2t = feats["atom_to_token"]
+    n_atoms = a2t.shape[1]
+    asym_tok_f = asym_id_token.unsqueeze(-1).float()
+    asym_id_atom = torch.empty((a2t.shape[0], n_atoms), dtype=torch.float32, device=a2t.device)
+    for a0 in range(0, n_atoms, 2048):
+        a1 = min(a0 + 2048, n_atoms)
+        asym_id_atom[:, a0:a1] = torch.bmm(a2t[:, a0:a1, :].float(), asym_tok_f).squeeze(-1)
     count, _, _ = pred_atom_coords.shape
     coords = pred_atom_coords.reshape(count // multiplicity, multiplicity, -1, 3)
     frames = frames_idx_true.clone().repeat_interleave(multiplicity, 0).reshape(count // multiplicity, multiplicity,
@@ -184,31 +199,44 @@ def compute_ptms(logits, x_preds, feats, multiplicity: int = 1, *, tm_expected=N
     maski = frame_mask(x_preds, feats, multiplicity)
     maski = maski.reshape(-1, maski.shape[-1])
     mask_pad = feats["token_pad_mask"].repeat_interleave(multiplicity, 0)
-    pad_pair = mask_pad[:, None, :] * mask_pad[:, :, None]
     asym_id = feats["asym_id"].repeat_interleave(multiplicity, 0)
-    other_chain = asym_id[:, None, :] != asym_id[:, :, None]
-    pair_mask_ptm = maski[:, :, None] * mask_pad[:, None, :] * mask_pad[:, :, None]
-    pair_mask_iptm = maski[:, :, None] * other_chain * pad_pair
     if tm_expected is None:
         tm_value = _tm_value(feats, logits.shape[-1], logits.device, multiplicity)
         tm_expected = torch.sum(F.softmax(logits, dim=-1) * tm_value, dim=-1)
-    ptm = _masked_max(tm_expected, pair_mask_ptm)
-    iptm = _masked_max(tm_expected, pair_mask_iptm)
+    _, n, _ = tm_expected.shape
+    row_chunk = min(1024, max(1, n))
     token_type = feats["mol_type"].repeat_interleave(multiplicity, 0)
     ligand = (token_type == NONPOLYMER).float()
     protein = (token_type == PROTEIN).float()
-    ligand_mask = (maski[:, :, None] * other_chain * pad_pair
-                   * (ligand[:, :, None] * protein[:, None, :] + protein[:, :, None] * ligand[:, None, :]))
-    protein_mask = maski[:, :, None] * other_chain * pad_pair * (protein[:, :, None] * protein[:, None, :])
-    ligand_iptm = _masked_max(tm_expected, ligand_mask)
-    protein_iptm = _masked_max(tm_expected, protein_mask)
     chains = torch.unique(asym_id).tolist()
-    pair_chains = {}
-    for idx1 in chains:
-        pair_chains[idx1] = {}
-        for idx2 in chains:
-            mask = maski[:, :, None] * (asym_id[:, None, :] == idx1) * (asym_id[:, :, None] == idx2) * pad_pair
-            pair_chains[idx1][idx2] = _masked_max(tm_expected, mask)
+
+    def _max_band(best: torch.Tensor | None, tm_band: torch.Tensor, mask_band: torch.Tensor) -> torch.Tensor:
+        row_vals = torch.sum(tm_band * mask_band, dim=-1) / (torch.sum(mask_band, dim=-1) + 1e-5)
+        chunk_best = row_vals.amax(dim=1)
+        return chunk_best if best is None else torch.maximum(best, chunk_best)
+
+    ptm = iptm = ligand_iptm = protein_iptm = None
+    pair_chains: dict = {idx1: {idx2: None for idx2 in chains} for idx1 in chains}
+    for r0 in range(0, n, row_chunk):
+        r1 = min(r0 + row_chunk, n)
+        tm_b = tm_expected[:, r0:r1, :]
+        mi_b = maski[:, r0:r1, None]
+        mp_b = mask_pad[:, r0:r1, None] * mask_pad[:, None, :]
+        asym_r = asym_id[:, r0:r1, None]
+        other_b = asym_r != asym_id[:, None, :]
+        ptm = _max_band(ptm, tm_b, mi_b * mp_b)
+        iptm_mask_b = mi_b * other_b * mp_b
+        iptm = _max_band(iptm, tm_b, iptm_mask_b)
+        lig_col_b = ligand[:, r0:r1, None] * protein[:, None, :] + protein[:, r0:r1, None] * ligand[:, None, :]
+        ligand_iptm = _max_band(ligand_iptm, tm_b, iptm_mask_b * lig_col_b)
+        prot_col_b = protein[:, r0:r1, None] * protein[:, None, :]
+        protein_iptm = _max_band(protein_iptm, tm_b, iptm_mask_b * prot_col_b)
+        for idx1 in chains:
+            base_1 = mi_b * (asym_r == idx1) * mp_b
+            for idx2 in chains:
+                pair_chains[idx1][idx2] = _max_band(
+                    pair_chains[idx1][idx2], tm_b, base_1 * (asym_id[:, None, :] == idx2)
+                )
     return ptm, iptm, ligand_iptm, protein_iptm, pair_chains
 
 
@@ -233,8 +261,7 @@ def confidence_heads(params, s, z, x_pred, d, feats, pred_distogram_logits=None,
     ``logits_out``, when given, maps ``"pae_logits"`` and ``"pde_logits"`` to ``[1, N, N, bins]`` tensors, for example
     rows of host memory, that receive the logits band by band; without it they are made on the device."""
     p = params.scope(f"{CONFIDENCE}.confidence_heads")
-    same_chain = (feats["asym_id"].unsqueeze(-1) == feats["asym_id"].unsqueeze(-2))[0]
-    same, other = same_chain.float().unsqueeze(-1), (~same_chain).float().unsqueeze(-1)
+    asym = feats["asym_id"][0]
     n, device = bands.size(z), s.device
     num_bins = p.get("to_pae_inter_logits.weight").shape[0]
     tm_value = _tm_value(feats, num_bins, device)[0, 0, 0]
@@ -243,14 +270,16 @@ def confidence_heads(params, s, z, x_pred, d, feats, pred_distogram_logits=None,
         key: torch.empty((1, n, n, num_bins), device=device) for key in HOST_KEYS}
     for start, stop, rows, columns in bands.rows_and_columns(z, band_rows, device):
         band = slice(start, stop)
+        same_b = (asym[band, None] == asym[None, :]).float().unsqueeze(-1)
+        other_b = 1.0 - same_b
         rows, columns = rows.float(), columns.float()
-        pae_logits = (_linear(p, "to_pae_inter_logits", rows) * other[band]
-                      + _linear(p, "to_pae_intra_logits", rows) * same[band])
+        pae_logits = (_linear(p, "to_pae_inter_logits", rows) * other_b
+                      + _linear(p, "to_pae_intra_logits", rows) * same_b)
         zz = (rows + columns.transpose(0, 1)).contiguous()
         del rows, columns
-        pde_logits = (_linear(p, "to_pde_inter_logits", zz) * other[band]
-                      + _linear(p, "to_pde_intra_logits", zz) * same[band])
-        del zz
+        pde_logits = (_linear(p, "to_pde_inter_logits", zz) * other_b
+                      + _linear(p, "to_pde_intra_logits", zz) * same_b)
+        del zz, same_b, other_b
         pae[0, band] = aggregated_metric(pae_logits, end=PAE_PDE_END)
         pde[0, band] = aggregated_metric(pde_logits, end=PAE_PDE_END)
         tm_expected[0, band] = torch.sum(F.softmax(pae_logits, dim=-1) * tm_value, dim=-1)
@@ -264,19 +293,35 @@ def confidence_heads(params, s, z, x_pred, d, feats, pred_distogram_logits=None,
     plddt = aggregated_metric(plddt_logits)
     pad = feats["token_pad_mask"]
     complex_plddt = (plddt * pad).sum(dim=-1) / pad.sum(dim=-1)
-    is_contact = (d < CONTACT_DISTANCE).float()
-    different_chain = (feats["asym_id"].unsqueeze(-1) != feats["asym_id"].unsqueeze(-2)).float()
-    interface = torch.max(is_contact * different_chain * (1 - is_ligand).unsqueeze(-1), dim=-1).values
+    prob_contact = contact_mass(pred_distogram_logits) if contact is None else contact
+    asym_full = feats["asym_id"]
+    step = band_rows or min(1024, max(1, n))
+    interface = torch.empty((1, n), device=device, dtype=torch.float32)
+    c_idx = torch.arange(n, device=device)[None, :]
+    pde_num = torch.zeros(1, device=device, dtype=pde.dtype)
+    pde_den = torch.zeros(1, device=device, dtype=pde.dtype)
+    ipde_num = torch.zeros(1, device=device, dtype=pde.dtype)
+    ipde_den = torch.zeros(1, device=device, dtype=pde.dtype)
+    for r0 in range(0, n, step):
+        r1 = min(r0 + step, n)
+        asym_diff_b = (asym_full[:, r0:r1, None] != asym_full[:, None, :]).float()
+        interface[:, r0:r1] = (
+            (d[:, r0:r1] < CONTACT_DISTANCE).float() * asym_diff_b * (1 - is_ligand)[:, r0:r1, None]
+        ).amax(dim=-1)
+        r_idx = torch.arange(r0, r1, device=device)[:, None]
+        off_diag = (r_idx != c_idx).to(pad.dtype)[None]
+        pad_b = pad[:, r0:r1, None] * pad[:, None, :] * off_diag
+        pm_b = pad_b * prob_contact[:, r0:r1]
+        pde_num = pde_num + (pde[:, r0:r1] * pm_b).sum(dim=(1, 2))
+        pde_den = pde_den + pm_b.sum(dim=(1, 2))
+        ip_b = pm_b * asym_diff_b
+        ipde_num = ipde_num + (pde[:, r0:r1] * ip_b).sum(dim=(1, 2))
+        ipde_den = ipde_den + ip_b.sum(dim=(1, 2))
     non_interface = (1 - interface) * (1 - is_ligand)
     weight = is_ligand * LIGAND_WEIGHT + interface * INTERFACE_WEIGHT + non_interface * NON_INTERFACE_WEIGHT
     complex_iplddt = (plddt * pad * weight).sum(dim=-1) / torch.sum(pad * weight, dim=-1)
-
-    prob_contact = contact_mass(pred_distogram_logits) if contact is None else contact
-    pad_pair = pad.unsqueeze(-1) * pad.unsqueeze(-2) * (1 - torch.eye(pad.shape[1], device=pad.device).unsqueeze(0))
-    pair_mask = pad_pair * prob_contact
-    complex_pde = (pde * pair_mask).sum(dim=(1, 2)) / pair_mask.sum(dim=(1, 2))
-    interface_pair = pair_mask * (feats["asym_id"].unsqueeze(-1) != feats["asym_id"].unsqueeze(-2))
-    complex_ipde = (pde * interface_pair).sum(dim=(1, 2)) / (interface_pair.sum(dim=(1, 2)) + 1e-5)
+    complex_pde = pde_num / pde_den
+    complex_ipde = ipde_num / (ipde_den + 1e-5)
     out = dict(pde_logits=pde_logits, plddt_logits=plddt_logits, resolved_logits=resolved_logits, pde=pde,
                plddt=plddt, complex_plddt=complex_plddt, complex_iplddt=complex_iplddt, complex_pde=complex_pde,
                complex_ipde=complex_ipde, pae_logits=pae_logits, pae=pae)
@@ -306,7 +351,8 @@ def _concat(outs: list[dict], keys, host: dict) -> dict:
 
 @torch.no_grad()
 def confidence(params, s_inputs, s, z, x_pred, feats, pred_distogram_logits, pairformer: Callable, probe=None, *,
-               contact=None, band_rows: int | None = None, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH):
+               contact=None, band_rows: int | None = None, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
+               trimul_tiles: bool = False):
     """The confidence module one sample at a time. ``pairformer(s, z, mask, pair_mask)`` runs its 8 blocks and
     returns ``(s, z)``. ``x_pred`` is ``[M, A, 3]`` and ``pred_distogram_logits`` ``[1, N, N, bins]``, or ``None``
     with ``contact``, the distogram's contact mass ``[1, N, N]`` (:func:`contact_mass`). ``z`` is the trunk pair
@@ -328,14 +374,18 @@ def confidence(params, s_inputs, s, z, x_pred, feats, pred_distogram_logits, pai
     n = bands.size(z)
     num_bins = params.scope(f"{CONFIDENCE}.confidence_heads").get("to_pae_inter_logits.weight").shape[0]
     host = {key: torch.empty((samples, n, n, num_bins), device="cpu") for key in HOST_KEYS}
-    outs, keys, grid = [], None, None
+    outs, keys, grid, slabs = [], None, None, None
     try:
         if getattr(pairformer, "streamed", False):
             # One host grid holds every sample's confidence pair in turn, so its pages are locked once.
             grid = HostGrid(n, bands.channels(z), pairformer.dtype, pin=s.device.type == "cuda")
+            if trimul_tiles and getattr(pairformer, "backend", "triton") == "triton":
+                slabs = HostSlabs(n, bands.channels(z), pairformer.dtype, pin=s.device.type == "cuda")
         for sample in range(samples):
             x = x_pred[sample:sample + 1]
-            stream = None if grid is None else PairStream(grid, s.device, band_rows or n, prefetch_depth=prefetch_depth)
+            stream = None if grid is None else PairStream(
+                grid, s.device, band_rows or n, prefetch_depth=prefetch_depth, slabs=slabs
+            )
             s_c, z_c, mask, pair_mask, d = confidence_init(params, s_inputs, s, z, x, feats, band_rows=band_rows,
                                                            dtype=getattr(pairformer, "dtype", None), out=stream)
             mark("init", sample)
@@ -348,6 +398,8 @@ def confidence(params, s_inputs, s, z, x_pred, feats, pred_distogram_logits, pai
             outs.append(out)
             mark("heads", sample)
     finally:
+        if slabs is not None:
+            slabs.close()
         if grid is not None:
             grid.close()
     merged = _concat(outs, keys, host)
@@ -375,7 +427,7 @@ def confidence_pairformer(params, *, num_blocks: int = 8, policy: FastPolicy = P
         s, z = pairformer(params, s, z, mask, pair_mask, scope=scope, num_blocks=num_blocks, policy=policy,
                           inplace=True)
         return s.float(), z
-    run.dtype, run.streamed = policy.dtype, streamed
+    run.dtype, run.streamed, run.backend = policy.dtype, streamed, policy.backend
     return run
 
 

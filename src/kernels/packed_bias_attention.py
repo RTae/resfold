@@ -292,6 +292,58 @@ class PackedTieredBias:
     def n_pad(self) -> int:
         return self.u2_base.n_pad if self.u2_base is not None else self.int4_base.n_pad  # type: ignore[union-attr]
 
+    @classmethod
+    def from_validated(
+        cls,
+        template: PackedTieredBias,
+        *,
+        u2_base: PackedU2MaxBias | None,
+        int4_base: PackedInt4Bias | None,
+        head_tier: torch.Tensor,
+        head_slot: torch.Tensor,
+    ) -> PackedTieredBias:
+        """Construct a staged copy on another device without device-syncing metadata validation."""
+        if not isinstance(template, cls):
+            raise TypeError(f"template must be PackedTieredBias, got {type(template).__name__}")
+        if (u2_base is None) != (template.u2_base is None) or (int4_base is None) != (template.int4_base is None):
+            raise ValueError("staged u2_base/int4_base presence must match template")
+        if head_tier.dtype != torch.uint8 or tuple(head_tier.shape) != tuple(template.head_tier.shape):
+            raise ValueError(
+                f"head_tier must be uint8 {tuple(template.head_tier.shape)}, got {head_tier.dtype} {tuple(head_tier.shape)}"
+            )
+        if head_slot.dtype != torch.int32 or tuple(head_slot.shape) != tuple(template.head_slot.shape):
+            raise ValueError(
+                f"head_slot must be int32 {tuple(template.head_slot.shape)}, got {head_slot.dtype} {tuple(head_slot.shape)}"
+            )
+        dev = head_tier.device
+        if head_slot.device != dev:
+            raise ValueError("head_tier and head_slot must share a device")
+        if u2_base is not None:
+            if not isinstance(u2_base, PackedU2MaxBias) or u2_base.codes.device != dev:
+                raise ValueError("u2_base must be PackedU2MaxBias sharing device with head_tier")
+            assert template.u2_base is not None
+            if u2_base.n != template.n or u2_base.num_heads != template.u2_base.num_heads or u2_base.n_pad != template.u2_base.n_pad:
+                raise ValueError("u2_base geometry does not match template")
+        if int4_base is not None:
+            if not isinstance(int4_base, PackedInt4Bias) or int4_base.codes.device != dev:
+                raise ValueError("int4_base must be PackedInt4Bias sharing device with head_tier")
+            assert template.int4_base is not None
+            if (
+                int4_base.n != template.n
+                or int4_base.num_heads != template.int4_base.num_heads
+                or int4_base.n_pad != template.int4_base.n_pad
+            ):
+                raise ValueError("int4_base geometry does not match template")
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "u2_base", u2_base)
+        object.__setattr__(obj, "int4_base", int4_base)
+        object.__setattr__(obj, "head_tier", head_tier)
+        object.__setattr__(obj, "head_slot", head_slot)
+        object.__setattr__(obj, "n", template.n)
+        object.__setattr__(obj, "_u2_identity", getattr(template, "_u2_identity"))
+        object.__setattr__(obj, "_i4_identity", getattr(template, "_i4_identity"))
+        return obj
+
     @property
     def nbytes(self) -> int:
         total = int(self.head_tier.nbytes + self.head_slot.nbytes)
@@ -409,14 +461,19 @@ def pack_int4_bias_rows(
         raise ValueError(f"out_codes must be 3D uint8, got {tuple(out_codes.shape)} {out_codes.dtype}")
     if out_scale.ndim != 3 or out_scale.dtype != torch.float16:
         raise ValueError(f"out_scale must be 3D float16, got {tuple(out_scale.shape)} {out_scale.dtype}")
-    n_pad = out_codes.shape[1]
+    if out_codes.ndim != 3:
+        raise ValueError(f"out_codes must be 3D [H, rows, N_pad//2], got {tuple(out_codes.shape)}")
+    n_pad = out_codes.shape[2] * 2
+    out_rows = out_codes.shape[1]
     if n_pad < n or n_pad % PACKED_BIAS_GROUP != 0:
         raise ValueError(f"out_codes N_pad={n_pad} must be a multiple of {PACKED_BIAS_GROUP} and >= N={n}")
-    if tuple(out_codes.shape) != (h, n_pad, n_pad // 2):
-        raise ValueError(f"out_codes must be ({h}, {n_pad}, {n_pad // 2}), got {tuple(out_codes.shape)}")
-    if tuple(out_scale.shape) != (h, n_pad, n_pad // PACKED_BIAS_GROUP):
+    if out_rows < row_stop:
+        raise ValueError(f"out_codes rows={out_rows} must be >= row_stop={row_stop}")
+    if tuple(out_codes.shape) != (h, out_rows, n_pad // 2):
+        raise ValueError(f"out_codes must be ({h}, {out_rows}, {n_pad // 2}), got {tuple(out_codes.shape)}")
+    if tuple(out_scale.shape) != (h, out_rows, n_pad // PACKED_BIAS_GROUP):
         raise ValueError(
-            f"out_scale must be ({h}, {n_pad}, {n_pad // PACKED_BIAS_GROUP}), got {tuple(out_scale.shape)}"
+            f"out_scale must be ({h}, {out_rows}, {n_pad // PACKED_BIAS_GROUP}), got {tuple(out_scale.shape)}"
         )
     if not (bias_rows.device == out_codes.device == out_scale.device):
         raise ValueError("bias_rows, out_codes and out_scale must share a device")
@@ -540,12 +597,17 @@ def pack_u2max_and_residual_rows(
         raise ValueError(f"out_hi must be 3D bfloat16, got {tuple(out_hi.shape)} {out_hi.dtype}")
     if out_step.ndim != 3 or out_step.dtype != torch.bfloat16:
         raise ValueError(f"out_step must be 3D bfloat16, got {tuple(out_step.shape)} {out_step.dtype}")
-    n_pad = out_codes.shape[1]
+    if out_codes.ndim != 3:
+        raise ValueError(f"out_codes must be 3D [H, rows, N_pad//4], got {tuple(out_codes.shape)}")
+    n_pad = out_codes.shape[2] * 4
+    out_rows = out_codes.shape[1]
     if n_pad < n or n_pad % PACKED_BIAS_GROUP != 0:
         raise ValueError(f"out_codes N_pad={n_pad} must be a multiple of {PACKED_BIAS_GROUP} and >= N={n}")
-    if tuple(out_codes.shape) != (h, n_pad, n_pad // 4):
-        raise ValueError(f"out_codes must be ({h}, {n_pad}, {n_pad // 4}), got {tuple(out_codes.shape)}")
-    expected_stat = (h, n_pad, n_pad // PACKED_BIAS_GROUP)
+    if out_rows < row_stop:
+        raise ValueError(f"out_codes rows={out_rows} must be >= row_stop={row_stop}")
+    if tuple(out_codes.shape) != (h, out_rows, n_pad // 4):
+        raise ValueError(f"out_codes must be ({h}, {out_rows}, {n_pad // 4}), got {tuple(out_codes.shape)}")
+    expected_stat = (h, out_rows, n_pad // PACKED_BIAS_GROUP)
     if tuple(out_hi.shape) != expected_stat:
         raise ValueError(f"out_hi must be {expected_stat}, got {tuple(out_hi.shape)}")
     if tuple(out_step.shape) != expected_stat:

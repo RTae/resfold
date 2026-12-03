@@ -25,7 +25,13 @@ from src.kernels.packed_bias_attention import PackedBlockBias, packed_bias_atten
 from src.kernels.projection import fixed_tile_projection
 from src.ops.weights import PairBiasAttentionWeights, PairLogitsWeights
 
-__all__ = ["flash_self_attention", "pair_bias_attention", "project_pair_bias", "project_pair_logits"]
+__all__ = [
+    "PairBiasAttentionBands",
+    "flash_self_attention",
+    "pair_bias_attention",
+    "project_pair_bias",
+    "project_pair_logits",
+]
 
 
 def _check_mask_mode(mask_mode: str):
@@ -92,6 +98,66 @@ def pair_bias_attention(single, seq_mask, pair_logits, w: PairBiasAttentionWeigh
                     key_mask=seq_mask.to(torch.bool)[None], mask_mode="additive",
                     mask_value=ADDITIVE_MASK_VALUE, backend=backend, out=by_head(out))
     return gated_projection(out, gate, w.output, residual=single, out=single, backend=backend)
+
+
+class PairBiasAttentionBands:
+    """Apply pair-biased single attention band by band without storing ``[H, N, N]`` logits."""
+
+    def __init__(
+        self,
+        single: torch.Tensor,
+        seq_mask: torch.Tensor,
+        w: PairBiasAttentionWeights,
+        *,
+        backend: str,
+        fast_variance: bool,
+        mask_mode: str,
+    ) -> None:
+        _check_mask_mode(mask_mode)
+        heads = w.num_heads
+        hd = w.q.shape[1]
+        dim = hd // heads
+        w_qkvg = torch.cat([w.q, w.k, w.v, w.gate], dim=1).to(single.dtype).contiguous()
+        # Only q has a bias. Adding zero to the others leaves their rounding unchanged.
+        b = w.q_bias.to(single.dtype)
+        b = torch.cat([b, b.new_zeros(3 * hd)])
+        proj = layer_norm_linear(
+            single, w.norm_scale, w.norm_offset, w_qkvg, bias=b, fast_variance=fast_variance, backend=backend
+        )
+        q, k, v, gate = proj.split(hd, dim=-1)
+        by_head = lambda t: t.unflatten(-1, (heads, dim)).permute(1, 0, 2)[None]  # noqa: E731
+        self._single = single
+        self._q = by_head(q)
+        self._k = by_head(k)
+        self._v = by_head(v)
+        self._gate = gate
+        self._key_mask = seq_mask.to(torch.bool)[None]
+        self._out = torch.empty((single.shape[0], hd), device=single.device, dtype=single.dtype)
+        self._out_by_head = by_head(self._out)
+        self._w_output = w.output
+        self._backend = backend
+
+    def add(self, start: int, stop: int, pair_logits_band: torch.Tensor) -> None:
+        """Accumulate one query row band of pair logits into the output buffer."""
+        if stop <= start:
+            return
+        flash_attention(
+            self._q[:, :, start:stop, :],
+            self._k,
+            self._v,
+            bias=pair_logits_band[None],
+            key_mask=self._key_mask,
+            mask_mode="additive",
+            mask_value=ADDITIVE_MASK_VALUE,
+            backend=self._backend,
+            out=self._out_by_head[:, :, start:stop, :],
+        )
+
+    def finish(self) -> torch.Tensor:
+        """Apply output gating and residual connection to ``single``."""
+        return gated_projection(
+            self._out, self._gate, self._w_output, residual=self._single, out=self._single, backend=self._backend
+        )
 
 
 def _tf32_allowed() -> bool:

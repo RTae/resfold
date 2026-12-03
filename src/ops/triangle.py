@@ -93,7 +93,7 @@ def attention_tile_keywords(tile, dtype):
 
 def triangle_attention(act, pair_mask, w: TriangleAttentionWeights, *, transpose: bool, band_rows: int,
                        backend: str, fast_variance: bool, key_mask_swapped: bool, bias_from_untransposed: bool,
-                       mask_mode: str):
+                       mask_mode: str, cute_fp16: str | dict | None = None):
     """``act += TriangleAttention(act)`` in bands of ``band_rows`` rows, or of columns when ``transpose``.
 
     ``key_mask_swapped``, ``bias_from_untransposed`` and ``mask_mode`` name a model's conventions:
@@ -116,7 +116,7 @@ def triangle_attention(act, pair_mask, w: TriangleAttentionWeights, *, transpose
     n = act.shape[0]
     attn = TriangleAttentionBands(pair_mask, w, dtype=act.dtype, backend=backend, fast_variance=fast_variance,
                                   key_mask_swapped=key_mask_swapped, bias_from_untransposed=bias_from_untransposed,
-                                  mask_mode=mask_mode)
+                                  mask_mode=mask_mode, cute_fp16=cute_fp16)
     # The bias comes from the untransposed act (modules.py:225-228), before any band is updated.
     bias = attn.new_bias(n, act.device)
     attn.bias_rows(act, bias, 0)
@@ -139,7 +139,8 @@ class TriangleAttentionBands:
     """
 
     def __init__(self, pair_mask, w: TriangleAttentionWeights, *, dtype, backend: str, fast_variance: bool,
-                 key_mask_swapped: bool, bias_from_untransposed: bool, mask_mode: str):
+                 key_mask_swapped: bool, bias_from_untransposed: bool, mask_mode: str,
+                 cute_fp16: str | dict | None = None):
         if not isinstance(key_mask_swapped, bool):
             raise NotImplementedError(f"the key mask is AF3's swapped one (key_mask_swapped=True) or OpenFold3's "
                                       f"(key_mask_swapped=False), got {key_mask_swapped!r}")
@@ -161,8 +162,12 @@ class TriangleAttentionBands:
         self.key_mask_swapped = key_mask_swapped
         self.bias_from_untransposed = bias_from_untransposed
         self._cute_fp16 = _resolve_cute_fp16(
-            attention_cute_fp16, dtype=dtype, dim=self.dim, backend=backend,
-            mask_mode=mask_mode, bias_from_untransposed=bias_from_untransposed,
+            attention_cute_fp16 if cute_fp16 is None else cute_fp16,
+            dtype=dtype,
+            dim=self.dim,
+            backend=backend,
+            mask_mode=mask_mode,
+            bias_from_untransposed=bias_from_untransposed,
         )
         if key_mask_swapped:
             self.key_mask = pair_mask.transpose(0, 1).to(torch.bool)  # modules.py:222: swapped, never swapped back

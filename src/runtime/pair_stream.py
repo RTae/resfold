@@ -52,16 +52,17 @@ from src.kernels.triangle_multiplication import TriangleMultiplicationStages
 from src.ops import msa as msa_ops
 from src.ops import transition as transition_ops
 from src.ops import triangle as triangle_ops
-from src.ops.attention import project_pair_logits
+from src.ops.attention import PairBiasAttentionBands, project_pair_logits
 from src.ops.weights import (
     MSAAttentionWeights,
     OuterProductMeanWeights,
+    PairBiasAttentionWeights,
     PairLogitsWeights,
     TransitionWeights,
     TriangleAttentionWeights,
     TriangleMultiplicationWeights,
 )
-from src.runtime.constants import DEFAULT_PREFETCH_DEPTH, STAGING_BUFFERS, TILE_HALVES
+from src.runtime.constants import DEFAULT_PREFETCH_DEPTH, GIB, STAGING_BUFFERS, TILE_HALVES
 from src.runtime.host_grid import (
     BandRing,
     BlockRing,
@@ -75,8 +76,8 @@ from src.runtime.host_grid import (
 from src.runtime.resfold import BandStream
 
 __all__ = ["PairLogits", "PairStream", "TriangleBias", "TriangleOperand", "WholeFromBands", "feed", "msa_attention",
-           "outer_product_mean", "pair_logits", "tile_halves", "transition", "triangle_attention",
-           "triangle_multiplication"]
+           "outer_product_mean", "pair_bias_attention", "pair_logits", "tile_halves", "transition",
+           "triangle_attention", "triangle_multiplication"]
 
 
 class PairStream(BandStream):
@@ -127,6 +128,10 @@ class PairStream(BandStream):
     @property
     def dtype(self) -> torch.dtype:
         return self.grid.dtype
+
+    def copy_stream(self, kind: str):
+        """Return the asynchronous CUDA copy stream for ``'load'`` or ``'store'`` transfers."""
+        return self.grid.stream(kind, self.device)
 
     def _pool(self, band_rows: int) -> list[torch.Tensor]:
         return self._values(min(band_rows, self.n) * self.n * self.channels)
@@ -231,7 +236,8 @@ def _in_place_on_whole(stream: BandStream, operation, after_band=None) -> BandSt
 
 def triangle_multiplication(stream: PairStream, pair_mask, w: TriangleMultiplicationWeights, *, outgoing: bool,
                             band_rows: int | None, contraction: str, backend: str, fast_variance: bool,
-                            operand=None, after_band=None, slabs: HostSlabs | None = None):
+                            operand=None, after_band=None, slabs: HostSlabs | None = None,
+                            tile_a_budget_gib: float | None = None):
     """``act += TriangleMultiplication(act)`` (``ops.triangle.triangle_multiplication``) on a grid in host memory.
 
     The read-only pass builds operand ``b`` for the whole grid from bands of the stream's rows. The update
@@ -245,7 +251,8 @@ def triangle_multiplication(stream: PairStream, pair_mask, w: TriangleMultiplica
     (:func:`_tiles`), with chain none: it keeps ``b`` in ``slabs`` and needs no whole ``b`` on the device. It takes the
     Triton contraction only, and no ``operand`` and no ``after_band``, as a chained round trip builds a whole tensor on
     the device. ``band_rows`` is then ``None`` or the slabs' tokens. On the PyTorch backend it computes on the whole grid,
-    as the bands do.
+    as the bands do. ``tile_a_budget_gib`` splits the held operand ``a`` into enough aligned parts so ``a`` fits
+    within the given GiB budget.
     """
     if not isinstance(fast_variance, bool):
         raise TypeError(f"fast_variance must be True or False, got {fast_variance!r}")
@@ -253,9 +260,20 @@ def triangle_multiplication(stream: PairStream, pair_mask, w: TriangleMultiplica
         raise ValueError("contraction must be 'cublas' or 'triton'")
     if band_rows is not None and band_rows < 1:
         raise ValueError("band_rows must be positive")
+    if tile_a_budget_gib is not None and (
+        isinstance(tile_a_budget_gib, bool)
+        or not math.isfinite(float(tile_a_budget_gib))
+        or float(tile_a_budget_gib) <= 0.0
+    ):
+        raise ValueError(f"tile_a_budget_gib must be finite and positive, got {tile_a_budget_gib!r}")
+    tile_parts = TILE_HALVES
     if slabs is not None:
         _check_tiles(stream, slabs, band_rows=band_rows, contraction=contraction, operand=operand,
                      after_band=after_band)
+        if tile_a_budget_gib is not None:
+            elem_bytes = torch.empty(0, dtype=stream.dtype).element_size()
+            total_a_bytes = stream.n * stream.n * stream.channels * elem_bytes
+            tile_parts = max(TILE_HALVES, math.ceil(total_a_bytes / (float(tile_a_budget_gib) * GIB)))
     n, c = stream.n, stream.channels
     if backend == "torch":
         return _in_place_on_whole(stream, lambda act: triangle_ops.triangle_multiplication(
@@ -269,7 +287,7 @@ def triangle_multiplication(stream: PairStream, pair_mask, w: TriangleMultiplica
     stages = _stages(stream, w, contraction, fast_variance)
     mask = pair_mask.to(stream.dtype)
     if slabs is not None:
-        return _tiles(stream, mask, slabs, stages, outgoing=outgoing)
+        return _tiles(stream, mask, slabs, stages, outgoing=outgoing, tile_parts=tile_parts)
     b = operand
     if b is None:
         b = torch.empty((c, n * n), dtype=stream.dtype, device=stream.device)
@@ -286,10 +304,11 @@ def triangle_multiplication(stream: PairStream, pair_mask, w: TriangleMultiplica
     return stream
 
 
-def tile_halves(n: int) -> list[tuple[int, int]]:
-    """The halves of the tile schedule over ``n`` tokens: ``TILE_HALVES`` parts, each but the last of whole multiples of
-    ``TRITON_DIVISIBILITY`` tokens, so with ``n`` a multiple of 16 every half is one."""
-    size = -(-n // TILE_HALVES)
+def tile_halves(n: int, *, parts: int = TILE_HALVES) -> list[tuple[int, int]]:
+    """Partition ``n`` tokens into ``parts`` aligned intervals (each non-final interval a multiple of 16)."""
+    if parts < 1:
+        raise ValueError(f"parts must be positive, got {parts}")
+    size = -(-n // parts)
     return band_bounds(n, -(-size // TRITON_DIVISIBILITY) * TRITON_DIVISIBILITY)
 
 
@@ -314,7 +333,7 @@ def _check_tiles(stream: PairStream, slabs: HostSlabs, *, band_rows, contraction
 
 
 def _tiles(stream: PairStream, mask, slabs: HostSlabs, stages: TriangleMultiplicationStages, *,
-           outgoing: bool) -> PairStream:
+           outgoing: bool, tile_parts: int = TILE_HALVES) -> PairStream:
     """The tile schedule of one triangle multiplication (gate 25).
 
     1. The ``b`` pass reads every band of the slabs' width, of rows (outgoing) or columns (incoming), and stores the
@@ -332,8 +351,8 @@ def _tiles(stream: PairStream, mask, slabs: HostSlabs, stages: TriangleMultiplic
     n, c, width, device = stream.n, stream.channels, slabs.slab, stream.device
     cuda = device.type == "cuda"
     current = torch.cuda.current_stream(device) if cuda else None
-    load = stream.grid.stream("load", device) if cuda else None
-    store = stream.grid.stream("store", device) if cuda else None
+    load = stream.copy_stream("load") if cuda else None
+    store = stream.copy_stream("store") if cuda else None
     count = max(STAGING_BUFFERS, ring_buffers(write_back=False, prefetch_depth=stream.prefetch_depth))
     staging = [torch.empty(c * min(width, n) * n, dtype=stream.dtype, device=device) for _ in range(count)]
     axis = "rows" if outgoing else "columns"
@@ -347,7 +366,7 @@ def _tiles(stream: PairStream, mask, slabs: HostSlabs, stages: TriangleMultiplic
         stored[slot] = slabs.store(start, stop, share, stream=store)
     if cuda:
         current.wait_stream(store)   # every slab is in host memory before the first slab loads
-    for h0, h1 in tile_halves(n):
+    for h0, h1 in tile_halves(n, parts=tile_parts):
         size = h1 - h0
         a = torch.empty((c, size, n) if outgoing else (c, n, size), dtype=stream.dtype, device=device)
         bands = [(h0 + start, h0 + stop) for start, stop in band_bounds(size, width)]
@@ -376,7 +395,8 @@ def _stages(stream: PairStream, w: TriangleMultiplicationWeights, contraction: s
 
 def triangle_attention(stream: PairStream, pair_mask, w: TriangleAttentionWeights, *, transpose: bool,
                        band_rows: int, backend: str, fast_variance: bool, key_mask_swapped: bool,
-                       bias_from_untransposed: bool, mask_mode: str, bias=None, after_band=None):
+                       bias_from_untransposed: bool, mask_mode: str, bias=None, after_band=None,
+                       cute_fp16: str | dict | None = None):
     """``act += TriangleAttention(act)`` (``ops.triangle.triangle_attention``) on a grid in host memory.
 
     The read-only pass builds the pair bias from the untransposed grid. The update pass runs the in-place bands
@@ -386,7 +406,8 @@ def triangle_attention(stream: PairStream, pair_mask, w: TriangleAttentionWeight
     """
     attn = triangle_ops.TriangleAttentionBands(pair_mask, w, dtype=stream.dtype, backend=backend,
                                                fast_variance=fast_variance, key_mask_swapped=key_mask_swapped,
-                                               bias_from_untransposed=bias_from_untransposed, mask_mode=mask_mode)
+                                               bias_from_untransposed=bias_from_untransposed, mask_mode=mask_mode,
+                                               cute_fp16=cute_fp16)
     if bias is None:
         bias = attn.new_bias(stream.n, stream.device)
         if backend == "torch":
@@ -396,11 +417,15 @@ def triangle_attention(stream: PairStream, pair_mask, w: TriangleAttentionWeight
         else:
             for start, _, band in stream.read():
                 attn.bias_rows(band, bias, start)
+    bias = attn.prepare_bias(bias)
     axis = "columns" if transpose else "rows"
-    for start, stop, band in stream.update(axis, band_rows):
-        attn.update(band, start, bias, transpose=transpose)
-        if after_band is not None:
-            after_band(start, stop, band, axis)
+    try:
+        for start, stop, band in stream.update(axis, band_rows):
+            attn.update(band, start, bias, transpose=transpose)
+            if after_band is not None:
+                after_band(start, stop, band, axis)
+    finally:
+        attn.finish()
     return stream
 
 
@@ -441,6 +466,38 @@ def pair_logits(stream: PairStream, w: PairLogitsWeights, *, backend: str, fast_
     return logits.finish()
 
 
+def pair_bias_attention(
+    w: PairBiasAttentionWeights,
+    single: torch.Tensor,
+    seq_mask: torch.Tensor,
+    stream: BandStream,
+    w_logits: PairLogitsWeights,
+    *,
+    backend: str,
+    logits_fast_variance: bool,
+    attention_fast_variance: bool,
+    mask_mode: str,
+    extra_logit_bias=None,
+) -> torch.Tensor:
+    """Apply single-track pair-biased attention by streaming pair logits row band by row band."""
+    if extra_logit_bias is not None and tuple(extra_logit_bias.shape) != (stream.n, stream.n):
+        raise ValueError(
+            f"extra_logit_bias must be {(stream.n, stream.n)}, the token pairs of the stream, "
+            f"got {tuple(extra_logit_bias.shape)}"
+        )
+    attn = PairBiasAttentionBands(
+        single, seq_mask, w, backend=backend, fast_variance=attention_fast_variance, mask_mode=mask_mode
+    )
+    for start, stop, band in stream.read():
+        band_in = band if band.dtype == single.dtype else band.to(single.dtype)
+        logits_band = project_pair_logits(band_in, w_logits, backend=backend, fast_variance=logits_fast_variance)
+        if extra_logit_bias is not None:
+            logits_band = logits_band + extra_logit_bias[start:stop].to(logits_band.dtype)
+        attn.add(start, stop, logits_band)
+        del logits_band
+    return attn.finish()
+
+
 def outer_product_mean(msa_act, msa_mask, stream: PairStream, w: OuterProductMeanWeights, *, band_rows: int,
                        fast_variance: bool, normalization: str, after_band=None):
     """``pair_act += OuterProductMean(msa_act)`` (``ops.msa.outer_product_mean``) on a grid in host memory: the
@@ -456,14 +513,27 @@ def outer_product_mean(msa_act, msa_mask, stream: PairStream, w: OuterProductMea
 
 
 def msa_attention(msa_act, msa_mask, stream: PairStream, w: MSAAttentionWeights, *, backend: str,
-                  fast_variance: bool, mask_mode: str, pair_logits_built=None, pair_mask=None):
+                  fast_variance: bool, mask_mode: str, pair_logits_built=None, pair_mask=None,
+                  stream_logits: bool = False):
     """The update of ``ops.msa.msa_attention`` with the pair in host memory: the pair logits come from one
     read-only pass (:func:`pair_logits`), or are ``pair_logits_built`` already by an earlier pass
-    (:class:`PairLogits`), and the rest runs on the MSA as in place. ``mask_mode`` and ``pair_mask`` are those
-    of ``ops.msa.msa_attention``."""
+    (:class:`PairLogits`), and the rest runs on the MSA as in place. When ``stream_logits=True`` and
+    ``pair_logits_built is None``, projects and consumes logits one row band at a time."""
+    if stream_logits and pair_logits_built is None:
+        attn = msa_ops.MSAAttentionBands(
+            msa_act, msa_mask, pair_mask, w, fast_variance=fast_variance, mask_mode=mask_mode
+        )
+        for start, stop, band in stream.read():
+            band_in = band if band.dtype == msa_act.dtype else band.to(msa_act.dtype)
+            logits_band = project_pair_logits(
+                band_in, w.pair_logits, backend=backend, fast_variance=fast_variance
+            )
+            attn.add(start, stop, logits_band)
+            del logits_band
+        return attn.finish()
     logits = pair_logits_built
     if logits is None:
-        logits = pair_logits(stream, w.pair_logits, backend=backend, fast_variance=fast_variance)
+        logits = pair_logits(stream, w.pair_logits, backend=backend, fast_variance=fast_variance, dtype=msa_act.dtype)
     return msa_ops.msa_attention(msa_act, msa_mask, None, w, backend=backend, fast_variance=fast_variance,
                                  mask_mode=mask_mode, pair_logits=logits, pair_mask=pair_mask)
 
@@ -569,11 +639,13 @@ class TriangleBias(WholeFromBands):
     """The ``[H, N, N]`` pair bias of a triangle attention, for its ``bias``. ``w`` are its weights."""
 
     def __init__(self, stream: PairStream, pair_mask, w: TriangleAttentionWeights, *, backend: str,
-                 fast_variance: bool, key_mask_swapped: bool, bias_from_untransposed: bool, mask_mode: str):
+                 fast_variance: bool, key_mask_swapped: bool, bias_from_untransposed: bool, mask_mode: str,
+                 cute_fp16: str | dict | None = None):
         super().__init__(stream, backend)
         self.attn = triangle_ops.TriangleAttentionBands(
             pair_mask, w, dtype=stream.dtype, backend=backend, fast_variance=fast_variance,
-            key_mask_swapped=key_mask_swapped, bias_from_untransposed=bias_from_untransposed, mask_mode=mask_mode)
+            key_mask_swapped=key_mask_swapped, bias_from_untransposed=bias_from_untransposed, mask_mode=mask_mode,
+            cute_fp16=cute_fp16)
         self.bias = None
 
     def _add(self, start, stop, band, axis):

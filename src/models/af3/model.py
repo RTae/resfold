@@ -159,33 +159,31 @@ def recycle_trunk(p: ParamScope, batch: Mapping, target_feat, permutations: Sequ
         "single": torch.zeros(num_res, seq_channel, dtype=torch.float32, device=device),
         "target_feat": target_feat,
     }
-    # A pass's pair takes the dtype of the target features (evoformer.seq_pair_embedding).
-    residual_stream = (
-        ResidualPairStream(
-            num_res,
-            device,
-            ops.band_rows,
-            fmt=ops.residual_pair_format,
-            backend=ops.residual_pair_backend,
-            prefetch_depth=ops.copy.depth("trunk"),
-            read_only_hi_bypass=ops.residual_read_only_hi_bypass,
-        )
-        if ops.residual_pair_format is not None
-        else None
-    )
+    residual_stream = template_grid = sum_grid = slabs = None
     grid = HostGrid(num_res, pair_channel, target_feat.dtype, pin=pin) if (
-        ops.offload_whole_template and residual_stream is None
+        ops.offload_whole_template and ops.residual_pair_format is None
     ) else None
-    template_grid = sum_grid = slabs = None
     returned = False
     try:
+        if ops.trimul_tiles:
+            slabs = HostSlabs(num_res, pair_channel, target_feat.dtype, pin=pin)
+        if ops.residual_pair_format is not None:
+            residual_stream = ResidualPairStream(
+                num_res,
+                device,
+                ops.band_rows,
+                fmt=ops.residual_pair_format,
+                backend=ops.residual_pair_backend,
+                prefetch_depth=ops.copy.depth("trunk"),
+                read_only_hi_bypass=ops.residual_read_only_hi_bypass,
+                hi_placement=ops.residual_pair_hi_placement,
+                slabs=slabs,
+            )
         if ops.offload_whole_trunk:
             template_grid = HostGrid(num_res, template_channels(p.child("template_embedding")), target_feat.dtype,
                                      pin=pin)
         if ops.template_sum_in_host:
             sum_grid = HostGrid(num_res, template_grid.channels, target_feat.dtype, pin=pin)
-        if ops.trimul_tiles:
-            slabs = HostSlabs(num_res, pair_channel, target_feat.dtype, pin=pin)
         for index, permutation in enumerate(permutations):
             # The pass takes the previous pair out of its own dict once embedded, so the pass does not keep it.
             prev, embeddings = dict(embeddings), None
@@ -298,14 +296,19 @@ class Model:
                  offload_whole_trunk: bool = False, offload_whole_chained: bool | None = None,
                  prefetch_depth: int = DEFAULT_PREFETCH_DEPTH, residency: Residency | None = None,
                  atom_layout: str = ATOM_LAYOUTS[0], template_slots: str = "each",
-                 residual_pair_format: str | None = None, residual_read_only_hi_bypass: bool | None = None):
+                 msa_placement: str = "device", trimul_tiles: bool = False,
+                 template_trimul_tiles: bool = False,
+                 template_sum_in_host: bool = False, residual_pair_format: str | None = None,
+                 residual_read_only_hi_bypass: bool | None = None,
+                 residual_pair_hi_placement: str = "gpu", residual_pair_backend: str | None = None):
         if atom_layout not in ATOM_LAYOUTS:
             raise ValueError(f"atom_layout is one of {', '.join(ATOM_LAYOUTS)}, not {atom_layout!r}")
         self.atom_layout = atom_layout
-        copy, msa_placement, trimul_tiles, template_sum_in_host = None, "device", False, False
+        copy = None
         if residency is not None:
             if (offload_whole_template or offload_whole_trunk or offload_whole_chained
-                    or prefetch_depth != DEFAULT_PREFETCH_DEPTH):
+                    or prefetch_depth != DEFAULT_PREFETCH_DEPTH
+                    or msa_placement != "device" or trimul_tiles or template_trimul_tiles or template_sum_in_host):
                 raise ValueError("pass the residency or the offload keywords, not both")
             residency.check(PLANS, banded=BANDED, stages=STAGES)
             offload_whole_template = residency.pinned("pair", "template")
@@ -334,7 +337,7 @@ class Model:
             offload_whole_trunk = True
             offload_whole_template = True
             if offload_whole_chained is None:
-                offload_whole_chained = True
+                offload_whole_chained = not trimul_tiles
         else:
             offload_whole_chained = bool(offload_whole_chained)
         if offload_whole_template and fast_policy is None:
@@ -349,6 +352,9 @@ class Model:
         if trimul_tiles and not offload_whole_trunk:
             raise ValueError("operand b in host memory needs the pair in host memory in the trunk: the slabs ride on "
                              "its pair streams")
+        if template_trimul_tiles and not offload_whole_trunk:
+            raise ValueError("template_trimul_tiles needs the pair in host memory in the trunk: the slabs ride on "
+                             "its template stream")
         if template_sum_in_host and not offload_whole_trunk:
             raise ValueError("the template sum in host memory needs the pair in host memory in the trunk: only the "
                              "streamed template module keeps it there")
@@ -362,9 +368,12 @@ class Model:
                                             offload_whole_trunk=offload_whole_trunk,
                                             offload_whole_chained=offload_whole_chained,
                                             prefetch_depth=prefetch_depth, copy=copy, msa_placement=msa_placement,
-                                            trimul_tiles=trimul_tiles, template_sum_in_host=template_sum_in_host,
+                                            trimul_tiles=trimul_tiles, template_trimul_tiles=template_trimul_tiles,
+                                            template_sum_in_host=template_sum_in_host,
                                             residual_pair_format=residual_pair_format,
-                                            residual_read_only_hi_bypass=residual_read_only_hi_bypass)
+                                            residual_read_only_hi_bypass=residual_read_only_hi_bypass,
+                                            residual_pair_hi_placement=residual_pair_hi_placement,
+                                            residual_pair_backend=residual_pair_backend)
         if template_slots != self.trunk_ops.template_slots:
             self.trunk_ops = dataclasses.replace(self.trunk_ops, template_slots=template_slots)
 
@@ -641,7 +650,12 @@ def resfold_fold(
     packed_telemetry_out: dict | None = None,
 ) -> dict:
     """Run AF3 inference under a CPU-GPU split-precision ``ResFoldConfig`` without legacy offload planners."""
-    policy = cfg.fast_policy(dtype=torch.bfloat16)
+    n = int(batch["seq_mask"].shape[0])
+    device = batch["seq_mask"].device
+    plan = cfg.resolve_plan(n, device, channels=128, diffusion_blocks=24, diffusion_heads=16)
+    policy = cfg.fast_policy(dtype=torch.bfloat16, device=device, plan=plan)
+    use_trimul_tiles = plan.trimul_tiles and policy.backend == "triton"
+    msa_placement = "pinned" if use_trimul_tiles and torch.device(device).type == "cuda" else "device"
     model = Model(
         params,
         config,
@@ -649,14 +663,20 @@ def resfold_fold(
         fast_policy=policy,
         offload_whole_trunk=True,
         offload_whole_template=True,
-        offload_whole_chained=True,
+        offload_whole_chained=not use_trimul_tiles,
+        msa_placement=msa_placement,
+        trimul_tiles=use_trimul_tiles,
+        template_trimul_tiles=use_trimul_tiles,
+        template_sum_in_host=use_trimul_tiles,
         residual_pair_format=cfg.residual_pair_format,
         residual_read_only_hi_bypass=cfg.read_only_hi_bypass,
+        residual_pair_hi_placement="host" if plan.pair_hi_on_host else "gpu",
+        residual_pair_backend=cfg.backend,
     )
     sampling: dict[str, object] = {
         "num_steps": steps,
         "num_samples": num_samples,
-        "attention_backend": cfg.backend,
+        "attention_backend": policy.backend,
         "token_bias_projection": "triton",
         "band_rows": cfg.band_rows,
         "offload_whole": True,
@@ -666,6 +686,7 @@ def resfold_fold(
         "packed_res_keep_frac": cfg.res_keep_frac,
         "packed_tier_int4_frac": cfg.tier_int4_frac,
         "packed_tier_u2_3d_frac": cfg.tier_u2_3d_frac,
+        "packed_host_bases": plan.packed_bases_on_host,
         "packed_telemetry_out": packed_telemetry_out,
         "generator": generator,
     }

@@ -30,7 +30,7 @@ from src.kernels.primitives import layer_norm, linear
 from src.models.af3.trunk import REFERENCE_TRUNK_OPS, TrunkOps, stack_depth
 from src.models.af3.weights import ParamScope
 from src.ops.bands import rowwise, rowwise_slices
-from src.runtime.host_grid import HostGrid, lockstep, read_bands
+from src.runtime.host_grid import HostGrid, HostSlabs, lockstep, read_bands
 from src.runtime.pair_stream import PairStream
 
 __all__ = [
@@ -449,9 +449,13 @@ def template_embedding_streamed(p: ParamScope, pair: PairStream, aatype, atom_po
         own = act_grid is None
         if own:
             act_grid = HostGrid(n, num_channels, dtype, pin=device.type == "cuda")
-        sums = None
+        sums = tmpl_slabs = None
         try:
-            act = PairStream(act_grid, device, band_rows, prefetch_depth=ops.copy.depth("template"))
+            if ops.template_trimul_tiles:
+                tmpl_slabs = HostSlabs(n, num_channels, dtype, pin=device.type == "cuda")
+            act = PairStream(
+                act_grid, device, band_rows, prefetch_depth=ops.copy.depth("template"), slabs=tmpl_slabs
+            )
             if sum_grid is None:
                 summed = torch.zeros((n, n, num_channels), dtype=dtype, device=device)
             else:
@@ -472,6 +476,8 @@ def template_embedding_streamed(p: ParamScope, pair: PairStream, aatype, atom_po
                     _add_slots(sum_rows, _output_layer_norm(single, act_rows), count)
             del act  # the ring buffers of the template grid
         finally:
+            if tmpl_slabs is not None:
+                tmpl_slabs.close()
             if own:
                 act_grid.close()
         scale = TEMPLATE_COUNT_EPS + num_templates

@@ -97,7 +97,7 @@ def triangle_attention(w: TriangleAttentionWeights, stream: BandStream, pair_mas
     """``gpu.triangle_attention`` with the pair in host memory."""
     stream_ops.triangle_attention(stream, pair_mask, w, transpose=transpose, band_rows=policy.band_rows,
                                   backend=policy.backend, bias=bias, after_band=after_band,
-                                  **conventions.triangle_attention())
+                                  cute_fp16=policy.triangle_attention_cute, **conventions.triangle_attention())
 
 
 def triangle_multiplication(w: TriangleMultiplicationWeights, stream: BandStream, pair_mask, *, outgoing: bool,
@@ -106,7 +106,8 @@ def triangle_multiplication(w: TriangleMultiplicationWeights, stream: BandStream
     stream_ops.triangle_multiplication(stream, pair_mask, w, outgoing=outgoing, band_rows=policy.trimul_band_rows,
                                        contraction=policy.trimul_contraction, backend=policy.backend,
                                        fast_variance=conventions.triangle_multiplication_fast_variance,
-                                       operand=operand, after_band=after_band, slabs=stream.slabs)
+                                       operand=operand, after_band=after_band, slabs=stream.slabs,
+                                       tile_a_budget_gib=policy.trimul_tile_a_budget_gib)
 
 
 def _pair_updates(w: PairUpdateWeights, stream: BandStream, pair_mask, policy: FastPolicy,
@@ -146,7 +147,9 @@ def _pair_updates_chained(w: PairUpdateWeights, stream: BandStream, pair_mask, p
     pass: its in-place update computes on the whole grid.
     """
     backend = policy.backend
-    attention = dict(backend=backend, **conventions.triangle_attention())
+    attention = dict(
+        backend=backend, cute_fp16=policy.triangle_attention_cute, **conventions.triangle_attention()
+    )
     triangle_multiplication(w.triangle_multiplication_outgoing, stream, pair_mask, outgoing=True, policy=policy,
                             conventions=conventions, operand=operand)
     del operand
@@ -184,12 +187,26 @@ def _pairformer_iteration(w: PairformerBlockWeights, stream: BandStream, pair_ma
     _pair_updates(w.pair, stream, pair_mask, policy, conventions)
     if single_act is None:
         return None
-    pair_logits = stream_ops.pair_logits(stream, w.single_pair_logits, backend=policy.backend,
-                                         fast_variance=conventions.single_logits_fast_variance,
-                                         dtype=policy.single_track_dtype)
-    gpu.add_extra_logit_bias(pair_logits, extra_logit_bias)
-    gpu.single_attention(w.single_attention, single_act, seq_mask, pair_logits, policy, conventions)
-    del pair_logits
+    if policy.stream_pair_logits:
+        stream_ops.pair_bias_attention(
+            w.single_attention,
+            single_act,
+            seq_mask,
+            stream,
+            w.single_pair_logits,
+            backend=policy.backend,
+            logits_fast_variance=conventions.single_logits_fast_variance,
+            attention_fast_variance=conventions.single_attention_fast_variance,
+            mask_mode=conventions.single_attention_mask_mode,
+            extra_logit_bias=extra_logit_bias,
+        )
+    else:
+        pair_logits = stream_ops.pair_logits(stream, w.single_pair_logits, backend=policy.backend,
+                                             fast_variance=conventions.single_logits_fast_variance,
+                                             dtype=policy.single_track_dtype)
+        gpu.add_extra_logit_bias(pair_logits, extra_logit_bias)
+        gpu.single_attention(w.single_attention, single_act, seq_mask, pair_logits, policy, conventions)
+        del pair_logits
     gpu.transition(w.single_transition, single_act, policy, conventions)
     return single_act
 
@@ -201,7 +218,7 @@ def _pairformer_iteration_chained(w: PairformerBlockWeights, stream: BandStream,
     pass before, or nothing. The block takes it out, so no frame keeps it past its last read. ``next_w`` is the
     next block, whose operand the last pass builds and appends to ``operands``. Returns the single track."""
     logits = None
-    if single_act is not None:
+    if single_act is not None and not policy.stream_pair_logits:
         logits = stream_ops.PairLogits(stream, w.single_pair_logits, backend=policy.backend,
                                        fast_variance=conventions.single_logits_fast_variance,
                                        dtype=policy.single_track_dtype)
@@ -210,10 +227,24 @@ def _pairformer_iteration_chained(w: PairformerBlockWeights, stream: BandStream,
                           operand=operands.pop() if operands else None,
                           after_last=stream_ops.feed(logits, next_operand))
     if single_act is not None:
-        pair_logits = gpu.add_extra_logit_bias(logits.finish(), extra_logit_bias)
-        del logits
-        gpu.single_attention(w.single_attention, single_act, seq_mask, pair_logits, policy, conventions)
-        del pair_logits
+        if logits is not None:
+            pair_logits = gpu.add_extra_logit_bias(logits.finish(), extra_logit_bias)
+            del logits
+            gpu.single_attention(w.single_attention, single_act, seq_mask, pair_logits, policy, conventions)
+            del pair_logits
+        else:
+            stream_ops.pair_bias_attention(
+                w.single_attention,
+                single_act,
+                seq_mask,
+                stream,
+                w.single_pair_logits,
+                backend=policy.backend,
+                logits_fast_variance=conventions.single_logits_fast_variance,
+                attention_fast_variance=conventions.single_attention_fast_variance,
+                mask_mode=conventions.single_attention_mask_mode,
+                extra_logit_bias=extra_logit_bias,
+            )
         gpu.transition(w.single_transition, single_act, policy, conventions)
     if next_operand is not None:
         operands.append(next_operand.finish())
@@ -281,7 +312,7 @@ def _msa_iteration(w: MSABlockWeights, held: list, stream: BandStream, msa_mask,
     opm = dict(band_rows=policy.band_rows, fast_variance=conventions.outer_product_mean_fast_variance,
                normalization=conventions.outer_product_mean_normalization)
     logits = None
-    if chained and not skip_msa_update:
+    if chained and not skip_msa_update and not policy.stream_pair_logits:
         logits = stream_ops.PairLogits(stream, w.msa_attention.pair_logits, backend=policy.backend,
                                        fast_variance=fast_variance)
     if opm_first:
@@ -289,14 +320,14 @@ def _msa_iteration(w: MSABlockWeights, held: list, stream: BandStream, msa_mask,
                                       after_band=stream_ops.feed(logits), **opm)
     if not skip_msa_update:
         pair_mask_arg = conventions.msa_pair_mask(pair_mask)
-        if chained:
+        if logits is not None:
             update = msa_ops.msa_attention(msa_act, msa_mask, None, w.msa_attention, backend=policy.backend,
                                            fast_variance=fast_variance, mask_mode=conventions.msa_mask_mode,
                                            pair_logits=logits.finish(), pair_mask=pair_mask_arg)
         else:
             update = stream_ops.msa_attention(msa_act, msa_mask, stream, w.msa_attention, backend=policy.backend,
                                               fast_variance=fast_variance, mask_mode=conventions.msa_mask_mode,
-                                              pair_mask=pair_mask_arg)
+                                              pair_mask=pair_mask_arg, stream_logits=policy.stream_pair_logits)
         del logits
         msa_act = (msa_act + update).contiguous()
         del update

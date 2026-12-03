@@ -36,7 +36,7 @@ from src.models.boltz2 import bind, embedders
 from src.models.boltz2.config import Boltz2Config
 from src.models.boltz2.weights import ParamScope
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
-from src.runtime.host_grid import HostGrid, lockstep
+from src.runtime.host_grid import HostGrid, HostSlabs, lockstep
 from src.runtime.memory import release_cached_blocks
 from src.runtime.pair_stream import PairStream
 from src.runtime.policy import FastPolicy
@@ -155,7 +155,8 @@ def msa_subsample(num_rows: int, generator: torch.Generator | None = None, keep:
 
 
 @torch.no_grad()
-def msa_module(params, z, s_inputs, feats, msa_indices, *, num_blocks: int = 4, policy: FastPolicy = PARITY_POLICY):
+def msa_module(params, z, s_inputs, feats, msa_indices, *, num_blocks: int = 4, policy: FastPolicy = PARITY_POLICY,
+               msa_placement: str = "device"):
     """``MSAModule.forward`` (``trunkv2.py:567-669``): returns the updated pair ``z + Σδ`` ``[1, N, N, Cz]``, which the
     caller adds to ``z`` again. ``z`` may be a :class:`~src.runtime.pair_stream.PairStream` of the pair's working copy
     in the policy's dtype instead, which the blocks update in host memory and which is returned."""
@@ -165,8 +166,9 @@ def msa_module(params, z, s_inputs, feats, msa_indices, *, num_blocks: int = 4, 
     blocks = [msa_block(params.scope(f"{MSA_MODULE}.layers.{i}")) for i in range(num_blocks)]
     if isinstance(z, BandStream):
         # The MSA stack keeps one round trip per operation: Boltz-2's block order does not chain (src/stacks/host.py).
+        placed = {} if msa_placement == "device" else {"msa_placement": msa_placement}
         _, stream = host.msa_stack(blocks, m[0], z, msa_mask[0].float(), pair_mask[0], policy=policy,
-                                   conventions=BOLTZ2_TRUNK_CONVENTIONS)
+                                   conventions=BOLTZ2_TRUNK_CONVENTIONS, **placed)
         return stream
     _, pair = gpu.msa_stack(blocks, m[0], z[0], msa_mask[0].float(), pair_mask[0], policy=policy,
                             conventions=BOLTZ2_TRUNK_CONVENTIONS)
@@ -199,7 +201,10 @@ def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_
                          policy: FastPolicy = PARITY_POLICY, config: Boltz2Config = Boltz2Config(),
                          chained: bool = False, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
                          residual_pair_format: str | None = None,
-                         residual_read_only_hi_bypass: bool | None = None):
+                         residual_read_only_hi_bypass: bool | None = None,
+                         residual_pair_hi_placement: str = "gpu",
+                         residual_pair_backend: str | None = None,
+                         trimul_tiles: bool = False):
     """The passes of :func:`trunk` with the pair grid in host memory: the trunk phase of the whole-run offload.
 
     Two host grids, page-locked on a GPU, hold the pair. Grid A keeps each pass's pair before the MSA module in
@@ -221,6 +226,10 @@ def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_
     if embedders.has_template(feats):
         raise NotImplementedError("the trunk in host memory runs no template module: a template input needs the "
                                   "streamed template module, which the port defers (decision D5)")
+    if residual_pair_hi_placement not in ("gpu", "host"):
+        raise ValueError(
+            f"residual_pair_hi_placement must be 'gpu' or 'host', got {residual_pair_hi_placement!r}"
+        )
     if residual_pair_format is not None:
         if residual_pair_format not in RESIDUAL_PAIR_FORMATS:
             raise ValueError(
@@ -236,22 +245,28 @@ def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_
     pair = None
     stream = None
     before = None
+    slabs = None
+    msa_placement = "pinned" if (trimul_tiles and pin) else "device"
     try:
+        if trimul_tiles and policy.backend == "triton":
+            slabs = HostSlabs(n, config.token_z, policy.dtype, pin=pin)
         if residual_pair_format is not None:
             stream = ResidualPairStream(
                 n,
                 device,
                 band,
                 fmt=residual_pair_format,
-                backend=policy.backend,
+                backend=residual_pair_backend or policy.backend,
                 prefetch_depth=prefetch_depth,
                 read_only_hi_bypass=residual_read_only_hi_bypass,
+                hi_placement=residual_pair_hi_placement,
+                slabs=slabs,
             )
             if stream.channels != config.token_z:
                 raise ValueError(f"ResidualPairStream requires {stream.channels} channels, got {config.token_z}")
         else:
             pair = HostGrid(n, config.token_z, policy.dtype, pin=pin)
-            stream = PairStream(pair, device, band, prefetch_depth=prefetch_depth)
+            stream = PairStream(pair, device, band, prefetch_depth=prefetch_depth, slabs=slabs)
         before = HostGrid(n, config.token_z, torch.float32, pin=pin)
         kept = PairStream(before, device, band, prefetch_depth=prefetch_depth)
         s = torch.zeros_like(init.s_init)
@@ -267,7 +282,8 @@ def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_
                 working.copy_(z)
                 del z
             zeros = None
-            stream = msa_module(params, stream, s_inputs, feats, indices, num_blocks=config.msa_blocks, policy=policy)
+            stream = msa_module(params, stream, s_inputs, feats, indices, num_blocks=config.msa_blocks,
+                                policy=policy, msa_placement=msa_placement)
             for (_, _, working), (_, _, kept_band) in lockstep(stream.update(), kept.read()):
                 working.copy_(kept_band + working.float())
             s, stream = streamed_pairformer(params, s, stream, mask, pair_mask, num_blocks=config.pairformer_blocks,
@@ -286,3 +302,5 @@ def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_
         if stream is not None and residual_pair_format is not None:
             stream.close()
             release_cached_blocks(device)
+        if slabs is not None:
+            slabs.close()

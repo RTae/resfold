@@ -7,8 +7,9 @@ averaging and Boltz-2's outer product mean are checked against transcriptions of
 import pytest
 import torch
 
+from src.ops import attention as attention_ops
 from src.ops import msa as msa_ops
-from src.ops.weights import OuterProductMeanWeights
+from src.ops.weights import MSAAttentionWeights, OuterProductMeanWeights, PairLogitsWeights
 
 
 @pytest.mark.parametrize("mask_mode", ["where"])
@@ -83,5 +84,40 @@ def test_s_b2_boltz2_outer_product_mean_matches_its_transcription(band_rows):
                                normalization="divide_then_bias")
     want = pair.double() + _boltz2_outer_product_mean(msa, msa_mask, w)
     torch.testing.assert_close(got.double(), want, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("mask_mode", ["max_additive", "pair_additive"])
+def test_msa_attention_bands_matches_whole(mask_mode):
+    msa, pair, msa_mask, pair_mask, _ = _averaging_case(seed=31)
+    g = torch.Generator().manual_seed(32)
+    hd = _HEADS * _HIDDEN
+    w = MSAAttentionWeights(
+        norm_scale=torch.ones(_CM),
+        norm_offset=torch.zeros(_CM),
+        pair_logits=PairLogitsWeights(
+            norm_scale=torch.ones(_CZ),
+            norm_offset=torch.zeros(_CZ),
+            projection=torch.randn(_CZ, _HEADS, generator=g) * 0.2,
+        ),
+        v=torch.randn(_CM, _HEADS, _HIDDEN, generator=g) * 0.2,
+        gate=torch.randn(_CM, hd, generator=g) * 0.2,
+        output=torch.randn(hd, _CM, generator=g) * 0.2,
+    )
+    pm = None if mask_mode == "max_additive" else pair_mask
+    want = msa_ops.msa_attention(
+        msa, msa_mask, pair, w, backend="torch", fast_variance=True, mask_mode=mask_mode, pair_mask=pm
+    )
+    bands = msa_ops.MSAAttentionBands(
+        msa, msa_mask, pm, w, fast_variance=True, mask_mode=mask_mode
+    )
+    n = pair.shape[0]
+    for start in range(0, n, 4):
+        stop = min(start + 4, n)
+        logits_band = attention_ops.project_pair_logits(
+            pair[start:stop], w.pair_logits, backend="torch", fast_variance=True
+        )
+        bands.add(start, stop, logits_band)
+    got = bands.finish()
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
 
 

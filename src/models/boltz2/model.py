@@ -349,6 +349,10 @@ def _fold_body(
     packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
     packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
     packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+    packed_host_bases: bool = False,
+    residual_pair_hi_placement: str = "gpu",
+    residual_pair_backend: str | None = None,
+    trimul_tiles: bool = False,
     packed_telemetry_out: dict | None = None,
 ) -> dict:
     hook = phase_hook or (lambda name: None)
@@ -370,6 +374,9 @@ def _fold_body(
                 chained=trunk_chained, prefetch_depth=trunk_depth,
                 residual_pair_format=residual_pair_format,
                 residual_read_only_hi_bypass=residual_read_only_hi_bypass,
+                residual_pair_hi_placement=residual_pair_hi_placement,
+                residual_pair_backend=residual_pair_backend,
+                trimul_tiles=trimul_tiles,
             )
             grids.append(pair)
         else:
@@ -392,6 +399,7 @@ def _fold_body(
             config=config, probe=diffusion_probe, band_rows=band,
             packed_cache=packed_cache, packed_tier_int4_frac=packed_tier_int4_frac,
             packed_tier_u2_3d_frac=packed_tier_u2_3d_frac, packed_tier_scores=packed_tier_scores,
+            packed_host_bases=packed_host_bases,
         )
         session: PackedLogitSession | None = None
         try:
@@ -447,7 +455,8 @@ def _fold_body(
                                                  policy=policy, streamed=trunk_streamed,
                                                  chained=trunk_chained)
         out |= heads.confidence(params, s_inputs, s, pair, coords, feats, None, pairformer, probe=confidence_probe,
-                                contact=contact, band_rows=band, prefetch_depth=confidence_depth)
+                                contact=contact, band_rows=band, prefetch_depth=confidence_depth,
+                                trimul_tiles=trimul_tiles)
         out["z"] = pair.release().float()[None] if isinstance(pair, HostGrid) else pair[None]
     finally:
         for grid in grids:
@@ -479,14 +488,18 @@ def resfold_fold(
             "the pair in host memory in the template module needs the streamed template "
             "module, which the port defers (decision D5): run a template input without residual offload"
         )
-    fast = cfg.fast_policy(dtype=torch.bfloat16)
-    policy = FastPolicy(
-        backend=fast.backend,
-        dtype=fast.dtype,
-        band_rows=fast.band_rows,
-        trimul_band_rows=fast.trimul_band_rows,
-        single_dtype=torch.float32,
+    n = int(feats["token_pad_mask"].shape[1])
+    device = feats["token_pad_mask"].device
+    plan = cfg.resolve_plan(
+        n,
+        device,
+        channels=config.token_z,
+        diffusion_blocks=config.token_transformer_depth,
+        diffusion_heads=config.token_transformer_heads,
     )
+    fast = cfg.fast_policy(dtype=torch.bfloat16, device=device, plan=plan)
+    policy = replace(fast, single_dtype=torch.float32)
+    use_trimul_tiles = plan.trimul_tiles and policy.backend == "triton"
     return _fold_body(
         params,
         feats,
@@ -500,7 +513,7 @@ def resfold_fold(
         config=config,
         on=(),
         trunk_streamed=True,
-        trunk_chained=True,
+        trunk_chained=not use_trimul_tiles,
         offload_diffusion=False,
         moved=True,
         trunk_depth=DEFAULT_PREFETCH_DEPTH,
@@ -508,11 +521,15 @@ def resfold_fold(
         phase_hook=phase_hook,
         residual_pair_format=cfg.residual_pair_format,
         residual_read_only_hi_bypass=cfg.read_only_hi_bypass,
+        residual_pair_hi_placement="host" if plan.pair_hi_on_host else "gpu",
+        residual_pair_backend=cfg.backend,
+        trimul_tiles=use_trimul_tiles,
         packed_cache=cfg.packed_cache,
         packed_r_cut=cfg.r_cut,
         packed_sigma_cut=cfg.sigma_cut,
         packed_res_keep_frac=cfg.res_keep_frac,
         packed_tier_int4_frac=cfg.tier_int4_frac,
         packed_tier_u2_3d_frac=cfg.tier_u2_3d_frac,
+        packed_host_bases=plan.packed_bases_on_host,
         packed_telemetry_out=packed_telemetry_out,
     )

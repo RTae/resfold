@@ -27,7 +27,7 @@ from src.models.openfold3.offload import PairRows
 from src.models.openfold3.trunk import FLOAT32_POLICY, trunk_conventions
 from src.models.openfold3.weights import OpenFold3Params, ParamScope
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
-from src.runtime.host_grid import HostGrid
+from src.runtime.host_grid import HostGrid, HostSlabs
 from src.runtime.pair_stream import PairStream
 from src.runtime.policy import FastPolicy
 from src.stacks import gpu, host
@@ -141,9 +141,12 @@ def _distance_rows(e: ParamScope, x, sq, upper, base_rows, dtype):
     """The rows of one sample's pair init in :func:`confidence_heads`: a function of a slice of rows. The distance
     bins of the representative atoms ``x`` ``[N, 3]`` are projected by ``linear_distance`` and added to the rows of
     ``z_base`` that ``base_rows(rows)`` gives."""
-    d = ((x[:, None, :] - x[None, :, :]) ** 2).sum(-1, keepdim=True)
-    return lambda rows: _linear(((d[rows] > sq) * (d[rows] < upper)).to(dtype), e,
-                                "linear_distance").add_(base_rows(rows))
+
+    def rows_of(rows: slice):
+        d = ((x[rows, None, :] - x[None, :, :]) ** 2).sum(-1, keepdim=True)
+        return _linear(((d > sq) * (d < upper)).to(dtype), e, "linear_distance").add_(base_rows(rows))
+
+    return rows_of
 
 
 # The [S, N, N, 64] logits, which confidence_heads gathers in host memory one sample at a time.
@@ -160,7 +163,8 @@ def _to_host_row(host: dict, key: str, logits, sample: int, samples: int) -> Non
 
 def confidence_heads(params: OpenFold3Params, batch: dict, s_input, s_trunk, z_trunk, x_pred, *,
                      policy: FastPolicy = FLOAT32_POLICY, probe=None, stream_pairformer: bool = False,
-                     chained: bool = False, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH) -> dict:
+                     chained: bool = False, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
+                     trimul_tiles: bool = False) -> dict:
     """``AuxiliaryHeadsAllAtom.forward`` (``head_modules.py:92-263``) for the samples ``x_pred`` ``[S, n_atom, 3]``.
 
     Returns the native output names, each sample on the first axis except the distogram. ``probe(stage, sample)``,
@@ -204,6 +208,11 @@ def confidence_heads(params: OpenFold3Params, batch: dict, s_input, s_trunk, z_t
     samples, host_out = x_pred.shape[0], {}
     n = s_trunk.shape[0]
     grid = HostGrid(n, z_trunk.channels, policy.dtype, pin=device.type == "cuda") if stream_pairformer else None
+    slabs = (
+        HostSlabs(n, z_trunk.channels, policy.dtype, pin=device.type == "cuda")
+        if stream_pairformer and trimul_tiles and policy.backend == "triton"
+        else None
+    )
     try:
         for sample in range(samples):
             with PairRows(z_trunk, band_rows, device) as z_rows:
@@ -213,7 +222,7 @@ def confidence_heads(params: OpenFold3Params, batch: dict, s_input, s_trunk, z_t
                 if grid is None:
                     z = banded(init, n, band_rows)
                 else:
-                    stream = PairStream(grid, device, band_rows, prefetch_depth=prefetch_depth)
+                    stream = PairStream(grid, device, band_rows, prefetch_depth=prefetch_depth, slabs=slabs)
                     for start, stop, band in stream.write():
                         band.copy_(init(slice(start, stop)))
                 del init, base_rows
@@ -252,6 +261,8 @@ def confidence_heads(params: OpenFold3Params, batch: dict, s_input, s_trunk, z_t
             del s
             mark("heads", sample)
     finally:
+        if slabs is not None:
+            slabs.close()
         if grid is not None:
             grid.close()
     out.update({key: torch.stack(values) for key, values in per_sample.items()})

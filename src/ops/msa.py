@@ -18,7 +18,7 @@ from src.ops.attention import project_pair_logits
 from src.ops.constants import OUTER_PRODUCT_MEAN_COUNT_FLOOR, OUTER_PRODUCT_MEAN_EPS
 from src.ops.weights import MSAAttentionWeights, OuterProductMeanWeights
 
-__all__ = ["OuterProductMeanBands", "msa_attention", "outer_product_mean"]
+__all__ = ["MSAAttentionBands", "OuterProductMeanBands", "msa_attention", "outer_product_mean"]
 
 
 def outer_product_mean(msa_act, msa_mask, pair_act, w: OuterProductMeanWeights, *, band_rows: int,
@@ -130,3 +130,63 @@ def msa_attention(msa_act, msa_mask, pair_act, w: MSAAttentionWeights, *, backen
     v_avg = v_avg.reshape(*v_avg.shape[:-2], -1)
     v_avg = v_avg * torch.sigmoid(linear(x, w.gate))
     return linear(v_avg, w.output)
+
+
+class MSAAttentionBands:
+    """Apply MSA pair-weighted averaging band by band without storing ``[H, N, N]`` logits."""
+
+    def __init__(
+        self,
+        msa_act: torch.Tensor,
+        msa_mask: torch.Tensor,
+        pair_mask: torch.Tensor | None,
+        w,
+        *,
+        fast_variance: bool,
+        mask_mode: str,
+    ) -> None:
+        _check_mask_mode(mask_mode, pair_mask)
+        self._x = layer_norm(msa_act, w.norm_scale, w.norm_offset, fast_variance=fast_variance)
+        self._v = linear(self._x, w.v)
+        self._msa_mask = msa_mask
+        self._pair_mask = pair_mask
+        self._w = w
+        self._mask_mode = mask_mode
+        self._key_bias: torch.Tensor | None = None
+        self._v_avg: torch.Tensor | None = None
+
+    def add(self, start: int, stop: int, pair_logits_band: torch.Tensor) -> None:
+        """Accumulate one query row band of pair logits into ``v_avg``."""
+        if stop <= start:
+            return
+        if self._mask_mode == "max_additive":
+            if self._key_bias is None or self._key_bias.dtype != pair_logits_band.dtype:
+                self._key_bias = ADDITIVE_MASK_VALUE * (
+                    self._msa_mask.to(pair_logits_band.dtype).amax(dim=0) - 1.0
+                )
+            logits = pair_logits_band + self._key_bias
+        else:
+            logits = pair_logits_band + ADDITIVE_MASK_VALUE * (
+                self._pair_mask[start:stop, :].to(pair_logits_band.dtype) - 1.0  # type: ignore[index]
+            )
+        weights = torch.softmax(logits, dim=-1)
+        chunk = torch.einsum("hqk,bkhc->bqhc", weights, self._v)
+        if self._v_avg is None:
+            b = self._x.shape[0]
+            q = self._x.shape[1]
+            _, _, h, c = self._v.shape
+            self._v_avg = torch.empty((b, q, h, c), device=chunk.device, dtype=chunk.dtype)
+        self._v_avg[:, start:stop, :, :] = chunk
+
+    def finish(self) -> torch.Tensor:
+        """Apply MSA attention gate and output linear projection."""
+        if self._v_avg is None:
+            b = self._x.shape[0]
+            q = self._x.shape[1]
+            _, _, h, c = self._v.shape
+            v_avg = self._v.new_zeros((b, q, h, c))
+        else:
+            v_avg = self._v_avg
+        v_avg = v_avg.reshape(*v_avg.shape[:-2], -1)
+        v_avg = v_avg * torch.sigmoid(linear(self._x, self._w.gate))
+        return linear(v_avg, self._w.output)

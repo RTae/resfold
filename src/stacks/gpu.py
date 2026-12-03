@@ -58,7 +58,8 @@ def triangle_attention(w: TriangleAttentionWeights, act, pair_mask, *, transpose
                        conventions: TrunkConventions):
     """``act += TriangleAttention(act)``, in bands of rows, or of columns when ``transpose``."""
     return triangle_ops.triangle_attention(act, pair_mask, w, transpose=transpose, band_rows=policy.band_rows,
-                                           backend=policy.backend, **conventions.triangle_attention())
+                                           backend=policy.backend, cute_fp16=policy.triangle_attention_cute,
+                                           **conventions.triangle_attention())
 
 
 def triangle_multiplication(w: TriangleMultiplicationWeights, act, pair_mask, *, outgoing: bool, policy: FastPolicy,
@@ -89,9 +90,31 @@ def outer_product_mean(w: OuterProductMeanWeights, msa_act, msa_mask, pair_act, 
 def msa_attention(w: MSAAttentionWeights, msa_act, msa_mask, pair_act, pair_mask, policy: FastPolicy,
                   conventions: TrunkConventions):
     """The update of the MSA attention, the pair logits from the fused LayerNorm projection."""
+    pair_mask_arg = conventions.msa_pair_mask(pair_mask)
+    if policy.stream_pair_logits:
+        attn = msa_ops.MSAAttentionBands(
+            msa_act,
+            msa_mask,
+            pair_mask_arg,
+            w,
+            fast_variance=conventions.msa_attention_fast_variance,
+            mask_mode=conventions.msa_mask_mode,
+        )
+        n = pair_act.shape[0]
+        for start in range(0, n, policy.band_rows):
+            stop = min(start + policy.band_rows, n)
+            logits_band = attention_ops.project_pair_logits(
+                pair_act[start:stop],
+                w.pair_logits,
+                backend=policy.backend,
+                fast_variance=conventions.msa_attention_fast_variance,
+            )
+            attn.add(start, stop, logits_band)
+            del logits_band
+        return attn.finish()
     return msa_ops.msa_attention(msa_act, msa_mask, pair_act, w, backend=policy.backend,
                                  fast_variance=conventions.msa_attention_fast_variance,
-                                 mask_mode=conventions.msa_mask_mode, pair_mask=conventions.msa_pair_mask(pair_mask))
+                                 mask_mode=conventions.msa_mask_mode, pair_mask=pair_mask_arg)
 
 
 def pair_updates(w: PairUpdateWeights, act, pair_mask, policy: FastPolicy, conventions: TrunkConventions) -> None:
@@ -147,9 +170,35 @@ def _pairformer_iteration(w: PairformerBlockWeights, act, pair_mask, single_act,
     pair_updates(w.pair, act, pair_mask, policy, conventions)
     if single_act is None:
         return act
-    pair_logits = add_extra_logit_bias(_single_pair_logits(w, act, policy, conventions), extra_logit_bias)
-    single_attention(w.single_attention, single_act, seq_mask, pair_logits, policy, conventions)
-    del pair_logits
+    if policy.stream_pair_logits:
+        attn = attention_ops.PairBiasAttentionBands(
+            single_act,
+            seq_mask,
+            w.single_attention,
+            backend=policy.backend,
+            fast_variance=conventions.single_attention_fast_variance,
+            mask_mode=conventions.single_attention_mask_mode,
+        )
+        n = act.shape[0]
+        dtype = policy.single_track_dtype
+        for start in range(0, n, policy.band_rows):
+            stop = min(start + policy.band_rows, n)
+            band_in = act[start:stop] if act.dtype == dtype else act[start:stop].to(dtype)
+            logits_band = attention_ops.project_pair_logits(
+                band_in,
+                w.single_pair_logits,
+                backend=policy.backend,
+                fast_variance=conventions.single_logits_fast_variance,
+            )
+            if extra_logit_bias is not None:
+                logits_band = logits_band + extra_logit_bias[start:stop].to(logits_band.dtype)
+            attn.add(start, stop, logits_band)
+            del logits_band
+        attn.finish()
+    else:
+        pair_logits = add_extra_logit_bias(_single_pair_logits(w, act, policy, conventions), extra_logit_bias)
+        single_attention(w.single_attention, single_act, seq_mask, pair_logits, policy, conventions)
+        del pair_logits
     transition(w.single_transition, single_act, policy, conventions)
     return act, single_act
 

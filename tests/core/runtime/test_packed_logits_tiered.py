@@ -12,10 +12,16 @@ from src.kernels.packed_bias_attention import (
     BIAS_TIER_INT4,
     BIAS_TIER_U2_3D,
     BIAS_TIER_U2_ONLY,
+    PACKED_BIAS_GROUP,
+    PACKED_BIAS_TILE,
+    PackedTieredBias,
     SparseResidualTiles,
     pack_int4_bias,
+    pack_int4_bias_rows,
+    pack_u2max_and_residual_rows,
     pack_u2max_and_residuals,
     packed_bias_attention,
+    padded_size,
     unpack_int4_bias,
     unpack_tiered_bias,
     unpack_u2max_bias,
@@ -239,3 +245,120 @@ def test_cuda_tiered_and_pruned_session_match_cpu_and_zero_leak(fmt):
             set_recorder(prev)
         assert s_gpu.closed and s_cpu.closed
     assert cache_gpu.closed and cache_cpu.closed
+
+
+@pytest.mark.parametrize("fmt", ["int4", "u2max-3d", "u2max-3d-tiered"])
+def test_compact_band_packing_and_host_bases_session_parity(fmt):
+    g = torch.Generator().manual_seed(1701)
+    num_blocks, h, n = 2, 4, 37
+    r = 16
+    row_start = 16
+    bias = (torch.randn((h, n, n), generator=g) * 1.5).to(torch.bfloat16)
+    valid_k = torch.arange(n) < (n - 3)
+    n_pad = padded_size(n, PACKED_BIAS_GROUP)
+    ng = n_pad // PACKED_BIAS_GROUP
+    nt = math.ceil(n / PACKED_BIAS_TILE)
+
+    # 1. Compact band buffers (row_start=0 into [H, r, ...]) match full-height row packing.
+    full_i4_c = torch.zeros((h, n_pad, n_pad // 2), dtype=torch.uint8)
+    full_i4_s = torch.zeros((h, n_pad, ng), dtype=torch.float16)
+    band_i4_c = torch.zeros((h, r, n_pad // 2), dtype=torch.uint8)
+    band_i4_s = torch.zeros((h, r, ng), dtype=torch.float16)
+    pack_int4_bias_rows(bias[:, row_start : row_start + r, :], full_i4_c, full_i4_s, row_start, valid_k=valid_k)
+    pack_int4_bias_rows(bias[:, row_start : row_start + r, :], band_i4_c, band_i4_s, 0, valid_k=valid_k)
+    assert torch.equal(band_i4_c, full_i4_c[:, row_start : row_start + r, :])
+    assert torch.equal(band_i4_s, full_i4_s[:, row_start : row_start + r, :])
+
+    full_u2_c = torch.zeros((h, n_pad, n_pad // 4), dtype=torch.uint8)
+    full_u2_h = torch.zeros((h, n_pad, ng), dtype=torch.bfloat16)
+    full_u2_st = torch.zeros((h, n_pad, ng), dtype=torch.bfloat16)
+    full_rc = torch.zeros((nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2), dtype=torch.uint8)
+    full_rs = torch.zeros((nt, h, PACKED_BIAS_TILE), dtype=torch.float16)
+    band_u2_c = torch.zeros((h, r, n_pad // 4), dtype=torch.uint8)
+    band_u2_h = torch.zeros((h, r, ng), dtype=torch.bfloat16)
+    band_u2_st = torch.zeros((h, r, ng), dtype=torch.bfloat16)
+    band_rc = torch.zeros_like(full_rc)
+    band_rs = torch.zeros_like(full_rs)
+    pack_u2max_and_residual_rows(
+        bias[:, row_start : row_start + r, :],
+        full_u2_c,
+        full_u2_h,
+        full_u2_st,
+        full_rc,
+        full_rs,
+        row_start,
+        valid_k=valid_k,
+    )
+    pack_u2max_and_residual_rows(
+        bias[:, row_start : row_start + r, :],
+        band_u2_c,
+        band_u2_h,
+        band_u2_st,
+        band_rc,
+        band_rs,
+        0,
+        valid_k=valid_k,
+    )
+    assert torch.equal(band_u2_c, full_u2_c[:, row_start : row_start + r, :])
+    assert torch.equal(band_u2_h, full_u2_h[:, row_start : row_start + r, :])
+    assert torch.equal(band_u2_st, full_u2_st[:, row_start : row_start + r, :])
+    assert torch.equal(band_rc, full_rc) and torch.equal(band_rs, full_rs)
+
+    # 2. Writer(host_bases=True) + Session produces identical bases/residuals and tracks telemetry.
+    biases = [(torch.randn((h, n, n), generator=g) * 1.5).to(torch.bfloat16) for _ in range(num_blocks)]
+    scores = [[float(head) for head in range(h)] for _ in range(num_blocks)]
+    w_gpu = PackedLogitWriter(
+        num_blocks, h, n, fmt, "cpu", band_rows=16, host_bases=False, tier_int4_frac=0.25, tier_u2_3d_frac=0.25,
+        tier_scores=scores if fmt == "u2max-3d-tiered" else None,
+    )
+    w_host = PackedLogitWriter(
+        num_blocks, h, n, fmt, "cpu", band_rows=16, host_bases=True, tier_int4_frac=0.25, tier_u2_3d_frac=0.25,
+        tier_scores=scores if fmt == "u2max-3d-tiered" else None,
+    )
+    for r0 in range(0, n, 16):
+        r1 = min(n, r0 + 16)
+        for blk in range(num_blocks):
+            w_gpu.write_band(blk, r0, biases[blk][:, r0:r1, :], valid_k=valid_k)
+            w_host.write_band(blk, r0, biases[blk][:, r0:r1, :], valid_k=valid_k)
+
+    with w_gpu.finish() as c_gpu, w_host.finish() as c_host:
+        assert c_host.bases_on_host is True
+        assert c_gpu.bases_on_host is False
+        assert c_host.gpu_nbytes == 0
+        assert c_host.host_base_nbytes == c_gpu.gpu_nbytes > 0
+        assert c_host.host_nbytes == c_host.host_base_nbytes + c_host.host_res_nbytes
+
+        if fmt == "u2max-3d-tiered":
+            t0 = c_host.bases[0]
+            assert isinstance(t0, PackedTieredBias)
+            rebuilt = PackedTieredBias.from_validated(
+                t0, u2_base=t0.u2_base, int4_base=t0.int4_base, head_tier=t0.head_tier, head_slot=t0.head_slot
+            )
+            assert torch.equal(rebuilt.head_tier, t0.head_tier)
+            with pytest.raises(ValueError, match="head_tier"):
+                PackedTieredBias.from_validated(
+                    t0, u2_base=t0.u2_base, int4_base=t0.int4_base,
+                    head_tier=torch.zeros(1, dtype=torch.uint8), head_slot=t0.head_slot,
+                )
+
+        coords = torch.arange(n, dtype=torch.float32)[:, None] * torch.tensor([1.0, 0.0, 0.0])
+        with PackedLogitSession(c_gpu) as s_gpu, PackedLogitSession(c_host) as s_host:
+            s_gpu.update_centroids(coords, valid_k)
+            s_host.update_centroids(coords, valid_k)
+            blks_gpu = list(s_gpu.blocks_for_step(1.0))
+            blks_host = list(s_host.blocks_for_step(1.0))
+            assert len(blks_gpu) == len(blks_host) == num_blocks
+            for bg, bh in zip(blks_gpu, blks_host, strict=True):
+                if fmt == "int4":
+                    assert torch.equal(bh.base.codes, bg.base.codes)
+                    assert torch.equal(bh.base.scale, bg.base.scale)
+                elif fmt == "u2max-3d":
+                    assert torch.equal(bh.base.codes, bg.base.codes)
+                    assert torch.equal(bh.base.hi, bg.base.hi)
+                    assert torch.equal(bh.base.step, bg.base.step)
+                else:
+                    assert torch.equal(unpack_tiered_bias(bh.base, bh.sparse_res), unpack_tiered_bias(bg.base, bg.sparse_res))
+            tel = s_host.telemetry()
+            assert tel["gpu_base_nbytes"] == 0
+            assert tel["host_base_nbytes"] == c_gpu.gpu_nbytes
+            assert tel["pcie_h2d_bytes"] >= c_gpu.gpu_nbytes

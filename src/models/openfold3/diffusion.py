@@ -105,7 +105,8 @@ class DiffusionCache:
                  packed_cache: str | None = None, attention_backend: str = "torch",
                  packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
                  packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
-                 packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None):
+                 packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+                 packed_host_bases: bool = False):
         check_mode(mode)
         if packed_cache is not None:
             if packed_cache not in PACKED_LOGIT_FORMATS:
@@ -144,7 +145,7 @@ class DiffusionCache:
                         t, zij_rows, n, fmt=packed_cache, device=self.device, band_rows=band_rows,
                         valid_k=valid_k, backend=attention_backend,
                         tier_int4_frac=packed_tier_int4_frac, tier_u2_3d_frac=packed_tier_u2_3d_frac,
-                        tier_scores=packed_tier_scores,
+                        tier_scores=packed_tier_scores, host_bases=packed_host_bases,
                     )
                 elif mode == "store":
                     self.biases = token_pair_biases(t, zij_rows, n, band_rows)
@@ -159,7 +160,7 @@ class DiffusionCache:
                 t, lambda rows: zij[rows], n, fmt=packed_cache, device=self.device, band_rows=band_rows,
                 valid_k=valid_k, backend=attention_backend,
                 tier_int4_frac=packed_tier_int4_frac, tier_u2_3d_frac=packed_tier_u2_3d_frac,
-                tier_scores=packed_tier_scores,
+                tier_scores=packed_tier_scores, host_bases=packed_host_bases,
             )
         elif mode == "store":
             self.biases = token_pair_biases(t, lambda rows: zij[rows], n, band_rows)

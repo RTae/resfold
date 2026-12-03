@@ -670,7 +670,7 @@ def launch_pack_int4_rows(
     valid_k: torch.Tensor | None,
 ) -> None:
     h, r, n = bias_rows.shape
-    n_pad = out_codes.shape[1]
+    n_pad = out_codes.shape[2] * 2
     ng = n_pad // constants.PACKED_BIAS_GROUP
     has_vk = valid_k is not None
     vk_arg = (
@@ -705,7 +705,7 @@ def launch_pack_u2max_and_residual_rows(
     valid_k: torch.Tensor | None,
 ) -> None:
     h, r, n = bias_rows.shape
-    n_pad = out_codes.shape[1]
+    n_pad = out_codes.shape[2] * 4
     ng = n_pad // constants.PACKED_BIAS_GROUP
     nt = math.ceil(n / constants.PACKED_BIAS_TILE)
     n_row_tiles = math.ceil(r / constants.PACKED_BIAS_TILE)

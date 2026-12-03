@@ -164,9 +164,12 @@ def fast_msa_stack(params: OfficialParams, msa, pair, msa_mask, pair_mask, *, sc
 def fast_trunk_ops(policy: FastPolicy, *, offload_whole_template: bool = False, offload_whole_trunk: bool = False,
                    offload_whole_chained: bool | None = None, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
                    copy: CopyPlan | None = None, msa_placement: str = "device",
-                   trimul_tiles: bool = False, template_sum_in_host: bool = False,
+                   trimul_tiles: bool = False, template_trimul_tiles: bool = False,
+                   template_sum_in_host: bool = False,
                    residual_pair_format: str | None = None,
-                   residual_read_only_hi_bypass: bool | None = None) -> TrunkOps:
+                   residual_read_only_hi_bypass: bool | None = None,
+                   residual_pair_hi_placement: str = "gpu",
+                   residual_pair_backend: str | None = None) -> TrunkOps:
     """The fused stacks for ``Model``: trunk and confidence pairformer, MSA stack, and template layers.
 
     The pair stacks update their input pair in place. Each caller passes a pair that it built itself and
@@ -199,11 +202,9 @@ def fast_trunk_ops(policy: FastPolicy, *, offload_whole_template: bool = False, 
                              f"got {residual_pair_format!r}")
         if policy.dtype != torch.bfloat16:
             raise ValueError(f"residual_pair_format requires BF16 policy, got {policy.dtype}")
-        if trimul_tiles:
-            raise ValueError("residual_pair_format does not support trimul_tiles")
         offload_whole_trunk = True
         offload_whole_template = True
-        chained_flag = True if offload_whole_chained is None else offload_whole_chained
+        chained_flag = (not trimul_tiles) if offload_whole_chained is None else offload_whole_chained
     else:
         chained_flag = bool(offload_whole_chained)
     if chained_flag and not offload_whole_trunk:
@@ -211,7 +212,7 @@ def fast_trunk_ops(policy: FastPolicy, *, offload_whole_template: bool = False, 
     if msa_placement != "device" and not offload_whole_trunk:
         raise ValueError(f"msa_placement {msa_placement!r} moves the MSA in the MSA stack of offload_whole_trunk, "
                          "which is not set")
-    if trimul_tiles:
+    if trimul_tiles or template_trimul_tiles:
         if not offload_whole_trunk or chained_flag:
             raise ValueError("trimul_tiles runs the tile schedule on the pair streams of offload_whole_trunk with no "
                              "chained round trips: a chained round trip builds the next whole operand b on the device")
@@ -245,9 +246,11 @@ def fast_trunk_ops(policy: FastPolicy, *, offload_whole_template: bool = False, 
                                                              chained=chained),
                         band_rows=policy.band_rows, keep_16bit_pair=True, offload_whole_template=True,
                         offload_whole_trunk=True, prefetch_depth=prefetch_depth, copy=copy, trimul_tiles=trimul_tiles,
+                        template_trimul_tiles=template_trimul_tiles,
                         template_sum_in_host=template_sum_in_host, residual_pair_format=residual_pair_format,
-                        residual_pair_backend=policy.backend,
-                        residual_read_only_hi_bypass=residual_read_only_hi_bypass)
+                        residual_pair_backend=residual_pair_backend or policy.backend,
+                        residual_read_only_hi_bypass=residual_read_only_hi_bypass,
+                        residual_pair_hi_placement=residual_pair_hi_placement)
     return TrunkOps(pairformer_stack=functools.partial(fast_pairformer_stack, policy=policy, inplace=True),
                     msa_stack=functools.partial(fast_msa_stack, policy=policy, inplace=True),
                     template_iteration=functools.partial(fast_pairformer_iteration, policy=policy,

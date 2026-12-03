@@ -19,6 +19,15 @@ import pytest
 import torch
 
 from src.kernels.triangle_multiplication import TriangleMultiplicationStages, TriangleMultiplicationWeights
+from src.kernels.triattn_cute import CHAMPION_PRESET
+from src.ops import triangle as triangle_ops
+from src.ops.weights import (
+    MSAAttentionWeights,
+    PairBiasAttentionWeights,
+    PairLogitsWeights,
+    TriangleAttentionWeights,
+)
+from src.runtime import pair_stream as pair_stream_ops
 from src.runtime.host_grid import HostGrid, HostSlabs, band_bounds
 from src.runtime.pair_stream import PairStream, tile_halves, triangle_multiplication
 from tests.helpers.exact_trimul import exact_inputs, exact_stages  # noqa: F401  (fixture)
@@ -232,3 +241,113 @@ def test_the_tile_schedule_gives_the_bits_of_the_band_schedule(n, outgoing):
     want = bands.release()
     assert not torch.equal(want.view(torch.int16), values.view(torch.int16))
     assert torch.equal(tiles.release().view(torch.int16), want.view(torch.int16))
+
+
+def test_tile_halves_parts_and_copy_stream_on_cpu():
+    parts = tile_halves(32768, parts=22)
+    assert len(parts) >= 22
+    assert all((stop - start) <= 1504 for start, stop in parts)
+    assert all((stop - start) % 16 == 0 for start, stop in parts[:-1])
+    assert parts[0][0] == 0 and parts[-1][1] == 32768
+
+    grid = _grid(_values(12), pin=False)
+    try:
+        stream = PairStream(grid, "cpu", 4)
+        assert callable(stream.copy_stream)
+    finally:
+        grid.close()
+
+
+def test_streamed_pair_logits_and_cute_single_dispatch_prepare_finish_on_cpu(monkeypatch):
+    g = torch.Generator().manual_seed(91)
+    n, cz, cs, heads, dim = 10, 16, 16, 2, 8
+    hd = heads * dim
+    pair0 = torch.randn(n, n, cz, generator=g) * 0.3
+    single = torch.randn(n, cs, generator=g) * 0.3
+    msa = torch.randn(3, n, cs, generator=g) * 0.3
+    msa_mask = torch.ones(3, n)
+    pair_mask = torch.ones(n, n)
+    seq_mask = torch.ones(n)
+    grid = _grid(pair0.to(torch.bfloat16), pin=False)
+    stream = PairStream(grid, "cpu", 4)
+    try:
+        w_logits = PairLogitsWeights(torch.ones(cz), torch.zeros(cz), torch.randn(cz, heads, generator=g) * 0.2)
+        w_attn = PairBiasAttentionWeights(
+            norm_scale=torch.ones(cs),
+            norm_offset=torch.zeros(cs),
+            q=torch.randn(cs, hd, generator=g) * 0.2,
+            q_bias=torch.randn(hd, generator=g) * 0.1,
+            k=torch.randn(cs, hd, generator=g) * 0.2,
+            v=torch.randn(cs, hd, generator=g) * 0.2,
+            gate=torch.randn(cs, hd, generator=g) * 0.2,
+            output=torch.randn(hd, cs, generator=g) * 0.2,
+            num_heads=heads,
+        )
+        logits_full = pair_stream_ops.pair_logits(
+            stream, w_logits, backend="torch", fast_variance=False, dtype=single.dtype
+        )
+        from src.ops import attention as attention_ops
+
+        want_single = attention_ops.pair_bias_attention(
+            single.clone(), seq_mask, logits_full, w_attn, backend="torch", fast_variance=False, mask_mode="additive"
+        )
+        got_single = pair_stream_ops.pair_bias_attention(
+            w_attn, single.clone(), seq_mask, stream, w_logits,
+            backend="torch", logits_fast_variance=False, attention_fast_variance=False, mask_mode="additive",
+        )
+        torch.testing.assert_close(got_single, want_single, atol=1e-5, rtol=1e-5)
+
+        w_msa = MSAAttentionWeights(
+            norm_scale=torch.ones(cs), norm_offset=torch.zeros(cs), pair_logits=w_logits,
+            v=torch.randn(cs, heads, dim, generator=g) * 0.2, gate=torch.randn(cs, hd, generator=g) * 0.2,
+            output=torch.randn(hd, cs, generator=g) * 0.2,
+        )
+        want_msa = pair_stream_ops.msa_attention(
+            msa, msa_mask, stream, w_msa, backend="torch", fast_variance=True, mask_mode="max_additive",
+            stream_logits=False,
+        )
+        got_msa = pair_stream_ops.msa_attention(
+            msa, msa_mask, stream, w_msa, backend="torch", fast_variance=True, mask_mode="max_additive",
+            stream_logits=True,
+        )
+        torch.testing.assert_close(got_msa, want_msa, atol=1e-5, rtol=1e-5)
+
+        # Verify single prepare_bias + single finish per triangle_attention call even across multiple bands.
+        calls = {"prepare": 0, "update": 0, "finish": 0, "cute_arg": None}
+
+        class FakeBands:
+            def __init__(self, pair_mask, w, *, cute_fp16=None, **kw):
+                calls["cute_arg"] = cute_fp16
+
+            def new_bias(self, n_, dev):
+                return torch.zeros(heads, n_, n_)
+
+            def bias_rows(self, band, bias, start):
+                pass
+
+            def prepare_bias(self, bias):
+                calls["prepare"] += 1
+                return {"staged": True}
+
+            def update(self, band, start, bias, *, transpose):
+                assert isinstance(bias, dict) and bias["staged"]
+                calls["update"] += 1
+
+            def finish(self):
+                calls["finish"] += 1
+
+        monkeypatch.setattr(triangle_ops, "TriangleAttentionBands", FakeBands)
+        w_tri = TriangleAttentionWeights(
+            torch.ones(cz), torch.zeros(cz), torch.randn(cz, heads, generator=g),
+            torch.randn(cz, hd, generator=g), torch.randn(cz, hd, generator=g),
+            torch.randn(cz, hd, generator=g), torch.randn(cz, hd, generator=g),
+            torch.randn(hd, cz, generator=g), heads,
+        )
+        pair_stream_ops.triangle_attention(
+            stream, pair_mask, w_tri, transpose=False, band_rows=4, backend="torch",
+            fast_variance=True, key_mask_swapped=True, bias_from_untransposed=True,
+            mask_mode="where", cute_fp16=CHAMPION_PRESET,
+        )
+        assert calls == {"prepare": 1, "update": 3, "finish": 1, "cute_arg": CHAMPION_PRESET}
+    finally:
+        grid.close()

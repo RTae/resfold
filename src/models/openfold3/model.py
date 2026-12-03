@@ -170,13 +170,24 @@ def _fold_body(
     packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
     packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
     packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+    packed_host_bases: bool = False,
+    residual_pair_hi_placement: str = "gpu",
+    residual_pair_backend: str | None = None,
+    trimul_tiles: bool = False,
     packed_telemetry_out: dict | None = None,
 ) -> dict:
     if heads:
         check_supported(params.release, batch)  # before the trunk and the sampler spend the run's GPU time
     draws = draws or Draws()
     num_recycles = config.num_recycles if num_recycles is None else num_recycles
-    on_trunk = tuple(dict.fromkeys([*on, "trunk", "chained"])) if use_residual else on
+    trunk_chained = (use_residual or ("chained" in on)) and not trimul_tiles
+    if use_residual:
+        trunk_flags = [*on, "trunk"]
+        if trunk_chained:
+            trunk_flags.append("chained")
+        on_trunk = tuple(dict.fromkeys(trunk_flags))
+    else:
+        on_trunk = tuple(x for x in on if not (trimul_tiles and x == "chained"))
     s_input = input_embedding(params, batch, config)
     s, z = trunk(
         params,
@@ -190,6 +201,9 @@ def _fold_body(
         prefetch_depth=trunk_depth,
         residual_pair_format=residual_pair_format,
         residual_read_only_hi_bypass=residual_read_only_hi_bypass,
+        residual_pair_hi_placement=residual_pair_hi_placement,
+        residual_pair_backend=residual_pair_backend,
+        trimul_tiles=trimul_tiles,
     )
     if on_phase:
         on_phase("trunk")
@@ -204,7 +218,7 @@ def _fold_body(
             in_bands=use_residual or (packed_cache is not None) or ("diffusion" in on),
             packed_cache=packed_cache, attention_backend=policy.backend,
             packed_tier_int4_frac=packed_tier_int4_frac, packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
-            packed_tier_scores=packed_tier_scores,
+            packed_tier_scores=packed_tier_scores, packed_host_bases=packed_host_bases,
         )
         try:
             x = sample(
@@ -221,8 +235,9 @@ def _fold_body(
         if heads:
             head_out = confidence_heads(params, batch, s_input, s, z, x, policy=policy, probe=confidence_probe,
                                         stream_pairformer=use_residual or ("trunk" in on),
-                                        chained=use_residual or ("chained" in on),
-                                        prefetch_depth=confidence_depth)
+                                        chained=trunk_chained,
+                                        prefetch_depth=confidence_depth,
+                                        trimul_tiles=trimul_tiles)
             if on_phase:
                 on_phase("heads")
         if host is not None:
@@ -252,7 +267,11 @@ def resfold_fold(
     refused = [key for key in REFUSED_BATCH_KEYS if key in batch]
     if refused:
         raise NotImplementedError(f"the port does not implement pocket sampling: {refused}")
-    policy = cfg.fast_policy(dtype=torch.bfloat16)
+    n = int(batch["token_mask"].shape[0])
+    device = batch["token_mask"].device
+    plan = cfg.resolve_plan(n, device, channels=config.c_z, diffusion_blocks=24, diffusion_heads=16)
+    policy = cfg.fast_policy(dtype=torch.bfloat16, device=device, plan=plan)
+    use_trimul_tiles = plan.trimul_tiles and policy.backend == "triton"
     return _fold_body(
         params,
         batch,
@@ -271,11 +290,15 @@ def resfold_fold(
         on_phase=on_phase,
         residual_pair_format=cfg.residual_pair_format,
         residual_read_only_hi_bypass=cfg.read_only_hi_bypass,
+        residual_pair_hi_placement="host" if plan.pair_hi_on_host else "gpu",
+        residual_pair_backend=cfg.backend,
+        trimul_tiles=use_trimul_tiles,
         packed_cache=cfg.packed_cache,
         packed_r_cut=cfg.r_cut,
         packed_sigma_cut=cfg.sigma_cut,
         packed_res_keep_frac=cfg.res_keep_frac,
         packed_tier_int4_frac=cfg.tier_int4_frac,
         packed_tier_u2_3d_frac=cfg.tier_u2_3d_frac,
+        packed_host_bases=plan.packed_bases_on_host,
         packed_telemetry_out=packed_telemetry_out,
     )

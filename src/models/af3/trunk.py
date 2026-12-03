@@ -363,11 +363,13 @@ class TrunkOps:
     prefetch_depth: int = DEFAULT_PREFETCH_DEPTH
     copy: CopyPlan | None = None
     trimul_tiles: bool = False
+    template_trimul_tiles: bool = False
     template_sum_in_host: bool = False
     template_slots: str = "each"
     residual_pair_format: str | None = None
     residual_pair_backend: str = "triton"
     residual_read_only_hi_bypass: bool | None = None
+    residual_pair_hi_placement: str = "gpu"
 
     def __post_init__(self):
         if self.template_slots not in TEMPLATE_SLOTS:
@@ -389,19 +391,26 @@ class TrunkOps:
         if self.trimul_tiles and not self.offload_whole_trunk:
             raise ValueError("trimul_tiles runs the tile schedule on the pair streams of offload_whole_trunk, which "
                              "is not set")
+        if self.template_trimul_tiles and not self.offload_whole_trunk:
+            raise ValueError(
+                "template_trimul_tiles runs the tile schedule on the template stream of offload_whole_trunk, "
+                "which is not set"
+            )
         if self.template_sum_in_host and not self.offload_whole_trunk:
             raise ValueError("template_sum_in_host keeps the sum of the streamed template module of "
                              "offload_whole_trunk, which is not set")
+        if self.residual_pair_hi_placement not in ("gpu", "host"):
+            raise ValueError(
+                f"residual_pair_hi_placement must be 'gpu' or 'host', got {self.residual_pair_hi_placement!r}"
+            )
         if self.residual_pair_format is not None:
             if self.residual_pair_format not in RESIDUAL_PAIR_FORMATS:
                 raise ValueError(f"residual_pair_format must be one of {tuple(RESIDUAL_PAIR_FORMATS)}, "
                                  f"got {self.residual_pair_format!r}")
             if not self.offload_whole_trunk:
                 raise ValueError("residual_pair_format streams trunk bands via offload_whole_trunk, which is not set")
-            if self.trimul_tiles:
-                raise ValueError("residual_pair_format does not support trimul_tiles")
-            if self.residual_pair_backend not in ("torch", "triton"):
-                raise ValueError(f"residual_pair_backend must be 'torch' or 'triton', "
+            if self.residual_pair_backend not in ("torch", "triton", "cute"):
+                raise ValueError(f"residual_pair_backend must be 'torch', 'triton', or 'cute', "
                                  f"got {self.residual_pair_backend!r}")
 
 

@@ -256,8 +256,16 @@ def test_stream_lifecycle_counters_and_exports_on_cpu(fmt, monkeypatch):
             finally:
                 grid.close()
 
-        with pytest.raises(NotImplementedError):
-            list(stream.blocks([(0, 4, 0, 4)]))
+        tiles = [(0, 4, 0, 8), (0, 4, 8, n), (4, 8, 0, n)]
+        for k, (r0, r1, c0, c1, blk) in enumerate(stream.blocks(tiles)):
+            blk.add_(0.0625 * (k + 1))
+            want[r0:r1, c0:c1] += 0.0625 * (k + 1)
+        assert _rel_rmse(stream.whole(), want) < TIGHT_RMSE[fmt]
+        ro_exact = [b.clone() for _, _, _, _, b in stream.blocks(tiles[:2], write_back=False, include_residual=True)]
+        assert len(ro_exact) == 2 and torch.equal(ro_exact[0], stream.whole()[0:4, 0:8])
+        ro_default = [b.clone() for _, _, _, _, b in stream.blocks(tiles[:2], write_back=False)]
+        read_whole = torch.cat([b.clone() for _, _, b in stream.read()], dim=0)
+        assert len(ro_default) == 2 and torch.equal(ro_default[0], read_whole[0:4, 0:8])
         with pytest.raises(RuntimeError, match="already running"):
             for _ in stream.read(exact=True):
                 for _ in stream.read(exact=True):
@@ -277,6 +285,50 @@ def test_stream_lifecycle_counters_and_exports_on_cpu(fmt, monkeypatch):
     monkeypatch.delenv("TRITON_INTERPRET", raising=False)
     with pytest.raises(RuntimeError, match="requires a CUDA device"):
         ResidualPairStream(n, "cpu", band, fmt=fmt, backend="triton")
+
+
+def test_stream_host_hi_placement_and_cute_device_check_on_cpu(monkeypatch):
+    n, band = 13, 4
+    hi_bytes, lo_bytes = RESIDUAL_PAIR_FORMATS["mxfp8_i4lo"]
+    z = torch.randn(n, n, 128, generator=torch.Generator().manual_seed(17)).to(torch.bfloat16)
+    with (
+        ResidualPairStream(n, "cpu", band, fmt="mxfp8_i4lo", backend="torch", hi_placement="gpu") as gpu_stream,
+        ResidualPairStream(n, "cpu", band, fmt="mxfp8_i4lo", backend="torch", hi_placement="host") as host_stream,
+    ):
+        assert host_stream.gpu_z_nbytes == 0
+        assert host_stream.host_z_nbytes == n * n * (hi_bytes + lo_bytes)
+        gpu_stream.initialize_from_tensor(z)
+        host_stream.initialize_from_tensor(z)
+        assert torch.equal(host_stream.whole(), gpu_stream.whole())
+
+        # Read-only hi-only bypass on host hi_placement tracks host_hi_h2d_bands without lo traffic.
+        h2d_lo_before = host_stream.pcie_h2d_bands
+        h2d_hi_before = host_stream.host_hi_h2d_bands
+        hi_bands = [b.clone() for _, _, b in host_stream.read()]
+        ref_bands = [b.clone() for _, _, b in gpu_stream.read()]
+        assert all(torch.equal(a, b) for a, b in zip(hi_bands, ref_bands, strict=True))
+        assert host_stream.pcie_h2d_bands == h2d_lo_before
+        assert host_stream.host_hi_h2d_bands == h2d_hi_before + len(band_bounds(n, band))
+
+        for start, _, b in gpu_stream.update("rows"):
+            b.add_(0.25 * (start + 1))
+        for start, _, b in host_stream.update("rows"):
+            b.add_(0.25 * (start + 1))
+        assert torch.equal(host_stream.whole(), gpu_stream.whole())
+        assert torch.equal(host_stream.read_band("columns", 4, 8, exact=False), gpu_stream.read_band("columns", 4, 8, exact=False))
+
+        tiles = [(0, 4, 0, 8), (0, 4, 8, n), (4, 8, 0, n)]
+        for k, (_, _, _, _, blk) in enumerate(gpu_stream.blocks(tiles)):
+            blk.sub_(0.125 * (k + 1))
+        for k, (_, _, _, _, blk) in enumerate(host_stream.blocks(tiles)):
+            blk.sub_(0.125 * (k + 1))
+        assert torch.equal(host_stream.whole(), gpu_stream.whole())
+
+    with pytest.raises(RuntimeError, match="SM90"):
+        ResidualPairStream(n, "cpu", band, backend="cute")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (8, 9))
+    with pytest.raises(RuntimeError, match="SM90"):
+        ResidualPairStream(n, "cuda:0", band, backend="cute")
 
 
 def test_runtime_memory_helpers_support_residual_pair_stream():

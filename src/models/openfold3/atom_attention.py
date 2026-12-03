@@ -306,6 +306,7 @@ def pack_token_pair_biases(
     tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
     tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
     tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+    host_bases: bool = False,
 ) -> PackedLogitCache:
     """Pack token-transformer pair biases row-band by row-band into :class:`PackedLogitCache`."""
     if fmt not in PACKED_LOGIT_FORMATS:
@@ -324,7 +325,7 @@ def pack_token_pair_biases(
     attns = [p.child(f"blocks.{k}.attention_pair_bias") for k in range(p.count("blocks"))]
     heads = num_heads(p)
     writer = PackedLogitWriter(
-        len(attns), heads, n, fmt, device, band_rows=writer_band_rows,
+        len(attns), heads, n, fmt, device, band_rows=writer_band_rows, host_bases=host_bases,
         tier_int4_frac=tier_int4_frac, tier_u2_3d_frac=tier_u2_3d_frac, tier_scores=tier_scores,
     )
     try:

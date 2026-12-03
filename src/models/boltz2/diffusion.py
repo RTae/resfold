@@ -206,6 +206,7 @@ def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding,
                            packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
                            packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
                            packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+                           packed_host_bases: bool = False,
                            ) -> DiffusionConditioning:
     """``DiffusionConditioning.forward`` (``diffusion_conditioning.py:83-116``). ``params`` is the whole parameter
     set. ``z_trunk`` is the trunk pair ``[1, N, N, Cz]`` or a host grid of it, ``relative_position_encoding`` a tensor,
@@ -246,7 +247,8 @@ def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding,
         valid_k = feats["token_pad_mask"][0].to(device=s_trunk.device, dtype=torch.bool)
         writer = PackedLogitWriter(
             fold.num_layers, heads, n, packed_cache, s_trunk.device,
-            band_rows=writer_band_rows, tier_int4_frac=packed_tier_int4_frac,
+            band_rows=writer_band_rows, host_bases=packed_host_bases,
+            tier_int4_frac=packed_tier_int4_frac,
             tier_u2_3d_frac=packed_tier_u2_3d_frac, tier_scores=packed_tier_scores,
         )
     source = bands.rows(z_trunk, band_rows, s_trunk.device)
@@ -366,17 +368,31 @@ def c_noise(sigma, sigma_data: float = 16.0):
 
 def token_centroids_3d(atom_positions: torch.Tensor, feats) -> tuple[torch.Tensor, torch.Tensor]:
     """Masked per-token 3D atom centroids for ``[M, A, 3]`` (or ``[A, 3]``) denoised Boltz-2 coordinates."""
-    am = feats["atom_pad_mask"][0].to(device=atom_positions.device, dtype=torch.float32)
-    a2t = feats["atom_to_token"][0].to(device=atom_positions.device, dtype=torch.float32) * am[:, None]
-    counts = a2t.sum(dim=0)
-    tok_valid = feats["token_pad_mask"][0].to(device=atom_positions.device, dtype=torch.bool) & (counts > 0.0)
+    dev = atom_positions.device
+    am = feats["atom_pad_mask"][0].to(device=dev, dtype=torch.float32)
+    a2t = feats["atom_to_token"][0]
+    num_atoms, num_tokens = a2t.shape
     pos_f = atom_positions.float()
-    if pos_f.ndim == 2:
-        centroids = torch.matmul(a2t.t(), pos_f) / counts.clamp_min(1.0)[:, None]
-    elif pos_f.ndim == 3:
-        centroids = torch.einsum("an,mad->mnd", a2t, pos_f) / counts.clamp_min(1.0)[None, :, None]
-    else:
+    if pos_f.ndim not in (2, 3):
         raise ValueError(f"atom_positions must be 2D or 3D, got {tuple(atom_positions.shape)}")
+    counts = torch.zeros(num_tokens, device=dev, dtype=torch.float32)
+    cent_shape = (num_tokens, 3) if pos_f.ndim == 2 else (pos_f.shape[0], num_tokens, 3)
+    centroids = torch.zeros(cent_shape, device=dev, dtype=torch.float32)
+    chunk = 2048
+    for a0 in range(0, num_atoms, chunk):
+        a1 = min(a0 + chunk, num_atoms)
+        w_a = a2t[a0:a1].to(device=dev, dtype=torch.float32) * am[a0:a1, None]
+        counts.add_(w_a.sum(dim=0))
+        if pos_f.ndim == 2:
+            centroids.add_(torch.matmul(w_a.t(), pos_f[a0:a1]))
+        else:
+            centroids.add_(torch.einsum("an,mad->mnd", w_a, pos_f[:, a0:a1]))
+    tok_valid = feats["token_pad_mask"][0].to(device=dev, dtype=torch.bool) & (counts > 0.0)
+    denom = counts.clamp_min(1.0)
+    if pos_f.ndim == 2:
+        centroids = centroids / denom[:, None]
+    else:
+        centroids = centroids / denom[None, :, None]
     return centroids, tok_valid
 
 

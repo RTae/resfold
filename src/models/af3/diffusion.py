@@ -676,7 +676,8 @@ def diffusion_static(p, batch: Mapping, embeddings: Mapping, *, use_conditioning
                      packed_cache: str | None = None,
                      packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
                      packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
-                     packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None) -> DiffusionStatic:
+                     packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+                     packed_host_bases: bool = False) -> DiffusionStatic:
     """Build :class:`DiffusionStatic` for one sampling run. ``pair_cond`` may be given already built.
 
     ``cache_pair_logits=False`` keeps the normalized pair conditioning instead of the token
@@ -748,7 +749,8 @@ def diffusion_static(p, batch: Mapping, embeddings: Mapping, *, use_conditioning
                                           attention_backend=attention_backend, prefetch_depth=prefetch_depth,
                                           packed_cache=packed_cache, packed_tier_int4_frac=packed_tier_int4_frac,
                                           packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
-                                          packed_tier_scores=packed_tier_scores)
+                                          packed_tier_scores=packed_tier_scores,
+                                          packed_host_bases=packed_host_bases)
     if host_logits and not cache_in_bands:
         raise ValueError("host_logits keeps the logits of the banded cache build in host memory: it needs "
                          "cache_in_bands")
@@ -820,7 +822,8 @@ def _diffusion_static_in_bands(p: ParamScope, batch: Mapping, embeddings: Mappin
                                host_logits: bool = False, packed_cache: str | None = None,
                                packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
                                packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
-                               packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None) -> DiffusionStatic:
+                               packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+                               packed_host_bases: bool = False) -> DiffusionStatic:
     """The banded cache build of store mode (``diffusion_static``'s ``cache_in_bands``), and the one-pass build of
     recompute mode's BF16 cache (``cache_pair_logits=False``).
 
@@ -889,6 +892,7 @@ def _diffusion_static_in_bands(p: ParamScope, batch: Mapping, embeddings: Mappin
     if packed_cache is not None:
         packed_writer = PackedLogitWriter(
             NUM_BLOCKS, heads, n, packed_cache, device, band_rows=band_rows,
+            host_bases=packed_host_bases,
             tier_int4_frac=packed_tier_int4_frac, tier_u2_3d_frac=packed_tier_u2_3d_frac,
             tier_scores=packed_tier_scores,
         )
@@ -1239,6 +1243,7 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
                      packed_tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
                      packed_tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
                      packed_tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+                     packed_host_bases: bool = False,
                      packed_telemetry_out: dict | None = None, **sample_kwargs) -> dict[str, torch.Tensor]:
     """``Model._sample_diffusion`` (``model.py:249-270``): the sampler around the denoiser.
 
@@ -1377,6 +1382,8 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
                              "must be 'triton'")
         if not (cache_pair_cond and cache_static):
             raise ValueError("packed_cache is part of the static build: it needs cache_pair_cond and cache_static")
+        if cuda_graph and packed_host_bases:
+            raise ValueError("packed_host_bases streams packed logit bases over PCIe per step and refuses cuda_graph=True")
         if cuda_graph and packed_cache in DYNAMIC_3D_FORMATS:
             raise ValueError(f"packed_cache={packed_cache!r} uses dynamic 3D-contact residual tiles per step and "
                              f"refuses cuda_graph=True; use packed_cache='int4' or cuda_graph=False")
@@ -1423,7 +1430,8 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
                                   prefetch_depth=prefetch_depth, cache_dtype=cache_dtype, host_logits=host_logits,
                                   packed_cache=packed_cache, packed_tier_int4_frac=packed_tier_int4_frac,
                                   packed_tier_u2_3d_frac=packed_tier_u2_3d_frac,
-                                  packed_tier_scores=packed_tier_scores)
+                                  packed_tier_scores=packed_tier_scores,
+                                  packed_host_bases=packed_host_bases)
     elif cache_pair_cond:
         pair_cond = pair_conditioning(p, batch, embeddings["pair"], use_conditioning=use_conditioning,
                                       band_rows=band_rows, prefetch_depth=prefetch_depth)
@@ -1446,7 +1454,7 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
             call_index = [0]
 
             def denoising_step(positions_noisy, noise_level):
-                if packed.fmt == "int4":
+                if packed.fmt == "int4" and not packed.bases_on_host:
                     # Fixed GPU packed bases and zero host synchronization -> compatible with CUDA graphs.
                     return diffusion_head(
                         p, positions_noisy, noise_level, batch, embeddings, use_conditioning=use_conditioning,
