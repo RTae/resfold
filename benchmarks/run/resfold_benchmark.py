@@ -50,6 +50,7 @@ from src.models.openfold3.config import DEFAULT_RELEASE as OF3_DEFAULT_RELEASE  
 from src.models.openfold3.config import RELEASES as OF3_RELEASES  # noqa: E402
 from src.models.openfold3.offload_rules import RULES as OF3_RULES  # noqa: E402
 from src.models.openfold3.trunk import Draws as OF3Draws  # noqa: E402
+from src.runtime import offload_events  # noqa: E402
 from src.runtime.allocator import allocator_in_effect  # noqa: E402
 from src.runtime.legacy.offload_list import parse as parse_offload  # noqa: E402
 from src.runtime.memory import close_pair, restore_pair  # noqa: E402
@@ -142,6 +143,22 @@ CSV_COLUMNS = (
     "lddt_delta_vs_control",
     "coord_rmsd_vs_control",
     "coord_max_abs_vs_control",
+    "comm_h2d_gib",
+    "comm_d2h_gib",
+    "comm_total_gib",
+    "comm_h2d_gib_per_s",
+    "comm_d2h_gib_per_s",
+    "comm_copy_s",
+    "comm_stall_s",
+    "comm_exposed_wait_s",
+    "comm_wait_pct",
+    "comm_overlap_pct",
+    "trunk_comm_h2d_gib",
+    "trunk_comm_wait_s",
+    "diffusion_comm_h2d_gib",
+    "diffusion_comm_wait_s",
+    "diffusion_active_tile_frac",
+    "comm_traffic_reduction_vs_control",
     "record_path",
 )
 
@@ -859,6 +876,230 @@ def _make_resfold_cfg(args, arm) -> ResFoldConfig:
     )
 
 
+_COMM_SCALAR_KEYS = (
+    "h2d_gib",
+    "d2h_gib",
+    "total_gib",
+    "load_s",
+    "store_s",
+    "copy_s",
+    "h2d_gib_per_s",
+    "d2h_gib_per_s",
+    "total_gib_per_s",
+    "stall_s",
+    "ring_end_wait_s",
+    "host_wait_s",
+    "page_lock_s",
+    "exposed_wait_s",
+    "wait_pct_of_wall",
+    "overlap_pct",
+)
+
+
+def _finite_or_none(val: Any, digits: int = 6) -> float | None:
+    if val is None:
+        return None
+    f = float(val)
+    return round(f, digits) if math.isfinite(f) else None
+
+
+def _build_comm_metrics(
+    *,
+    h2d_gib: float,
+    d2h_gib: float,
+    load_s: float,
+    store_s: float,
+    copy_s: float,
+    stall_s: float,
+    ring_end_wait_s: float,
+    host_wait_s: float,
+    page_lock_s: float,
+    loads: int,
+    stores: int,
+    wall_s: float | None = None,
+) -> dict[str, Any]:
+    total_gib = h2d_gib + d2h_gib
+    exposed_wait_s = stall_s + ring_end_wait_s + host_wait_s
+    return {
+        "h2d_gib": round(h2d_gib, 6),
+        "d2h_gib": round(d2h_gib, 6),
+        "total_gib": round(total_gib, 6),
+        "load_s": round(load_s, 6),
+        "store_s": round(store_s, 6),
+        "copy_s": round(copy_s, 6),
+        "h2d_gib_per_s": round(h2d_gib / load_s, 4) if load_s > 0 else None,
+        "d2h_gib_per_s": round(d2h_gib / store_s, 4) if store_s > 0 else None,
+        "total_gib_per_s": round(total_gib / copy_s, 4) if copy_s > 0 else None,
+        "stall_s": round(stall_s, 6),
+        "ring_end_wait_s": round(ring_end_wait_s, 6),
+        "host_wait_s": round(host_wait_s, 6),
+        "page_lock_s": round(page_lock_s, 6),
+        "exposed_wait_s": round(exposed_wait_s, 6),
+        "wait_pct_of_wall": (
+            round(100.0 * exposed_wait_s / float(wall_s), 4) if wall_s is not None and float(wall_s) > 0 else None
+        ),
+        "overlap_pct": (
+            round(100.0 * max(0.0, copy_s - stall_s) / copy_s, 4) if copy_s > 0 else None
+        ),
+        "loads": int(loads),
+        "stores": int(stores),
+    }
+
+
+def summarize_communication(
+    recorder: offload_events.Recorder | None,
+    seg_to_phase: Mapping[str, str],
+    wall_s: float | None,
+    diffusion_telemetry: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Summarize Host-GPU copy volume, achieved fetch/store rates, and exposed wait stalls."""
+    tel = diffusion_telemetry or {}
+    active_frac = _finite_or_none(tel.get("mean_active_tile_frac"), 6)
+    tel_bytes = tel.get("pcie_h2d_bytes")
+    tel_gib = round(float(tel_bytes) / GIB, 6) if tel_bytes is not None else None
+
+    if recorder is None:
+        return {
+            "enabled": False,
+            **dict.fromkeys(_COMM_SCALAR_KEYS, None),
+            "loads": 0,
+            "stores": 0,
+            "by_phase": {},
+            "by_item": {},
+            "diffusion_active_tile_frac": active_frac,
+            "diffusion_telemetry_h2d_gib": tel_gib,
+        }
+
+    def _map_seg(seg: str) -> str:
+        if seg in seg_to_phase:
+            return str(seg_to_phase[seg])
+        return "cleanup" if seg.startswith("seg_") else str(seg)
+
+    raw_sum = recorder.summary()
+    raw_items = recorder.items()
+    phase_acc: dict[str, dict[str, float | int]] = {}
+    for seg, vals in raw_sum.items():
+        ph = _map_seg(seg)
+        acc = phase_acc.setdefault(
+            ph,
+            {
+                "h2d_gib": 0.0,
+                "d2h_gib": 0.0,
+                "load_s": 0.0,
+                "store_s": 0.0,
+                "copy_s": 0.0,
+                "stall_s": 0.0,
+                "ring_end_wait_s": 0.0,
+                "host_wait_s": 0.0,
+                "page_lock_s": 0.0,
+                "loads": 0,
+                "stores": 0,
+            },
+        )
+        acc["h2d_gib"] = float(acc["h2d_gib"]) + float(vals.get("gib_loaded", 0.0))
+        acc["d2h_gib"] = float(acc["d2h_gib"]) + float(vals.get("gib_stored", 0.0))
+        acc["load_s"] = float(acc["load_s"]) + float(vals.get("load_s", 0.0))
+        acc["store_s"] = float(acc["store_s"]) + float(vals.get("store_s", 0.0))
+        acc["copy_s"] = float(acc["copy_s"]) + float(vals.get("copy_s", 0.0))
+        acc["stall_s"] = float(acc["stall_s"]) + float(vals.get("stall_s", 0.0))
+        acc["ring_end_wait_s"] = float(acc["ring_end_wait_s"]) + float(vals.get("ring_end_wait_s", 0.0))
+        acc["host_wait_s"] = float(acc["host_wait_s"]) + float(vals.get("host_wait_s", 0.0))
+        acc["page_lock_s"] = float(acc["page_lock_s"]) + float(vals.get("page_lock_s", 0.0))
+        acc["loads"] = int(acc["loads"]) + int(vals.get("loads", 0))
+        acc["stores"] = int(acc["stores"]) + int(vals.get("stores", 0))
+
+    by_phase = {ph: _build_comm_metrics(**acc) for ph, acc in phase_acc.items()}  # type: ignore[arg-type]
+    totals = {
+        k: (
+            sum(int(a[k]) for a in phase_acc.values())
+            if k in ("loads", "stores")
+            else sum(float(a[k]) for a in phase_acc.values())
+        )
+        for k in (
+            "h2d_gib", "d2h_gib", "load_s", "store_s", "copy_s",
+            "stall_s", "ring_end_wait_s", "host_wait_s", "page_lock_s", "loads", "stores",
+        )
+    }
+    overall = _build_comm_metrics(**totals, wall_s=wall_s)  # type: ignore[arg-type]
+
+    item_acc: dict[str, dict[str, Any]] = {}
+    for seg, items_map in raw_items.items():
+        ph = _map_seg(seg)
+        for (item, kind), stats in items_map.items():
+            key = f"{ph}:{item}:{kind}"
+            cur = item_acc.setdefault(key, {"copies": 0, "gib": 0.0, "copy_s": 0.0, "mins": [], "meds": []})
+            cur["copies"] += int(stats.get("copies", 0))
+            cur["gib"] += float(stats.get("gib", 0.0))
+            cur["copy_s"] += float(stats.get("copy_s", 0.0))
+            mn = _finite_or_none(stats.get("min_gib_per_s"), 4)
+            md = _finite_or_none(stats.get("median_gib_per_s"), 4)
+            if mn is not None:
+                cur["mins"].append(mn)
+            if md is not None:
+                cur["meds"].append(md)
+
+    by_item: dict[str, dict[str, Any]] = {}
+    for key, cur in item_acc.items():
+        gib_val = float(cur["gib"])
+        c_s = float(cur["copy_s"])
+        by_item[key] = {
+            "copies": int(cur["copies"]),
+            "gib": round(gib_val, 6),
+            "copy_s": round(c_s, 6),
+            "gib_per_s": round(gib_val / c_s, 4) if c_s > 0 else None,
+            "min_gib_per_s": min(cur["mins"]) if cur["mins"] else None,
+            "median_gib_per_s": round(statistics_median(cur["meds"]), 4) if cur["meds"] else None,
+        }
+
+    return {
+        "enabled": True,
+        **overall,
+        "by_phase": by_phase,
+        "by_item": by_item,
+        "diffusion_active_tile_frac": active_frac,
+        "diffusion_telemetry_h2d_gib": tel_gib,
+    }
+
+
+def _aggregate_comm_repeats(exec_comm: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    if not exec_comm:
+        return summarize_communication(None, {}, None, None)
+
+    def _med_key(items: Sequence[Mapping[str, Any]], key: str, digits: int = 6) -> float | None:
+        vals = [float(x[key]) for x in items if x.get(key) is not None]
+        if not vals:
+            return None
+        return round(statistics_median(vals), digits)
+
+    enabled = any(bool(x.get("enabled")) for x in exec_comm)
+    out: dict[str, Any] = {"enabled": enabled}
+    for key in _COMM_SCALAR_KEYS:
+        digits = 4 if key.endswith("_per_s") or key.endswith("_pct") or key == "wait_pct_of_wall" else 6
+        out[key] = _med_key(exec_comm, key, digits) if enabled else None
+    out["loads"] = int(round(statistics_median([int(x.get("loads", 0)) for x in exec_comm]))) if enabled else 0
+    out["stores"] = int(round(statistics_median([int(x.get("stores", 0)) for x in exec_comm]))) if enabled else 0
+
+    phase_names = tuple(dict.fromkeys(p for c in exec_comm for p in (c.get("by_phase") or {})))
+    by_phase: dict[str, dict[str, Any]] = {}
+    for ph in phase_names:
+        ph_docs = [c["by_phase"][ph] for c in exec_comm if ph in (c.get("by_phase") or {})]
+        ph_out: dict[str, Any] = {}
+        for key in _COMM_SCALAR_KEYS:
+            if key == "wait_pct_of_wall":
+                continue
+            digits = 4 if key.endswith("_per_s") or key.endswith("_pct") else 6
+            ph_out[key] = _med_key(ph_docs, key, digits)
+        ph_out["wait_pct_of_wall"] = None
+        ph_out["loads"] = int(round(statistics_median([int(d.get("loads", 0)) for d in ph_docs])))
+        ph_out["stores"] = int(round(statistics_median([int(d.get("stores", 0)) for d in ph_docs])))
+        by_phase[ph] = ph_out
+    out["by_phase"] = by_phase if enabled else {}
+    out["by_item"] = dict(exec_comm[-1].get("by_item") or {}) if enabled else {}
+    out["diffusion_active_tile_frac"] = _med_key(exec_comm, "diffusion_active_tile_frac", 6)
+    out["diffusion_telemetry_h2d_gib"] = _med_key(exec_comm, "diffusion_telemetry_h2d_gib", 6)
+    return out
+
+
 def _execute_one_forward(
     model_name: str,
     params,
@@ -867,95 +1108,117 @@ def _execute_one_forward(
     arm,
     args,
     device: torch.device,
-) -> tuple[dict[str, Any], dict[str, Any], e2e_driver._PhaseTracker, dict[str, Any] | None]:
+) -> tuple[dict[str, Any], dict[str, Any], e2e_driver._PhaseTracker, dict[str, Any] | None, float, dict[str, Any]]:
     tracker = e2e_driver._PhaseTracker(device)
     telemetry: dict[str, Any] = {}
     plan_dict: dict[str, Any] | None = None
-    if arm.residual_pair_format is None:
-        # control_bf16 legacy offload baseline
-        tracker.start_run()
-        if model_name == "af3":
-            policy = FastPolicy(
-                backend=args.backend, dtype=torch.bfloat16, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
-            )
-            model = AF3Model(
-                params, config, AF3PrecisionPolicy("official"), fast_policy=policy,
-                offload_whole_trunk=True, offload_whole_chained=True,
-            )
-            sampling: dict[str, Any] = {
-                "num_steps": args.steps, "num_samples": args.samples, "attention_backend": args.backend,
-                "token_bias_projection": "triton", "band_rows": args.band_rows, "offload_whole": True,
-                "cache_dtype": torch.bfloat16,
-            }
-            gen = torch.Generator(device=device).manual_seed(args.seed)
-            gathers = model.atom_gathers(batch)
-            embeddings = model.run_trunk(batch, num_recycles=args.recycles, generator=gen, gathers=gathers)
-            tracker.mark("trunk")
-            if gathers is not None:
-                sampling.setdefault("gathers", gathers)
-            sampling["generator"] = gen
-            try:
-                diff_out = model.sample_diffusion(batch, embeddings, **sampling)
-                tracker.mark("diffusion")
-                restore_pair(embeddings, embeddings["single"].device)
-                confidence = model.confidence_heads(batch, embeddings, diff_out["atom_positions"])
-                distogram = model.distogram_head(batch, embeddings)
-                out = {"diffusion_samples": diff_out, "distogram": distogram, **confidence}
-                out.update(model.confidence_scores(batch, confidence))
-                tracker.mark("heads")
-            finally:
-                close_pair(embeddings)
-        elif model_name == "boltz2":
-            precision = boltz2_model.Boltz2Precision(
-                "native", backend=args.backend, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
-            )
-            offload = parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode="recompute")
-            msa_idx = boltz2_model.msa_indices_for_passes(batch, args.recycles + 1, torch.Generator().manual_seed(args.seed))
-            draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
-            out = boltz2_model.fold(
-                params, batch, recycling_steps=args.recycles, sampling_steps=args.steps, samples=args.samples,
-                msa_indices=msa_idx, draws=draws, mode="recompute", precision=precision, config=config,
-                offload=offload, phase_hook=tracker.mark,
-            )
-        else:
-            policy = FastPolicy(
-                backend=args.backend, dtype=torch.float32, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
-            )
-            offload = parse_offload("pair:trunk+diffusion+confidence", OF3_RULES, mode="recompute")
-            draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
-            out = openfold3_model.fold(
-                params, batch, policy=policy, mode="recompute", offload=offload,
-                num_recycles=args.recycles, num_samples=args.samples, steps=args.steps,
-                draws=draws, config=config, heads=True, on_phase=tracker.mark,
-            )
-        return out, telemetry, tracker, plan_dict
+    use_comm = device.type == "cuda" and not bool(getattr(args, "no_comm_events", False))
+    recorder = offload_events.Recorder() if use_comm else None
+    seg_idx = [0]
+    seg_to_phase: dict[str, str] = {}
 
-    cfg = _make_resfold_cfg(args, arm)
-    n = e2e_driver._batch_tokens(model_name, batch)
-    channels = 128 if model_name != "openfold3" else int(config.c_z)
-    plan_dict = asdict(cfg.resolve_plan(n, device, channels=channels))
-    tracker.start_run()
-    if model_name == "af3":
-        gen = torch.Generator(device=device).manual_seed(args.seed)
-        out = af3_resfold_fold(
-            params, batch, cfg, config=config, num_recycles=args.recycles, num_samples=args.samples,
-            steps=args.steps, generator=gen, on_phase=tracker.mark, packed_telemetry_out=telemetry,
-        )
-    elif model_name == "boltz2":
-        msa_idx = boltz2_model.msa_indices_for_passes(batch, args.recycles + 1, torch.Generator().manual_seed(args.seed))
-        draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
-        out = boltz2_model.resfold_fold(
-            params, batch, cfg, config=config, recycling_steps=args.recycles, sampling_steps=args.steps,
-            samples=args.samples, msa_indices=msa_idx, draws=draws, phase_hook=tracker.mark,
-            packed_telemetry_out=telemetry,
-        )
-    else:
-        draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
-        out = openfold3_model.resfold_fold(
-            params, batch, cfg, config=config, num_recycles=args.recycles, num_samples=args.samples,
-            steps=args.steps, draws=draws, heads=True, on_phase=tracker.mark, packed_telemetry_out=telemetry,
-        )
-    return out, telemetry, tracker, plan_dict
+    def mark_phase(name: str) -> None:
+        tracker.mark(name)
+        if recorder is not None:
+            seg_to_phase[f"seg_{seg_idx[0]}"] = _normalize_phase_name(name)
+            seg_idx[0] += 1
+            recorder.phase(f"seg_{seg_idx[0]}")
+
+    prev_rec = offload_events.set_recorder(recorder) if recorder is not None else None
+    try:
+        t0 = time.perf_counter()
+        tracker.start_run()
+        if recorder is not None:
+            recorder.phase("seg_0")
+
+        if arm.residual_pair_format is None:
+            # control_bf16 legacy offload baseline
+            if model_name == "af3":
+                policy = FastPolicy(
+                    backend=args.backend, dtype=torch.bfloat16, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
+                )
+                model = AF3Model(
+                    params, config, AF3PrecisionPolicy("official"), fast_policy=policy,
+                    offload_whole_trunk=True, offload_whole_chained=True,
+                )
+                sampling: dict[str, Any] = {
+                    "num_steps": args.steps, "num_samples": args.samples, "attention_backend": args.backend,
+                    "token_bias_projection": "triton", "band_rows": args.band_rows, "offload_whole": True,
+                    "cache_dtype": torch.bfloat16,
+                }
+                gen = torch.Generator(device=device).manual_seed(args.seed)
+                gathers = model.atom_gathers(batch)
+                embeddings = model.run_trunk(batch, num_recycles=args.recycles, generator=gen, gathers=gathers)
+                mark_phase("trunk")
+                if gathers is not None:
+                    sampling.setdefault("gathers", gathers)
+                sampling["generator"] = gen
+                try:
+                    diff_out = model.sample_diffusion(batch, embeddings, **sampling)
+                    mark_phase("diffusion")
+                    restore_pair(embeddings, embeddings["single"].device)
+                    confidence = model.confidence_heads(batch, embeddings, diff_out["atom_positions"])
+                    distogram = model.distogram_head(batch, embeddings)
+                    out = {"diffusion_samples": diff_out, "distogram": distogram, **confidence}
+                    out.update(model.confidence_scores(batch, confidence))
+                    mark_phase("heads")
+                finally:
+                    close_pair(embeddings)
+            elif model_name == "boltz2":
+                precision = boltz2_model.Boltz2Precision(
+                    "native", backend=args.backend, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
+                )
+                offload = parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode="recompute")
+                msa_idx = boltz2_model.msa_indices_for_passes(batch, args.recycles + 1, torch.Generator().manual_seed(args.seed))
+                draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+                out = boltz2_model.fold(
+                    params, batch, recycling_steps=args.recycles, sampling_steps=args.steps, samples=args.samples,
+                    msa_indices=msa_idx, draws=draws, mode="recompute", precision=precision, config=config,
+                    offload=offload, phase_hook=mark_phase,
+                )
+            else:
+                policy = FastPolicy(
+                    backend=args.backend, dtype=torch.float32, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
+                )
+                offload = parse_offload("pair:trunk+diffusion+confidence", OF3_RULES, mode="recompute")
+                draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+                out = openfold3_model.fold(
+                    params, batch, policy=policy, mode="recompute", offload=offload,
+                    num_recycles=args.recycles, num_samples=args.samples, steps=args.steps,
+                    draws=draws, config=config, heads=True, on_phase=mark_phase,
+                )
+        else:
+            cfg = _make_resfold_cfg(args, arm)
+            n = e2e_driver._batch_tokens(model_name, batch)
+            channels = 128 if model_name != "openfold3" else int(config.c_z)
+            plan_dict = asdict(cfg.resolve_plan(n, device, channels=channels))
+            if model_name == "af3":
+                gen = torch.Generator(device=device).manual_seed(args.seed)
+                out = af3_resfold_fold(
+                    params, batch, cfg, config=config, num_recycles=args.recycles, num_samples=args.samples,
+                    steps=args.steps, generator=gen, on_phase=mark_phase, packed_telemetry_out=telemetry,
+                )
+            elif model_name == "boltz2":
+                msa_idx = boltz2_model.msa_indices_for_passes(batch, args.recycles + 1, torch.Generator().manual_seed(args.seed))
+                draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+                out = boltz2_model.resfold_fold(
+                    params, batch, cfg, config=config, recycling_steps=args.recycles, sampling_steps=args.steps,
+                    samples=args.samples, msa_indices=msa_idx, draws=draws, phase_hook=mark_phase,
+                    packed_telemetry_out=telemetry,
+                )
+            else:
+                draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+                out = openfold3_model.resfold_fold(
+                    params, batch, cfg, config=config, num_recycles=args.recycles, num_samples=args.samples,
+                    steps=args.steps, draws=draws, heads=True, on_phase=mark_phase, packed_telemetry_out=telemetry,
+                )
+
+        wall = tracker.wall_seconds() if device.type == "cuda" else round(time.perf_counter() - t0, 6)
+        comm = summarize_communication(recorder, seg_to_phase, wall, telemetry)
+        return out, telemetry, tracker, plan_dict, wall, comm
+    finally:
+        if recorder is not None:
+            offload_events.set_recorder(prev_rec)
 
 
 def _verify_cell_arm(arm, steps: int, coords: torch.Tensor, telemetry: Mapping[str, Any]) -> tuple[dict[str, bool], bool]:
@@ -1007,6 +1270,7 @@ def _cell_config_signature(args, arm_name: str, case: CaseSpec, seed: int) -> di
         "res_keep_frac": args.res_keep_frac,
         "tier_int4_frac": float(args.tier_int4_frac),
         "tier_u2_3d_frac": float(args.tier_u2_3d_frac),
+        "comm_events": not bool(getattr(args, "no_comm_events", False)),
     }
 
 
@@ -1115,6 +1379,7 @@ def _run_worker(args) -> int:
         total_execs = (1 + int(args.repeats)) if args.warmup else int(args.repeats)
         exec_wall_s: list[float] = []
         exec_phases: list[dict[str, dict[str, float | None]]] = []
+        exec_comm: list[dict[str, Any]] = []
         last_out: dict[str, Any] | None = None
         last_telemetry: dict[str, Any] = {}
         plan_dict: dict[str, Any] | None = None
@@ -1126,9 +1391,9 @@ def _run_worker(args) -> int:
                 gc.collect()
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
-            t0 = time.perf_counter()
-            out, tel, tracker, p_dict = _execute_one_forward(args.model, params, config, batch, arm, args, device)
-            wall = tracker.wall_seconds() if device.type == "cuda" else round(time.perf_counter() - t0, 6)
+            out, tel, tracker, p_dict, wall, comm = _execute_one_forward(
+                args.model, params, config, batch, arm, args, device
+            )
             norm_phases: dict[str, dict[str, float | None]] = {}
             for pname, pvals in tracker.phases.items():
                 norm_phases[_normalize_phase_name(pname)] = pvals
@@ -1140,6 +1405,7 @@ def _run_worker(args) -> int:
                 raise RuntimeError(f"verification check failed: {checks}")
             exec_wall_s.append(float(wall))
             exec_phases.append(norm_phases)
+            exec_comm.append(comm)
             last_out = out
             last_telemetry = tel
             plan_dict = p_dict
@@ -1148,6 +1414,8 @@ def _run_worker(args) -> int:
         t_sum = timing_summary(exec_wall_s, warmup=bool(args.warmup))
         phase_keys = tuple(dict.fromkeys(k for p in exec_phases for k in p))
         phase_src = exec_phases[1:] if (args.warmup and len(exec_phases) > 1) else exec_phases
+        comm_src = exec_comm[1:] if (args.warmup and len(exec_comm) > 1) else exec_comm
+        comm_record = _aggregate_comm_repeats(comm_src)
         phase_seconds: dict[str, float | None] = {}
         phase_memory: dict[str, dict[str, float | None]] = {}
         for pk in phase_keys:
@@ -1209,6 +1477,7 @@ def _run_worker(args) -> int:
             },
             "phase_memory": phase_memory,
             "host_peak_rss_gib": _host_peak_rss_gib(),
+            "communication": comm_record,
             "checks": checks,
             "coords_finite": True,
             "diffusion_telemetry": last_telemetry or None,
@@ -1347,6 +1616,8 @@ def _run_cell_subprocess(
         cmd.extend(["--res-keep-frac", str(args.res_keep_frac)])
     if args.no_write_structures:
         cmd.append("--no-write-structures")
+    if args.no_comm_events:
+        cmd.append("--no-comm-events")
 
     timeout_s = None if args.cell_timeout_s <= 0 else float(args.cell_timeout_s)
     stdout_log = cell_dir / "stdout.log"
@@ -1480,6 +1751,14 @@ def _score_and_aggregate(
                     mem = rec.get("memory") or {}
                     p_mem = rec.get("phase_memory") or {}
                     wl = rec.get("workload") or {}
+                    comm = rec.get("communication") or {}
+                    c_ph = comm.get("by_phase") or {}
+                    c_tr = c_ph.get("trunk") or {}
+                    c_df = c_ph.get("diffusion") or {}
+                    diff_tel = rec.get("diffusion_telemetry") or {}
+                    active_tile_frac = comm.get("diffusion_active_tile_frac")
+                    if active_tile_frac is None and diff_tel.get("mean_active_tile_frac") is not None:
+                        active_tile_frac = float(diff_tel["mean_active_tile_frac"])
 
                     acc_info: dict[str, Any] = {
                         "tm_score": None,
@@ -1561,6 +1840,22 @@ def _score_and_aggregate(
                         "lddt_delta_vs_control": None,
                         "coord_rmsd_vs_control": None,
                         "coord_max_abs_vs_control": None,
+                        "comm_h2d_gib": comm.get("h2d_gib"),
+                        "comm_d2h_gib": comm.get("d2h_gib"),
+                        "comm_total_gib": comm.get("total_gib"),
+                        "comm_h2d_gib_per_s": comm.get("h2d_gib_per_s"),
+                        "comm_d2h_gib_per_s": comm.get("d2h_gib_per_s"),
+                        "comm_copy_s": comm.get("copy_s"),
+                        "comm_stall_s": comm.get("stall_s"),
+                        "comm_exposed_wait_s": comm.get("exposed_wait_s"),
+                        "comm_wait_pct": comm.get("wait_pct_of_wall"),
+                        "comm_overlap_pct": comm.get("overlap_pct"),
+                        "trunk_comm_h2d_gib": c_tr.get("h2d_gib"),
+                        "trunk_comm_wait_s": c_tr.get("exposed_wait_s"),
+                        "diffusion_comm_h2d_gib": c_df.get("h2d_gib"),
+                        "diffusion_comm_wait_s": c_df.get("exposed_wait_s"),
+                        "diffusion_active_tile_frac": active_tile_frac,
+                        "comm_traffic_reduction_vs_control": None,
                     }
                     rows.append(row)
                     record_cache[(model, arm, case.name, int(seed))] = row
@@ -1583,6 +1878,10 @@ def _score_and_aggregate(
                 row["trunk_speedup_vs_control"] = round(float(ctrl["trunk_s"]) / float(row["trunk_s"]), 4)
             if ctrl.get("diffusion_s") and row.get("diffusion_s") and float(row["diffusion_s"]) > 0:
                 row["diffusion_speedup_vs_control"] = round(float(ctrl["diffusion_s"]) / float(row["diffusion_s"]), 4)
+        if ctrl.get("comm_total_gib") and row.get("comm_total_gib") and float(row["comm_total_gib"]) > 0:
+            row["comm_traffic_reduction_vs_control"] = round(
+                float(ctrl["comm_total_gib"]) / float(row["comm_total_gib"]), 4
+            )
         if ctrl.get("tm_score") is not None and row.get("tm_score") is not None:
             row["tm_delta_vs_control"] = round(float(row["tm_score"]) - float(ctrl["tm_score"]), 5)
         if ctrl.get("lddt") is not None and row.get("lddt") is not None:
@@ -1703,6 +2002,44 @@ def _render_markdown(payload: Mapping[str, Any], csv_path: Path, json_path: Path
             ])
             + " |"
         )
+    lines.extend([
+        "",
+        "## Per-Case Communication (PCIe Traffic, Fetch Rate, Wait-for-Data)",
+        "",
+        "| Case (Tokens) | Model | Arm | H2D / D2H (GiB) | Traffic Cut vs ctrl | H2D Rate (GiB/s) | Exposed Wait (s) | Wait (% wall) | Overlap Hidden (%) | Diff Active Tiles (%) |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for r in rows:
+        if r.get("comm_h2d_gib") is None and r.get("comm_d2h_gib") is None:
+            hd_s = "—"
+        else:
+            hd_s = f"{_fmt_num(r.get('comm_h2d_gib'), '.3f')} / {_fmt_num(r.get('comm_d2h_gib'), '.3f')}"
+        cut_s = (
+            f"{float(r['comm_traffic_reduction_vs_control']):.2f}x"
+            if r.get("comm_traffic_reduction_vs_control") is not None
+            else "—"
+        )
+        tile_s = (
+            f"{100.0 * float(r['diffusion_active_tile_frac']):.1f}"
+            if r.get("diffusion_active_tile_frac") is not None
+            else "—"
+        )
+        lines.append(
+            "| "
+            + " | ".join([
+                f"`{r['case']}` ({r['tokens']})",
+                f"`{r['model']}`",
+                f"`{r['arm']}`",
+                hd_s,
+                cut_s,
+                _fmt_num(r.get("comm_h2d_gib_per_s"), ".2f"),
+                _fmt_num(r.get("comm_exposed_wait_s"), ".3f"),
+                _fmt_num(r.get("comm_wait_pct"), ".2f"),
+                _fmt_num(r.get("comm_overlap_pct"), ".1f"),
+                tile_s,
+            ])
+            + " |"
+        )
     lines.extend(["", f"- Summary CSV: `{csv_path}`", f"- Summary JSON: `{json_path}`", ""])
     return lines
 
@@ -1756,6 +2093,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cell-timeout-s", type=float, default=7200.0, help="Per-cell subprocess timeout seconds (0=none)")
     p.add_argument("--resume", action="store_true", help="Reuse verified fit cells matching current configuration")
     p.add_argument("--no-write-structures", action="store_true", help="Skip heavy-atom mmCIF export")
+    p.add_argument(
+        "--no-comm-events",
+        action="store_true",
+        help="Disable offload_events CUDA copy/stall telemetry collection",
+    )
     p.add_argument("--usalign", type=str, default=DEFAULT_USALIGN, help="Path to USalign executable")
     p.add_argument("--monlib", type=Path, default=None, help="Optional CCP4 monomer library for geometry checks")
     p.add_argument("--out", type=Path, default=None, help="Output directory root")

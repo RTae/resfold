@@ -73,6 +73,7 @@ from src.runtime.host_grid import (
     read_slabs,
     ring_buffers,
 )
+from src.runtime.offload_events import get_recorder
 from src.runtime.resfold import BandStream
 
 __all__ = ["PairLogits", "PairStream", "TriangleBias", "TriangleOperand", "WholeFromBands", "feed", "msa_attention",
@@ -350,6 +351,9 @@ def _tiles(stream: PairStream, mask, slabs: HostSlabs, stages: TriangleMultiplic
     """
     n, c, width, device = stream.n, stream.channels, slabs.slab, stream.device
     cuda = device.type == "cuda"
+    recorder = get_recorder() if cuda else None
+    if recorder is not None and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        recorder = None
     current = torch.cuda.current_stream(device) if cuda else None
     load = stream.copy_stream("load") if cuda else None
     store = stream.copy_stream("store") if cuda else None
@@ -360,12 +364,22 @@ def _tiles(stream: PairStream, mask, slabs: HostSlabs, stages: TriangleMultiplic
     for k, (start, stop, band) in enumerate(stream.bands(axis, width, write_back=False)):
         slot = k % STAGING_BUFFERS
         if stored[slot] is not None:
-            current.wait_event(stored[slot])   # the buffer's last share has gone to host memory
+            if recorder is None:
+                current.wait_event(stored[slot])   # the buffer's last share has gone to host memory
+            else:
+                before = recorder.event(current)
+                current.wait_event(stored[slot])
+                recorder.stall("update", "inner", before, recorder.event(current))
         share = staging[slot][:c * (stop - start) * n].view(c, (stop - start) * n)
         stages.operand(band, mask[start:stop] if outgoing else mask[:, start:stop], out=share)
         stored[slot] = slabs.store(start, stop, share, stream=store)
     if cuda:
-        current.wait_stream(store)   # every slab is in host memory before the first slab loads
+        if recorder is None:
+            current.wait_stream(store)   # every slab is in host memory before the first slab loads
+        else:
+            before = recorder.event(current)
+            current.wait_stream(store)
+            recorder.stall("update", "end", before, recorder.event(current))
     for h0, h1 in tile_halves(n, parts=tile_parts):
         size = h1 - h0
         a = torch.empty((c, size, n) if outgoing else (c, n, size), dtype=stream.dtype, device=device)

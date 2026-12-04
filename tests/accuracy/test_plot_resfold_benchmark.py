@@ -57,6 +57,14 @@ def _synthetic_bench_summary() -> dict:
             "angle_outliers_top": 2 if fit else None,
             "coord_rmsd_vs_control": None,
             "speedup_vs_control": None,
+            "comm_h2d_gib": round(tok * 0.012, 3) if fit else None,
+            "comm_d2h_gib": round(tok * 0.008, 3) if fit else None,
+            "comm_total_gib": round(tok * 0.020, 3) if fit else None,
+            "comm_h2d_gib_per_s": 38.0 if fit else None,
+            "comm_exposed_wait_s": round(tok * 0.0012, 3) if fit else None,
+            "comm_wait_pct": 6.8 if fit else None,
+            "comm_overlap_pct": 62.0 if fit else None,
+            "comm_traffic_reduction_vs_control": None,
         })
     # resfold_mxfp8_res fits up to 24k, OOMs at 28k
     for name, tok in cases[:8]:
@@ -95,6 +103,14 @@ def _synthetic_bench_summary() -> dict:
             "angle_outliers_top": 2 if fit else None,
             "coord_rmsd_vs_control": 0.22 if tok <= 12000 else None,
             "speedup_vs_control": round(ctrl_t / arm_t, 3) if tok <= 12000 else None,
+            "comm_h2d_gib": round(tok * 0.004, 3) if fit else None,
+            "comm_d2h_gib": round(tok * 0.002, 3) if fit else None,
+            "comm_total_gib": round(tok * 0.006, 3) if fit else None,
+            "comm_h2d_gib_per_s": 42.0 if fit else None,
+            "comm_exposed_wait_s": round(tok * 0.0004, 3) if fit else None,
+            "comm_wait_pct": 2.9 if fit else None,
+            "comm_overlap_pct": 81.0 if fit else None,
+            "comm_traffic_reduction_vs_control": round(0.020 / 0.006, 2) if (fit and tok <= 12000) else None,
         })
     # resfold_mxfp8_tiered fits all the way through 32k
     for name, tok in cases:
@@ -132,6 +148,14 @@ def _synthetic_bench_summary() -> dict:
             "angle_outliers_top": 2,
             "coord_rmsd_vs_control": 0.25 if tok <= 12000 else None,
             "speedup_vs_control": round(ctrl_t / arm_t, 3) if tok <= 12000 else None,
+            "comm_h2d_gib": round(tok * 0.002, 3),
+            "comm_d2h_gib": round(tok * 0.001, 3),
+            "comm_total_gib": round(tok * 0.003, 3),
+            "comm_h2d_gib_per_s": 44.5,
+            "comm_exposed_wait_s": round(tok * 0.0002, 3),
+            "comm_wait_pct": 1.6,
+            "comm_overlap_pct": 91.0,
+            "comm_traffic_reduction_vs_control": round(0.020 / 0.003, 2) if tok <= 12000 else None,
         })
     return {"schema_version": 1, "models": ["af3"], "rows": rows}
 
@@ -212,6 +236,7 @@ def test_plot_resfold_benchmark_with_official_overlay_and_no_header_in_pdf(tmp_p
         "fig-benchmark-memory",
         "fig-benchmark-speed",
         "fig-benchmark-accuracy",
+        "fig-benchmark-comm",
         "fig-benchmark-overview",
     )
     pdftotext = shutil.which("pdftotext")
@@ -223,6 +248,7 @@ def test_plot_resfold_benchmark_with_official_overlay_and_no_header_in_pdf(tmp_p
         if pdftotext:
             txt = subprocess.run([pdftotext, str(pdf), "-"], capture_output=True, text=True, check=True).stdout
             assert "Peak GPU memory and length ceilings" not in txt
+            assert "Host-GPU communication and overlap" not in txt
             assert "ResFold E2E benchmark overview" not in txt
             assert "Official AF3 reports XLA peak_bytes_in_use" not in txt
 

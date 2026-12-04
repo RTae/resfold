@@ -20,12 +20,14 @@ set -euo pipefail
 
 REPO="${SF_REPO:-/home/tae/resfold}"
 BENCH_STAGE="${BENCH_STAGE:-all}"
+BENCH_BACKEND="${BENCH_BACKEND:-triton}"
 case "$BENCH_STAGE" in
   fold|score|plot|all) ;;
   *) echo "ERROR: invalid BENCH_STAGE='$BENCH_STAGE' (expected fold, score, plot, or all)" >&2; exit 2 ;;
 esac
 
 if [[ "$BENCH_STAGE" == fold || "$BENCH_STAGE" == all ]]; then
+  export BACKEND="$BENCH_BACKEND"
   source "$REPO/benchmarks/cluster/gpu_env.sh"
 else
   export CUDA_VISIBLE_DEVICES=""
@@ -55,7 +57,6 @@ BENCH_DATA_DIR="${BENCH_DATA_DIR:-/home/tae/protein-sequence-input-data}"
 BENCH_SEEDS="${BENCH_SEEDS:-1}"
 BENCH_WARMUP="${BENCH_WARMUP:-0}"
 BENCH_REPEATS="${BENCH_REPEATS:-1}"
-BENCH_BACKEND="${BENCH_BACKEND:-triton}"
 BENCH_BAND_ROWS="${BENCH_BAND_ROWS:-64}"
 BENCH_TRIMUL_BAND="${BENCH_TRIMUL_BAND:-256}"
 BENCH_CELL_TIMEOUT_S="${BENCH_CELL_TIMEOUT_S:-7200}"
@@ -120,6 +121,7 @@ if [[ "$BENCH_STAGE" != "plot" ]]; then
   [[ "$BENCH_RESUME" != "1" ]] || ARGS+=(--resume)
   [[ "${BENCH_STOP_AFTER_OOM:-0}" != "1" ]] || ARGS+=(--stop-after-oom)
   [[ "${BENCH_WRITE_STRUCTURES:-1}" != "0" ]] || ARGS+=(--no-write-structures)
+  [[ "${BENCH_NO_COMM_EVENTS:-0}" != "1" ]] || ARGS+=(--no-comm-events)
 
   "$PY" "$SF_REPO/benchmarks/run/resfold_benchmark.py" "${ARGS[@]}"
 fi

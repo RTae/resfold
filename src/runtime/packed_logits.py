@@ -38,7 +38,7 @@ from src.kernels.packed_bias_attention import (
     padded_size,
 )
 from src.runtime.host_grid import HostTensor
-from src.runtime.offload_events import get_recorder
+from src.runtime.offload_events import band_position, get_recorder
 
 __all__ = [
     "DEFAULT_CONTACT_RADIUS",
@@ -76,6 +76,25 @@ def _cuda_device(device) -> torch.device:
 
 def _capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def _wait_recorded(
+    recorder,
+    compute_stream: torch.cuda.Stream,
+    band: str,
+    *,
+    event: torch.cuda.Event | None = None,
+    stream: torch.cuda.Stream | None = None,
+) -> None:
+    """Wait on ``compute_stream`` for a staged H2D transfer and record any exposed stall."""
+    if recorder is not None:
+        before = recorder.event(compute_stream)
+    if event is not None:
+        compute_stream.wait_event(event)
+    elif stream is not None:
+        compute_stream.wait_stream(stream)
+    if recorder is not None:
+        recorder.stall("read_only", band, before, recorder.event(compute_stream))
 
 
 def compute_3d_contact_tiles(
@@ -1488,6 +1507,9 @@ class PackedLogitSession:
         dev = self.cache.device
         compute_stream = torch.cuda.current_stream(dev)
         load_stream = self._load_stream
+        recorder = get_recorder()
+        if recorder is not None and _capturing():
+            recorder = None
         step_start = torch.cuda.Event()
         step_start.record(compute_stream)
         gpu_free: list[torch.cuda.Event] = [step_start, step_start]
@@ -1507,13 +1529,15 @@ class PackedLogitSession:
                     staged[nxt] = self._stage_base_to_slot(
                         blk_idx + 1, self.cache.bases[blk_idx + 1], nxt, load_stream, gpu_free[nxt]
                     )
-                compute_stream.wait_event(done)
+                _wait_recorded(
+                    recorder, compute_stream, band_position(blk_idx, len(self.cache.bases)), event=done
+                )
                 yield PackedBlockBias(gpu_base, None)
                 used = torch.cuda.Event()
                 used.record(compute_stream)
                 gpu_free[cur] = used
         finally:
-            compute_stream.wait_stream(load_stream)
+            _wait_recorded(recorder, compute_stream, "end", stream=load_stream)
 
     def blocks_for_step(self, sigma: float | torch.Tensor, *, slot: int = 0) -> Iterator[PackedBlockBias]:
         """Return an iterator yielding one :class:`PackedBlockBias` per transformer block for this step."""
@@ -1726,7 +1750,9 @@ class PackedLogitSession:
                         staged_base[b_nxt] = self._stage_base_to_slot(
                             blk_idx + 1, self.cache.bases[blk_idx + 1], b_nxt, load_stream, base_gpu_free[b_nxt]
                         )
-                    compute_stream.wait_event(base_done)
+                    _wait_recorded(
+                        recorder, compute_stream, band_position(blk_idx, num_blocks), event=base_done
+                    )
                 else:
                     cur_base = base
 
@@ -1740,7 +1766,9 @@ class PackedLogitSession:
                 cur = active_pos & 1
                 nxt = cur ^ 1
                 assert copy_done[cur] is not None and staged_shape[cur] is not None
-                compute_stream.wait_event(copy_done[cur])
+                _wait_recorded(
+                    recorder, compute_stream, band_position(active_pos, len(active_indices)), event=copy_done[cur]
+                )
                 k_b, h_res_b = staged_shape[cur]
                 units = k_b * h_res_b
                 hmap = None if head_maps is None else head_maps[blk_idx]
@@ -1763,7 +1791,7 @@ class PackedLogitSession:
                 if active_pos < len(active_indices):
                     _stage(active_indices[active_pos], nxt)
         finally:
-            compute_stream.wait_stream(load_stream)
+            _wait_recorded(recorder, compute_stream, "end", stream=load_stream)
 
     def close(self) -> None:
         """Synchronize streams, unlock and close all owned pinned staging slabs, and drop GPU buffers."""

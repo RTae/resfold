@@ -10,6 +10,7 @@ dense 5-sublayer error-feedback without materializing a whole BF16 ``N x N`` ten
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Iterator
 from typing import Literal
 
@@ -32,11 +33,27 @@ from src.runtime.host_grid import (
     lockstep,
     ring_buffers,
 )
+from src.runtime.offload_events import get_recorder
 from src.runtime.resfold import BandStream
 
 __all__ = ["ResidualPairStream"]
 
 _C = constants.RESIDUAL_PAIR_CHANNELS
+
+
+def _active_recorder():
+    recorder = get_recorder()
+    if recorder is not None and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+    return recorder
+
+
+def _wait_recorded(recorder, current, ring_kind: str, band: str, event) -> None:
+    if recorder is not None:
+        before = recorder.event(current)
+    current.wait_event(event)
+    if recorder is not None:
+        recorder.stall(ring_kind, band, before, recorder.event(current))
 
 
 class ResidualPairStream(BandStream):
@@ -489,6 +506,8 @@ class ResidualPairStream(BandStream):
         band_shape = self.lo_grid.band_shape(axis, start, stop)
         out_shape = (stop - start, self._n, _C) if axis == "rows" else (self._n, stop - start, _C)
         out = torch.empty(out_shape, dtype=torch.bfloat16, device=self.device)
+        recorder = _active_recorder() if self.device.type == "cuda" else None
+        current = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
         if self.hi_grid is None:
             z_hi_slice = self._hi_slice(axis, start, stop)
             hi_done = None
@@ -497,7 +516,7 @@ class ResidualPairStream(BandStream):
             hi_done = self.hi_grid.load(axis, start, stop, z_hi_slice)
         if not exact and self.read_only_hi_bypass:
             if hi_done is not None:
-                torch.cuda.current_stream(self.device).wait_event(hi_done)
+                _wait_recorded(recorder, current, "read_only", "first", hi_done)
                 self.host_hi_h2d_bands += 1
             unpack_residual_pair_hi_band(z_hi_slice, out=out, fmt=self.fmt, backend=self._kernel_backend)
             self.gpu_hi_only_read_bands += 1
@@ -505,10 +524,10 @@ class ResidualPairStream(BandStream):
         z_lo_band = torch.empty(band_shape, dtype=torch.uint8, device=self.device)
         done = self.lo_grid.load(axis, start, stop, z_lo_band)
         if hi_done is not None:
-            torch.cuda.current_stream(self.device).wait_event(hi_done)
+            _wait_recorded(recorder, current, "read_only", "first", hi_done)
             self.host_hi_h2d_bands += 1
         if done is not None:
-            torch.cuda.current_stream(self.device).wait_event(done)
+            _wait_recorded(recorder, current, "read_only", "first", done)
         unpack_residual_pair_band(z_hi_slice, z_lo_band, out=out, fmt=self.fmt, backend=self._kernel_backend)
         self.pcie_h2d_bands += 1
         return out
@@ -581,15 +600,21 @@ class ResidualPairStream(BandStream):
         try:
             done = None
             cuda = self.device.type == "cuda"
+            recorder = _active_recorder() if cuda else None
             current = torch.cuda.current_stream(self.device) if cuda else None
             for start, stop, band in self.read(chunk_rows, exact=True):
                 chunk = band if band.dtype == target_dtype else band.to(target_dtype).contiguous()
                 done = grid.store_rows(start, stop, chunk)
                 if done is not None and chunk is band:
                     # The next read band overwrites self._work_buf, so wait until D2H finishes reading it.
-                    current.wait_event(done)
+                    _wait_recorded(recorder, current, "update", "inner", done)
             if done is not None:
-                done.synchronize()
+                if recorder is None:
+                    done.synchronize()
+                else:
+                    t_w = time.perf_counter()
+                    done.synchronize()
+                    recorder.host_wait(time.perf_counter() - t_w)
         except BaseException:
             grid.close()
             raise

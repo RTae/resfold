@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Plot ResFold benchmark memory ceilings, compute speed, and E2E accuracy in ``figures4papers`` style.
+"""Plot ResFold benchmark memory ceilings, compute speed, communication, and E2E accuracy in ``figures4papers`` style.
 
 Reads ``benchmark_summary.json`` written by ``benchmarks/run/resfold_benchmark.py`` and optionally overlays
-``baseline_summary.json`` from ``tools/official_baseline/score_baseline.py``. Writes four 300 dpi PNG + header-free
-PDF pairs using ``benchmarks/figures/figstyle.py``:
+``baseline_summary.json`` from ``tools/official_baseline/score_baseline.py``. Writes up to five 300 dpi PNG +
+header-free PDF pairs using ``benchmarks/figures/figstyle.py``:
 1. ``fig-benchmark-memory``: Peak GPU memory vs length + OOM ceilings, and trunk vs diffusion peak memory breakdown.
 2. ``fig-benchmark-speed``: End-to-end compute time vs length (with speedup callouts) + stacked phase breakdown.
 3. ``fig-benchmark-accuracy``: End-to-end TM-score, CA lDDT, and local covalent geometry (or coord RMSD drift).
-4. ``fig-benchmark-overview``: Compact 3-panel summary row (Memory & Ceilings | Compute Time | E2E Accuracy).
+4. ``fig-benchmark-comm``: Host-GPU transfer volume, achieved fetch rate, and exposed wait-for-data % of wall time.
+5. ``fig-benchmark-overview``: Compact 3- or 4-panel summary row across memory, speed, accuracy, and communication.
 """
 
 from __future__ import annotations
@@ -219,6 +220,14 @@ def _normalize_official_rows(baseline_doc: Mapping[str, Any], model_filter: str)
             ),
             "coord_rmsd_vs_control": None,
             "speedup_vs_control": None,
+            "comm_total_gib": None,
+            "comm_h2d_gib": None,
+            "comm_d2h_gib": None,
+            "comm_h2d_gib_per_s": None,
+            "comm_exposed_wait_s": None,
+            "comm_wait_pct": None,
+            "comm_overlap_pct": None,
+            "comm_traffic_reduction_vs_control": None,
             "gpu_name": r.get("gpu_name"),
             "gpu_total_gib": None,
             "recycles": None,
@@ -283,6 +292,26 @@ def _aggregate_series_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, 
             "speedup_vs_control": _mean(
                 [float(x["speedup_vs_control"]) for x in fit_grp if x.get("speedup_vs_control") is not None]
             ),
+            "comm_total_gib": _mean([float(x["comm_total_gib"]) for x in fit_grp if x.get("comm_total_gib") is not None]),
+            "comm_h2d_gib": _mean([float(x["comm_h2d_gib"]) for x in fit_grp if x.get("comm_h2d_gib") is not None]),
+            "comm_d2h_gib": _mean([float(x["comm_d2h_gib"]) for x in fit_grp if x.get("comm_d2h_gib") is not None]),
+            "comm_h2d_gib_per_s": _mean(
+                [float(x["comm_h2d_gib_per_s"]) for x in fit_grp if x.get("comm_h2d_gib_per_s") is not None]
+            ),
+            "comm_exposed_wait_s": _mean(
+                [float(x["comm_exposed_wait_s"]) for x in fit_grp if x.get("comm_exposed_wait_s") is not None]
+            ),
+            "comm_wait_pct": _mean([float(x["comm_wait_pct"]) for x in fit_grp if x.get("comm_wait_pct") is not None]),
+            "comm_overlap_pct": _mean(
+                [float(x["comm_overlap_pct"]) for x in fit_grp if x.get("comm_overlap_pct") is not None]
+            ),
+            "comm_traffic_reduction_vs_control": _mean(
+                [
+                    float(x["comm_traffic_reduction_vs_control"])
+                    for x in fit_grp
+                    if x.get("comm_traffic_reduction_vs_control") is not None
+                ]
+            ),
             "gpu_name": first.get("gpu_name"),
             "gpu_total_gib": first.get("gpu_total_gib"),
             "recycles": first.get("recycles"),
@@ -334,6 +363,14 @@ def _load_model_rows(
             "total_geom_defects": geom_tot,
             "coord_rmsd_vs_control": r.get("coord_rmsd_vs_control"),
             "speedup_vs_control": r.get("speedup_vs_control"),
+            "comm_total_gib": r.get("comm_total_gib"),
+            "comm_h2d_gib": r.get("comm_h2d_gib"),
+            "comm_d2h_gib": r.get("comm_d2h_gib"),
+            "comm_h2d_gib_per_s": r.get("comm_h2d_gib_per_s"),
+            "comm_exposed_wait_s": r.get("comm_exposed_wait_s"),
+            "comm_wait_pct": r.get("comm_wait_pct"),
+            "comm_overlap_pct": r.get("comm_overlap_pct"),
+            "comm_traffic_reduction_vs_control": r.get("comm_traffic_reduction_vs_control"),
             "gpu_name": r.get("gpu_name"),
             "gpu_total_gib": r.get("gpu_total_gib"),
             "recycles": r.get("recycles"),
@@ -760,8 +797,122 @@ def plot_model_suite(
     fig.subplots_adjust(left=0.06, right=0.985, top=top_3p, bottom=bottom_2p, wspace=0.28)
     written.extend(fs.save(fig, out_dir, f"fig-benchmark-accuracy{suffix}"))
 
-    # ---------------- Figure 4: Compact 3-Panel Overview ----------------
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15.6, 6.8))
+    # ---------------- Figure 4: Host-GPU Communication & Overlap ----------------
+    comm_series = [
+        s
+        for s in series_keys
+        if any(
+            r["series"] == s
+            and r["status"] == "fit"
+            and any(r.get(k) is not None for k in ("comm_total_gib", "comm_h2d_gib_per_s", "comm_wait_pct"))
+            for r in rows
+        )
+    ]
+    has_comm = bool(comm_series)
+    if has_comm:
+        comm_handles = _series_handles(comm_series)
+        fig, (ax_tr, ax_bw, ax_wt) = plt.subplots(1, 3, figsize=(15.6, 6.8))
+        _plot_line_series(ax_tr, rows, comm_series, "comm_total_gib")
+        ctrl_comm = {
+            r["tokens"]: r
+            for r in rows
+            if r["series"] == "control_bf16" and r["status"] == "fit" and r.get("comm_total_gib")
+        }
+        if ctrl_comm and "resfold_mxfp8_tiered" in comm_series:
+            pts = [
+                r
+                for r in rows
+                if r["series"] == "resfold_mxfp8_tiered"
+                and r["status"] == "fit"
+                and r["tokens"] in ctrl_comm
+                and r.get("comm_total_gib")
+            ]
+            if pts:
+                pt = pts[-1]
+                cut = pt.get("comm_traffic_reduction_vs_control") or (
+                    float(ctrl_comm[pt["tokens"]]["comm_total_gib"]) / float(pt["comm_total_gib"])
+                )
+                ax_tr.annotate(
+                    f"{cut:.1f}x less PCIe",
+                    (pt["tokens_k"], float(pt["comm_total_gib"])),
+                    textcoords="offset points",
+                    xytext=(-6, 8),
+                    ha="right",
+                    va="bottom",
+                    fontsize=10.5,
+                    color=_style_for("resfold_mxfp8_tiered")["color"],
+                    fontweight="bold",
+                )
+        fs.light_grid(ax_tr, "y")
+        ax_tr.set_ylim(bottom=0.0)
+        ax_tr.set_xlabel("Sequence length (k tokens)")
+        ax_tr.set_ylabel("Total PCIe traffic (GiB)")
+        ax_tr.set_title("Host-GPU transfer volume", pad=8)
+        _set_token_xticks(ax_tr, rows)
+
+        has_bw = _plot_line_series(ax_bw, rows, comm_series, "comm_h2d_gib_per_s")
+        fs.light_grid(ax_bw, "y")
+        ax_bw.set_ylim(bottom=0.0)
+        if not has_bw:
+            ax_bw.text(0.5, 0.5, "H2D rate N/A", transform=ax_bw.transAxes, ha="center", va="center", color=fs.MUTED)
+        ax_bw.set_xlabel("Sequence length (k tokens)")
+        ax_bw.set_ylabel("Achieved H2D rate (GiB/s)")
+        ax_bw.set_title("Host-to-GPU fetch rate", pad=8)
+        _set_token_xticks(ax_bw, rows)
+
+        has_wt = _plot_line_series(ax_wt, rows, comm_series, "comm_wait_pct")
+        if has_wt and "resfold_mxfp8_tiered" in comm_series:
+            wt_pts = [
+                r
+                for r in rows
+                if r["series"] == "resfold_mxfp8_tiered"
+                and r["status"] == "fit"
+                and r.get("comm_wait_pct") is not None
+            ]
+            if wt_pts and wt_pts[-1].get("comm_overlap_pct") is not None:
+                pt = wt_pts[-1]
+                ax_wt.annotate(
+                    f"{float(pt['comm_overlap_pct']):.0f}% hidden",
+                    (pt["tokens_k"], float(pt["comm_wait_pct"])),
+                    textcoords="offset points",
+                    xytext=(-6, 8),
+                    ha="right",
+                    va="bottom",
+                    fontsize=10.5,
+                    color=_style_for("resfold_mxfp8_tiered")["color"],
+                    fontweight="bold",
+                )
+        fs.light_grid(ax_wt, "y")
+        ax_wt.set_ylim(bottom=0.0)
+        if not has_wt:
+            ax_wt.text(0.5, 0.5, "Wait stall N/A", transform=ax_wt.transAxes, ha="center", va="center", color=fs.MUTED)
+        ax_wt.set_xlabel("Sequence length (k tokens)")
+        ax_wt.set_ylabel("Exposed wait (% of wall time)")
+        ax_wt.set_title("Wait-for-data overhead", pad=8)
+        _set_token_xticks(ax_wt, rows)
+
+        n_leg_c = min(4, max(1, len(comm_handles)))
+        top_c = 0.69 if math.ceil(len(comm_handles) / n_leg_c) >= 2 else 0.75
+        fs.header(
+            fig,
+            f"Host-GPU communication and overlap ({MODEL_LABELS.get(model_name, model_name)})",
+            subtitle,
+            top_inches=0.18,
+        )
+        _place_top_legend(fig, comm_handles, ncol=n_leg_c, y_anchor=0.872)
+        fs.footnote(
+            fig,
+            "CUDA copy-stream bandwidth (GiB / load_s) and compute-stream stall events (% of wall time) via offload_events.",
+            bottom_inches=0.08,
+        )
+        fig.subplots_adjust(left=0.06, right=0.985, top=top_c, bottom=bottom_2p, wspace=0.28)
+        written.extend(fs.save(fig, out_dir, f"fig-benchmark-comm{suffix}"))
+
+    # ---------------- Figure 5: Compact 3- or 4-Panel Overview ----------------
+    n_ov = 4 if has_comm else 3
+    fig = plt.figure(figsize=(18.6 if has_comm else 15.6, 6.4 if has_comm else 6.8))
+    axes_ov = fig.subplots(1, n_ov)
+    ax1, ax2, ax3 = axes_ov[0], axes_ov[1], axes_ov[2]
     _plot_line_series(ax1, rows, series_keys, "mem_gib", show_oom=True, vram_gib=vram)
     if vram is not None:
         ax1.axhline(vram, color=fs.PALETTE["dark"], linestyle=":", linewidth=1.8)
@@ -793,10 +944,28 @@ def plot_model_suite(
     ax3.set_title("Structure accuracy", pad=8)
     _set_token_xticks(ax3, rows)
 
+    if has_comm:
+        ax4 = axes_ov[3]
+        _plot_line_series(ax4, rows, comm_series, "comm_wait_pct")
+        fs.light_grid(ax4, "y")
+        ax4.set_ylim(bottom=0.0)
+        ax4.set_xlabel("Sequence length (k tokens)")
+        ax4.set_ylabel("Exposed wait (% of wall)")
+        ax4.set_title("Wait-for-data", pad=8)
+        _set_token_xticks(ax4, rows)
+
     fs.header(fig, f"ResFold E2E benchmark overview ({MODEL_LABELS.get(model_name, model_name)})", subtitle, top_inches=0.18)
     _place_top_legend(fig, legend_handles, ncol=n_leg3_cols, y_anchor=0.872)
-    fs.footnote(fig, "Memory (max_memory_allocated), compute time, and E2E accuracy across fitted lengths.", *common_foot, bottom_inches=0.08)
-    fig.subplots_adjust(left=0.06, right=0.985, top=top_3p, bottom=bottom_2p, wspace=0.28)
+    ov_foot = (
+        "Memory (max_memory_allocated), compute time, E2E accuracy, and exposed host-GPU wait across fitted lengths."
+        if has_comm
+        else "Memory (max_memory_allocated), compute time, and E2E accuracy across fitted lengths."
+    )
+    fs.footnote(fig, ov_foot, *common_foot, bottom_inches=0.08)
+    if has_comm:
+        fig.subplots_adjust(left=0.048, right=0.988, top=top_3p, bottom=bottom_2p, wspace=0.28)
+    else:
+        fig.subplots_adjust(left=0.06, right=0.985, top=top_3p, bottom=bottom_2p, wspace=0.28)
     written.extend(fs.save(fig, out_dir, f"fig-benchmark-overview{suffix}"))
 
     return written

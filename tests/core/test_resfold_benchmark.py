@@ -327,3 +327,142 @@ def test_resfold_bench_multi_model_smoke_boltz2_and_openfold3(tmp_path):
     assert {(r["model"], r["status"]) for r in doc["rows"]} == {("boltz2", "fit"), ("openfold3", "fit")}
     assert all(Path(r["record_path"]).is_file() for r in doc["rows"])
     assert Path(sys.executable).exists()
+
+
+def test_summarize_communication_and_paired_summary(tmp_path):
+    from src.runtime.offload_events import Recorder
+
+    clock = [0.0]
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False):
+            self.enable_timing = enable_timing
+            self.t = 0.0
+
+        def record(self, stream=None) -> None:
+            self.t = clock[0]
+
+        def elapsed_time(self, end: _FakeEvent) -> float:
+            return end.t - self.t
+
+    def _ev(ms: float) -> _FakeEvent:
+        clock[0] = ms
+        e = _FakeEvent(enable_timing=True)
+        e.record()
+        return e
+
+    rec = Recorder(event_factory=_FakeEvent)
+    # Segment 0 -> trunk
+    clock[0] = 0.0
+    rec.phase("seg_0")
+    rec.copy("load", _ev(0.0), _ev(500.0), 1 * (2**30), item="band")
+    rec.copy("store", _ev(1000.0), _ev(1250.0), int(0.5 * (2**30)), item="band")
+    rec.stall("update", "inner", _ev(400.0), _ev(500.0))
+    rec.stall("update", "end", _ev(1200.0), _ev(1250.0))
+    rec.host_wait(0.025)
+    rec.page_lock(0.01)
+
+    # Segment 1 -> diffusion
+    clock[0] = 1500.0
+    rec.phase("seg_1")
+    rec.copy("load", _ev(1500.0), _ev(2500.0), 2 * (2**30), item="slice")
+    rec.stall("read_only", "first", _ev(1600.0), _ev(1750.0))
+
+    # Segment 2 -> heads (zero-duration copy tests NaN-free JSON output)
+    clock[0] = 2500.0
+    rec.phase("seg_2")
+    rec.copy("load", _ev(2500.0), _ev(2500.0), 1024, item="band")
+
+    # Unclosed trailing segment -> cleanup
+    clock[0] = 2600.0
+    rec.phase("seg_3")
+    rec.host_wait(0.05)
+
+    comm = bench.summarize_communication(
+        rec,
+        {"seg_0": "trunk", "seg_1": "diffusion", "seg_2": "heads"},
+        wall_s=10.0,
+        diffusion_telemetry={"mean_active_tile_frac": 0.125, "pcie_h2d_bytes": 2 * (2**30)},
+    )
+    assert comm["enabled"] is True
+    assert comm["h2d_gib"] == pytest.approx(3.0, abs=1e-5)
+    assert comm["d2h_gib"] == pytest.approx(0.5)
+    assert comm["total_gib"] == pytest.approx(3.5, abs=1e-5)
+    assert comm["load_s"] == pytest.approx(1.5)
+    assert comm["store_s"] == pytest.approx(0.25)
+    assert comm["copy_s"] == pytest.approx(1.75)
+    assert comm["h2d_gib_per_s"] == pytest.approx(2.0, abs=1e-3)
+    assert comm["d2h_gib_per_s"] == pytest.approx(2.0, abs=1e-3)
+    assert comm["stall_s"] == pytest.approx(0.25)
+    assert comm["ring_end_wait_s"] == pytest.approx(0.05)
+    assert comm["host_wait_s"] == pytest.approx(0.075)
+    assert comm["exposed_wait_s"] == pytest.approx(0.375)
+    assert comm["wait_pct_of_wall"] == pytest.approx(3.75)
+    assert comm["overlap_pct"] == pytest.approx(100.0 * (1.75 - 0.25) / 1.75, rel=1e-4)
+    assert comm["by_phase"]["trunk"]["h2d_gib"] == pytest.approx(1.0)
+    assert comm["by_phase"]["diffusion"]["h2d_gib"] == pytest.approx(2.0)
+    assert comm["by_phase"]["cleanup"]["host_wait_s"] == pytest.approx(0.05)
+    assert comm["diffusion_active_tile_frac"] == pytest.approx(0.125)
+    assert json.dumps(comm, allow_nan=False)
+
+    disabled = bench.summarize_communication(None, {}, 5.0, {"mean_active_tile_frac": 0.2})
+    assert disabled["enabled"] is False
+    assert disabled["h2d_gib"] is None
+    assert disabled["diffusion_active_tile_frac"] == pytest.approx(0.2)
+
+    # Verify paired comm_traffic_reduction_vs_control in _score_and_aggregate + markdown/CSV.
+    case = _ladder()[0]
+    for arm_name, h2d, d2h, tot, rate, wait_s, ov in (
+        ("control_bf16", 6.0, 4.0, 10.0, 20.0, 1.0, 60.0),
+        ("resfold_mxfp8_tiered", 1.5, 0.5, 2.0, 25.0, 0.1, 90.0),
+    ):
+        cell_dir = tmp_path / "af3" / arm_name / case.name / "seed-1"
+        cell_dir.mkdir(parents=True)
+        (cell_dir / "record.json").write_text(
+            json.dumps({
+                "status": "fit",
+                "model": "af3",
+                "arm": arm_name,
+                "backend": "cute",
+                "case": case.name,
+                "pdb_id": case.pdb_id,
+                "tokens": case.tokens,
+                "seed": 1,
+                "gpu_name": "NVIDIA RTX PRO 6000",
+                "timing": {"warm_median_s": 10.0, "cold_s": 12.0, "warm_spread_pct": 1.0},
+                "phase_seconds": {"trunk": 6.0, "diffusion": 3.0, "heads": 1.0},
+                "memory": {"peak_allocated_gib": 20.0, "peak_reserved_gib": 22.0},
+                "phase_memory": {},
+                "workload": {"recycles": 1, "steps": 20, "samples": 1, "warmup": 1, "repeats": 1},
+                "communication": {
+                    "enabled": True,
+                    "h2d_gib": h2d,
+                    "d2h_gib": d2h,
+                    "total_gib": tot,
+                    "h2d_gib_per_s": rate,
+                    "d2h_gib_per_s": rate,
+                    "copy_s": tot / rate,
+                    "stall_s": wait_s * 0.8,
+                    "exposed_wait_s": wait_s,
+                    "wait_pct_of_wall": wait_s * 10.0,
+                    "overlap_pct": ov,
+                    "by_phase": {"trunk": {"h2d_gib": h2d * 0.8, "exposed_wait_s": wait_s * 0.8}},
+                    "diffusion_active_tile_frac": 0.08 if arm_name != "control_bf16" else None,
+                },
+            }),
+            encoding="utf-8",
+        )
+    summary = bench._score_and_aggregate(
+        out_dir=tmp_path,
+        models=["af3"],
+        arms=["control_bf16", "resfold_mxfp8_tiered"],
+        cases=[case],
+        seeds=[1],
+        usalign_bin="",
+        monlib_dir=None,
+    )
+    rows = {r["arm"]: r for r in summary["rows"]}
+    assert rows["resfold_mxfp8_tiered"]["comm_traffic_reduction_vs_control"] == pytest.approx(5.0)
+    md_text = (tmp_path / "summary" / "benchmark_summary.md").read_text(encoding="utf-8")
+    assert "Per-Case Communication (PCIe Traffic, Fetch Rate, Wait-for-Data)" in md_text
+    assert "5.00x" in md_text
