@@ -92,15 +92,19 @@ def _audit_smem_budgets() -> dict[str, int]:
     budgets["projection_bytes"] = 2944 * 4  # _ProjectionKernel worst case (_SMEM_WORDS = 2944)
     budgets["linear_16_cached_bytes"] = 6528 * 4
     budgets["linear_16_stream_bytes"] = 3456 * 4
-    budgets["linear_16_gated_bytes"] = 2688 * 4
+    budgets["linear_16_gated_cached_bytes"] = 6400 * 4
+    budgets["linear_16_gated_stream_bytes"] = 3328 * 4
     budgets["linear_32_bytes"] = 1792 * 4
-    budgets["transition_16_cached_bytes"] = (128 + 64 * 132 + 64 * 20 + 128 * 20) * 4
-    budgets["transition_16_stream_bytes"] = (128 + 64 * 20 + 2 * 32 * 20 + 64 * 20 + 128 * 20) * 4
+    budgets["transition_16_cached_128_bytes"] = 8320 * 4
+    budgets["transition_16_cached_256_bytes"] = 12416 * 4
+    budgets["transition_16_stream_bytes"] = 5248 * 4
     budgets["transition_32_bytes"] = 5184 * 4
-    budgets["trimul_proj_16_cached_bytes"] = (128 + 64 + 64 * 68 + 2 * 32 * 20) * 4
+    budgets["trimul_proj_16_cached_bytes"] = 8512 * 4
+    budgets["trimul_proj_16_stream_bytes"] = 3520 * 4
     budgets["trimul_contract_16_bytes"] = 12288 * 4
     budgets["trimul_contract_16_stg1_bytes"] = 4096 * 4
-    budgets["trimul_epi_16_cached_bytes"] = (256 + 2 * 64 * 68 + 2 * 32 * 20) * 4
+    budgets["trimul_epi_16_cached_bytes"] = 12800 * 4
+    budgets["trimul_epi_16_stream_bytes"] = 4608 * 4
     for d_pad in (16, 32, 64, 128):
         d_tiles = d_pad // 16
         sq_tile_words = 64 * (d_pad // 2)

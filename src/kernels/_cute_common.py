@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import importlib.util
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -18,6 +19,11 @@ CUTE_MIN_CAPABILITY = (9, 0)
 DTYPE_BF16 = 0
 DTYPE_FP16 = 1
 DTYPE_FP32 = 2
+
+_ORIG_IMPORT_MODULE = importlib.import_module
+_VALIDATED_DEVICES: dict[tuple[Any, Any, int], tuple[int, int]] = {}
+_CUDA_DRIVER_MOD: Any = None
+_CU_STREAM_CACHE: dict[int, Any] = {}
 
 
 def ceil_div(a: int, b: int) -> int:
@@ -46,7 +52,12 @@ def check_cute_device(device) -> tuple[int, int]:
     Never falls back silently to CPU or another backend. Keeps ``SM90`` in
     diagnostic error messages for Hopper/Blackwell gate clarity.
     """
-    dev = torch.device(device)
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type == "cuda" and dev.index is not None:
+        cache_key = (torch.cuda.get_device_capability, torch.cuda.is_available, dev.index)
+        cached = _VALIDATED_DEVICES.get(cache_key)
+        if cached is not None:
+            return cached
     if dev.type != "cuda" or not torch.cuda.is_available():
         raise RuntimeError(
             f"CUTLASS CuTe backend requires a CUDA SM90+ (Hopper/Blackwell) device, got {dev}; no fallback"
@@ -57,24 +68,40 @@ def check_cute_device(device) -> tuple[int, int]:
         raise RuntimeError(
             f"CUTLASS CuTe backend requires CUDA SM90+ compute capability (>= (9, 0)), got {cap}; no fallback"
         )
+    _VALIDATED_DEVICES[(torch.cuda.get_device_capability, torch.cuda.is_available, idx)] = cap
     return cap
 
 
 def cute_launcher(name: str, t: torch.Tensor):
     """Lazily import ``src.kernels.<name>`` after validating ``t.device``."""
     check_cute_device(t.device)
+    full = f"src.kernels.{name}"
+    if importlib.import_module is _ORIG_IMPORT_MODULE:
+        mod = sys.modules.get(full)
+        if mod is not None:
+            return mod
     try:
-        return importlib.import_module(f"src.kernels.{name}")
+        return importlib.import_module(full)
     except ImportError as exc:
         raise RuntimeError("the CUTLASS CuTe backend requires nvidia-cutlass-dsl and cuda-python") from exc
 
 
 def current_cu_stream(device):
     """Return ``cuda.bindings.driver.CUstream`` wrapping PyTorch's current stream on ``device``."""
-    import cuda.bindings.driver as cuda_driver
+    global _CUDA_DRIVER_MOD
+    if _CUDA_DRIVER_MOD is None:
+        import cuda.bindings.driver as cuda_driver
 
-    dev = torch.device(device)
-    return cuda_driver.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+        _CUDA_DRIVER_MOD = cuda_driver
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    raw = torch.cuda.current_stream(dev).cuda_stream
+    cu_stream = _CU_STREAM_CACHE.get(raw)
+    if cu_stream is None:
+        if len(_CU_STREAM_CACHE) >= 256:
+            _CU_STREAM_CACHE.clear()
+        cu_stream = _CUDA_DRIVER_MOD.CUstream(raw)
+        _CU_STREAM_CACHE[raw] = cu_stream
+    return cu_stream
 
 
 def dtype_code(dt: torch.dtype) -> int:
