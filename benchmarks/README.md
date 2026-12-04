@@ -57,15 +57,43 @@ Source [cluster/job_monitor.sh](cluster/job_monitor.sh) inside a job to sample G
 
 ### Optional 4-bit and minimum-bit diffusion sweep
 
-To measure the lowest diffusion bit-width on AlphaFold 3 that preserves TM-score, CA lDDT, RMSD, and covalent geometry (`BENCH_MONLIB` when available) against full BF16 and 8-bit MXFP8 references, run a two-stage sweep with [cluster/resfold_benchmark_job.sh](cluster/resfold_benchmark_job.sh):
+To measure the lowest AlphaFold 3 diffusion bit-width that preserves TM-score, CA lDDT, RMSD, and covalent geometry (`BENCH_MONLIB` when available) without an exhaustive 13-arm Cartesian sweep, run a two-stage sweep with [cluster/resfold_benchmark_job.sh](cluster/resfold_benchmark_job.sh):
 
-1. Stage A (accuracy cliff on `2k_30gd,4k_10fd`): compare `control_bf16` (16-bit baseline), `resfold_mxfp8_head_mixed` (8-bit trunk reference), `resfold_int4_int4` (pure 4-bit end-to-end, zero diffusion PCIe), `resfold_int4_head_mixed` (default 15%/15%, plus tighter sweeps via `BENCH_TIER_INT4_FRAC=0.05 BENCH_TIER_U2_3D_FRAC=0.10` and `BENCH_TIER_INT4_FRAC=0.0 BENCH_TIER_U2_3D_FRAC=0.10`), and `resfold_int4_u2_only` (pure 2-bit diffusion base with zero host residuals).
+**Stage A — Minimum-bit accuracy cliff (`7` settings, run only on `2k_30gd,4k_10fd`):**
 
-   ```bash
-   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=control_bf16,resfold_mxfp8_head_mixed,resfold_int4_int4,resfold_int4_head_mixed,resfold_int4_u2_only sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G -t 08:00:00 -J resfold-bit-cliff -o /mnt/fuse4_data/tae/measure/logs/resfold-bit-cliff-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-bit-cliff-af3-pro6000 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
-   ```
+| # | Setting | Trunk (`GPU + Host`) | Diffusion GPU bits | Diffusion host 3D | What it proves |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | `control_bf16` | `16b BF16` | `16.00 b` | none | Exact accuracy reference |
+| 2 | `resfold_mxfp8_head_mixed` | `8b MXFP8 + 4b` | `3.225 b (15%/15%)` | `15%` heads | `8`-bit trunk reference |
+| 3 | `resfold_int4_int4` | `4b INT4 + 8b` | `4.50 b (100% INT4)` | `0%` (`0` PCIe) | Pure `4`-bit end-to-end |
+| 4 | `resfold_int4_head_mixed` (`15%/15%`) | `4b INT4 + 8b` | `3.225 b` | `15%` heads | `4`-bit trunk + default mixed diffusion |
+| 5 | `resfold_int4_head_mixed` (`5%/10%`) | `4b INT4 + 8b` | `3.075 b` | `10%` heads | Tighter mixed diffusion |
+| 6 | `resfold_int4_head_mixed` (`0%/10%`) | `4b INT4 + 8b` | `3.00 b (0% INT4)` | `10%` heads | Pure `2`-bit GPU base + minimal 3D healing |
+| 7 | `resfold_int4_u2_only` (`0%/0%`) | `4b INT4 + 8b` | `3.00 b (0% INT4)` | `0%` (`0` PCIe) | Pure `2`-bit cliff control (tests whether 3D healing is necessary) |
 
-2. Stage B (full length-ladder scaling across `2k_30gd` through `32k_9e7z` with `BENCH_STOP_AFTER_OOM=1`): carry forward only `control_bf16`, `resfold_mxfp8_head_mixed`, `resfold_int4_int4`, and the Stage-A minimum-bit winner for peak memory, ceiling, and compute-time curves.
+*(Optional #8: add `resfold_mxfp8_int4` to isolate `8`-bit vs `4`-bit trunk with identical `4`-bit diffusion.)*
+
+Run Stage A settings #1, #2, #3, #4, and #7 in one sweep, and run settings #5 and #6 with separate `BENCH_OUT_DIR` paths so `--resume` keeps each tier fraction distinct:
+
+```bash
+# Stage A batch 1 (settings #1, #2, #3, #4, #7 on 2k_30gd and 4k_10fd)
+ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=control_bf16,resfold_mxfp8_head_mixed,resfold_int4_int4,resfold_int4_head_mixed,resfold_int4_u2_only sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G -t 08:00:00 -J resfold-cliff-a -o /mnt/fuse4_data/tae/measure/logs/resfold-cliff-a-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-cliff-a-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+
+# Stage A setting #5 (4-bit trunk + 5%/10% mixed diffusion, 3.075 b GPU)
+ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G -t 08:00:00 -J resfold-cliff-5-10 -o /mnt/fuse4_data/tae/measure/logs/resfold-cliff-5-10-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_MODELS=af3,BENCH_TIER_INT4_FRAC=0.05,BENCH_TIER_U2_3D_FRAC=0.10,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-cliff-5-10-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+
+# Stage A setting #6 (4-bit trunk + 0%/10% pure 2-bit GPU base + 10% 3D healing, 3.00 b GPU)
+ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G -t 08:00:00 -J resfold-cliff-0-10 -o /mnt/fuse4_data/tae/measure/logs/resfold-cliff-0-10-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_MODELS=af3,BENCH_TIER_INT4_FRAC=0.0,BENCH_TIER_U2_3D_FRAC=0.10,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-cliff-0-10-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+```
+
+**Stage B — Full length-ladder scaling (`4` settings across `2k_30gd` through `32k_9e7z` with `BENCH_STOP_AFTER_OOM=1`):**
+
+Carry forward only the `4` lines needed for memory, speed, and length-ceiling figures alongside the 5 official baselines:
+
+1. `control_bf16` (`16`-bit baseline)
+2. `resfold_mxfp8_head_mixed` (`8`-bit trunk reference)
+3. `resfold_int4_int4` (pure `4`-bit end-to-end)
+4. Stage-A minimum-bit winner (the lowest-bit `#4`–`#7` setting that preserves TM-score, CA lDDT, and local covalent geometry)
 
 ## Folder map
 
