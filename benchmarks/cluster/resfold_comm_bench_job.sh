@@ -26,7 +26,7 @@ PARTS="${COMM_PARTS:-pcie,trunk,diffusion}"
 WARMUP="${COMM_WARMUP:-1}"
 REPEATS="${COMM_REPEATS:-3}"
 
-echo "commit=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown) card=$SF_CARD_BUS tokens=$TOKENS out=$OUT_DIR"
+echo "commit=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown) card=${SF_CARD_BUS:-unset} tokens=$TOKENS out=$OUT_DIR"
 
 read -r -a TOK_ARR <<< "$TOKENS"
 OUT_JSON="$OUT_DIR/resfold_comm_bench.json"

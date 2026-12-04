@@ -12,6 +12,8 @@
 set -euo pipefail
 
 REPO="${SF_REPO:-/home/tae/resfold}"
+RUN_BACKEND="${RUN_BACKEND:-triton}"
+export BACKEND="$RUN_BACKEND"
 source "$REPO/benchmarks/cluster/gpu_env.sh"
 
 export TMPDIR="${TMPDIR:-$SF_DATA/tmp/resfold-run}"
@@ -83,7 +85,13 @@ ARGS+=(
 [[ -z "${RUN_WEIGHTS:-}" ]] || ARGS+=(--weights "$RUN_WEIGHTS")
 [[ -z "${RUN_FEATURIZER_PYTHON:-}" ]] || ARGS+=(--featurizer-python "$RUN_FEATURIZER_PYTHON")
 [[ "$RUN_PREP_ONLY" != "1" ]] || ARGS+=(--prep-only)
-[[ "$RUN_VIZ" != "1" || "$RUN_PREP_ONLY" == "1" ]] || ARGS+=(--viz)
+if [[ "$RUN_VIZ" == "1" && "$RUN_PREP_ONLY" != "1" ]]; then
+  if "$PY" -c "import matplotlib" 2>/dev/null; then
+    ARGS+=(--viz)
+  else
+    echo "Skipping --viz: matplotlib unavailable in $PY"
+  fi
+fi
 
 "$PY" "$SF_REPO/benchmarks/run/resfold_run.py" "${ARGS[@]}"
 echo "=== Completed ResFold Run ($OUT_DIR) ==="

@@ -273,6 +273,26 @@ def parse_csv_tokens(text: str | None) -> list[int]:
     return e2e_driver.parse_tokens(text)
 
 
+def parse_csv_nonneg_ints(text: str | None, *, flag_name: str) -> list[int]:
+    if not text:
+        raise ValueError(f"{flag_name} must name at least one non-negative integer")
+    vals: list[int] = []
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            n = int(tok)
+        except ValueError as exc:
+            raise ValueError(f"invalid integer {tok!r} in {flag_name}") from exc
+        if n < 0:
+            raise ValueError(f"{flag_name} entries must be non-negative, got {n}")
+        vals.append(n)
+    if not vals:
+        raise ValueError(f"{flag_name} must name at least one non-negative integer")
+    return vals
+
+
 def parse_csv_strings(text: str | None, *, flag_name: str) -> list[str]:
     if not text:
         return []
@@ -453,6 +473,7 @@ def run_case_sweep(
     unresolved: str | None = None
     oom_case: str | None = None
     ran_cases: list[str] = []
+    statuses: list[str] = []
 
     for idx, case in enumerate(cases):
         if oom_case is not None:
@@ -460,16 +481,18 @@ def run_case_sweep(
                 on_skip(idx, oom_case)
             continue
         status = probe_fn(idx)
+        statuses.append(status)
         ran_cases.append(case.name)
-        if status == "fit":
-            lo_idx = idx
-        elif status == "oom":
-            if hi_idx is None:
-                hi_idx = idx
-            if stop_after_oom:
-                oom_case = case.name
-        elif unresolved is None:
+        if status == "oom" and stop_after_oom:
+            oom_case = case.name
+        elif status not in ("fit", "oom") and unresolved is None:
             unresolved = status
+
+    lo_idx = max((i for i, s in enumerate(statuses) if s == "fit"), default=None)
+    hi_idx = min(
+        (i for i, s in enumerate(statuses) if s == "oom" and (lo_idx is None or i > lo_idx)),
+        default=None,
+    )
 
     if unresolved is not None:
         b_stat = "unresolved"
@@ -1361,6 +1384,10 @@ def _run_worker(args) -> int:
     cell_dir.mkdir(parents=True, exist_ok=True)
     record_path = cell_dir / "record.json"
     status_path = cell_dir / "status.json"
+    if getattr(args, "resume", False) and status_path.is_file() and record_path.is_file():
+        existing = json.loads(status_path.read_text(encoding="utf-8"))
+        if existing.get("status") == "fit":
+            return
 
     case = CaseSpec(
         name=args.worker_case,
@@ -1441,7 +1468,7 @@ def _run_worker(args) -> int:
                 raise FileNotFoundError(f"missing {args.model} batch for case {case.name}: {batch_path}")
             batch, tokens_actual, _ = e2e_driver._load_batch_from_path(args.model, batch_path, device)
             base_record["tokens"] = int(tokens_actual)
-            config_sig["tokens"] = int(tokens_actual)
+            base_record["bucket_tokens"] = int(tokens_actual)
 
         total_execs = (1 + int(args.repeats)) if args.warmup else int(args.repeats)
         exec_wall_s: list[float] = []
@@ -1641,6 +1668,7 @@ def _run_cell_subprocess(
         if not args.resume:
             raise FileExistsError(f"refusing to overwrite pre-existing cell without --resume: {cell_dir}")
 
+    status_path.unlink(missing_ok=True)
     batch_path = case.batch_for(model_name)
     cmd = [
         sys.executable,
@@ -1747,6 +1775,10 @@ def _write_skipped_after_oom(
     cell_dir.mkdir(parents=True, exist_ok=True)
     record_path = cell_dir / "record.json"
     status_path = cell_dir / "status.json"
+    if getattr(args, "resume", False) and status_path.is_file() and record_path.is_file():
+        existing = json.loads(status_path.read_text(encoding="utf-8"))
+        if existing.get("status") == "fit":
+            return
     wl = _effective_workload(args, model_name)
     _write_json_atomic(
         record_path,
@@ -1844,20 +1876,38 @@ def _score_and_aggregate(
                         ref_path = case.reference_cif or (Path(rec["reference_cif"]) if rec.get("reference_cif") else None)
                         top_sample = int((rec.get("structures") or {}).get("top_sample") or 0)
                         if ref_path is not None and ref_path.is_file() and usalign_available:
-                            top_m, _ = score_baseline._score_tm_lddt(
-                                sroot, int(seed), ref_path, usalign_bin, "align", "label", 0.05, all_samples=False
+                            try:
+                                top_m, _ = score_baseline._score_tm_lddt(
+                                    sroot, int(seed), ref_path, usalign_bin, "align", "label", 0.05, all_samples=False
+                                )
+                                tm_v = float(top_m["tm_score"])
+                                rmsd_v = float(top_m["rmsd"])
+                                lddt_v = float(top_m["lddt"])
+                                acc_info["tm_score"] = None if math.isnan(tm_v) else round(tm_v, 5)
+                                acc_info["rmsd"] = None if math.isnan(rmsd_v) else round(rmsd_v, 4)
+                                acc_info["lddt"] = None if math.isnan(lddt_v) else round(lddt_v, 5)
+                                acc_info["lddt_matched_residues"] = int(top_m["lddt_matched_residues"])
+                                acc_info["lddt_reference_residues"] = int(top_m["lddt_reference_residues"])
+                                top_sample = int(top_m["sample"])
+                            except (Exception, SystemExit) as exc:
+                                print(
+                                    f"warning: TM/lDDT scoring failed for {model}/{arm}/{case.name}/seed-{seed}: {exc}",
+                                    file=sys.stderr,
+                                )
+                                acc_info["tm_lddt_error"] = str(exc)
+                        try:
+                            geom = score_baseline._score_geometry_for_seed(sroot, int(seed), top_sample, monlib_dir)
+                            acc_info["geometry_status"] = geom.get("geometry_status")
+                            acc_info["clashes_top"] = geom.get("clashes_top")
+                            acc_info["bond_outliers_top"] = geom.get("bond_outliers_top")
+                            acc_info["angle_outliers_top"] = geom.get("angle_outliers_top")
+                        except (Exception, SystemExit) as exc:
+                            print(
+                                f"warning: geometry scoring failed for {model}/{arm}/{case.name}/seed-{seed}: {exc}",
+                                file=sys.stderr,
                             )
-                            acc_info["tm_score"] = round(float(top_m["tm_score"]), 5)
-                            acc_info["rmsd"] = round(float(top_m["rmsd"]), 4)
-                            acc_info["lddt"] = round(float(top_m["lddt"]), 5)
-                            acc_info["lddt_matched_residues"] = int(top_m["lddt_matched_residues"])
-                            acc_info["lddt_reference_residues"] = int(top_m["lddt_reference_residues"])
-                            top_sample = int(top_m["sample"])
-                        geom = score_baseline._score_geometry_for_seed(sroot, int(seed), top_sample, monlib_dir)
-                        acc_info["geometry_status"] = geom.get("geometry_status")
-                        acc_info["clashes_top"] = geom.get("clashes_top")
-                        acc_info["bond_outliers_top"] = geom.get("bond_outliers_top")
-                        acc_info["angle_outliers_top"] = geom.get("angle_outliers_top")
+                            acc_info["geometry_status"] = "error"
+                            acc_info["geometry_error"] = str(exc)
 
                     tc_path = cell_dir / "top_coords.npz"
                     if status == "fit" and tc_path.is_file():
@@ -2194,13 +2244,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.out is None:
         parser.error("--out is required")
+    if args.backend == "auto":
+        args.backend = "triton" if torch.device(args.device).type == "cuda" else "torch"
 
     models = parse_csv_strings(args.models, flag_name="--models")
     for m in models:
         if m not in e2e_driver.MODELS:
             parser.error(f"unknown model {m!r}; valid: {e2e_driver.MODELS}")
     arms = [spec.name for spec in e2e_driver.parse_arms(args.arms)]
-    seeds = [int(s) for s in parse_csv_tokens(args.seeds)]
+    seeds = parse_csv_nonneg_ints(args.seeds, flag_name="--seeds")
     cases_filter = parse_csv_strings(args.cases, flag_name="--cases") if args.cases else []
     syn_tokens = parse_csv_tokens(args.tokens) if args.synthetic else []
     cases = discover_cases(
@@ -2211,6 +2263,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.repeats < 1:
         parser.error("--repeats must be >= 1")
+    if not args.warmup and args.repeats > 1:
+        parser.error("--repeats > 1 requires --warmup 1 (cold timing runs once)")
 
     if args.dry_run:
         preview = {
@@ -2226,7 +2280,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(preview, indent=2, sort_keys=True))
         return 0
 
-    ceilings: dict[str, Any] = {}
+    ceilings_path = args.out / "ceilings.json"
+    ceilings: dict[str, Any] = (
+        json.loads(ceilings_path.read_text(encoding="utf-8")) if ceilings_path.is_file() else {}
+    )
     if args.stage in ("fold", "all"):
         args.out.mkdir(parents=True, exist_ok=True)
         for model in models:
@@ -2265,7 +2322,7 @@ def main(argv: list[str] | None = None) -> int:
                         on_skip=_skip,
                     )
                     ceilings[key] = {"model": model, "arm": arm, "seed": seed, **res}
-        _write_json_atomic(args.out / "ceilings.json", ceilings)
+                    _write_json_atomic(ceilings_path, ceilings)
 
     if args.stage in ("score", "all"):
         payload = _score_and_aggregate(

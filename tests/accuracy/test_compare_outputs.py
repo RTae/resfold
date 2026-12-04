@@ -64,3 +64,16 @@ def test_a_missing_array_and_a_changed_shape_are_rows_not_differences(tmp_path, 
     assert capsys.readouterr().out == "SUMMARY y: 0/3 arrays bit identical; atom positions missing\n"
 
 
+def test_all_nan_mismatch_surfaces_in_worst_and_summary(tmp_path, capsys):
+    ref = npz(tmp_path / "a.npz", **{POS: np.array([1.0, 2.0])}, pae=np.array([1.0, 2.0]))
+    new = npz(tmp_path / "b.npz", **{POS: np.array([1.0, 2.0])}, pae=np.array([np.nan, np.nan]))
+    _, rows_out, identical, worst, worst_key = cmp.compare(ref, new)
+    by = {r["array"]: r for r in rows_out}
+    assert identical == 1
+    assert by["pae"]["status"] == "differs (2 NaN mismatches)"
+    assert np.isnan(worst) and worst_key == "pae"
+    cmp.main(["nan_case", ref, new])
+    printed = capsys.readouterr().out.splitlines()
+    assert "largest max abs diff nan in pae" in printed[-1]
+
+

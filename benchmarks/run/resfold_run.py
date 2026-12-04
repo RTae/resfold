@@ -684,6 +684,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--band-rows and --trimul-band must be >= 1")
     if args.prep_only and args.synthetic:
         parser.error("--prep-only cannot be combined with --synthetic")
+    if args.pdb_id is not None and not re.fullmatch(r"[A-Za-z0-9]{4}", args.pdb_id.strip()):
+        parser.error(f"invalid --pdb-id {args.pdb_id!r}: expected 4 alphanumeric characters")
 
     input_kind = "synthetic"
     resolved_ref = args.reference
@@ -926,6 +928,7 @@ def main(argv: list[str] | None = None) -> int:
 
         run_args = argparse.Namespace(**vars(args))
         run_args.seed = int(seed)
+        run_args.no_comm_events = True
         if args.synthetic:
             if args.model == "af3":
                 batch = e2e_driver._synthetic_af3_batch(args.tokens, seed=seed)

@@ -898,7 +898,7 @@ def _verify_arm(arm: ArmSpec, steps: int, coords: torch.Tensor, telemetry: dict[
         telemetry_present = bool(telemetry)
         fmt_match = telemetry.get("fmt") == arm.packed_cache
         steps_ok = int(telemetry.get("steps_total", 0)) >= steps
-        gpu_base_ok = int(telemetry.get("gpu_base_nbytes", 0)) > 0
+        gpu_base_ok = (int(telemetry.get("gpu_base_nbytes", 0)) + int(telemetry.get("host_base_nbytes", 0))) > 0
         tier_ok = isinstance(telemetry.get("tier_counts"), dict) if arm.packed_cache == "u2max-3d-tiered" else True
         checks = {
             "coords_finite": coords_finite,

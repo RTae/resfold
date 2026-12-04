@@ -134,10 +134,14 @@ fi
 if [[ "$BENCH_STAGE" == "plot" || ( ( "$BENCH_STAGE" == "all" || "$BENCH_STAGE" == "score" ) && "$BENCH_PLOT" == "1" ) ]]; then
   SUMMARY_JSON="$OUT_DIR/summary/benchmark_summary.json"
   if [[ -f "$SUMMARY_JSON" ]]; then
-    PLOT_ARGS=(--summary "$SUMMARY_JSON" --out-dir "$OUT_DIR/figures")
-    [[ -z "${BENCH_OFFICIAL_SUMMARY:-}" ]] || PLOT_ARGS+=(--official-summary "$BENCH_OFFICIAL_SUMMARY")
-    [[ -z "${BENCH_VRAM_GIB:-}" ]] || PLOT_ARGS+=(--vram-gib "$BENCH_VRAM_GIB")
-    "$PY" "$SF_REPO/benchmarks/figures/plot_resfold_benchmark.py" "${PLOT_ARGS[@]}"
+    if "$PY" -c "import matplotlib" 2>/dev/null; then
+      PLOT_ARGS=(--summary "$SUMMARY_JSON" --out-dir "$OUT_DIR/figures")
+      [[ -z "${BENCH_OFFICIAL_SUMMARY:-}" ]] || PLOT_ARGS+=(--official-summary "$BENCH_OFFICIAL_SUMMARY")
+      [[ -z "${BENCH_VRAM_GIB:-}" ]] || PLOT_ARGS+=(--vram-gib "$BENCH_VRAM_GIB")
+      "$PY" "$SF_REPO/benchmarks/figures/plot_resfold_benchmark.py" "${PLOT_ARGS[@]}"
+    else
+      echo "Skipping plots: matplotlib unavailable in $PY"
+    fi
   else
     echo "warning: skipping plot because $SUMMARY_JSON does not exist" >&2
   fi

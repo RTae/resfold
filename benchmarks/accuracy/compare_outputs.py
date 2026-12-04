@@ -6,6 +6,7 @@ Invocation and identity claims: benchmarks/accuracy/README-bits.md.
 """
 
 import csv
+import math
 import os
 import sys
 
@@ -42,12 +43,15 @@ def compare(ref_path, new_path):
         d = np.abs(xf - yf)
         d[both_nan] = 0.0
         nan_mismatch = int(np.count_nonzero(np.isnan(xf) != np.isnan(yf)))
-        max_d = float(np.nanmax(d)) if d.size else 0.0
-        scale = float(np.nanmax(np.abs(xf))) if xf.size else 0.0
+        finite_d = d[~np.isnan(d)]
+        max_d = float(finite_d.max()) if finite_d.size else (float("nan") if nan_mismatch else 0.0)
+        finite_x = xf[~np.isnan(xf)]
+        scale = float(np.max(np.abs(finite_x))) if finite_x.size else (float("nan") if np.isnan(xf).any() else 0.0)
         status = "differs" + (f" ({nan_mismatch} NaN mismatches)" if nan_mismatch else "")
         rows.append(dict(array=k, status=status, differing=differing, total=x.size, max_abs_diff=max_d,
                          ref_scale=scale))
-        if max_d > worst or worst_key is None:
+        if worst_key is None or (math.isnan(max_d) and not math.isnan(worst)) or (
+                not math.isnan(worst) and max_d > worst):
             worst, worst_key = max_d, k
     return keys, rows, identical, worst, worst_key
 

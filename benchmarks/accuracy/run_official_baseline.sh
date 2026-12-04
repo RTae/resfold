@@ -739,17 +739,16 @@ doc = json.loads(os.environ["BASELINE_MANIFEST"])
 for item in doc["targets"]:
     ex = item.get("af3_examples") or {}
     ex_pairs = ",".join(f"{k}={v}" for k, v in ex.items())
-    print(
-        "\t".join(
-            [
-                item["id"],
-                item["af3_fold_input"],
-                item.get("boltz2_yaml") or "",
-                item.get("openfold3_query") or "",
-                ex_pairs,
-            ]
-        )
-    )
+    fields = [
+        item["id"],
+        item["af3_fold_input"],
+        item.get("boltz2_yaml") or "",
+        item.get("openfold3_query") or "",
+        ex_pairs,
+    ]
+    if any("|" in f for f in fields):
+        raise ValueError(f"target row field contains '|': {fields!r}")
+    print("|".join(fields))
 PY
 )
 
@@ -896,7 +895,7 @@ PY
   }
 
   local tid af3_input b2_yaml of3_query ex_pairs seed model seed_dir oom_prev
-  while IFS=$'\t' read -r tid af3_input b2_yaml of3_query ex_pairs; do
+  while IFS='|' read -r tid af3_input b2_yaml of3_query ex_pairs; do
     [[ -n "$tid" ]] || continue
     for model in "${MODEL_LIST[@]}"; do
       for seed in "${SEED_LIST[@]}"; do

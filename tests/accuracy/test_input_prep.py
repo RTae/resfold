@@ -467,3 +467,102 @@ def test_urlopen_bytes_retries_transient_and_fails_fast_on_404(monkeypatch):
     else:
         raise AssertionError("expected HTTPError 404")
     assert calls_404 == 1
+
+
+def test_lddt_spatial_empty_prep_crops_pdb_id_and_cuda_measurement(tmp_path, monkeypatch):
+    import math
+    import subprocess
+    from pathlib import Path
+
+    import numpy as np
+    import pytest
+
+    from benchmarks.accuracy import score_structures as sc
+    from tools.official_baseline._common import CudaMeasurement
+
+    repo = Path(__file__).resolve().parents[2]
+
+    # 1) Spatial lDDT matches exact dense float64 formula across NaNs and >512-atom collapsed cells.
+    rng = np.random.default_rng(7)
+    n_rand = 120
+    ref_rand = rng.normal(0.0, 20.0, size=(n_rand, 3))
+    pred_rand = ref_rand + rng.normal(0.0, 1.2, size=(n_rand, 3))
+    pred_rand[::17] = np.nan
+    ref_rand[31] = np.nan
+
+    # Collapsed cluster (>512 chunk size) combined with random points.
+    ref_col = np.zeros((540, 3), dtype=np.float64)
+    pred_col = rng.normal(0.0, 0.8, size=(540, 3))
+    pred_col[100] = np.nan
+
+    for ref_xyz, pred_xyz in ((ref_rand, pred_rand), (ref_col, pred_col)):
+        n = len(ref_xyz)
+        d_ref = np.linalg.norm(ref_xyz[:, None] - ref_xyz[None], axis=-1)
+        d_pred = np.linalg.norm(pred_xyz[:, None] - pred_xyz[None], axis=-1)
+        considered = (d_ref < sc.LDDT_RADIUS) & ~np.eye(n, dtype=bool)
+        err = np.abs(d_pred - d_ref)[considered]
+        total = int(considered.sum())
+        want = float(np.mean([(err < t).sum() / total for t in sc.LDDT_THRESHOLDS]))
+
+        pred = {("1", "A"): {str(i + 1): ("ALA", pred_xyz[i], "CA") for i in range(n) if np.isfinite(pred_xyz[i]).all()}}
+        ref = {("1", "A"): {str(i + 1): ("ALA", ref_xyz[i], "CA") for i in range(n)}}
+        got = sc.lddt(pred, ref, [(("1", "A"), ("1", "A"))], "number")
+        assert got["pairs"] == total and got["residues"] == n
+        assert math.isclose(got["lddt"], want, rel_tol=0.0, abs_tol=1e-15)
+
+    # Empty pred/ref chain guard in score_structures.main (e.g., RNA-only target with 0 CA chains).
+    import sys
+
+    cif_pred = tmp_path / "pred.cif"
+    cif_ref = tmp_path / "ref.cif"
+    cif_pred.write_text("#\n", encoding="utf-8")
+    cif_ref.write_text("#\n", encoding="utf-8")
+    csv_path = tmp_path / "scores.csv"
+    prog_folder = sc.PROGRAMS[0][1]
+    prog_dir = tmp_path / prog_folder / "rna1"
+    prog_dir.mkdir(parents=True)
+    r_csv = prog_dir / "rna1_ranking_scores.csv"
+    r_csv.write_text("seed,sample,ranking_score\n1,0,0.8\n", encoding="utf-8")
+    monkeypatch.setattr(sc, "polymer_ca", lambda *_a: {})
+    monkeypatch.setattr(
+        sc,
+        "usalign",
+        lambda *_a: {
+            "tm_ref": 0.5,
+            "tm_pred": 0.5,
+            "rmsd": 1.0,
+            "aligned": 0,
+            "len_ref": 0,
+            "len_pred": 0,
+            "chain_map": [],
+            "options": "(default)",
+        },
+    )
+    monkeypatch.setattr(sc, "read_targets", lambda _p: [("rna1", cif_ref)])
+    monkeypatch.setattr(sc, "ranking_csv", lambda _d: r_csv)
+    monkeypatch.setattr(sc, "model_cif", lambda *_a: cif_pred)
+    monkeypatch.setattr(sys, "argv", ["score_structures", "--root", str(tmp_path), "--targets", str(tmp_path / "t.txt"), "--programs", prog_folder, "--csv", str(csv_path)])
+    sc.main()
+    assert csv_path.is_file() and ",nan," in csv_path.read_text(encoding="utf-8").lower()
+
+    # 2) prepare_inputs.sh rejects injection, zero step, and missing step in --crops.
+    prep_sh = repo / "benchmarks" / "inputs" / "prepare_inputs.sh"
+    for bad in ("1:2:$(echo pwned)", "1:4:0", "2048:8192"):
+        r = subprocess.run(
+            ["bash", str(prep_sh), "--pdb-id", "9XYZ", "--crops", bad, "--dry-run", "--out", str(tmp_path / "prep_bad")],
+            capture_output=True, text=True, check=False,
+        )
+        assert r.returncode != 0
+    ok = subprocess.run(
+        ["bash", str(prep_sh), "--pdb-id", "9XYZ", "--crops", "64:128:64", "--dry-run", "--out", str(tmp_path / "prep_ok")],
+        capture_output=True, text=True, check=False,
+    )
+    assert ok.returncode == 0
+
+    # 3) fetch_pdb_assembly rejects traversal --pdb-id and CudaMeasurement rejects warmup=False, repeats>1.
+    with pytest.raises(ValueError, match="invalid --pdb-id"):
+        fetch_pdb_assembly.main(["--pdb-id", "../bad", "--out", str(tmp_path / "fetch_out")])
+
+    fake_torch = type("T", (), {"cuda": type("C", (), {"is_available": staticmethod(lambda: True)})()})()
+    with pytest.raises(ValueError, match="warmup=True"):
+        CudaMeasurement(warmup=False, repeats=2, torch_mod=fake_torch)

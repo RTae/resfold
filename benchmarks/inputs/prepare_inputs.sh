@@ -136,27 +136,43 @@ run_to() {
 }
 
 expand_spec() {
-  local spec=$1 start end step n item
+  local spec=$1 start end step rest n item
   [[ -n $spec ]] || return 0
   if [[ $spec == *:* ]]; then
-    IFS=: read -r start end step <<< "$spec"
-    for ((n = start; n <= end; n += step)); do
+    IFS=: read -r start end step rest <<< "$spec"
+    if [[ -n ${rest:-} || ! $start =~ ^[1-9][0-9]*$ || ! $end =~ ^[1-9][0-9]*$ || ! $step =~ ^[1-9][0-9]*$ ]]; then
+      echo "error: invalid range spec '$spec' (expected start:end:step of positive integers)" >&2
+      return 1
+    fi
+    if ((10#$start > 10#$end)); then
+      echo "error: invalid range spec '$spec' (start > end)" >&2
+      return 1
+    fi
+    for ((n = 10#$start; n <= 10#$end; n += 10#$step)); do
       printf '%s\n' "$n"
     done
   else
     IFS=, read -r -a parts <<< "$spec"
     for item in ${parts[@]+"${parts[@]}"}; do
       item=${item//[[:space:]]/}
-      [[ -n $item ]] && printf '%s\n' "$item"
+      if [[ -n $item ]]; then
+        if [[ ! $item =~ ^[1-9][0-9]*$ ]]; then
+          echo "error: invalid token count '$item' in '$spec'" >&2
+          return 1
+        fi
+        printf '%s\n' "$((10#$item))"
+      fi
     done
   fi
 }
 
 B2_CROP_MATCH=""
 if [[ -n $B2_CROPS ]]; then
+  b2_expanded=$(expand_spec "$B2_CROPS")
   while IFS= read -r n; do
+    [[ -n $n ]] || continue
     B2_CROP_MATCH="$B2_CROP_MATCH $n "
-  done < <(expand_spec "$B2_CROPS")
+  done <<< "$b2_expanded"
 fi
 
 in_b2_crops() {
@@ -224,6 +240,7 @@ for id in ${IDS[@]+"${IDS[@]}"}; do
 done
 
 if [[ -n $CROPS ]]; then
+  crop_expanded=$(expand_spec "$CROPS")
   while IFS= read -r n; do
     [[ -n $n ]] || continue
     CROP_LENGTHS+=("$n")
@@ -243,7 +260,7 @@ if [[ -n $CROPS ]]; then
     CASE_DESTS+=("$dest")
     CASE_CROPS+=("$n")
     CASE_B2+=("$b2_on")
-  done < <(expand_spec "$CROPS")
+  done <<< "$crop_expanded"
 fi
 
 ((${#CASE_NAMES[@]} > 0)) || fail "no complexes or crop lengths specified"

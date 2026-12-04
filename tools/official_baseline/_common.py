@@ -383,6 +383,8 @@ class CudaMeasurement:
     ) -> None:
         if repeats < 1:
             raise ValueError(f"repeats must be >= 1, got {repeats}")
+        if not warmup and repeats > 1:
+            raise ValueError(f"repeats > 1 requires warmup=True, got repeats={repeats}")
         if torch_mod is None:
             import torch as torch_mod
 

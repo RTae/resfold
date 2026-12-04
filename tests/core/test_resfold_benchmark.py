@@ -514,3 +514,118 @@ def test_summarize_communication_records_quant_cpu_pack_and_pcie_utilization():
     assert summary["d2h_util_pct"] == pytest.approx(50.0)
     assert summary["by_phase"]["trunk"]["quant_s"] == pytest.approx(0.3)
     assert summary["by_phase"]["diffusion"]["cpu_pack_s"] == pytest.approx(0.04)
+
+
+def test_benchmark_audit_fixes_resume_cli_ceilings_and_scoring(tmp_path, monkeypatch, capsys):
+    import types
+
+    # 1) --seeds 0 works, --warmup 0 --repeats 2 is rejected, and --backend auto resolves cleanly.
+    prep = tmp_path / "prep"
+    c1 = prep / "2k_a"
+    c2 = prep / "4k_b"
+    for cdir, pdb, tok in ((c1, "1AAA", 20), (c2, "2BBB", 40)):
+        cdir.mkdir(parents=True)
+        (cdir / "source_meta.json").write_text(json.dumps({"pdb_id": pdb, "total_tokens": tok}), encoding="utf-8")
+        (cdir / f"{pdb.lower()}-assembly1.cif").write_text("data_x\n#\n", encoding="utf-8")
+        (cdir / "fold_input.json").write_text('{"dialect":"alphafold3","version":4,"sequences":[]}', encoding="utf-8")
+        (cdir / "af3_batch.pkl.zst").write_bytes(b"stub")
+
+    out_dir = tmp_path / "bench_out"
+    assert cli.main([
+        "bench", "--prepared-dir", str(prep), "--models", "af3", "--arms", "control_bf16",
+        "--seeds", "0", "--device", "cpu", "--backend", "auto", "--dry-run", "--out", str(out_dir),
+    ]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["seeds"] == [0] and dry["backend"] == "torch"
+
+    with pytest.raises(SystemExit):
+        bench.main([
+            "--prepared-dir", str(prep), "--models", "af3", "--arms", "control_bf16",
+            "--warmup", "0", "--repeats", "2", "--dry-run", "--out", str(out_dir),
+        ])
+
+    # 2) --resume matches padded tokens and unlinks stale status.json before retrying.
+    parser = bench.build_parser()
+    args = parser.parse_args([
+        "--prepared-dir", str(prep), "--models", "af3", "--arms", "control_bf16",
+        "--device", "cpu", "--backend", "torch", "--resume", "--out", str(out_dir),
+    ])
+    case1 = bench.discover_cases(prepared_dir=prep)[0]
+    sig_args = types.SimpleNamespace(**{**vars(args), "model": "af3", "recycles": 10, "steps": 200, "samples": 5})
+    sig = bench._cell_config_signature(sig_args, "control_bf16", case1, 1)
+    cell1 = out_dir / "af3" / "control_bf16" / case1.name / "seed-1"
+    cell1.mkdir(parents=True)
+    (cell1 / "record.json").write_text(json.dumps({"status": "fit", "tokens": case1.tokens + 16, "bucket_tokens": case1.tokens + 16}))
+    (cell1 / "status.json").write_text(json.dumps({"status": "fit", "config_signature": sig}))
+
+    spawned = 0
+
+    def _no_spawn(*_a, **_kw):
+        nonlocal spawned
+        spawned += 1
+        raise AssertionError("resume should reuse verified fit cell")
+
+    monkeypatch.setattr(bench.subprocess, "run", _no_spawn)
+    resumed = bench._run_cell_subprocess(args=args, model_name="af3", arm_name="control_bf16", case=case1, seed=1, cell_dir=cell1)
+    assert resumed["status"] == "fit" and spawned == 0
+
+    cell_retry = out_dir / "retry"
+    cell_retry.mkdir(parents=True)
+    (cell_retry / "status.json").write_text(json.dumps({"status": "error", "first_error_line": "STALE_OLD"}))
+    saw_status_inside_child = None
+
+    def _sigkill_child(*_a, **_kw):
+        nonlocal saw_status_inside_child
+        saw_status_inside_child = (cell_retry / "status.json").exists()
+        return types.SimpleNamespace(returncode=-9, stdout="", stderr="")
+
+    monkeypatch.setattr(bench.subprocess, "run", _sigkill_child)
+    retried = bench._run_cell_subprocess(args=args, model_name="af3", arm_name="control_bf16", case=case1, seed=1, cell_dir=cell_retry)
+    assert saw_status_inside_child is False and "STALE_OLD" not in (retried.get("first_error_line") or "")
+
+    # 3) _write_skipped_after_oom preserves fit on --resume, and run_case_sweep never inverts brackets.
+    bench._write_skipped_after_oom(cell_dir=cell1, model_name="af3", arm_name="control_bf16", case=case1, seed=1, oom_case="2k_a", args=args)
+    assert json.loads((cell1 / "status.json").read_text())["status"] == "fit"
+
+    cases = [
+        bench.CaseSpec("c1", None, 100, None, None, None, None, None, None),
+        bench.CaseSpec("c2", None, 200, None, None, None, None, None, None),
+        bench.CaseSpec("c3", None, 300, None, None, None, None, None, None),
+    ]
+    sweep_open = bench.run_case_sweep(cases, lambda i: "oom" if i == 0 else "fit", stop_after_oom=False)
+    assert sweep_open["largest_fit_index"] == 2 and sweep_open["smallest_gpu_oom_index"] is None and sweep_open["bracket_status"] == "open_upper"
+    sweep_bounded = bench.run_case_sweep(cases, lambda i: "fit" if i == 1 else "oom", stop_after_oom=False)
+    assert sweep_bounded["largest_fit_index"] == 1 and sweep_bounded["smallest_gpu_oom_index"] == 2 and sweep_bounded["bracket_status"] == "bounded"
+
+    # 4) ceilings.json load-merges prior entries and persists each finished sweep incrementally.
+    (out_dir / "ceilings.json").write_text(json.dumps({"prior:key:seed-1": {"bracket_status": "open_upper"}}))
+    monkeypatch.setattr(bench, "_run_cell_subprocess", lambda **kw: {"status": "fit"})
+    bench.main(["--prepared-dir", str(prep), "--stage", "fold", "--models", "af3", "--arms", "control_bf16", "--seeds", "0", "--device", "cpu", "--out", str(out_dir)])
+    merged = json.loads((out_dir / "ceilings.json").read_text())
+    assert "prior:key:seed-1" in merged and "af3:control_bf16:seed-0" in merged
+
+    # 5) _score_and_aggregate isolates per-cell scoring errors.
+    from tools.official_baseline import score_baseline
+
+    fake_usalign = tmp_path / "USalign"
+    fake_usalign.write_text("#!/bin/sh\n")
+    score_root = tmp_path / "score_out"
+    for cname, tok in (("2k_a", 20), ("4k_b", 40)):
+        cdir = score_root / "af3" / "control_bf16" / cname / "seed-1"
+        sroot = cdir / "structures"
+        sroot.mkdir(parents=True)
+        (cdir / "record.json").write_text(json.dumps({"status": "fit", "tokens": tok, "structures": {"structure_root": str(sroot), "top_sample": 0}}))
+        (cdir / "status.json").write_text(json.dumps({"status": "fit"}))
+    discovered = bench.discover_cases(prepared_dir=prep)
+
+    def _flaky_tm(sroot, *_a, **_kw):
+        if "2k_a" in str(sroot):
+            raise SystemExit("bad usalign on 2k_a")
+        return ({"tm_score": 0.9, "rmsd": 1.1, "lddt": 0.85, "lddt_matched_residues": 20, "lddt_reference_residues": 20, "sample": 0}, [])
+
+    monkeypatch.setattr(score_baseline, "_score_tm_lddt", _flaky_tm)
+    monkeypatch.setattr(score_baseline, "_score_geometry_for_seed", lambda *_a, **_kw: {"geometry_status": "ok"})
+    payload = bench._score_and_aggregate(out_dir=score_root, models=["af3"], arms=["control_bf16"], cases=discovered, seeds=[1], usalign_bin=str(fake_usalign), monlib_dir=None)
+    assert len(payload["rows"]) == 2
+    by_case = {r["case"]: r for r in payload["rows"]}
+    assert "bad usalign on 2k_a" in by_case["2k_a"]["tm_lddt_error"] and by_case["4k_b"]["tm_score"] == 0.9

@@ -14,8 +14,18 @@ GIB = 2**30
 Q = "index,uuid,name,pci.bus_id,pstate,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max"
 
 
-def smi(idx):
-    r = subprocess.run(["nvidia-smi", "-i", str(idx), f"--query-gpu={Q}", "--format=csv,noheader,nounits"],
+def smi_target(dev_idx: int) -> str:
+    bus = os.environ.get("SF_CARD_BUS", "").strip()
+    visible = [v.strip() for v in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if v.strip()]
+    if bus and (len(visible) <= 1 or torch.cuda.device_count() == 1):
+        return bus
+    if dev_idx < len(visible):
+        return visible[dev_idx]
+    return str(dev_idx)
+
+
+def smi(target: str):
+    r = subprocess.run(["nvidia-smi", "-i", target, f"--query-gpu={Q}", "--format=csv,noheader,nounits"],
                        capture_output=True, text=True).stdout.strip()
     return [x.strip() for x in r.split(",")]
 
@@ -41,7 +51,7 @@ host = os.uname().nodename
 job = os.environ.get("SLURM_JOB_ID", "")
 for i in range(torch.cuda.device_count()):
     torch.cuda.set_device(i)
-    idx = i  # CUDA_DEVICE_ORDER=PCI_BUS_ID makes torch's order match nvidia-smi's inside the job
+    idx = smi_target(i)
     before = smi(idx)
     size = 2 * GIB
     h = torch.empty(size, dtype=torch.uint8, pin_memory=True)

@@ -331,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     pdb_id = args.pdb_id.strip().upper()
+    if not re.fullmatch(r"[A-Za-z0-9]{4}", pdb_id):
+        raise ValueError(f"invalid --pdb-id {args.pdb_id!r}: expected 4 alphanumeric characters")
     pdb_lower = pdb_id.lower()
     out_dir = args.out.resolve()
     raw_json_path = out_dir / "raw" / f"{pdb_lower}.json"

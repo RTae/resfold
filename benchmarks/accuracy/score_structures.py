@@ -255,17 +255,64 @@ def lddt(pred: dict, ref: dict, chain_map: list, match: str) -> dict:
                 mismatches += pred_res[pred_number][0] != name
             else:
                 pred_xyz.append(np.full(3, np.nan))
-    ref_xyz, pred_xyz = np.array(ref_xyz), np.array(pred_xyz)
+    ref_xyz = np.asarray(ref_xyz, dtype=np.float64)
+    pred_xyz = np.asarray(pred_xyz, dtype=np.float64)
     n = len(ref_xyz)
     if n < 2:
         return {"lddt": math.nan, "residues": n, "pairs": 0, "mismatches": mismatches, "matched": 0}
-    d_ref = np.linalg.norm(ref_xyz[:, None] - ref_xyz[None], axis=-1)
-    d_pred = np.linalg.norm(pred_xyz[:, None] - pred_xyz[None], axis=-1)
-    considered = (d_ref < LDDT_RADIUS) & ~np.eye(n, dtype=bool)
-    error = np.abs(d_pred - d_ref)[considered]  # NaN where the prediction lacks a CA: never preserved
-    total = int(considered.sum())
-    score = float(np.mean([(error < t).sum() / total for t in LDDT_THRESHOLDS])) if total else math.nan
     matched = int(np.isfinite(pred_xyz).all(axis=1).sum())
+    valid_idx = np.flatnonzero(np.isfinite(ref_xyz).all(axis=1))
+    if len(valid_idx) < 2:
+        return {"lddt": math.nan, "residues": n, "pairs": 0, "mismatches": mismatches, "matched": matched}
+    width = LDDT_RADIUS * (1.0 + 1e-6)
+    cell_coords = np.floor(ref_xyz[valid_idx] / width).astype(np.int64)
+    buckets: dict[tuple[int, int, int], list[int]] = {}
+    for pos, key in zip(valid_idx.tolist(), map(tuple, cell_coords.tolist())):
+        buckets.setdefault(key, []).append(pos)
+    cells = {k: np.asarray(v, dtype=np.int64) for k, v in buckets.items()}
+    offsets = tuple(
+        (dx, dy, dz)
+        for dx in (-1, 0, 1)
+        for dy in (-1, 0, 1)
+        for dz in (-1, 0, 1)
+        if (dx, dy, dz) > (0, 0, 0)
+    )
+    thresh = np.asarray(LDDT_THRESHOLDS, dtype=np.float64)[None, :]
+    total = 0
+    preserved = np.zeros(len(LDDT_THRESHOLDS), dtype=np.int64)
+    chunk = 512
+
+    def _accum(ia: np.ndarray, ib: np.ndarray, *, upper_only: bool) -> None:
+        nonlocal total
+        ra, pa = ref_xyz[ia], pred_xyz[ia]
+        rb, pb = ref_xyz[ib], pred_xyz[ib]
+        for s in range(0, len(ia), chunk):
+            e = s + chunk
+            cs = s if upper_only else 0
+            for t0 in range(cs, len(ib), chunk):
+                t1 = t0 + chunk
+                d_ref = np.linalg.norm(ra[s:e, None] - rb[None, t0:t1], axis=-1)
+                mask = d_ref < LDDT_RADIUS
+                if upper_only and t0 == s:
+                    rows = d_ref.shape[0]
+                    mask &= np.triu(np.ones((rows, rows), dtype=bool), k=1)
+                if not mask.any():
+                    continue
+                d_pred = np.linalg.norm(pa[s:e, None] - pb[None, t0:t1], axis=-1)
+                err = np.abs(d_pred - d_ref)[mask]  # NaN where the prediction lacks a CA: never preserved
+                total += 2 * int(err.size)
+                preserved[:] += 2 * (err[:, None] < thresh).sum(axis=0)
+
+    for key, idx_a in cells.items():
+        if len(idx_a) > 1:
+            _accum(idx_a, idx_a, upper_only=True)
+        cx, cy, cz = key
+        for dx, dy, dz in offsets:
+            idx_b = cells.get((cx + dx, cy + dy, cz + dz))
+            if idx_b is not None:
+                _accum(idx_a, idx_b, upper_only=False)
+
+    score = float(np.mean(preserved / total)) if total else math.nan
     return {"lddt": score, "residues": n, "pairs": total, "mismatches": mismatches, "matched": matched}
 
 
@@ -455,7 +502,12 @@ def main() -> None:
                 pred = polymer_ca(path)
                 multichain = max(len(pred), len(ref)) > 1
                 tm = usalign(args.usalign, path, reference, multichain)
-                chain_map = tm["chain_map"] if multichain else [(next(iter(pred)), next(iter(ref)))]
+                if not pred or not ref:
+                    chain_map = []
+                elif multichain:
+                    chain_map = tm["chain_map"]
+                else:
+                    chain_map = [(next(iter(pred)), next(iter(ref)))]
                 lddt_map, added = (complete_chain_map(pred, ref, chain_map, args.residue_match) if multichain
                                    else (chain_map, 0))
                 result = lddt(pred, ref, lddt_map, args.residue_match)

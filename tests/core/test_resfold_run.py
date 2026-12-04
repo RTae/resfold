@@ -453,3 +453,25 @@ def test_resfold_run_synthetic_boltz2_and_openfold3(tmp_path: Path, model: str):
         assert int(npz["has_pae"][0]) == 1
         assert npz["pae_map"].shape == (16, 16)
         assert npz["dist_map"].shape == (16, 16)
+
+
+def test_resfold_run_rejects_bad_pdb_id_and_skips_comm_events(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit) as exc:
+        runner.main(["--pdb-id", "../bad", "--out", str(tmp_path / "bad_out")])
+    assert exc.value.code == 2
+
+    seen_flags: list[bool] = []
+    orig_exec = bench_driver._execute_one_forward
+
+    def _spy(model_name, params, config, batch, arm, args, device):
+        seen_flags.append(bool(getattr(args, "no_comm_events", False)))
+        return orig_exec(model_name, params, config, batch, arm, args, device)
+
+    monkeypatch.setattr(bench_driver, "_execute_one_forward", _spy)
+    rc = runner.main([
+        "--synthetic", "--tokens", "16", "--model", "boltz2", "--arm", "control_bf16",
+        "--seeds", "1", "--recycles", "0", "--steps", "2", "--samples", "1",
+        "--band-rows", "16", "--trimul-band", "16", "--device", "cpu", "--backend", "torch",
+        "--out", str(tmp_path / "syn_ok"),
+    ])
+    assert rc == 0 and seen_flags == [True]
