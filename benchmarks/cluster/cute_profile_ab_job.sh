@@ -40,6 +40,26 @@ echo "Input: $INPUT_BATCH  Out: $OUT_DIR"
 echo "=== [1/3] 0-GPU Symbol & Helper Check ==="
 "$PY" benchmarks/kernels/cute_profile_ab.py --stage check
 
+if [[ "${RUN_TRIAL:-0}" == "1" ]]; then
+  echo "=== [Trial] Kernel Parity & Band Bit-Identity Check ==="
+  "$PY" benchmarks/kernels/cute_sm120_trial.py --stage trial --out "$OUT_DIR/trial_report.json"
+fi
+
+if [[ "${RUN_PARITY:-1}" == "1" ]]; then
+  echo "=== [Parity] Real-Weights N=2560 Op / Block-0 / Trunk / Diffusion Parity ==="
+  "$PY" benchmarks/kernels/cute_profile_ab.py \
+    --stage parity \
+    --input "$INPUT_BATCH" \
+    --arm "${CUTE_PROFILE_ARM:-resfold_mxfp8_u2_pruned}" \
+    --recycles "${CUTE_PROFILE_RECYCLES:-0}" \
+    --steps "${CUTE_PROFILE_STEPS:-3}" \
+    --samples "${CUTE_PROFILE_SAMPLES:-1}" \
+    --band-rows "${CUTE_PROFILE_BAND_ROWS:-64}" \
+    --trimul-band "${CUTE_PROFILE_TRIMUL_BAND:-256}" \
+    --seed "${CUTE_PROFILE_SEED:-1}" \
+    --out "$OUT_DIR/parity_report.json"
+fi
+
 echo "=== [2/3] Realistic AF3 N=2048 Ops + CUPTI Host/GPU Breakdown ==="
 "$PY" benchmarks/kernels/cute_profile_ab.py \
   --stage ops \

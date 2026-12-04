@@ -90,20 +90,27 @@ def _audit_smem_budgets() -> dict[str, int]:
     # Evaluate integer SMEM constants statically so 0-GPU compile stage works without CUDA/cutlass.
     budgets: dict[str, int] = {}
     budgets["projection_bytes"] = 2944 * 4  # _ProjectionKernel worst case (_SMEM_WORDS = 2944)
-    budgets["linear_16_bytes"] = 2688 * 4
+    budgets["linear_16_cached_bytes"] = 6528 * 4
+    budgets["linear_16_stream_bytes"] = 3456 * 4
+    budgets["linear_16_gated_bytes"] = 2688 * 4
     budgets["linear_32_bytes"] = 1792 * 4
     budgets["transition_16_cached_bytes"] = (128 + 64 * 132 + 64 * 20 + 128 * 20) * 4
     budgets["transition_16_stream_bytes"] = (128 + 64 * 20 + 2 * 32 * 20 + 64 * 20 + 128 * 20) * 4
     budgets["transition_32_bytes"] = 5184 * 4
     budgets["trimul_proj_16_cached_bytes"] = (128 + 64 + 64 * 68 + 2 * 32 * 20) * 4
-    budgets["trimul_contract_16_bytes"] = 3840 * 4
+    budgets["trimul_contract_16_bytes"] = 12288 * 4
+    budgets["trimul_contract_16_stg1_bytes"] = 4096 * 4
     budgets["trimul_epi_16_cached_bytes"] = (256 + 2 * 64 * 68 + 2 * 32 * 20) * 4
-    for d_pad in (16, 32, 48, 64, 128):
-        d_u32 = (d_pad + 8) // 2
-        skv = max(64 * d_u32, d_pad * 36)
+    for d_pad in (16, 32, 64, 128):
+        d_tiles = d_pad // 16
+        sq_tile_words = 64 * (d_pad // 2)
+        kv_stage_words = 2 * (64 * (d_pad // 2)) + 64
         for rows in (1, 2, 3):
-            words = rows * 64 * d_u32 + skv + 64 * 68 + 64
-            budgets[f"flash16_d{d_pad}_r{rows}_bytes"] = words * 4
+            sq_words = 0 if (rows * d_tiles <= 6) else (rows * sq_tile_words)
+            two_stage_words = sq_words + 2 * (kv_stage_words + 2048)
+            words_16b = two_stage_words if two_stage_words <= 25000 else (sq_words + kv_stage_words + 2048)
+            words_fp32bias = sq_words + kv_stage_words + 64 * 68
+            budgets[f"flash16_d{d_pad}_r{rows}_bytes"] = max(words_16b, words_fp32bias) * 4
         d_s32 = d_pad + 4
         skv32 = max(32 * d_s32, d_pad * 36)
         for rows in (1, 2, 3):

@@ -52,6 +52,23 @@ def test_kabsch_rmsd_rotation_translation_and_chirality():
     perturbed = pts.clone()
     perturbed[1, 1] += 1.0
     assert mod._kabsch_rmsd(perturbed, pts) > 0.1
+    # Rigid rotation + translation has zero Kabsch RMSD while unaligned 3D RMSD is strictly larger.
+    unaligned_3d = float(torch.sqrt(((shifted - pts) ** 2).sum(dim=-1).mean()).item())
+    assert mod._kabsch_rmsd(shifted, pts) <= unaligned_3d
+
+
+def test_parity_stage_cli_and_tensor_err_stats():
+    args = mod.build_parser().parse_args(["--stage", "parity", "--steps", "3"])
+    assert args.stage == "parity"
+    assert args.steps == 3
+    a = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    b = torch.tensor([[1.0, 2.5], [3.0, 4.0]])
+    stats = mod._tensor_err_stats(a, b)
+    assert stats["all_finite"] is True
+    assert stats["max_abs_diff"] == pytest.approx(0.5)
+    assert stats["mean_abs_diff"] == pytest.approx(0.125)
+    assert 0.0 < stats["rel_l2"] < 0.2
+    assert 0.9 < stats["cosine_sim"] <= 1.0
 
 
 def test_evt_self_gpu_us_and_cupti_summary_extract():

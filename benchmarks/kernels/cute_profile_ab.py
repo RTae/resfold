@@ -705,7 +705,7 @@ def run_e2e_stage(
     diff = pred_c - pred_t
     parity = {
         "max_abs_diff": float(diff.abs().max().item()) if diff.numel() else 0.0,
-        "unaligned_rmsd": float(torch.sqrt((diff**2).mean()).item()) if diff.numel() else 0.0,
+        "unaligned_rmsd": float(torch.sqrt((diff**2).sum(dim=-1).mean()).item()) if diff.numel() else 0.0,
         "kabsch_rmsd": _kabsch_rmsd(pred_c, pred_t),
     }
 
@@ -786,9 +786,336 @@ def run_e2e_stage(
     }
 
 
+def _tensor_err_stats(got: torch.Tensor, ref: torch.Tensor) -> dict[str, Any]:
+    """Compare two tensors cleanly on CPU float32 (finite check, max/mean abs diff, rel L2, cosine)."""
+    g = got.detach().to(device="cpu", dtype=torch.float32)
+    r = ref.detach().to(device="cpu", dtype=torch.float32)
+    all_fin = bool(g.isfinite().all().item() and r.isfinite().all().item())
+    if g.numel() == 0:
+        return {"all_finite": all_fin, "max_abs_diff": 0.0, "mean_abs_diff": 0.0, "rel_l2": 0.0, "cosine_sim": 1.0}
+    diff = g - r
+    g_flat = g.reshape(-1)
+    r_flat = r.reshape(-1)
+    r_norm = float(torch.linalg.vector_norm(r_flat).item())
+    d_norm = float(torch.linalg.vector_norm(diff.reshape(-1)).item())
+    g_norm = float(torch.linalg.vector_norm(g_flat).item())
+    cos = float(torch.dot(g_flat, r_flat).item() / max(g_norm * r_norm, 1e-12)) if (g_norm > 0.0 and r_norm > 0.0) else 1.0
+    return {
+        "all_finite": all_fin,
+        "max_abs_diff": round(float(diff.abs().max().item()), 6),
+        "mean_abs_diff": round(float(diff.abs().mean().item()), 6),
+        "rel_l2": round(d_norm / max(r_norm, 1e-12), 6),
+        "cosine_sim": round(cos, 8),
+    }
+
+
+def run_parity_stage(
+    *,
+    input_path: Path | None,
+    weights_path: Path | None,
+    arm: str,
+    recycles: int,
+    steps: int,
+    samples: int,
+    band_rows: int,
+    trimul_band: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Localize CuTe vs Triton parity across N=2560 ops, 1-block, 48-block trunk, and diffusion."""
+    if not torch.cuda.is_available():
+        raise RuntimeError("--stage parity requires CUDA")
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    resolved_weights = weights_path or (
+        Path(os.environ["STREAMFOLD_AF3_WEIGHTS"]) if os.environ.get("STREAMFOLD_AF3_WEIGHTS") else None
+    )
+    if resolved_weights is None or not resolved_weights.exists():
+        raise FileNotFoundError(f"AF3 weights not found: {resolved_weights!r}")
+    if input_path is None or not input_path.exists():
+        raise FileNotFoundError(f"AF3 batch input not found: {input_path!r}")
+
+    import zstandard
+
+    from src.kernels import flash_attention as fa_mod
+    from src.kernels import fused_linear as fl_mod
+    from src.kernels import fused_transition as ft_mod
+    from src.kernels import residual_pair as rp_mod
+    from src.kernels import triangle_multiplication as tm_mod
+    from src.kernels._cute_common import cute_dsl_version
+    from src.models.af3 import OfficialAF3Config, load_official_params
+    from src.models.af3 import PrecisionPolicy as AF3PrecisionPolicy
+    from src.models.af3.features import batch_from_arrays
+    from src.models.af3.model import Model as AF3Model
+    from src.models.af3.stream_trunk import stream_pairformer_iteration
+    from src.models.af3.trunk import TRUNK_PAIRFORMER_SCOPE
+    from src.models.af3.weights import ParamScope
+    from src.runtime.host_grid import HostGrid
+    from src.runtime.memory import close_pair
+    from src.runtime.policy import FastPolicy
+    from src.runtime.resfold import ResFoldConfig
+    from src.runtime.residual_pair_stream import ResidualPairStream
+
+    params = load_official_params(resolved_weights).to(device=device)
+    config = OfficialAF3Config()
+    with zstandard.open(input_path, "rb") as handle:
+        payload = pickle.load(handle)
+    arrays = payload["batch"] if isinstance(payload, dict) and "batch" in payload else payload
+    batch = batch_from_arrays(arrays, device=device)
+    n_tokens = int(batch["seq_mask"].shape[0])
+    seq_mask = batch["seq_mask"]
+    pair_mask = torch.outer(seq_mask.bool(), seq_mask.bool()).to(dtype=torch.bfloat16, device=device)
+    coord_mask = batch["pred_dense_atom_mask"].detach().cpu().bool()[None].expand(samples, -1, -1)
+
+    bf16 = torch.bfloat16
+    g_cpu = torch.Generator(device="cpu").manual_seed(seed + 13)
+    ops_parity: dict[str, Any] = {}
+
+    # (a) Per-op N=2560 padded-mask parity
+    print(f"[parity] running N={n_tokens} per-op parity ...", flush=True)
+    x_ln = (torch.randn(band_rows, n_tokens, 128, generator=g_cpu) * 0.25).to(device=device, dtype=bf16)
+    lsc = torch.ones(128, device=device, dtype=torch.float32)
+    lof = torch.zeros(128, device=device, dtype=torch.float32)
+    w_ln = (torch.randn(128, 384, generator=g_cpu) * 0.1).to(device=device, dtype=bf16)
+    b_ln = (torch.randn(384, generator=g_cpu) * 0.05).to(device=device, dtype=bf16)
+    out_tri_ln = fl_mod.layer_norm_linear(x_ln, lsc, lof, w_ln, bias=b_ln, fast_variance=True, backend="triton")
+    out_cute_ln = fl_mod.layer_norm_linear(x_ln, lsc, lof, w_ln, bias=b_ln, fast_variance=True, backend="cute")
+    ops_parity["ln_linear_64xN_128_384"] = _tensor_err_stats(out_cute_ln, out_tri_ln)
+
+    # Strided permuted out (matches TriangleAttentionBands.bias_rows layout)
+    w_pb = (torch.randn(128, 4, generator=g_cpu) * 0.1).to(device=device, dtype=bf16)
+    bias_strided_tri = torch.empty((4, n_tokens, n_tokens), device=device, dtype=bf16)
+    bias_strided_cute = torch.empty_like(bias_strided_tri)
+    fl_mod.layer_norm_linear(
+        x_ln, lsc, lof, w_pb, out=bias_strided_tri.permute(1, 2, 0)[:band_rows], fast_variance=True, backend="triton"
+    )
+    fl_mod.layer_norm_linear(
+        x_ln, lsc, lof, w_pb, out=bias_strided_cute.permute(1, 2, 0)[:band_rows], fast_variance=True, backend="cute"
+    )
+    ops_parity["ln_linear_strided_bias_rows"] = _tensor_err_stats(
+        bias_strided_cute[:, :band_rows], bias_strided_tri[:, :band_rows]
+    )
+
+    go = (torch.randn(band_rows, n_tokens, 128, generator=g_cpu) * 0.25).to(device=device, dtype=bf16)
+    gg = (torch.randn(band_rows, n_tokens, 128, generator=g_cpu) * 0.25).to(device=device, dtype=bf16)
+    gw = (torch.randn(128, 128, generator=g_cpu) * 0.1).to(device=device, dtype=bf16)
+    res_tri = x_ln.clone()
+    res_cute = x_ln.clone()
+    fl_mod.gated_projection(go, gg, gw, residual=res_tri, out=res_tri, backend="triton")
+    fl_mod.gated_projection(go, gg, gw, residual=res_cute, out=res_cute, backend="cute")
+    ops_parity["gated_proj_64xN_128_res"] = _tensor_err_stats(res_cute, res_tri)
+
+    tw1 = (torch.randn(128, 2, 512, generator=g_cpu) * 0.1).to(device=device, dtype=bf16)
+    tw2 = (torch.randn(512, 128, generator=g_cpu) * 0.1).to(device=device, dtype=bf16)
+    ops_parity["transition_64xN_128_512"] = _tensor_err_stats(
+        ft_mod.fused_transition(x_ln.view(-1, 128), lsc, lof, tw1, tw2, activation="swish", fast_variance=True, backend="cute"),
+        ft_mod.fused_transition(x_ln.view(-1, 128), lsc, lof, tw1, tw2, activation="swish", fast_variance=True, backend="triton"),
+    )
+
+    q = (torch.randn(band_rows, 4, n_tokens, 32, generator=g_cpu) * 0.25).to(device=device, dtype=bf16)
+    k = (torch.randn(band_rows, 4, n_tokens, 32, generator=g_cpu) * 0.25).to(device=device, dtype=bf16)
+    v = (torch.randn(band_rows, 4, n_tokens, 32, generator=g_cpu) * 0.25).to(device=device, dtype=bf16)
+    bias_fa = (torch.randn(1, 4, n_tokens, n_tokens, generator=g_cpu) * 0.2).to(device=device, dtype=bf16)
+    km = seq_mask.bool()[None].expand(band_rows, n_tokens).contiguous()
+    for r_val in (1, 3):
+        out_fa_t = fa_mod.flash_attention(q, k, v, bias=bias_fa, key_mask=km, mask_mode="where", rows=r_val, backend="triton")
+        out_fa_c = fa_mod.flash_attention(q, k, v, bias=bias_fa, key_mask=km, mask_mode="where", rows=r_val, backend="cute")
+        ops_parity[f"flash_triattn_N{n_tokens}_r{r_val}"] = _tensor_err_stats(out_fa_c, out_fa_t)
+
+    tm_n = min(1024, n_tokens)
+    tm_act = (torch.randn(tm_n, tm_n, 128, generator=g_cpu) * 0.2).to(device=device, dtype=bf16)
+    tm_w = tm_mod.TriangleMultiplicationWeights(
+        lsc, lof,
+        (torch.randn(128, 256, generator=g_cpu) * 0.1).to(device=device, dtype=bf16),
+        (torch.randn(128, 256, generator=g_cpu) * 0.1).to(device=device, dtype=bf16),
+        lsc, lof,
+        (torch.randn(128, 128, generator=g_cpu) * 0.1).to(device=device, dtype=bf16),
+        (torch.randn(128, 128, generator=g_cpu) * 0.1).to(device=device, dtype=bf16),
+    )
+    for out_flag, tag in ((True, "trimul_out_N1024"), (False, "trimul_in_N1024")):
+        tm_t = tm_mod.triangle_multiplication(
+            tm_act, pair_mask[:tm_n, :tm_n], tm_w, outgoing=out_flag, fast_variance=True, band_rows=trimul_band, backend="triton"
+        )
+        tm_c = tm_mod.triangle_multiplication(
+            tm_act, pair_mask[:tm_n, :tm_n], tm_w, outgoing=out_flag, fast_variance=True, band_rows=trimul_band, backend="cute"
+        )
+        ops_parity[tag] = _tensor_err_stats(tm_c, tm_t)
+
+    hi_b, lo_b = rp_mod.RESIDUAL_PAIR_FORMATS["mxfp8_i4lo"]
+    rp_hi_t = torch.empty((band_rows, n_tokens, hi_b), dtype=torch.uint8, device=device)
+    rp_lo_t = torch.empty((band_rows, n_tokens, lo_b), dtype=torch.uint8, device=device)
+    rp_hi_c = torch.empty_like(rp_hi_t)
+    rp_lo_c = torch.empty_like(rp_lo_t)
+    rp_mod.pack_residual_pair_band(x_ln, rp_hi_t, rp_lo_t, fmt="mxfp8_i4lo", backend="triton")
+    rp_mod.pack_residual_pair_band(x_ln, rp_hi_c, rp_lo_c, fmt="mxfp8_i4lo", backend="cute")
+    ops_parity["residual_pair_mxfp8_i4lo"] = {
+        "exact_bit_match": bool(torch.equal(rp_hi_t, rp_hi_c) and torch.equal(rp_lo_t, rp_lo_c)),
+    }
+    del x_ln, out_tri_ln, out_cute_ln, bias_strided_tri, bias_strided_cute, go, gg, res_tri, res_cute
+    del q, k, v, bias_fa, km, tm_act, rp_hi_t, rp_lo_t, rp_hi_c, rp_lo_c
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # (b) 1-block real-weights Pairformer parity at full sequence length
+    print(f"[parity] running 1-block real-weights Pairformer parity at N={n_tokens} ...", flush=True)
+    p0 = ParamScope(params, TRUNK_PAIRFORMER_SCOPE, 0)
+    single_act = (torch.randn(n_tokens, config.seq_channel, generator=g_cpu) * 0.1).to(device=device, dtype=bf16)
+    z_init = (torch.randn(n_tokens, n_tokens, config.pair_channel, generator=g_cpu) * 0.1).to(device=device, dtype=bf16)
+    blk_out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    for bk in ("triton", "cute"):
+        policy = FastPolicy(backend=bk, dtype=bf16, band_rows=band_rows, trimul_band_rows=trimul_band)
+        stream = ResidualPairStream(n_tokens, device, band_rows, fmt="mxfp8_i4lo", backend=bk)
+        try:
+            stream.initialize_from_tensor(z_init, band_rows=band_rows)
+            s_out = stream_pairformer_iteration(
+                p0, stream, pair_mask, single_act.clone(), seq_mask, policy=policy, chained=True
+            )
+            hg = stream.export_to_host_grid(pin=False)
+            try:
+                p_dense = hg.to_dense().cpu()
+            finally:
+                hg.close()
+            blk_out[bk] = (s_out.detach().cpu(), p_dense)
+        finally:
+            stream.close()
+        gc.collect()
+        torch.cuda.empty_cache()
+    block0_parity = {
+        "single": _tensor_err_stats(blk_out["cute"][0], blk_out["triton"][0]),
+        "pair": _tensor_err_stats(blk_out["cute"][1], blk_out["triton"][1]),
+    }
+    del blk_out, single_act, z_init
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # (c) Full 48-block real-weights trunk + (d) diffusion-only comparison
+    print(f"[parity] running full 48-block trunk + diffusion parity at N={n_tokens} ...", flush=True)
+
+    def _make_model(bk: str) -> tuple[AF3Model, dict[str, Any]]:
+        if arm == "control_bf16":
+            pol = FastPolicy(backend=bk, dtype=bf16, band_rows=band_rows, trimul_band_rows=trimul_band)
+            mdl = AF3Model(
+                params, config, AF3PrecisionPolicy("official"),
+                fast_policy=pol, offload_whole_trunk=True, offload_whole_chained=True,
+            )
+            skw: dict[str, Any] = {
+                "attention_backend": bk, "token_bias_projection": "triton",
+                "band_rows": band_rows, "offload_whole": True, "cache_dtype": bf16,
+            }
+            return mdl, skw
+        packed_cache = "u2max-3d-tiered" if arm == "resfold_mxfp8_head_mixed" else "u2max-3d-res"
+        cfg = ResFoldConfig(
+            residual_pair_format="mxfp8_i4lo", packed_cache=packed_cache,
+            band_rows=band_rows, trimul_band_rows=trimul_band, backend=bk,
+        )
+        plan = cfg.resolve_plan(n_tokens, device, channels=128, diffusion_blocks=24, diffusion_heads=16)
+        pol = cfg.fast_policy(dtype=bf16, device=device, plan=plan)
+        use_tiles = plan.trimul_tiles and pol.backend in ("triton", "cute")
+        mdl = AF3Model(
+            params, config, AF3PrecisionPolicy("official"), fast_policy=pol,
+            offload_whole_trunk=True, offload_whole_template=True, offload_whole_chained=not use_tiles,
+            msa_placement="pinned" if use_tiles else "device",
+            trimul_tiles=use_tiles, template_trimul_tiles=use_tiles, template_sum_in_host=use_tiles,
+            residual_pair_format=cfg.residual_pair_format, residual_read_only_hi_bypass=cfg.read_only_hi_bypass,
+            residual_pair_hi_placement="host" if plan.pair_hi_on_host else "gpu", residual_pair_backend=cfg.backend,
+        )
+        skw = {
+            "attention_backend": pol.backend, "token_bias_projection": "triton", "band_rows": cfg.band_rows,
+            "offload_whole": True, "packed_cache": cfg.packed_cache, "packed_r_cut": cfg.r_cut,
+            "packed_sigma_cut": cfg.sigma_cut, "packed_res_keep_frac": cfg.res_keep_frac,
+            "packed_tier_int4_frac": cfg.tier_int4_frac, "packed_tier_u2_3d_frac": cfg.tier_u2_3d_frac,
+            "packed_host_bases": plan.packed_bases_on_host,
+        }
+        return mdl, skw
+
+    def _extract_pair_cpu(pair_obj: Any) -> torch.Tensor:
+        return (pair_obj.to_dense() if isinstance(pair_obj, HostGrid) else pair_obj).detach().cpu()
+
+    mdl_tri, skw_tri = _make_model("triton")
+    mdl_cute, skw_cute = _make_model("cute")
+    gathers_t = mdl_tri.atom_gathers(batch)
+
+    emb_t = mdl_tri.run_trunk(batch, num_recycles=recycles, generator=torch.Generator(device=device).manual_seed(seed), gathers=gathers_t)
+    tri_s_cpu = emb_t["single"].detach().cpu()
+    tri_p_cpu = _extract_pair_cpu(emb_t["pair"])
+
+    def _diff_coords(mdl: AF3Model, skw: dict[str, Any], emb: dict[str, Any]) -> torch.Tensor:
+        out = mdl.sample_diffusion(
+            batch, emb, num_steps=steps, num_samples=samples, gathers=gathers_t,
+            generator=torch.Generator(device=device).manual_seed(seed + 101), **skw,
+        )
+        return out["atom_positions"].detach().cpu().float()
+
+    coords_tri_on_tri = _diff_coords(mdl_tri, skw_tri, emb_t)
+    coords_cute_on_tri = _diff_coords(mdl_cute, skw_cute, emb_t)
+    emb_pert = dict(emb_t)
+    emb_pert["single"] = emb_t["single"] + (torch.randn(emb_t["single"].shape, generator=g_cpu) * 1e-3).to(
+        device=device, dtype=emb_t["single"].dtype
+    )
+    coords_tri_pert1e3 = _diff_coords(mdl_tri, skw_tri, emb_pert)
+    del emb_pert
+    close_pair(emb_t)
+    del emb_t
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    emb_c = mdl_cute.run_trunk(batch, num_recycles=recycles, generator=torch.Generator(device=device).manual_seed(seed), gathers=gathers_t)
+    cute_s_cpu = emb_c["single"].detach().cpu()
+    cute_p_cpu = _extract_pair_cpu(emb_c["pair"])
+    coords_tri_on_cute = _diff_coords(mdl_tri, skw_tri, emb_c)
+    close_pair(emb_c)
+    del emb_c
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    def _coord_diff(a: torch.Tensor, b: torch.Tensor) -> dict[str, Any]:
+        pa, pb = a[coord_mask], b[coord_mask]
+        d = pa - pb
+        return {
+            "max_abs_diff": round(float(d.abs().max().item()), 6) if d.numel() else 0.0,
+            "unaligned_rmsd": round(float(torch.sqrt((d**2).sum(dim=-1).mean()).item()), 6) if d.numel() else 0.0,
+            "kabsch_rmsd": round(_kabsch_rmsd(pa, pb), 6),
+        }
+
+    return {
+        "stage": "parity",
+        "commit": _git_head(),
+        "hostname": socket.gethostname(),
+        "sf_card_bus": os.environ.get("SF_CARD_BUS", ""),
+        "gpu_name": torch.cuda.get_device_name(device),
+        "capability": list(torch.cuda.get_device_capability(device)),
+        "torch": torch.__version__,
+        "cuda_runtime": torch.version.cuda,
+        "cutlass_version": cute_dsl_version(),
+        "config": {
+            "arm": arm,
+            "input_path": str(input_path),
+            "weights_path": str(resolved_weights),
+            "tokens": n_tokens,
+            "recycles": recycles,
+            "steps": steps,
+            "samples": samples,
+            "band_rows": band_rows,
+            "trimul_band": trimul_band,
+            "seed": seed,
+        },
+        "ops_n2560_real_mask": ops_parity,
+        "trunk_block0_real_weights": block0_parity,
+        "full_trunk_48_blocks": {
+            "single": _tensor_err_stats(cute_s_cpu, tri_s_cpu),
+            "pair": _tensor_err_stats(cute_p_cpu, tri_p_cpu),
+        },
+        "diffusion_isolation": {
+            "cute_vs_triton_same_triton_trunk": _coord_diff(coords_cute_on_tri, coords_tri_on_tri),
+            "triton_cute_trunk_vs_triton_trunk": _coord_diff(coords_tri_on_cute, coords_tri_on_tri),
+            "triton_1e3_single_perturbation_floor": _coord_diff(coords_tri_pert1e3, coords_tri_on_tri),
+        },
+        "passed": True,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Paired CuTe vs Triton profiling and AF3 E2E benchmark")
-    p.add_argument("--stage", choices=("check", "ops", "e2e", "all"), default="check")
+    p.add_argument("--stage", choices=("check", "ops", "parity", "e2e", "all"), default="check")
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--repeats", type=int, default=11)
     p.add_argument("--prof-iters", type=int, default=5)
@@ -811,6 +1138,18 @@ def main(argv: list[str] | None = None) -> int:
         rep: dict[str, Any] = _check_imports_and_helpers()
     elif args.stage == "ops":
         rep = run_ops_stage(warmup=args.warmup, repeats=args.repeats, prof_iters=args.prof_iters)
+    elif args.stage == "parity":
+        rep = run_parity_stage(
+            input_path=args.input,
+            weights_path=args.weights,
+            arm=args.arm,
+            recycles=args.recycles,
+            steps=args.steps,
+            samples=args.samples,
+            band_rows=args.band_rows,
+            trimul_band=args.trimul_band,
+            seed=args.seed,
+        )
     elif args.stage == "e2e":
         rep = run_e2e_stage(
             input_path=args.input,

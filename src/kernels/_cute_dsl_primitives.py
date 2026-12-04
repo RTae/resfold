@@ -286,6 +286,23 @@ def ld_shared_f32(smem_u32, byte_off: int = 0, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_shared_i64(smem_u32, byte_off: int = 0, *, loc=None, ip=None):
+    addr_expr = "$1" if byte_off == 0 else f"$1 + {int(byte_off)}"
+    return cutlass.Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [cutlass.Int32(smem_u32).ir_value(loc=loc, ip=ip)],
+            f"ld.shared.u64 $0, [{addr_expr}];",
+            "=l,r",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def ld_shared_v2_b32(smem_u32, byte_off: int = 0, *, loc=None, ip=None):
     addr_expr = "$2" if byte_off == 0 else f"$2 + {int(byte_off)}"
     struct_ty = llvm.StructType.get_literal([T.i32(), T.i32()])
@@ -373,6 +390,21 @@ def st_shared_f32(smem_u32, val_f32, byte_off: int = 0, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def st_shared_i64(smem_u32, val_i64, byte_off: int = 0, *, loc=None, ip=None):
+    addr_expr = "$0" if byte_off == 0 else f"$0 + {int(byte_off)}"
+    llvm.inline_asm(
+        None,
+        [cutlass.Int32(smem_u32).ir_value(loc=loc, ip=ip), cutlass.Int64(val_i64).ir_value(loc=loc, ip=ip)],
+        f"st.shared.u64 [{addr_expr}], $1;",
+        "r,l",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def st_shared_v2_b32(smem_u32, v0, v1, byte_off: int = 0, *, loc=None, ip=None):
     addr_expr = "$0" if byte_off == 0 else f"$0 + {int(byte_off)}"
     llvm.inline_asm(
@@ -449,6 +481,105 @@ def cp_async_cg_16(smem_u32, gmem_u64, src_bytes_i32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def cp_async_cg_16_pred(smem_u32, gmem_u64, valid_i32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int32(smem_u32).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(gmem_u64).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(valid_i32).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred %p; .reg .u32 %sz; setp.ne.s32 %p, $2, 0; selp.u32 %sz, 16, 0, %p; "
+        "cp.async.cg.shared.global [$0], [$1], 16, %sz; }",
+        "r,l,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ldmatrix_m8n8_x4_b16(smem_u32, *, loc=None, ip=None):
+    struct_ty = llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()])
+    res = llvm.inline_asm(
+        struct_ty,
+        [cutlass.Int32(smem_u32).ir_value(loc=loc, ip=ip)],
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ldmatrix_m8n8_x4_trans_b16(smem_u32, *, loc=None, ip=None):
+    struct_ty = llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()])
+    res = llvm.inline_asm(
+        struct_ty,
+        [cutlass.Int32(smem_u32).ir_value(loc=loc, ip=ip)],
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ldmatrix_m8n8_x2_b16(smem_u32, *, loc=None, ip=None):
+    struct_ty = llvm.StructType.get_literal([T.i32(), T.i32()])
+    res = llvm.inline_asm(
+        struct_ty,
+        [cutlass.Int32(smem_u32).ir_value(loc=loc, ip=ip)],
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {$0, $1}, [$2];",
+        "=r,=r,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ldmatrix_m8n8_x2_trans_b16(smem_u32, *, loc=None, ip=None):
+    struct_ty = llvm.StructType.get_literal([T.i32(), T.i32()])
+    res = llvm.inline_asm(
+        struct_ty,
+        [cutlass.Int32(smem_u32).ir_value(loc=loc, ip=ip)],
+        "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {$0, $1}, [$2];",
+        "=r,=r,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def cp_async_commit(*, loc=None, ip=None):
     llvm.inline_asm(None, [], "cp.async.commit_group;", "", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
 
@@ -483,7 +614,7 @@ def mma_m16n8k16_bf16_f32(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, *, loc=None, i
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
         "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
-        has_side_effects=True,
+        has_side_effects=False,
         asm_dialect=0,
         loc=loc,
         ip=ip,
@@ -508,7 +639,7 @@ def mma_m16n8k16_f16_f32(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, *, loc=None, ip
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
         "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
-        has_side_effects=True,
+        has_side_effects=False,
         asm_dialect=0,
         loc=loc,
         ip=ip,
@@ -533,7 +664,7 @@ def mma_m16n8k8_tf32_f32(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, *, loc=None, ip
         "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
         "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
         "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
-        has_side_effects=True,
+        has_side_effects=False,
         asm_dialect=0,
         loc=loc,
         ip=ip,
@@ -1125,6 +1256,15 @@ def pack_halfx2_f32(lo, hi, dt_code):
         return pack_bf16x2_f32(lo, hi)
     else:
         return pack_f16x2_f32(lo, hi)
+
+
+@cute.jit
+def unpack_halfx2_f32(b32, dt_code):
+    """Unpack bf16x2 (dt_code==0) or f16x2 (dt_code==1) Int32 -> ``(lo_f32, hi_f32)``."""
+    if cutlass.const_expr(dt_code == 0):
+        return unpack_bf16x2_f32(b32)
+    else:
+        return unpack_f16x2_f32(b32)
 
 
 @cute.jit
