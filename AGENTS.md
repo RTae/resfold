@@ -58,7 +58,7 @@ Native Triton physics- and geometry-guided 2D pair memory and residual quantizat
 
 - **Prose:** Follow the `unslop` skill and plain engineering English (ASD-STE100 rules in `.agents/agents/notes-writer.md`). Use `weekly-thesis-report` for weekly reports and slides, and `systems-paper-profile` with `bib-verify` for systems papers and thesis chapters.
 - **Data figures:** Draw measured results with matplotlib in the `figures4papers` style via the `paper-figures` skill and `benchmarks/figures/figstyle.py`, from committed data files only, guarded by real matplotlib tests.
-- **Concept figures:** Draw design and architecture diagrams in Excalidraw (never matplotlib) via generator scripts and the `excalidraw` CLI, following the `excalidraw-slide-pictures` skill. Place every slide figure in a vault note first and read back the render before sharing.
+- **Concept figures:** Draw design and architecture diagrams in Drawdy (never matplotlib) via the `drawdy` MCP server (`drawdy-slide-pictures` skill), saving verified PNG renders into the vault. Place every slide figure in a vault note first and check the `check_board` render before sharing.
 
 ## Git and cluster
 
