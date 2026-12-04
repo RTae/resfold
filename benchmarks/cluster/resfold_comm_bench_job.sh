@@ -42,9 +42,13 @@ FIG_DIR="$OUT_DIR/figures"
   --out-json "$OUT_JSON" \
   --out-csv "$OUT_CSV"
 
-"$PY" "$REPO/benchmarks/figures/plot_comm_profile.py" \
-  --data "$OUT_JSON" \
-  --out-dir "$FIG_DIR"
+if "$PY" -c "import matplotlib" >/dev/null 2>&1; then
+  "$PY" "$REPO/benchmarks/figures/plot_comm_profile.py" \
+    --data "$OUT_JSON" \
+    --out-dir "$FIG_DIR"
+else
+  echo "note: matplotlib not installed in $PY; skipping plot_comm_profile.py (render locally from $OUT_JSON)"
+fi
 
 if [[ "${COMM_NSYS:-0}" == "1" ]] && command -v nsys >/dev/null 2>&1; then
   NSYS_OUT="$OUT_DIR/resfold_comm_4096"

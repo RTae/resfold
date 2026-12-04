@@ -147,11 +147,11 @@ def _draw_breakdown(
     n_tok = len(tok_keys)
     n_arm = len(all_arms)
 
-    fig, ax = plt.subplots(figsize=(max(13.4, 3.35 * n_tok), 7.1))
-    fig.subplots_adjust(left=0.10, right=0.985, top=0.73, bottom=0.27)
+    fig, ax = plt.subplots(figsize=(max(14.2, 3.6 * n_tok), 7.1))
+    fig.subplots_adjust(left=0.095, right=0.985, top=0.73, bottom=0.27)
     fs.header(fig, TITLES[stem], _subtitle(doc))
 
-    group_step = n_arm + 1.4
+    group_step = n_arm + 1.5
     xs_centers: list[float] = []
     bar_x: list[float] = []
     bar_lbl: list[str] = []
@@ -195,11 +195,11 @@ def _draw_breakdown(
             tot_p = p_comp + p_mid + p_wait
             max_pct = max(max_pct, tot_p + 18.0)
 
-            ax.bar(x, p_comp, width=0.70, color=COLOR_COMPUTE, edgecolor="black", linewidth=0.8, zorder=3)
+            ax.bar(x, p_comp, width=0.66, color=COLOR_COMPUTE, edgecolor="black", linewidth=0.8, zorder=3)
             if p_mid > 0:
-                ax.bar(x, p_mid, bottom=p_comp, width=0.70, color=COLOR_OVERHEAD, edgecolor="black", linewidth=0.8, zorder=3)
+                ax.bar(x, p_mid, bottom=p_comp, width=0.66, color=COLOR_OVERHEAD, edgecolor="black", linewidth=0.8, zorder=3)
             if p_wait > 0:
-                ax.bar(x, p_wait, bottom=p_comp + p_mid, width=0.70, color=COLOR_WAIT, edgecolor="black", linewidth=0.8, zorder=3)
+                ax.bar(x, p_wait, bottom=p_comp + p_mid, width=0.66, color=COLOR_WAIT, edgecolor="black", linewidth=0.8, zorder=3)
 
             w_pct = float(rec.get("wait_pct_of_wall") or 0.0)
             lbl = f"{_fmt_sec(wall)}\n{w_pct:.1f}%w" if w_pct >= 0.05 else f"{_fmt_sec(wall)}\n0%w"
@@ -209,7 +209,7 @@ def _draw_breakdown(
                 lbl,
                 ha="center",
                 va="bottom",
-                fontsize=7.6,
+                fontsize=7.0,
                 fontweight="bold" if arm in ("mxfp8_i4lo", "u2max_3d", "head_mixed") else "normal",
                 color=COLOR_PRIMARY if arm in ("mxfp8_i4lo", "u2max_3d", "head_mixed") else COLOR_INK,
                 bbox=WHITE_PILL,
@@ -221,7 +221,7 @@ def _draw_breakdown(
     for gi, (cx, tk) in enumerate(zip(xs_centers, tok_keys, strict=True)):
         ax.text(cx, -0.275, _fmt_tok(int(tk)), transform=ax.get_xaxis_transform(), ha="center", va="top", fontsize=9.8, fontweight="bold", color=COLOR_INK)
         if gi < n_tok - 1:
-            ax.axvline((gi + 1) * group_step - 1.2, color=COLOR_GRAY, linestyle=":", linewidth=1.1, alpha=0.7, zorder=2)
+            ax.axvline((gi + 1) * group_step - 1.25, color=COLOR_GRAY, linestyle=":", linewidth=1.1, alpha=0.7, zorder=2)
 
     ax.set_ylim(0.0, max_pct)
     ax.set_xlim(-0.7, (n_tok - 1) * group_step + n_arm - 0.3)
