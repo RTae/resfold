@@ -982,11 +982,11 @@ class _PackedBiasFwd16Kernel:
                         p_qb, sk_u32, q0, N, D, sq2, sq3, tidx, _BQ, self.d_smem, self.d_chunks, self.in_dt
                     )
                 cute.arch.sync_threads()
-                qr_loc = warp * 16 + lane_sub16
+                q_pro_row = warp * 16 + lane_sub16
                 for qd_t in cutlass.range_constexpr(self.d_tiles):
-                    qk_chk = qd_t * 2 + lane_hi
+                    q_pro_chk = qd_t * 2 + lane_hi
                     qa0, qa1, qa2, qa3 = ldmatrix_m8n8_x4_b16(
-                        sk_u32 + (qr_loc * self.d_chunks + _pb_swz(qr_loc, qk_chk, self.d_chunks)) * 16
+                        sk_u32 + (q_pro_row * self.d_chunks + _pb_swz(q_pro_row, q_pro_chk, self.d_chunks)) * 16
                     )
                     qb_idx = (p_r * self.d_tiles + qd_t) * 4
                     q_reg[qb_idx + 0] = qa0
@@ -1033,9 +1033,9 @@ class _PackedBiasFwd16Kernel:
             if cutlass.const_expr(self.rows > 1):
                 for pair_it in cutlass.range_constexpr(16):  # 64 * 32 = 2048 pairs / 128 threads = 16
                     flat_p = tidx + pair_it * _THREADS
-                    qr_loc = flat_p // 32
+                    b_qr_loc = flat_p // 32
                     kp_loc = (flat_p % 32) * 2
-                    qg = q0 + qr_loc
+                    qg = q0 + b_qr_loc
                     kg = start + kp_loc
                     bv0 = cutlass.Float32(0.0)
                     bv1 = cutlass.Float32(0.0)
@@ -1053,8 +1053,8 @@ class _PackedBiasFwd16Kernel:
                                 )
                                 bv0 = bv0 + rv0
                                 bv1 = bv1 + rv1
-                    st_shared_f32(sbias_u32 + (qr_loc * self.bias_stride_f32 + kp_loc) * 4, bv0)
-                    st_shared_f32(sbias_u32 + (qr_loc * self.bias_stride_f32 + kp_loc + 1) * 4, bv1)
+                    st_shared_f32(sbias_u32 + (b_qr_loc * self.bias_stride_f32 + kp_loc) * 4, bv0)
+                    st_shared_f32(sbias_u32 + (b_qr_loc * self.bias_stride_f32 + kp_loc + 1) * 4, bv1)
 
             for r_idx in cutlass.range_constexpr(self.rows):
                 br = b_base + cutlass.Int32(cutlass.select_(r_idx < count, cutlass.Int32(r_idx), count - 1))
@@ -1092,15 +1092,15 @@ class _PackedBiasFwd16Kernel:
                 scores = cute.make_rmem_tensor((32,), cutlass.Float32)
                 scores.fill(0.0)
                 sq_r_u32 = sq_base_u32 + (r_idx * tile_words) * 4
-                qr_loc = warp * 16 + lane_sub16
+                q_mma_row = warp * 16 + lane_sub16
                 for d_tile in cutlass.range_constexpr(self.d_tiles):
                     if cutlass.const_expr(self.q_in_reg):
                         qb_r = (r_idx * self.d_tiles + d_tile) * 4
                         a0, a1, a2, a3 = q_reg[qb_r + 0], q_reg[qb_r + 1], q_reg[qb_r + 2], q_reg[qb_r + 3]
                     else:
-                        qk_chk = d_tile * 2 + lane_hi
+                        q_mma_chk = d_tile * 2 + lane_hi
                         a0, a1, a2, a3 = ldmatrix_m8n8_x4_b16(
-                            sq_r_u32 + (qr_loc * self.d_chunks + _pb_swz(qr_loc, qk_chk, self.d_chunks)) * 16
+                            sq_r_u32 + (q_mma_row * self.d_chunks + _pb_swz(q_mma_row, q_mma_chk, self.d_chunks)) * 16
                         )
                     kd_chk = d_tile * 2 + lane_mid
                     for kj_pair in cutlass.range_constexpr(4):
