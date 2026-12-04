@@ -242,14 +242,19 @@ def diffusion_transformer(p: ParamScope, a, s, z, mask, *, windows: AtomWindows 
     if windows is not None and p.has("layer_norm_z.weight"):
         z = layer_norm(z, p, "layer_norm_z")
     biases = iter(biases) if windows is None else None
-    for k in range(count):
-        b = p.child(f"blocks.{k}")
-        attn = b.child("attention_pair_bias")
-        if windows is not None:
-            a = a + window_attention(attn, a, s, z, windows, heads)
-        else:
-            a = a + token_attention(attn, a, s, next(biases), mask, heads, attention_backend=attention_backend)
-        a = a + conditioned_transition(b.child("conditioned_transition"), a, s, mask)
+    try:
+        for k in range(count):
+            b = p.child(f"blocks.{k}")
+            attn = b.child("attention_pair_bias")
+            if windows is not None:
+                a = a + window_attention(attn, a, s, z, windows, heads)
+            else:
+                a = a + token_attention(attn, a, s, next(biases), mask, heads, attention_backend=attention_backend)
+            a = a + conditioned_transition(b.child("conditioned_transition"), a, s, mask)
+    finally:
+        close = getattr(biases, "close", None)
+        if callable(close):
+            close()
     return a
 
 

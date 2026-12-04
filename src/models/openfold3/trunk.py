@@ -529,13 +529,22 @@ def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.T
             _template_embedding_streamed(params, batch, pair, pair_mask, policy=policy, act=act, total=total,
                                          chained=chained)
             m, msa_mask = msa_embedding(params, batch, s_input, msa_rows(batch["msa_mask"], config.num_msa, draws))
-            host.msa_stack(blocks_msa, m, pair, msa_mask, pair_mask, policy=policy, conventions=conventions,
-                           **msa_placed)
+            held_m = [m]
             del m
+            host.msa_stack(blocks_msa, held_m, pair, msa_mask, pair_mask, policy=policy, conventions=conventions,
+                           **msa_placed)
+            del held_m
             s = s_init + _linear(_layer_norm(s, root, "layer_norm_s"), root, "linear_s")
             _, s = host.pairformer_stack(blocks_pf, pair, s, pair_mask, token_mask.float(), policy=policy,
                                          conventions=conventions, chained=chained)
             s = s.float()
+        for sl in (tmpl_slabs, trunk_slabs):
+            if sl is not None:
+                sl.close()
+        tmpl_slabs = trunk_slabs = None
+        for g in held:
+            g.close()
+        held = []
         if residual_pair_format is not None:
             grid = pair.export_to_host_grid(dtype=torch.float32, band_rows=band_rows, pin=pin)
         returned = True

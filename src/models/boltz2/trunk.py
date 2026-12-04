@@ -167,8 +167,11 @@ def msa_module(params, z, s_inputs, feats, msa_indices, *, num_blocks: int = 4, 
     if isinstance(z, BandStream):
         # The MSA stack keeps one round trip per operation: Boltz-2's block order does not chain (src/stacks/host.py).
         placed = {} if msa_placement == "device" else {"msa_placement": msa_placement}
-        _, stream = host.msa_stack(blocks, m[0], z, msa_mask[0].float(), pair_mask[0], policy=policy,
+        held_m = [m[0]]
+        del m
+        _, stream = host.msa_stack(blocks, held_m, z, msa_mask[0].float(), pair_mask[0], policy=policy,
                                    conventions=BOLTZ2_TRUNK_CONVENTIONS, **placed)
+        del held_m
         return stream
     _, pair = gpu.msa_stack(blocks, m[0], z[0], msa_mask[0].float(), pair_mask[0], policy=policy,
                             conventions=BOLTZ2_TRUNK_CONVENTIONS)

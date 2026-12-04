@@ -812,7 +812,7 @@ def ptm_iptm(tmscore_adjusted_pae_global, tmscore_adjusted_pae_interface, asym_i
     tm_global = tmscore_adjusted_pae_global[:num_tokens, :num_tokens]
     ptm = predicted_tm_score(tm_global, mask, asym, interface=False)
     iptm = predicted_tm_score(tm_global, mask, asym, interface=True)
-    tm_interface = tmscore_adjusted_pae_interface[:num_tokens]
+    tm_interface = tmscore_adjusted_pae_interface[:num_tokens, :num_tokens]
     chain_pair_iptm = chain_pairwise_predicted_tm_scores(tm_interface, mask, asym)
     return {"ptm": ptm, "iptm": iptm, "ptm_iptm_average": IPTM_WEIGHT * iptm + PTM_WEIGHT * ptm,
             "chain_pair_iptm": chain_pair_iptm}

@@ -183,3 +183,130 @@ def test_boltz2_and_openfold3_packed_cache_refusals():
             packed_cache="u2max-3d-tiered",
         )
     assert of3_dh.DiffusionCache is not None
+
+
+@pytest.mark.parametrize("raise_midway", [False, True])
+def test_boltz2_and_of3_close_diffusion_bias_generators(monkeypatch, raise_midway):
+    from types import SimpleNamespace
+
+    from src.models.boltz2 import diffusion as b2_diff
+    from src.models.openfold3 import atom_attention as of3_atom
+
+    class _SentinelError(RuntimeError):
+        pass
+
+    def _make_gen(counter: list[int]):
+        try:
+            yield 0
+            yield 1
+            yield 2
+        finally:
+            counter[0] += 1
+
+    calls = 0
+
+    def _b2_layer(_p, a, *_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if raise_midway and calls == 2:
+            raise _SentinelError("boom")
+        return a
+
+    monkeypatch.setattr(b2_diff, "diffusion_transformer_layer", _b2_layer)
+    b2_closed = [0]
+    b2_p = SimpleNamespace(child=lambda *_args: None)
+    b2_cond = SimpleNamespace(fold=SimpleNamespace(num_layers=2), num_heads=1, backend="torch")
+    if raise_midway:
+        with pytest.raises(_SentinelError):
+            b2_diff.token_transformer(
+                b2_p, torch.zeros(1), None, b2_cond, None, multiplicity=1, packed_logit_blocks=_make_gen(b2_closed)
+            )
+    else:
+        b2_diff.token_transformer(
+            b2_p, torch.zeros(1), None, b2_cond, None, multiplicity=1, packed_logit_blocks=_make_gen(b2_closed)
+        )
+    assert b2_closed == [1]
+
+    class _Scope:
+        def count(self, _name):
+            return 2
+
+        def child(self, _name):
+            return self
+
+        def has(self, _name):
+            return False
+
+        def get(self, _name):
+            return torch.zeros(1)
+
+    of3_calls = 0
+
+    def _of3_attn(_p, a, *_args, **_kwargs):
+        nonlocal of3_calls
+        of3_calls += 1
+        if raise_midway and of3_calls == 2:
+            raise _SentinelError("boom")
+        return a
+
+    monkeypatch.setattr(of3_atom, "token_attention", _of3_attn)
+    monkeypatch.setattr(of3_atom, "conditioned_transition", lambda _p, a, _s, _m: a)
+    of3_closed = [0]
+    if raise_midway:
+        with pytest.raises(_SentinelError):
+            of3_atom.diffusion_transformer(_Scope(), torch.zeros(1), None, None, None, biases=_make_gen(of3_closed))
+    else:
+        of3_atom.diffusion_transformer(_Scope(), torch.zeros(1), None, None, None, biases=_make_gen(of3_closed))
+    assert of3_closed == [1]
+
+
+def test_af3_ptm_iptm_slices_interface_square_and_rejects_unpacked_host_int4(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.models.af3 import heads as af3_heads
+
+    n, n_pad = 4, 8
+    g_pae = torch.full((n_pad, n_pad), 1.0e9, dtype=torch.float32)
+    i_pae = torch.full((n_pad, n_pad), float("nan"), dtype=torch.float32)
+    g_pae[:n, :n] = 0.8
+    i_pae[:n, :n] = 0.6
+    asym = torch.tensor([0, 0, 1, 1, 2, 2, 2, 2])
+    frames = torch.tensor([True, True, True, True, False, False, False, False])
+
+    seen_shapes: list[tuple[int, ...]] = []
+    orig = af3_heads.chain_pairwise_predicted_tm_scores
+
+    def _spy(tm_iface, pair_mask, asym_id):
+        seen_shapes.append(tuple(tm_iface.shape))
+        return orig(tm_iface, pair_mask, asym_id)
+
+    monkeypatch.setattr(af3_heads, "chain_pairwise_predicted_tm_scores", _spy)
+    out = af3_heads.ptm_iptm(g_pae, i_pae, asym, frames, n)
+    ref = af3_heads.ptm_iptm(g_pae[:n, :n], i_pae[:n, :n], asym[:n], frames[:n], n)
+    assert seen_shapes == [(n, n), (n, n)]
+    for k in ("ptm", "iptm", "ptm_iptm_average", "chain_pair_iptm"):
+        assert torch.equal(out[k], ref[k]) and out[k].isfinite().all()
+
+    monkeypatch.setattr(af3_dh, "single_conditioning", lambda *a, **kw: None)
+    monkeypatch.setattr(af3_dh, "_ln", lambda *_a, **_kw: torch.zeros((1, 2)))
+    monkeypatch.setattr(af3_dh, "_linear", lambda *_a, **_kw: torch.zeros((1, 2)))
+    monkeypatch.setattr(
+        af3_dh,
+        "atom_cross_att_encoder",
+        lambda *a, **kw: SimpleNamespace(token_act=torch.zeros((1, 2))),
+    )
+    static = af3_dh.DiffusionStatic(
+        pair_cond=torch.zeros(1),
+        atoms=None,
+        token_logits_packed=SimpleNamespace(fmt="int4", bases_on_host=True, bases=[torch.zeros(1)]),
+    )
+    batch = {"seq_mask": torch.ones(1), "pred_dense_atom_mask": torch.ones((1, 1))}
+    with pytest.raises(ValueError, match="host_bases=True requires packed_logit_blocks"):
+        af3_dh.diffusion_head(
+            None,
+            torch.zeros((1, 1, 3)),
+            1.0,
+            batch,
+            {"single": torch.zeros(1), "target_feat": torch.zeros(1)},
+            static=static,
+        )

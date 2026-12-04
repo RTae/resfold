@@ -207,13 +207,13 @@ def confidence_heads(params: OpenFold3Params, batch: dict, s_input, s_trunk, z_t
     per_sample = {key: [] for key in ("plddt_logits", "experimentally_resolved_logits")}
     samples, host_out = x_pred.shape[0], {}
     n = s_trunk.shape[0]
-    grid = HostGrid(n, z_trunk.channels, policy.dtype, pin=device.type == "cuda") if stream_pairformer else None
-    slabs = (
-        HostSlabs(n, z_trunk.channels, policy.dtype, pin=device.type == "cuda")
-        if stream_pairformer and trimul_tiles and policy.backend in ("triton", "cute")
-        else None
-    )
+    grid = None
+    slabs = None
     try:
+        if stream_pairformer:
+            grid = HostGrid(n, z_trunk.channels, policy.dtype, pin=device.type == "cuda")
+            if trimul_tiles and policy.backend in ("triton", "cute"):
+                slabs = HostSlabs(n, z_trunk.channels, policy.dtype, pin=device.type == "cuda")
         for sample in range(samples):
             with PairRows(z_trunk, band_rows, device) as z_rows:
                 base_rows = (lambda rows: z_base[rows]) if z_base is not None else (

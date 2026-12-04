@@ -87,7 +87,7 @@ from src.ops.bands import rowwise, rowwise_slices
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
 from src.runtime.cuda_graph import graphed_denoiser
 from src.runtime.host_grid import HostGrid, HostStack, SliceWriter, read_bands, read_slices, slice_buffers
-from src.runtime.memory import offload_pair_to_host, pair_bands, pair_to_host_grid
+from src.runtime.memory import offload_pair_to_host, pair_bands, pair_to_host_grid, pair_tokens
 from src.runtime.packed_logits import (
     DEFAULT_CONTACT_RADIUS,
     DEFAULT_SIGMA_CUT,
@@ -737,7 +737,7 @@ def diffusion_static(p, batch: Mapping, embeddings: Mapping, *, use_conditioning
         if band_rows is None or band_rows < 1:
             raise ValueError("packed_cache builds packed pair logits in bands: it needs band_rows")
         pair = embeddings["pair"]
-        n = pair.n if isinstance(pair, HostGrid) else pair.shape[0]
+        n = pair_tokens(pair)
         if packed_cache in DYNAMIC_3D_FORMATS and band_rows < n and band_rows % PACKED_BIAS_TILE != 0:
             raise ValueError(f"packed_cache={packed_cache!r} needs band_rows to be a multiple of {PACKED_BIAS_TILE} "
                              f"(or >= N={n}), got {band_rows}")
@@ -1013,6 +1013,8 @@ def diffusion_head(p: ParamScope, positions_noisy, noise_level, batch: Mapping, 
     packed_blocks = packed_logit_blocks
     if packed is not None and packed_blocks is None:
         if packed.fmt == "int4":
+            if packed.bases_on_host:
+                raise ValueError("packed cache with host_bases=True requires packed_logit_blocks from a PackedLogitSession")
             packed_blocks = (PackedBlockBias(base, None) for base in packed.bases)
         else:
             raise ValueError(f"packed cache {packed.fmt!r} requires packed_logit_blocks from a PackedLogitSession")
@@ -1392,7 +1394,7 @@ def sample_diffusion(p, batch: Mapping, embeddings: Mapping, *, num_steps: int =
         if eff_band_rows < 1:
             raise ValueError(f"band_rows must be positive, got {eff_band_rows}")
         pair = embeddings["pair"]
-        n = pair.n if isinstance(pair, HostGrid) else pair.shape[0]
+        n = pair_tokens(pair)
         if packed_cache in DYNAMIC_3D_FORMATS and eff_band_rows < n and eff_band_rows % PACKED_BIAS_TILE != 0:
             raise ValueError(f"packed_cache={packed_cache!r} needs band_rows to be a multiple of {PACKED_BIAS_TILE} "
                              f"(or >= N={n}), got {eff_band_rows}")

@@ -332,11 +332,16 @@ def token_transformer(p: ParamScope, a, s, cond: DiffusionConditioning, mask, *,
                       packed_logit_blocks=None):
     """``DiffusionTransformer`` over tokens (``transformersv2.py:97-137``) with the cached pair logits."""
     blocks = None if packed_logit_blocks is None else iter(packed_logit_blocks)
-    for layer in range(cond.fold.num_layers):
-        bias = next(blocks) if blocks is not None else cond.layer_bias(layer)
-        a = diffusion_transformer_layer(p.child(f"layers.{layer}"), a, s, bias, mask,
-                                        num_heads=cond.num_heads, multiplicity=multiplicity,
-                                        attention_backend=cond.backend)
+    try:
+        for layer in range(cond.fold.num_layers):
+            bias = next(blocks) if blocks is not None else cond.layer_bias(layer)
+            a = diffusion_transformer_layer(p.child(f"layers.{layer}"), a, s, bias, mask,
+                                            num_heads=cond.num_heads, multiplicity=multiplicity,
+                                            attention_backend=cond.backend)
+    finally:
+        close = getattr(blocks, "close", None)
+        if callable(close):
+            close()
     return a
 
 
