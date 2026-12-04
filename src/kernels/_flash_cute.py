@@ -1571,7 +1571,12 @@ def launch(
 
     has_mask = key_mask is not None
     if has_mask:
-        mask_arg = key_mask.to(torch.uint8) if key_mask.dtype == torch.bool else key_mask
+        if key_mask.dtype == torch.uint8:
+            mask_arg = key_mask
+        elif key_mask.dtype == torch.bool:
+            mask_arg = key_mask.to(torch.uint8)
+        else:
+            mask_arg = (key_mask != 0).to(torch.uint8)
         mask_strides = mask_arg.stride()
     else:
         mask_arg = q

@@ -67,8 +67,19 @@ def test_parity_stage_cli_and_tensor_err_stats():
     assert stats["all_finite"] is True
     assert stats["max_abs_diff"] == pytest.approx(0.5)
     assert stats["mean_abs_diff"] == pytest.approx(0.125)
+    assert stats["ref_max_abs"] == pytest.approx(4.0)
+    assert stats["ref_rms"] > 0.0
     assert 0.0 < stats["rel_l2"] < 0.2
     assert 0.9 < stats["cosine_sim"] <= 1.0
+
+    big = torch.full((2_000_000,), 1.0, dtype=torch.bfloat16)
+    big_stats = mod._tensor_err_stats(big, big)
+    assert big_stats["cosine_sim"] <= 1.0
+    assert big_stats["cosine_sim"] == pytest.approx(1.0)
+    assert big_stats["rel_l2"] == 0.0
+
+    with pytest.raises(ValueError, match="sizes"):
+        mod._tensor_err_stats(torch.zeros(4), torch.zeros(5))
 
 
 def test_parity_stage_helpers_unpack_pairformer_and_extract_pair():
