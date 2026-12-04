@@ -843,7 +843,11 @@ def unpack_u2max_bias(
     if sparse_res is not None:
         if sparse_res.codes.device != packed.codes.device:
             raise ValueError("packed and sparse_res must share a device")
-        if sparse_res.codes.shape[1] != h:
+        h_map = sparse_res.head_to_res_slot
+        if h_map is not None:
+            if tuple(h_map.shape) != (h,):
+                raise ValueError(f"sparse_res head_to_res_slot shape {tuple(h_map.shape)} != ({h},)")
+        elif sparse_res.codes.shape[1] != h:
             raise ValueError(f"sparse_res heads {sparse_res.codes.shape[1]} != packed heads {h}")
         if sparse_res.k_active > 0:
             out = out + unpack_sparse_residual(sparse_res, packed.n)

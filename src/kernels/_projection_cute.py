@@ -13,7 +13,14 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 import torch
 
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
+from src.kernels._cute_common import (
+    DTYPE_FP32,
+    ceil_div,
+    dtype_code,
+    launch_compiled,
+    make_aligned_smem_struct,
+    raw_cuda_stream,
+)
 from src.kernels._cute_dsl_primitives import (
     f32_as_i32,
     f32_to_tf32_bits,
@@ -50,14 +57,6 @@ _SW_STRIDE_TF32 = 36  # 16 x 36 = 576 floats ([n_loc, k_loc])
 _SW_STRIDE_IEEE = 20  # 32 x 20 = 640 floats ([k_loc, n_loc], 16B aligned per row for v4 loads)
 _STAGE_WORDS = _BM * _SX_STRIDE + _BK * _SW_STRIDE_IEEE  # 2,944 words (11,776 B)
 _SMEM_WORDS = _HDR_WORDS + 2 * _STAGE_WORDS  # 6,144 words (24,576 B <= 101,376 B)
-
-
-def _make_proj_smem(words: int):
-    @cute.struct
-    class _ProjSmem:
-        buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, words], 128]
-
-    return _ProjSmem
 
 
 class _ProjectionKernel:
@@ -104,7 +103,7 @@ class _ProjectionKernel:
         grid_x: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_proj_smem(_SMEM_WORDS)
+        self.storage = make_aligned_smem_struct(_SMEM_WORDS)
         self.kernel(
             x_ptr,
             w_ptr,
@@ -535,5 +534,6 @@ def project(
         grid_n,
         grid_x,
         stream,
+        device=out.device,
     )
     return out

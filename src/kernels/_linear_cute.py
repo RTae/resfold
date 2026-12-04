@@ -15,7 +15,14 @@ import cutlass.utils as utils
 import torch
 
 from src.kernels import constants
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
+from src.kernels._cute_common import (
+    DTYPE_FP32,
+    ceil_div,
+    dtype_code,
+    launch_compiled,
+    make_aligned_smem_struct,
+    raw_cuda_stream,
+)
 from src.kernels._cute_dsl_primitives import (
     cp_async_cg_16_pred,
     cp_async_commit,
@@ -88,14 +95,6 @@ _SX_STRIDE_32 = 20  # 32 x 20 floats
 _SW_STRIDE_32 = 68  # 16 x 68 floats (16B aligned rows)
 _WORDS_STATS_32 = 64  # sMean[32] + sRstd[32]
 _WORDS_32 = _WORDS_STATS_32 + _BM_32 * _SX_STRIDE_32 + _BK_32 * _SW_STRIDE_32  # 1792 words (7,168 B)
-
-
-def _make_linear_smem(words: int):
-    @cute.struct
-    class _LinearSmem:
-        buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, words], 128]
-
-    return _LinearSmem
 
 
 @cute.jit
@@ -766,7 +765,7 @@ class _LnLinearKernel:
         grid_x: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_linear_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         if cutlass.const_expr(self.is_fp32):
             self.kernel_fp32(
                 x_ptr,
@@ -1578,7 +1577,7 @@ class _GatedProjectionKernel:
         grid_x: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_linear_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         if cutlass.const_expr(self.is_fp32):
             self.kernel_fp32(
                 o_ptr,
@@ -2091,7 +2090,7 @@ class _LnLinearSmallN16Kernel:
         grid_x: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_linear_smem(_WORDS_16_SMALLN16)
+        self.storage = make_aligned_smem_struct(_WORDS_16_SMALLN16)
         self.kernel(
             x_ptr,
             scale_ptr,
@@ -2551,6 +2550,7 @@ def ln_linear(
             int(out.stride(2)),
             grid_m,
             stream,
+            device=out.device,
         )
         return out
 
@@ -2614,6 +2614,7 @@ def ln_linear(
         split_n_blocks,
         grid_x,
         stream,
+        device=out.device,
     )
     return out
 
@@ -2761,5 +2762,6 @@ def gated_projection(
         grid_n,
         grid_x,
         stream,
+        device=out.device,
     )
     return out

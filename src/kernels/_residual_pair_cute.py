@@ -413,6 +413,7 @@ def pack_residual_pair_band_cute(
         m,
         grid_x,
         stream,
+        device=band.device,
     )
 
 
@@ -450,5 +451,6 @@ def unpack_residual_pair_band_cute(
         m,
         grid_x,
         stream,
+        device=out.device,
     )
     return out

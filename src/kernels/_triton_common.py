@@ -13,6 +13,7 @@ import os
 import torch
 
 from src.kernels import constants
+from src.kernels.constants import trimul_chunked  # noqa: F401
 
 
 def triton_launcher(name, t):
@@ -46,16 +47,3 @@ def fp32_launch(dtype, block_m, block_n):
         cap = constants.FP32_MAX_BLOCK
         return min(block_m, cap), min(block_n, cap), constants.FP32_NUM_STAGES
     return block_m, block_n, constants.HALF_NUM_STAGES
-
-
-def trimul_chunked(c: int) -> bool:
-    """Whether a triangle multiplication of ``c`` channels runs the chunked kernels of ``_trimul_triton``: C above
-    ``TRIMUL_CHANNEL_CHUNK`` must be a multiple of it, and any other C a power of two."""
-    chunk = constants.TRIMUL_CHANNEL_CHUNK
-    if c > chunk:
-        if c % chunk:
-            raise ValueError(f"the triangle multiplication's C above {chunk} must be a multiple of {chunk}, got {c}")
-        return True
-    if c & (c - 1):
-        raise ValueError(f"the triangle multiplication's C up to {chunk} must be a power of two, got {c}")
-    return False

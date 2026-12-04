@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import ctypes
 import importlib
+import importlib.util
 import struct
 import sys
 import threading
@@ -15,6 +17,7 @@ import pytest
 import torch
 
 from src.kernels import _cute_common, triattn_cute
+from src.kernels import constants as kernel_constants
 from src.kernels import flash_attention as fa_mod
 from src.kernels import fused_linear as fl_mod
 from src.kernels import fused_transition as ft_mod
@@ -492,6 +495,9 @@ def _walk_launcher_stmts(
                 else:
                     call_passed += 1
             if is_fast:
+                assert any(kw.arg == "device" for kw in node.keywords), (
+                    f"{filename}:{node.lineno} {fn_name}->{kname}: launch_compiled missing device= keyword"
+                )
                 fmt_node = node.args[3]
                 assert isinstance(fmt_node, ast.Constant) and isinstance(fmt_node.value, str), (
                     f"{filename}:{node.lineno} {fn_name}->{kname}: non-constant fmt {ast.dump(fmt_node)}"
@@ -625,6 +631,13 @@ def _check_dynamic_scf_stmts(
             defined |= _stmt_assigned_names([stmt])
 
 
+def _has_cute_decorator(fn: ast.FunctionDef) -> bool:
+    return any(
+        isinstance(dec, ast.Attribute) and dec.attr in ("jit", "kernel")
+        for dec in fn.decorator_list
+    )
+
+
 def test_cute_dynamic_scf_regions_do_not_leak_uninitialized_vars() -> None:
     """Verify dynamic ``for`` and ``if`` regions in ``_*_cute.py`` do not leak uninitialized locals later."""
     audited = 0
@@ -634,19 +647,14 @@ def test_cute_dynamic_scf_regions_do_not_leak_uninitialized_vars() -> None:
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
                 for item in node.body:
-                    if isinstance(item, ast.FunctionDef) and item.name.startswith("kernel"):
+                    if isinstance(item, ast.FunctionDef) and (item.name.startswith("kernel") or _has_cute_decorator(item)):
                         params = {a.arg for a in item.args.args}
                         _check_dynamic_scf_stmts(item.body, params, [], name, f"{node.name}.{item.name}")
                         audited += 1
-            elif isinstance(node, ast.FunctionDef):
-                is_cute = any(
-                    isinstance(dec, ast.Attribute) and dec.attr in ("jit", "kernel")
-                    for dec in node.decorator_list
-                )
-                if is_cute:
-                    params = {a.arg for a in node.args.args}
-                    _check_dynamic_scf_stmts(node.body, params, [], name, node.name)
-                    audited += 1
+            elif isinstance(node, ast.FunctionDef) and _has_cute_decorator(node):
+                params = {a.arg for a in node.args.args}
+                _check_dynamic_scf_stmts(node.body, params, [], name, node.name)
+                audited += 1
     assert audited >= 15
 
 
@@ -833,7 +841,7 @@ def test_launch_compiled_fast_and_fallback_paths(monkeypatch, tmp_path):
     _cute_common.launch_compiled(cache, ("k", 1), lambda: "builder", fmt, 100, 2, 0.5, 99)
     _cute_common.launch_compiled(cache, ("k", 1), lambda: "builder", fmt, 200, 4, 1.5, 88)
     assert compile_count[0] == 1
-    assert isinstance(cache[("k", 1)], _cute_common._FastCuteCallable)
+    assert isinstance(cache[(None, ("k", 1))], _cute_common._FastCuteCallable)
     assert [c[0] for c in calls] == [(100, 2, 0.5, 99), (200, 4, 1.5, 88)]
     assert fallback_calls == []
 
@@ -854,3 +862,242 @@ def test_raw_cuda_stream_fast_and_fallback_paths(monkeypatch):
     monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", _raise_runtime, raising=False)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: SimpleNamespace(cuda_stream=0xBB00 + (dev.index or 0)))
     assert _cute_common.raw_cuda_stream("cuda:2") == 0xBB02
+
+
+def test_launch_compiled_multi_gpu_cache_and_context(monkeypatch, tmp_path):
+    """Verify launch_compiled keys by device index and enters torch.cuda.device(dev) on cross-device calls."""
+    _install_fake_cutlass_scalar_modules(monkeypatch)
+    fake_cute = sys.modules["cutlass.cute"]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setenv("RESFOLD_CUTE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("RESFOLD_CUTE_DISK_CACHE", "0")
+    monkeypatch.setenv("RESFOLD_CUTE_FAST_LAUNCH", "1")
+
+    current = [0]
+    entered: list[int] = []
+    cap_queries: list[int | None] = []
+
+    @contextlib.contextmanager
+    def _fake_dev_ctx(dev):
+        d = torch.device(dev)
+        prev = current[0]
+        current[0] = 0 if d.index is None else d.index
+        entered.append(current[0])
+        try:
+            yield
+        finally:
+            current[0] = prev
+
+    def _fake_cap(idx=None):
+        cap_queries.append(idx)
+        return (8, 9) if (current[0] if idx is None else idx) == 0 else (12, 0)
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "device", _fake_dev_ctx)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _fake_cap)
+
+    fmt = "qifQ"
+    compiled, calls, _, _ = _make_fake_fast_compiled(fmt)
+    compile_count = [0]
+    fake_cute.compile = lambda _k, *_a: compile_count.__setitem__(0, compile_count[0] + 1) or compiled  # type: ignore[attr-defined]
+    cache: dict = {}
+
+    _cute_common.launch_compiled(cache, ("k", 1), lambda: "b0", fmt, 1, 2, 0.5, 9, device=torch.device("cuda:0"))
+    miss0_entries = len(entered)
+    assert miss0_entries >= 1 and set(entered) == {0}
+    _cute_common.launch_compiled(cache, ("k", 1), lambda: "b0", fmt, 2, 3, 0.5, 9, device=torch.device("cuda:0"))
+    assert compile_count[0] == 1
+    assert len(entered) == miss0_entries
+
+    _cute_common.launch_compiled(cache, ("k", 1), lambda: "b1", fmt, 3, 4, 0.5, 9, device=torch.device("cuda:1"))
+    miss1_entries = len(entered)
+    assert miss1_entries > miss0_entries and entered[-1] == 1
+    _cute_common.launch_compiled(cache, ("k", 1), lambda: "b1", fmt, 4, 5, 0.5, 9, device=torch.device("cuda:1"))
+    assert compile_count[0] == 2
+    assert (0, ("k", 1)) in cache and (1, ("k", 1)) in cache
+    assert len(entered) == miss1_entries + 1 and entered[-1] == 1
+    assert cap_queries == [0, 1]
+    assert len(calls) == 4
+
+
+def test_kernel_device_smem_and_unpack_guards():
+    """Verify CPU-testable cross-device, SMEM-budget, trimul_chunked, and head_to_res_slot checks."""
+    with pytest.raises(ValueError, match="positive"):
+        kernel_constants.trimul_chunked(0)
+    with pytest.raises(ValueError, match="positive"):
+        kernel_constants.trimul_chunked(-8)
+    assert kernel_constants.trimul_chunked(16) is False
+    assert kernel_constants.trimul_chunked(256) is True
+
+    a = torch.zeros((2, 2))
+    m = torch.zeros((2, 2), device="meta")
+    with pytest.raises(ValueError, match="device|meta"):
+        _cute_common.check_same_device(a, b=m)
+
+    with pytest.raises(ValueError, match="out"):
+        proj_mod.fixed_tile_projection(torch.zeros((2, 16, 16)), torch.zeros((16, 16)), out=torch.zeros((2, 16, 16), device="meta"), backend="triton")
+
+    h, n = 4, 16
+    packed, res_codes, res_scales = pb_mod.pack_u2max_and_residuals(torch.randn((h, n, n)))
+    slot_map = torch.full((1, 1), -1, dtype=torch.int32)
+    slot_map[0, 0] = 0
+    blk_has = torch.ones((1, 1), dtype=torch.uint8)
+    s_res = pb_mod.SparseResidualTiles(
+        codes=res_codes[:1, :2].contiguous(),
+        scales=res_scales[:1, :2].contiguous(),
+        slot_map=slot_map,
+        blk_has_res=blk_has,
+        k_active=1,
+        nt=1,
+        head_to_res_slot=torch.tensor([0, 1, -1, 0], dtype=torch.int32),
+    )
+    unpacked = pb_mod.unpack_u2max_bias(packed, s_res)
+    assert unpacked.shape == (h, n, n)
+
+
+def _has_cute_gpu() -> bool:
+    return (
+        torch.cuda.is_available()
+        and importlib.util.find_spec("cutlass") is not None
+        and torch.cuda.get_device_capability()[0] >= 9
+    )
+
+
+_needs_cute_gpu = pytest.mark.skipif(not _has_cute_gpu(), reason="requires SM90+ CUDA GPU with cutlass CuTe DSL")
+
+
+@pytest.mark.cuda
+@_needs_cute_gpu
+def test_cute_residual_pair_and_dense_ops_parity_cuda():
+    """Run _residual_pair_cute, _projection_cute, _linear_cute, _transition_cute, _trimul_cute on CUDA."""
+    from src.kernels import _trimul_cute
+
+    dev = torch.device("cuda:0")
+    g = torch.Generator(device=dev).manual_seed(11)
+
+    # 1. _residual_pair_cute
+    band = torch.randn((4, 8, 128), generator=g, device=dev, dtype=torch.bfloat16)
+    hi_b, lo_b = rp_mod.RESIDUAL_PAIR_FORMATS["mxfp8_i4lo"]
+    z_hi_c = torch.empty((4, 8, hi_b), dtype=torch.uint8, device=dev)
+    z_lo_c = torch.empty((4, 8, lo_b), dtype=torch.uint8, device=dev)
+    z_hi_t = torch.empty_like(z_hi_c)
+    z_lo_t = torch.empty_like(z_lo_c)
+    rp_mod.pack_residual_pair_band(band, z_hi_c, z_lo_c, fmt="mxfp8_i4lo", backend="cute")
+    rp_mod.pack_residual_pair_band(band, z_hi_t, z_lo_t, fmt="mxfp8_i4lo", backend="triton")
+    assert torch.equal(z_hi_c, z_hi_t) and torch.equal(z_lo_c, z_lo_t)
+    rec_c = torch.empty_like(band)
+    rec_t = torch.empty_like(band)
+    rp_mod.unpack_residual_pair_band(z_hi_c, z_lo_c, out=rec_c, fmt="mxfp8_i4lo", backend="cute")
+    rp_mod.unpack_residual_pair_band(z_hi_t, z_lo_t, out=rec_t, fmt="mxfp8_i4lo", backend="triton")
+    assert torch.equal(rec_c, rec_t)
+
+    # 2. _projection_cute
+    x_p = torch.randn((2, 32, 64), generator=g, device=dev, dtype=torch.bfloat16)
+    w_p = torch.randn((64, 32), generator=g, device=dev, dtype=torch.float32)
+    out_pc = proj_mod.fixed_tile_projection(x_p, w_p, backend="cute")
+    out_pt = proj_mod.fixed_tile_projection(x_p, w_p, backend="triton")
+    torch.testing.assert_close(out_pc.float(), out_pt.float(), atol=2e-2, rtol=2e-2)
+
+    # 3. _linear_cute
+    x_l = torch.randn((2, 16, 64), generator=g, device=dev, dtype=torch.bfloat16)
+    sc = torch.randn((64,), generator=g, device=dev, dtype=torch.float32)
+    of = torch.randn((64,), generator=g, device=dev, dtype=torch.float32)
+    wl = torch.randn((64, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    bl = torch.randn((32,), generator=g, device=dev, dtype=torch.bfloat16)
+    out_lc = fl_mod.layer_norm_linear(x_l, sc, of, wl, bias=bl, fast_variance=True, backend="cute")
+    out_lt = fl_mod.layer_norm_linear(x_l, sc, of, wl, bias=bl, fast_variance=True, backend="torch")
+    torch.testing.assert_close(out_lc.float(), out_lt.float(), atol=5e-2, rtol=5e-2)
+
+    o_g = torch.randn((32, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    gate = torch.randn((32, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    wg = torch.randn((32, 64), generator=g, device=dev, dtype=torch.bfloat16)
+    res_g = torch.randn((2, 16, 64), generator=g, device=dev, dtype=torch.bfloat16)
+    out_gc = fl_mod.gated_projection(o_g, gate, wg, residual=res_g, backend="cute")
+    out_gt = fl_mod.gated_projection(o_g, gate, wg, residual=res_g, backend="torch")
+    torch.testing.assert_close(out_gc.float(), out_gt.float(), atol=5e-2, rtol=5e-2)
+
+    # 4. _transition_cute
+    w1 = torch.randn((64, 2, 128), generator=g, device=dev, dtype=torch.bfloat16)
+    w2 = torch.randn((128, 64), generator=g, device=dev, dtype=torch.bfloat16)
+    out_tc = ft_mod.fused_transition(x_l, sc, of, w1, w2, activation="swish", fast_variance=True, backend="cute")
+    out_tt = ft_mod.fused_transition(x_l, sc, of, w1, w2, activation="swish", fast_variance=True, backend="torch")
+    torch.testing.assert_close(out_tc.float(), out_tt.float(), atol=8e-2, rtol=5e-2)
+
+    # 5. _trimul_cute (+ mixed-dtype contract check)
+    c_tm = 32
+    tm_w = tm_mod.TriangleMultiplicationWeights(
+        ln_scale=torch.randn((c_tm,), generator=g, device=dev, dtype=torch.float32),
+        ln_offset=torch.randn((c_tm,), generator=g, device=dev, dtype=torch.float32),
+        w_projection=torch.randn((c_tm, 2 * c_tm), generator=g, device=dev, dtype=torch.bfloat16),
+        w_gate=torch.randn((c_tm, 2 * c_tm), generator=g, device=dev, dtype=torch.bfloat16),
+        center_scale=torch.randn((c_tm,), generator=g, device=dev, dtype=torch.float32),
+        center_offset=torch.randn((c_tm,), generator=g, device=dev, dtype=torch.float32),
+        w_output=torch.randn((c_tm, c_tm), generator=g, device=dev, dtype=torch.bfloat16),
+        w_gating=torch.randn((c_tm, c_tm), generator=g, device=dev, dtype=torch.bfloat16),
+    )
+    act_tm = torch.randn((32, 32, c_tm), generator=g, device=dev, dtype=torch.bfloat16)
+    mask_tm = (torch.rand((32, 32), generator=g, device=dev) > 0.2).to(torch.float32)
+    out_tmc = tm_mod.triangle_multiplication(act_tm, mask_tm, tm_w, outgoing=True, fast_variance=True, backend="cute")
+    out_tmt = tm_mod.triangle_multiplication(act_tm, mask_tm, tm_w, outgoing=True, fast_variance=True, backend="torch")
+    torch.testing.assert_close(out_tmc.float(), out_tmt.float(), atol=1e-1, rtol=5e-2)
+
+    a16 = torch.randn((2, 32, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    b16 = torch.randn((2, 32, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    out_c32 = torch.empty((2, 32, 32), device=dev, dtype=torch.float32)
+    _trimul_cute.contract(a16, b16, out=out_c32)
+    torch.testing.assert_close(out_c32, torch.bmm(a16.float(), b16.float()), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.cuda
+@_needs_cute_gpu
+def test_cute_attention_and_packed_bias_parity_and_mixed_out_cuda():
+    """Run _flash_cute (including mixed out.dtype) and _packed_bias_cute on CUDA."""
+    from src.kernels import _flash_cute
+
+    dev = torch.device("cuda:0")
+    g = torch.Generator(device=dev).manual_seed(17)
+
+    # 6. _flash_cute (bfloat16 + float32 + mixed out.dtype in both directions)
+    for dt, atol in ((torch.bfloat16, 3e-2), (torch.float32, 5e-4)):
+        q = torch.randn((2, 4, 32, 32), generator=g, device=dev, dtype=dt)
+        k = torch.randn((2, 4, 32, 32), generator=g, device=dev, dtype=dt)
+        v = torch.randn((2, 4, 32, 32), generator=g, device=dev, dtype=dt)
+        bias = torch.randn((1, 4, 32, 32), generator=g, device=dev, dtype=dt)
+        mask = torch.rand((2, 32), generator=g, device=dev) > 0.25
+        mask[:, 0] = True
+        got = fa_mod.flash_attention(q, k, v, bias=bias, key_mask=mask, mask_mode="where", backend="cute")
+        ref = fa_mod.reference_attention(q.float(), k.float(), v.float(), bias=bias.float(), key_mask=mask, mask_mode="where")
+        torch.testing.assert_close(got.float(), ref, atol=atol, rtol=atol)
+
+    q16 = torch.randn((2, 4, 32, 32), generator=g, device=dev, dtype=torch.float16)
+    k16 = torch.randn((2, 4, 32, 32), generator=g, device=dev, dtype=torch.float16)
+    v16 = torch.randn((2, 4, 32, 32), generator=g, device=dev, dtype=torch.float16)
+    b16 = torch.randn((1, 4, 32, 32), generator=g, device=dev, dtype=torch.float16)
+    m16 = torch.ones((2, 32), device=dev, dtype=torch.bool)
+    out16_f32 = _flash_cute.launch(
+        q16, k16, v16, b16, m16, 0.1767767, False, 1e9, 64, 64,
+        out=torch.empty((2, 4, 32, 32), device=dev, dtype=torch.float32),
+    )
+    ref16 = fa_mod.reference_attention(q16.float(), k16.float(), v16.float(), bias=b16.float(), key_mask=m16, scale=0.1767767, mask_mode="where")
+    torch.testing.assert_close(out16_f32, ref16, atol=3e-2, rtol=3e-2)
+
+    q32, k32, v32, b32 = q16.float(), k16.float(), v16.float(), b16.float()
+    out32_bf16 = _flash_cute.launch(
+        q32, k32, v32, b32, m16, 0.1767767, False, 1e9, 64, 64,
+        out=torch.empty((2, 4, 32, 32), device=dev, dtype=torch.bfloat16),
+    )
+    torch.testing.assert_close(out32_bf16.float(), ref16, atol=3e-2, rtol=3e-2)
+
+    # 7. _packed_bias_cute
+    bias_pb = torch.randn((4, 32, 32), generator=g, device=dev, dtype=torch.float32)
+    p_i4_c = pb_mod.pack_int4_bias(bias_pb, backend="cute")
+    p_i4_t = pb_mod.pack_int4_bias(bias_pb, backend="triton")
+    assert torch.equal(p_i4_c.codes, p_i4_t.codes) and torch.equal(p_i4_c.scale, p_i4_t.scale)
+
+    p_u2_c, rc_c, rs_c = pb_mod.pack_u2max_and_residuals(bias_pb, backend="cute")
+    p_u2_t, rc_t, rs_t = pb_mod.pack_u2max_and_residuals(bias_pb, backend="triton")
+    assert torch.equal(p_u2_c.codes, p_u2_t.codes) and torch.equal(rc_c, rc_t) and torch.equal(rs_c, rs_t)
+
+    got_pb_c = pb_mod.packed_bias_attention(q16.to(torch.bfloat16), k16.to(torch.bfloat16), v16.to(torch.bfloat16), p_u2_c, mask_mode="additive", backend="cute")
+    got_pb_t = pb_mod.packed_bias_attention(q16.to(torch.bfloat16), k16.to(torch.bfloat16), v16.to(torch.bfloat16), p_u2_t, mask_mode="additive", backend="triton")
+    torch.testing.assert_close(got_pb_c.float(), got_pb_t.float(), atol=3e-2, rtol=3e-2)

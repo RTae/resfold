@@ -11,7 +11,7 @@ from functools import cache
 
 import torch
 
-from src.kernels._cute_common import cute_launcher
+from src.kernels._cute_common import check_same_device, cute_launcher
 from src.kernels.constants import (
     SM90_BLOCKS,
     SM90_KEY_TILE,
@@ -293,20 +293,21 @@ def stage_bias_fp16(
             if key_valid is not None
             else torch.empty(1, dtype=torch.uint8, device=bias.device)
         )
-        kernel[(heads * n_qt, n_kt * 4)](
-            bias,
-            kv_u8,
-            staged,
-            n,
-            n_qt,
-            n_kt,
-            bias.stride(0),
-            bias.stride(1),
-            bias.stride(2),
-            HAS_KEY_VALID=key_valid is not None,
-            INV_SCALE_C=inv_scale,
-            num_warps=4,
-        )
+        with torch.cuda.device(bias.device):
+            kernel[(heads * n_qt, n_kt * 4)](
+                bias,
+                kv_u8,
+                staged,
+                n,
+                n_qt,
+                n_kt,
+                bias.stride(0),
+                bias.stride(1),
+                bias.stride(2),
+                HAS_KEY_VALID=key_valid is not None,
+                INV_SCALE_C=inv_scale,
+                num_warps=4,
+            )
         return staged
 
     if backend not in ("auto", "torch", "cute"):
@@ -866,6 +867,10 @@ def band_attention_fp16(
     if dims != DIMS or any(t.dtype != torch.float16 for t in (q, k, v, out)):
         raise NotImplementedError("Fp16AccAttention requires FP16 Q, K, V, and output of head size 32")
     check_order(*order)
+    check_same_device(q, k=k, v=v, staged=staged, bits=bits, out=out)
+    bits = bits.contiguous()
+    if bits.data_ptr() % 16 != 0:
+        raise ValueError("bits must be 16-byte aligned")
 
     import cuda.bindings.driver as cuda_driver
     import cutlass.cute as cute
@@ -893,9 +898,12 @@ def band_attention_fp16(
         kernel_sr = order[0]
     warpgroups = 1 + (row_group * 2 if split_q else row_group)
     dev = q.device
-    counters = torch.zeros((waves,), dtype=torch.int32, device=dev)
-    timeouts = torch.zeros((1,), dtype=torch.int32, device=dev)
-    fails = torch.zeros((SM90_BLOCKS * warpgroups, FAIL_FIELDS), dtype=torch.int64, device=dev)
+    with torch.cuda.device(dev):
+        counters = torch.zeros((waves,), dtype=torch.int32, device=dev)
+        timeouts = torch.zeros((1,), dtype=torch.int32, device=dev)
+        fails = torch.zeros((SM90_BLOCKS * warpgroups, FAIL_FIELDS), dtype=torch.int64, device=dev)
+    if counters.data_ptr() % 16 != 0:
+        raise ValueError("counters must be 16-byte aligned")
 
     step_words = (SM90_QUERY_TILE * (64 if bias_step_64 else SM90_KEY_TILE)) // 2
     bias_view = staged.view(torch.int32).view(-1, step_words)
@@ -928,6 +936,9 @@ def band_attention_fp16(
     cfg_key = (
         (
             "fp16_acc",
+            dev.index,
+            torch.cuda.get_device_capability(dev),
+            max_clusters,
             key_chunk,
             quad_pairs,
             row_group,
@@ -990,71 +1001,72 @@ def band_attention_fp16(
         )
         + tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors)
     )
-    compiled = _COMPILED_FP16.get(cfg_key)
-    if compiled is None:
-        kern = cute_fp16.Fp16AccAttention(
-            key_chunk=key_chunk,
-            quad_pairs=quad_pairs,
-            row_group=row_group,
-            q_stages=q_stages,
-            k_stages=k_stages,
-            kv_stages=kv_stages,
-            b_stages=b_stages,
-            q_in_registers=q_in_registers,
-            preload_bias=preload_bias,
-            early_b_load=early_b_load,
-            no_dep0=no_dep0,
-            dbl_s=dbl_s,
-            split_pv=split_pv,
-            split_pv_v2=split_pv_v2,
-            sched_fence=sched_fence,
-            bias_step_64=bias_step_64,
-            diag_order=diag_order,
-            diag_keys=diag_keys,
-            use_sum_mma=use_sum_mma,
-            interleave_quad=interleave_quad,
-            half_pp=half_pp,
-            inplace_sp=inplace_sp,
-            split_q=split_q,
-            pv_fp16_flush=pv_fp16_flush,
-            pv_smem_o=pv_smem_o,
-            fast_desc=fast_desc,
-            pre_vmax=pre_vmax,
-            quad_iadd3=quad_iadd3,
-            opt_loop=opt_loop,
-            ping_pong=ping_pong,
-            preload_c1_bias=preload_c1_bias,
-            preload_all_bias=preload_all_bias,
-            early_trywait=early_trywait,
-            preload_c0_mid=preload_c0_mid,
-            lo32_loop=lo32_loop,
-            quad_iadd3_imm=quad_iadd3_imm,
-            init_stagger=init_stagger,
-            early_b_rel=early_b_rel,
-            preload_c0_ebr=preload_c0_ebr,
-            interleave_vmax=interleave_vmax,
-            pv_sum_intlv=pv_sum_intlv,
-            htw_p0=htw_p0,
-            spec_mufu=spec_mufu,
-            spec_mufu_lr=spec_mufu_lr,
-            mid_b_rel=mid_b_rel,
-            split_kv_tw=split_kv_tw,
-            vec_epilogue=vec_epilogue,
-            split_mufu=split_mufu,
-            late_b_tw=late_b_tw,
-            sum_f16=sum_f16,
-            uniform_reg_free=uniform_reg_free,
-            early_eb=early_eb,
-            pv_f16_lo=pv_f16_lo,
-            epilogue_recompute=epilogue_recompute,
-            sum_f16_single=sum_f16_single,
-            mufu_sched_barrier=mufu_sched_barrier,
-            ping_pong_v2=ping_pong_v2,
-            split_mufu_v4=split_mufu_v4,
-            cluster_m=cluster_m,
-        )
-        compiled = _COMPILED_FP16[cfg_key] = cute.compile(kern, *args, stream)
-    compiled(*args, stream)
+    with torch.cuda.device(dev):
+        compiled = _COMPILED_FP16.get(cfg_key)
+        if compiled is None:
+            kern = cute_fp16.Fp16AccAttention(
+                key_chunk=key_chunk,
+                quad_pairs=quad_pairs,
+                row_group=row_group,
+                q_stages=q_stages,
+                k_stages=k_stages,
+                kv_stages=kv_stages,
+                b_stages=b_stages,
+                q_in_registers=q_in_registers,
+                preload_bias=preload_bias,
+                early_b_load=early_b_load,
+                no_dep0=no_dep0,
+                dbl_s=dbl_s,
+                split_pv=split_pv,
+                split_pv_v2=split_pv_v2,
+                sched_fence=sched_fence,
+                bias_step_64=bias_step_64,
+                diag_order=diag_order,
+                diag_keys=diag_keys,
+                use_sum_mma=use_sum_mma,
+                interleave_quad=interleave_quad,
+                half_pp=half_pp,
+                inplace_sp=inplace_sp,
+                split_q=split_q,
+                pv_fp16_flush=pv_fp16_flush,
+                pv_smem_o=pv_smem_o,
+                fast_desc=fast_desc,
+                pre_vmax=pre_vmax,
+                quad_iadd3=quad_iadd3,
+                opt_loop=opt_loop,
+                ping_pong=ping_pong,
+                preload_c1_bias=preload_c1_bias,
+                preload_all_bias=preload_all_bias,
+                early_trywait=early_trywait,
+                preload_c0_mid=preload_c0_mid,
+                lo32_loop=lo32_loop,
+                quad_iadd3_imm=quad_iadd3_imm,
+                init_stagger=init_stagger,
+                early_b_rel=early_b_rel,
+                preload_c0_ebr=preload_c0_ebr,
+                interleave_vmax=interleave_vmax,
+                pv_sum_intlv=pv_sum_intlv,
+                htw_p0=htw_p0,
+                spec_mufu=spec_mufu,
+                spec_mufu_lr=spec_mufu_lr,
+                mid_b_rel=mid_b_rel,
+                split_kv_tw=split_kv_tw,
+                vec_epilogue=vec_epilogue,
+                split_mufu=split_mufu,
+                late_b_tw=late_b_tw,
+                sum_f16=sum_f16,
+                uniform_reg_free=uniform_reg_free,
+                early_eb=early_eb,
+                pv_f16_lo=pv_f16_lo,
+                epilogue_recompute=epilogue_recompute,
+                sum_f16_single=sum_f16_single,
+                mufu_sched_barrier=mufu_sched_barrier,
+                ping_pong_v2=ping_pong_v2,
+                split_mufu_v4=split_mufu_v4,
+                cluster_m=cluster_m,
+            )
+            compiled = _COMPILED_FP16[cfg_key] = cute.compile(kern, *args, stream)
+        compiled(*args, stream)
     status = (fails[:, 0] != 0).any().to(torch.int32).view(1)
     res = {
         "status": status,

@@ -63,8 +63,8 @@ def _flash_fwd(
     EVEN_K: tl.constexpr, GROUPED: tl.constexpr,
 ):
     pid_q, b, h = _program_tile(H, B, G, TQ, BLOCK_Q, GROUPED)
-    offs_q = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
-    offs_d = tl.arange(0, BLOCK_D)
+    offs_q = (pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)).to(tl.int64)
+    offs_d = tl.arange(0, BLOCK_D).to(tl.int64)
     q_valid = offs_q < TQ
     d_valid = (offs_d < D) | (D == BLOCK_D)
 
@@ -78,7 +78,7 @@ def _flash_fwd(
     add_mask = mask_value * LOG2_E
 
     for start in range(0, TK, BLOCK_K):
-        offs_k = start + tl.arange(0, BLOCK_K)
+        offs_k = (start + tl.arange(0, BLOCK_K)).to(tl.int64)
         # EVEN_K: every key block is full, so no key needs a bounds check.
         k_valid = (offs_k < TK) | EVEN_K
         k = tl.load(K + b * skb + h * skh + offs_k[:, None] * skt + offs_d[None, :] * skd,
@@ -127,7 +127,7 @@ def _program_rows(H, B, G, TQ, BLOCK_Q: tl.constexpr, R: tl.constexpr, GROUPED: 
     The batch splits into cdiv(B, R) row blocks of R consecutive entries, and _program_tile's order runs over the row
     blocks: a group holds G row blocks. Only the last row block may hold fewer than R entries."""
     pid_q, block, h = _program_tile(H, tl.cdiv(B, R), G, TQ, BLOCK_Q, GROUPED)
-    b0 = block * R
+    b0 = (block * R).to(tl.int64)
     count = tl.minimum(B - b0, R)
     return pid_q, b0, count, h
 
@@ -178,8 +178,8 @@ def _flash_fwd_rows(
     HAS_MASK: tl.constexpr, ADDITIVE: tl.constexpr, EVEN_K: tl.constexpr, GROUPED: tl.constexpr,
 ):
     pid_q, b0, count, h = _program_rows(H, B, G, TQ, BLOCK_Q, R, GROUPED)
-    offs_q = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
-    offs_d = tl.arange(0, BLOCK_D)
+    offs_q = (pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)).to(tl.int64)
+    offs_d = tl.arange(0, BLOCK_D).to(tl.int64)
     q_valid = offs_q < TQ
     d_valid = (offs_d < D) | (D == BLOCK_D)
     # The entries of the row block, unrolled. An entry past the end of a short row block repeats its last entry, so
@@ -208,7 +208,7 @@ def _flash_fwd_rows(
     add_mask = mask_value * LOG2_E
 
     for start in range(0, TK, BLOCK_K):
-        offs_k = start + tl.arange(0, BLOCK_K)
+        offs_k = (start + tl.arange(0, BLOCK_K)).to(tl.int64)
         k_valid = (offs_k < TK) | EVEN_K
         bias = tl.load(BIAS + h * sbh + offs_q[:, None] * sbq + offs_k[None, :] * sbk,
                        mask=q_valid[:, None] & k_valid[None, :], other=0.0)
@@ -266,6 +266,18 @@ def launch(q, k, v, bias, key_mask, scale, additive, mask_value, block_q, block_
     if out is None:
         out = torch.empty((batch, heads, tq, d), device=q.device, dtype=q.dtype)
     block_d = max(constants.DOT_MIN_SIZE, triton.next_power_of_2(d))
+    elem = q.element_size()
+    q_bytes = (rows or 1) * block_q * block_d * elem
+    bias_bytes = (block_q * block_k * bias.element_size()) if bias is not None else 0
+    stage_bytes = 2 * block_k * block_d * elem + bias_bytes
+    if q_bytes + num_stages * stage_bytes > constants.RTX_4090_SHARED_MEMORY:
+        if q.dtype == torch.float32:
+            num_stages = min(num_stages, constants.FP32_NUM_STAGES)
+        if q_bytes + num_stages * stage_bytes > constants.RTX_4090_SHARED_MEMORY:
+            raise ValueError(
+                f"Triton flash attention shared memory {q_bytes + num_stages * stage_bytes} B exceeds "
+                f"RTX 4090 limit {constants.RTX_4090_SHARED_MEMORY} B"
+            )
     bias_arg = bias if bias is not None else q
     bias_strides = bias.stride() if bias is not None else (0, 0, 0, 0)
     mask_arg = key_mask if key_mask is not None else q

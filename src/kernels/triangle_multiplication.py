@@ -33,7 +33,7 @@ from dataclasses import dataclass
 
 import torch
 
-from src.kernels._cute_common import cute_launcher
+from src.kernels._cute_common import check_same_device, cute_launcher
 from src.kernels._triton_common import trimul_chunked, triton_launcher
 from src.kernels.constants import TRITON_DIVISIBILITY
 from src.kernels.primitives import gated_linear_unit, layer_norm, linear
@@ -167,6 +167,17 @@ class TriangleMultiplicationStages:
         if backend not in ("triton", "cute"):
             raise ValueError("backend must be 'triton' or 'cute'")
         _check_fast_variance(fast_variance)
+        check_same_device(
+            like,
+            ln_scale=w.ln_scale,
+            ln_offset=w.ln_offset,
+            w_projection=w.w_projection,
+            w_gate=w.w_gate,
+            center_scale=w.center_scale,
+            center_offset=w.center_offset,
+            w_output=w.w_output,
+            w_gating=w.w_gating,
+        )
         trimul_chunked(w.ln_scale.shape[0])  # refuses a C that the kernels do not run
         self.w, self.fast_variance, self.contraction, self.backend = w, fast_variance, contraction, backend
         self.tt = cute_launcher("_trimul_cute", like) if backend == "cute" else triton_launcher("_trimul_triton", like)
@@ -181,12 +192,14 @@ class TriangleMultiplicationStages:
         """Operand ``b`` of ``rows`` ``[A, B, C]`` of the grid with their mask ``[A, B]`` (in the activations'
         dtype), channel-major ``[C, A * B]``. ``out`` may be a view with unit stride along its second axis,
         for example the columns of these rows in the whole grid's operand."""
+        check_same_device(rows, mask_rows=mask_rows, out=out)
         return self.tt.project(rows, self.w.ln_scale, self.w.ln_offset, self.glu_b, mask_rows,
                                fast_variance=self.fast_variance, out=out)
 
     def operand_a(self, rows, mask_rows, *, out=None):
         """Operand ``a`` of ``rows`` ``[A, B, C]`` with their mask ``[A, B]``, channel-major ``[C, A * B]``, in ``out``
         when given, as :meth:`operand` gives ``b``."""
+        check_same_device(rows, mask_rows=mask_rows, out=out)
         return self.tt.project(rows, self.w.ln_scale, self.w.ln_offset, self.glu_a, mask_rows,
                                fast_variance=self.fast_variance, out=out)
 
@@ -195,6 +208,7 @@ class TriangleMultiplicationStages:
         ``[N, R, C]`` (incoming), ``mask_rows`` the same band of the mask, and ``b`` the whole operand
         ``[C, N, N]``. It writes the update into ``dest``, by default ``rows``, plus ``rows`` when
         ``residual``."""
+        check_same_device(rows, mask_rows=mask_rows, b=b, dest=dest)
         c = rows.shape[-1]
         dest = rows if dest is None else dest
         if outgoing:
@@ -225,6 +239,7 @@ class TriangleMultiplicationStages:
         if self.contraction != "triton":
             raise ValueError("a tile runs the Triton contraction only: cuBLAS picks its kernel from the shape, so a tile "
                              "could round otherwise than a band")
+        check_same_device(rows, a=a, slab=slab, dest=dest)
         c = rows.shape[-1]
         h, s = (rows.shape[0], rows.shape[1]) if outgoing else (rows.shape[1], rows.shape[0])
         n = a.shape[2] if outgoing else a.shape[1]

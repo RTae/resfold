@@ -832,9 +832,18 @@ def launch_attention(
     # 1 stage to avoid register spilling and stay well under RTX_4090_SHARED_MEMORY.
     stages = (
         constants.FLASH_NUM_STAGES
-        if (q.dtype != torch.float32 or (rows == 1 and not has_res and base_mode != 2))
+        if (q.dtype != torch.float32 or (rows == 1 and not has_res and base_mode != 2 and block_d <= 64))
         else constants.FP32_NUM_STAGES
     )
+    est_smem = (rows * block_q * block_d + stages * (2 * block_k * block_d)) * q.element_size()
+    if est_smem > constants.RTX_4090_SHARED_MEMORY:
+        stages = min(stages, constants.FP32_NUM_STAGES)
+        est_smem = (rows * block_q * block_d + stages * (2 * block_k * block_d)) * q.element_size()
+        if est_smem > constants.RTX_4090_SHARED_MEMORY:
+            raise ValueError(
+                f"Triton packed-bias attention shared memory {est_smem} B exceeds "
+                f"RTX 4090 limit {constants.RTX_4090_SHARED_MEMORY} B"
+            )
 
     if has_res:
         r_codes = sparse_res.codes.contiguous()

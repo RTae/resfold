@@ -6,6 +6,7 @@ Mirrors ``src/kernels/_triton_common.py`` with zero top-level ``cutlass`` or
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import importlib
@@ -200,6 +201,36 @@ def _aot_cache_id(
     return digest, f"rf_{digest[:24]}"
 
 
+def make_aligned_smem_struct(words: int):
+    """Build a 128-byte aligned Int32 shared-memory container struct of ``words`` elements."""
+    import cutlass
+    import cutlass.cute as cute
+
+    n_words = int(words)
+
+    @cute.struct
+    class _AlignedSmem:
+        buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, n_words], 128]
+
+    return _AlignedSmem
+
+
+def _normalize_cuda_device(device) -> torch.device | None:
+    if device is None:
+        return None
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", int(torch.cuda.current_device()))
+    return dev
+
+
+def check_same_device(ref: torch.Tensor, **others: torch.Tensor | None) -> None:
+    """Raise ValueError when any non-None tensor does not live on ``ref.device``."""
+    for name, tensor in others.items():
+        if tensor is not None and tensor.device != ref.device:
+            raise ValueError(f"{name} must be on {ref.device}, got {tensor.device}")
+
+
 def raw_cuda_stream(device) -> int:
     """Return raw integer CUDA stream handle on ``device`` without constructing wrapper objects."""
     dev = device if isinstance(device, torch.device) else torch.device(device)
@@ -355,37 +386,65 @@ class _FastCuteCallable:
                 raise RuntimeError(f"CuTe kernel launch failed with CUDA error code {rc}")
 
 
-def launch_compiled(cache: dict, key: tuple, builder_fn: Callable[[], Any], fmt: str, *raw_args: Any) -> None:
+def _cuda_device_context(device) -> tuple[int | None, torch.device | None, Any]:
+    dev = _normalize_cuda_device(device)
+    if dev is not None and dev.type == "cuda":
+        ctx = torch.cuda.device(dev) if torch.cuda.is_available() else contextlib.nullcontext()
+        return dev.index, dev, ctx
+    return None, None, contextlib.nullcontext()
+
+
+def launch_compiled(
+    cache: dict,
+    key: tuple,
+    builder_fn: Callable[[], Any],
+    fmt: str,
+    *raw_args: Any,
+    device: Any = None,
+) -> None:
     """Lookup/compile a cached CuTe kernel (with AOT ``.o`` disk cache) and invoke via fast C-ABI."""
-    fn = cache.get(key)
+    dev_idx, dev, ctx = _cuda_device_context(device)
+    mem_key = (dev_idx, key)
+    fn = cache.get(mem_key)
     if fn is not None:
-        fn(*raw_args)
+        if dev_idx is not None and torch.cuda.is_available() and torch.cuda.current_device() != dev_idx:
+            with torch.cuda.device(dev):
+                fn(*raw_args)
+        else:
+            fn(*raw_args)
         return
 
     boxed = _box_cute_args(fmt, raw_args)
     tmp_cache: dict = {}
-    compiled = get_compiled(tmp_cache, key, builder_fn, *boxed)
-    fast_enabled = os.environ.get("RESFOLD_CUTE_FAST_LAUNCH", "1").strip().lower() not in {"0", "false", "off", "no"}
-    if fast_enabled and hasattr(compiled, "to") and hasattr(compiled, "generate_execution_args"):
-        fn = _FastCuteCallable(compiled, fmt, boxed, raw_args)
-    else:
+    with ctx:
+        compiled = get_compiled(tmp_cache, key, builder_fn, *boxed, device=device)
+        fast_enabled = os.environ.get("RESFOLD_CUTE_FAST_LAUNCH", "1").strip().lower() not in {"0", "false", "off", "no"}
+        if fast_enabled and hasattr(compiled, "to") and hasattr(compiled, "generate_execution_args"):
+            fn = _FastCuteCallable(compiled, fmt, boxed, raw_args)
+        else:
 
-        def _fallback_call(*ra: Any) -> None:
-            compiled(*_box_cute_args(fmt, ra))
+            def _fallback_call(*ra: Any) -> None:
+                compiled(*_box_cute_args(fmt, ra))
 
-        fn = _fallback_call
-    cache[key] = fn
-    fn(*raw_args)
+            fn = _fallback_call
+        cache[mem_key] = fn
+        fn(*raw_args)
 
 
-def get_compiled(cache: dict, key: tuple, builder_fn: Callable[[], Any], *args):
+def get_compiled(cache: dict, key: tuple, builder_fn: Callable[[], Any], *args, device: Any = None):
     """Lookup, load from AOT binary disk cache, or lazily JIT-compile a ``cute`` kernel."""
-    compiled = cache.get(key)
+    dev_idx, _dev, ctx = _cuda_device_context(device)
+    mem_key = (dev_idx, key)
+    compiled = cache.get(mem_key)
     if compiled is not None:
         return compiled
 
     cache_dir = _resolve_cute_cache_dir()
-    cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+    cap = (
+        torch.cuda.get_device_capability(dev_idx)
+        if (dev_idx is not None and torch.cuda.is_available())
+        else (torch.cuda.get_device_capability() if torch.cuda.is_available() else None)
+    )
     digest = ""
     prefix = ""
     obj_path: Path | None = None
@@ -396,18 +455,20 @@ def get_compiled(cache: dict, key: tuple, builder_fn: Callable[[], Any], *args):
             try:
                 import cutlass.cute as cute
 
-                mod = cute.runtime.load_module(str(obj_path), enable_tvm_ffi=False)
+                with ctx:
+                    mod = cute.runtime.load_module(str(obj_path), enable_tvm_ffi=False)
                 compiled = getattr(mod, prefix)
                 _LOADED_BINARY_MODULES.append(mod)
-                cache[key] = compiled
+                cache[mem_key] = compiled
                 return compiled
             except Exception:
                 compiled = None
 
     import cutlass.cute as cute
 
-    kern = builder_fn()
-    compiled = cute.compile(kern, *args)
+    with ctx:
+        kern = builder_fn()
+        compiled = cute.compile(kern, *args)
 
     if cache_dir is not None and obj_path is not None and hasattr(compiled, "dump_to_object"):
         tmp_path: Path | None = None
@@ -426,5 +487,5 @@ def get_compiled(cache: dict, key: tuple, builder_fn: Callable[[], Any], *args):
                 except OSError:
                     pass
 
-    cache[key] = compiled
+    cache[mem_key] = compiled
     return compiled

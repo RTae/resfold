@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import torch
 
-from src.kernels._cute_common import cute_launcher
+from src.kernels._cute_common import check_same_device, cute_launcher
 from src.kernels._triton_common import triton_launcher
 from src.kernels.constants import LAYER_NORM_EPS
 from src.kernels.primitives import layer_norm, linear
@@ -54,6 +54,7 @@ def layer_norm_linear(x, scale, offset, weight, *, bias=None, out=None, eps=LAYE
         return y if out is None else out.copy_(y)
     if backend not in ("triton", "cute"):
         raise ValueError("backend must be 'torch', 'triton', or 'cute'")
+    check_same_device(x, scale=scale, offset=offset, weight=weight, bias=bias, out=out)
     kernels = cute_launcher("_linear_cute", x) if backend == "cute" else triton_launcher("_linear_triton", x)
     if out is None:
         out = torch.empty(shape, device=x.device, dtype=x.dtype)
@@ -86,6 +87,7 @@ def gated_projection(o, gate, weight, *, residual=None, out=None, backend="torch
         return y if out is None else out.copy_(y)
     if backend not in ("triton", "cute"):
         raise ValueError("backend must be 'torch', 'triton', or 'cute'")
+    check_same_device(o, gate=gate, weight=weight, residual=residual, out=out)
     kernels = cute_launcher("_linear_cute", o) if backend == "cute" else triton_launcher("_linear_triton", o)
     if out is None:
         out = torch.empty(shape, device=o.device, dtype=o.dtype)

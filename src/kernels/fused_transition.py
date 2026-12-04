@@ -14,7 +14,7 @@ float32 accumulation of the output projection.
 
 from __future__ import annotations
 
-from src.kernels._cute_common import cute_launcher
+from src.kernels._cute_common import check_same_device, cute_launcher
 from src.kernels._triton_common import triton_launcher
 from src.kernels.constants import (
     LAYER_NORM_EPS,
@@ -59,6 +59,7 @@ def fused_transition(x, scale, offset, w1, w2, *, activation, eps=LAYER_NORM_EPS
         return x.add_(update) if residual else update
     if backend not in ("triton", "cute"):
         raise ValueError("backend must be 'torch', 'triton', or 'cute'")
+    check_same_device(x, scale=scale, offset=offset, w1=w1, w2=w2)
     kernels = cute_launcher("_transition_cute", x) if backend == "cute" else triton_launcher("_transition_triton", x)
     lead = x.shape[:-1]
     flat = x.reshape(-1, c)

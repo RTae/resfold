@@ -22,14 +22,19 @@ def _row_offsets(rows, INNER, s_outer, s_inner):
 
 @triton.jit
 def _normalized_chunk(X, x_off, row_ok, SCALE, OFFSET, mean, inv, c0, sxc,
-                      C: tl.constexpr, BLOCK_C: tl.constexpr, DTYPE: tl.constexpr):
+                      C: tl.constexpr, BLOCK_C: tl.constexpr, DTYPE: tl.constexpr,
+                      HAS_SCALE: tl.constexpr, HAS_OFFSET: tl.constexpr):
     cc = c0 + tl.arange(0, BLOCK_C)
     c_ok = cc < C
     x = tl.load(X + x_off[:, None] + cc[None, :] * sxc, mask=row_ok[:, None] & c_ok[None, :],
                 other=0.0).to(tl.float32)
-    scale = tl.load(SCALE + cc, mask=c_ok, other=0.0)
-    offset = tl.load(OFFSET + cc, mask=c_ok, other=0.0)
-    xn = (inv[:, None] * scale[None, :]) * (x - mean[:, None]) + offset[None, :]
+    xn = inv[:, None] * (x - mean[:, None])
+    if HAS_SCALE:
+        scale = tl.load(SCALE + cc, mask=c_ok, other=0.0)
+        xn = xn * scale[None, :]
+    if HAS_OFFSET:
+        offset = tl.load(OFFSET + cc, mask=c_ok, other=0.0)
+        xn = xn + offset[None, :]
     return tl.where(c_ok[None, :], xn, 0.0).to(DTYPE)
 
 
@@ -37,6 +42,7 @@ def _normalized_chunk(X, x_off, row_ok, SCALE, OFFSET, mean, inv, c0, sxc,
 def _ln_linear_kernel(X, SCALE, OFFSET, W, BIAS, OUT, M, INNER, NOUT, eps,
                       sxo, sxi, sxc, swk, swn, soo, soi, son,
                       C: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                      HAS_SCALE: tl.constexpr, HAS_OFFSET: tl.constexpr,
                       HAS_BIAS: tl.constexpr, FAST_VAR: tl.constexpr, IEEE: tl.constexpr):
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     row_ok = rows < M
@@ -66,7 +72,8 @@ def _ln_linear_kernel(X, SCALE, OFFSET, W, BIAS, OUT, M, INNER, NOUT, eps,
     inv = tl.rsqrt(var + eps)
     if C <= BLOCK_C:
         # Narrow rows: one normalized tile feeds every output block.
-        xn = _normalized_chunk(X, x_off, row_ok, SCALE, OFFSET, mean, inv, 0, sxc, C, BLOCK_C, W.dtype.element_ty)
+        xn = _normalized_chunk(X, x_off, row_ok, SCALE, OFFSET, mean, inv, 0, sxc, C, BLOCK_C, W.dtype.element_ty,
+                               HAS_SCALE=HAS_SCALE, HAS_OFFSET=HAS_OFFSET)
     for n0 in range(0, NOUT, BLOCK_N):
         nn = n0 + tl.arange(0, BLOCK_N)
         n_ok = nn < NOUT
@@ -75,7 +82,7 @@ def _ln_linear_kernel(X, SCALE, OFFSET, W, BIAS, OUT, M, INNER, NOUT, eps,
             cc = c0 + tl.arange(0, BLOCK_C)
             if C > BLOCK_C:
                 xn = _normalized_chunk(X, x_off, row_ok, SCALE, OFFSET, mean, inv, c0, sxc, C, BLOCK_C,
-                                       W.dtype.element_ty)
+                                       W.dtype.element_ty, HAS_SCALE=HAS_SCALE, HAS_OFFSET=HAS_OFFSET)
             w = tl.load(W + cc[:, None] * swk + nn[None, :] * swn, mask=(cc < C)[:, None] & n_ok[None, :],
                         other=0.0)
             if IEEE:
@@ -152,10 +159,14 @@ def ln_linear(x, scale, offset, weight, bias, out, eps, fast_variance, block_m=c
     block_m, block_n, num_stages = fp32_launch(x.dtype, block_m, block_n)
     block_n = max(constants.DOT_MIN_SIZE, min(block_n, triton.next_power_of_2(n_out)))
     m = a * b
-    args = (x, scale.float().contiguous(), offset.float().contiguous(), weight,
-            bias if bias is not None else weight, out, m, b, n_out, float(eps),
+    scale_arg = scale.float().contiguous() if scale is not None else x
+    offset_arg = offset.float().contiguous() if offset is not None else x
+    bias_arg = bias.contiguous() if bias is not None else weight
+    args = (x, scale_arg, offset_arg, weight,
+            bias_arg, out, m, b, n_out, float(eps),
             x.stride(0), x.stride(1), x.stride(2), *weight.stride(), out.stride(0), out.stride(1), out.stride(2))
-    kwargs = dict(C=c, BLOCK_C=block_c, BLOCK_M=block_m, BLOCK_N=block_n, HAS_BIAS=bias is not None,
+    kwargs = dict(C=c, BLOCK_C=block_c, BLOCK_M=block_m, BLOCK_N=block_n,
+                  HAS_SCALE=scale is not None, HAS_OFFSET=offset is not None, HAS_BIAS=bias is not None,
                   FAST_VAR=fast_variance, IEEE=x.dtype == torch.float32, num_warps=num_warps, num_stages=num_stages)
     launch_kernel(_ln_linear_kernel, (triton.cdiv(m, block_m),), x.device, *args, **kwargs)
     return out

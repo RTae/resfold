@@ -14,7 +14,14 @@ import cutlass.utils as utils
 import torch
 
 from src.kernels import constants
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
+from src.kernels._cute_common import (
+    DTYPE_FP32,
+    ceil_div,
+    dtype_code,
+    launch_compiled,
+    make_aligned_smem_struct,
+    raw_cuda_stream,
+)
 from src.kernels._cute_dsl_primitives import (
     abs_f32,
     clamp_f32,
@@ -62,14 +69,6 @@ _NEGINF_BITS = -8388608  # 0xFF800000 (-inf in signed int32)
 _POSINF_BITS = 2139095040  # 0x7F800000 (+inf)
 _SM90_QUERY_TILE = 128
 _SM90_KEY_TILE = 128
-
-
-def _make_flash_smem(words: int):
-    @cute.struct
-    class _FlashSmem:
-        buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, words], 128]
-
-    return _FlashSmem
 
 
 @cute.jit
@@ -551,6 +550,7 @@ class _FlashFwd16Kernel:
         self.threads = self.bq * 2
         self.vec_mask = bool(vec_mask)
         self.bias_bytes = 4 if self.bias_dt == DTYPE_FP32 else 2
+        self.out_bytes = 4 if self.out_dt == DTYPE_FP32 else 2
 
         self.q_in_reg = (self.rows * self.d_tiles) <= 6
         self.bias_stride_f32 = _BK_16 + 4  # 68 floats (for FP32 bias)
@@ -572,6 +572,11 @@ class _FlashFwd16Kernel:
         self.stages = 2 if (can_pipe and two_stage_words <= 25000) else 1
         self.use_pipe = self.stages == 2
         self.words = self.sq_words + self.stages * (self.kv_stage_words + self.sbias_stage_words)
+        if self.words * 4 > constants.RTX_4090_SHARED_MEMORY:
+            raise ValueError(
+                f"CuTe flash attention shared memory {self.words * 4} B exceeds "
+                f"RTX 4090 limit {constants.RTX_4090_SHARED_MEMORY} B (d_pad={self.d_pad}, rows={self.rows})"
+            )
         self.storage = None
 
     @cute.jit
@@ -619,7 +624,7 @@ class _FlashFwd16Kernel:
         grid_y: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_flash_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         self.kernel(
             q_ptr, k_ptr, v_ptr, bias_ptr, mask_ptr, out_ptr,
             B, H, TQ, TK, D, NUM_B, NQ, G, scale, mask_value,
@@ -923,7 +928,7 @@ class _FlashFwd16Kernel:
         for ep_r in cutlass.range_constexpr(self.rows):
             if ep_r < count:
                 ep_br64 = cutlass.Int64(b_base + ep_r)
-                ob = out_ptr + (ep_br64 * so0 + h64 * so1) * cutlass.Int64(2)
+                ob = out_ptr + (ep_br64 * so0 + h64 * so1) * cutlass.Int64(self.out_bytes)
                 lv0 = l_reg[ep_r * 2 + 0]
                 lv1 = l_reg[ep_r * 2 + 1]
                 inv_l0 = cutlass.Float32(cutlass.select_(lv0 > cutlass.Float32(0.0), div_rn_f32(cutlass.Float32(1.0), lv0), 0.0))
@@ -934,7 +939,7 @@ class _FlashFwd16Kernel:
                     d1 = d0 + 1
                     ep_db = ep_acc_base + ep_dj * 4
                     if q_row_lo < TQ:
-                        rptr_lo = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(2)
+                        rptr_lo = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(self.out_bytes)
                         if cutlass.const_expr(self.vec_out):
                             if d0 < D:
                                 st_global_b32(
@@ -943,11 +948,19 @@ class _FlashFwd16Kernel:
                                 )
                         else:
                             if d0 < D:
-                                st_elem_f32(rptr_lo + cutlass.Int64(d0) * so3 * cutlass.Int64(2), acc_o[ep_db + 0] * inv_l0, self.out_dt)
+                                st_elem_f32(
+                                    rptr_lo + cutlass.Int64(d0) * so3 * cutlass.Int64(self.out_bytes),
+                                    acc_o[ep_db + 0] * inv_l0,
+                                    self.out_dt,
+                                )
                             if d1 < D:
-                                st_elem_f32(rptr_lo + cutlass.Int64(d1) * so3 * cutlass.Int64(2), acc_o[ep_db + 1] * inv_l0, self.out_dt)
+                                st_elem_f32(
+                                    rptr_lo + cutlass.Int64(d1) * so3 * cutlass.Int64(self.out_bytes),
+                                    acc_o[ep_db + 1] * inv_l0,
+                                    self.out_dt,
+                                )
                     if q_row_hi < TQ:
-                        rptr_hi = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(2)
+                        rptr_hi = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(self.out_bytes)
                         if cutlass.const_expr(self.vec_out):
                             if d0 < D:
                                 st_global_b32(
@@ -956,9 +969,17 @@ class _FlashFwd16Kernel:
                                 )
                         else:
                             if d0 < D:
-                                st_elem_f32(rptr_hi + cutlass.Int64(d0) * so3 * cutlass.Int64(2), acc_o[ep_db + 2] * inv_l1, self.out_dt)
+                                st_elem_f32(
+                                    rptr_hi + cutlass.Int64(d0) * so3 * cutlass.Int64(self.out_bytes),
+                                    acc_o[ep_db + 2] * inv_l1,
+                                    self.out_dt,
+                                )
                             if d1 < D:
-                                st_elem_f32(rptr_hi + cutlass.Int64(d1) * so3 * cutlass.Int64(2), acc_o[ep_db + 3] * inv_l1, self.out_dt)
+                                st_elem_f32(
+                                    rptr_hi + cutlass.Int64(d1) * so3 * cutlass.Int64(self.out_bytes),
+                                    acc_o[ep_db + 3] * inv_l1,
+                                    self.out_dt,
+                                )
 
 
 class _FlashFwd32Kernel:
@@ -973,8 +994,11 @@ class _FlashFwd32Kernel:
         has_mask: bool,
         additive: bool,
         grouped: bool,
+        out_dt: int = DTYPE_FP32,
     ):
         self.bias_dt = int(bias_dt)
+        self.out_dt = int(out_dt)
+        self.out_bytes = 4 if self.out_dt == DTYPE_FP32 else 2
         self.d_tiles = int(d_tiles)
         self.d_pad = self.d_tiles * 16
         self.allow_tf32 = bool(allow_tf32)
@@ -994,6 +1018,11 @@ class _FlashFwd32Kernel:
         skv_words = sk_words if sk_words >= sv_words else sv_words
         sp_words = (_BQ * (_BK_32 + 4)) if self.allow_tf32 else 0  # sP for TF32 P @ V mma_m16n8k8
         self.words = sq_words + skv_words + sp_words + 64
+        if self.words * 4 > constants.RTX_4090_SHARED_MEMORY:
+            raise ValueError(
+                f"CuTe FP32 flash attention shared memory {self.words * 4} B exceeds "
+                f"RTX 4090 limit {constants.RTX_4090_SHARED_MEMORY} B (d_pad={self.d_pad})"
+            )
         self.storage = None
 
     @cute.jit
@@ -1040,7 +1069,7 @@ class _FlashFwd32Kernel:
         grid_y: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_flash_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         self.kernel(
             q_ptr, k_ptr, v_ptr, bias_ptr, mask_ptr, out_ptr,
             H, TQ, TK, D, NUM_B, NQ, G, scale, mask_value,
@@ -1142,7 +1171,7 @@ class _FlashFwd32Kernel:
         vb = v_ptr + (b64 * sv0 + h64 * sv1) * cutlass.Int64(4)
         bb = bias_ptr + (b64 * sb0 + h64 * sb1) * cutlass.Int64(self.bias_bytes)
         mb = mask_ptr + b64 * sm0
-        ob = out_ptr + (b64 * so0 + h64 * so1) * cutlass.Int64(4)
+        ob = out_ptr + (b64 * so0 + h64 * so1) * cutlass.Int64(self.out_bytes)
 
         m_prev0 = neg_inf
         m_prev1 = neg_inf
@@ -1419,17 +1448,33 @@ class _FlashFwd32Kernel:
             ep_d1 = ep_d0 + 1
             ep_db = ep_dj * 4
             if q_row_lo < TQ:
-                rptr_lo = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(4)
+                rptr_lo = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(self.out_bytes)
                 if ep_d0 < D:
-                    st_elem_f32(rptr_lo + cutlass.Int64(ep_d0) * so3 * cutlass.Int64(4), acc_o[ep_db + 0] * inv_l0, DTYPE_FP32)
+                    st_elem_f32(
+                        rptr_lo + cutlass.Int64(ep_d0) * so3 * cutlass.Int64(self.out_bytes),
+                        acc_o[ep_db + 0] * inv_l0,
+                        self.out_dt,
+                    )
                 if ep_d1 < D:
-                    st_elem_f32(rptr_lo + cutlass.Int64(ep_d1) * so3 * cutlass.Int64(4), acc_o[ep_db + 1] * inv_l0, DTYPE_FP32)
+                    st_elem_f32(
+                        rptr_lo + cutlass.Int64(ep_d1) * so3 * cutlass.Int64(self.out_bytes),
+                        acc_o[ep_db + 1] * inv_l0,
+                        self.out_dt,
+                    )
             if q_row_hi < TQ:
-                rptr_hi = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(4)
+                rptr_hi = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(self.out_bytes)
                 if ep_d0 < D:
-                    st_elem_f32(rptr_hi + cutlass.Int64(ep_d0) * so3 * cutlass.Int64(4), acc_o[ep_db + 2] * inv_l1, DTYPE_FP32)
+                    st_elem_f32(
+                        rptr_hi + cutlass.Int64(ep_d0) * so3 * cutlass.Int64(self.out_bytes),
+                        acc_o[ep_db + 2] * inv_l1,
+                        self.out_dt,
+                    )
                 if ep_d1 < D:
-                    st_elem_f32(rptr_hi + cutlass.Int64(ep_d1) * so3 * cutlass.Int64(4), acc_o[ep_db + 3] * inv_l1, DTYPE_FP32)
+                    st_elem_f32(
+                        rptr_hi + cutlass.Int64(ep_d1) * so3 * cutlass.Int64(self.out_bytes),
+                        acc_o[ep_db + 3] * inv_l1,
+                        self.out_dt,
+                    )
 
 
 class _StageBiasFp16CuteKernel:
@@ -1662,11 +1707,13 @@ def launch(
     stream = raw_cuda_stream(q.device)
 
     if in_dt == DTYPE_FP32:
-        key = ("flash32", bias_dt, d_tiles, bool(allow_tf32), has_bias, has_mask, bool(additive), grouped)
+        key = ("flash32", bias_dt, out_dt, d_tiles, bool(allow_tf32), has_bias, has_mask, bool(additive), grouped)
         launch_compiled(
             _COMPILED_FLASH,
             key,
-            lambda: _FlashFwd32Kernel(bias_dt, d_tiles, bool(allow_tf32), has_bias, has_mask, bool(additive), grouped),
+            lambda: _FlashFwd32Kernel(
+                bias_dt, d_tiles, bool(allow_tf32), has_bias, has_mask, bool(additive), grouped, out_dt=out_dt
+            ),
             "qqqqqqiiiiiiiffqqqqqqqqqqqqqqqqqqqqqqiiQ",
             q.data_ptr(),
             k.data_ptr(),
@@ -1708,6 +1755,7 @@ def launch(
             grid_x,
             grid_y,
             stream,
+            device=q.device,
         )
         return out
 
@@ -1734,7 +1782,8 @@ def launch(
         and _is_16b_4d(bias)
     )
     vec_out = (
-        (out.stride(3) == 1)
+        (out_dt != DTYPE_FP32)
+        and (out.stride(3) == 1)
         and ((out.data_ptr() % 4) == 0)
         and ((out.stride(0) * 2) % 4 == 0)
         and ((out.stride(1) * 2) % 4 == 0)
@@ -1822,6 +1871,7 @@ def launch(
         grid_x,
         grid_y,
         stream,
+        device=q.device,
     )
     return out
 
@@ -1864,5 +1914,6 @@ def stage_bias_fp16(
         grid_x,
         grid_y,
         stream,
+        device=staged.device,
     )
     return staged

@@ -212,3 +212,17 @@ RESIDUAL_PAIR_SCALE_FLOOR_LO = 1e-8
 RESIDUAL_PAIR_AMAX_FLOOR_MXFP8 = 1e-12
 # Pairs processed per Triton program along flattened [D0 * D1].
 RESIDUAL_PAIR_BLOCK_P = 32
+
+
+def trimul_chunked(c: int) -> bool:
+    """Whether triangle multiplication of ``c`` channels uses chunked kernels."""
+    if c < 1:
+        raise ValueError(f"triangle multiplication C must be positive, got {c}")
+    chunk = TRIMUL_CHANNEL_CHUNK
+    if c > chunk:
+        if c % chunk:
+            raise ValueError(f"the triangle multiplication's C above {chunk} must be a multiple of {chunk}, got {c}")
+        return True
+    if c & (c - 1):
+        raise ValueError(f"the triangle multiplication's C up to {chunk} must be a power of two, got {c}")
+    return False

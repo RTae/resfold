@@ -190,7 +190,8 @@ def launch(x, scale, offset, w1, w2, swish, eps, fast_variance, block_m, block_i
         cap = constants.FP32_MAX_BLOCK
         block_m, block_i, block_c = min(block_m, cap), min(block_i, cap), min(block_c, cap)
         num_stages = constants.FP32_NUM_STAGES
-    if c <= constants.TRANSITION_RESIDENT_MAX_C:
+    resident_max_c = 128 if x.dtype == torch.float32 else constants.TRANSITION_RESIDENT_MAX_C
+    if c <= resident_max_c:
         out = x if residual else torch.empty((m, c), device=x.device, dtype=x.dtype)
         scale_arg = scale.float().contiguous() if scale is not None else x
         offset_arg = offset.float().contiguous() if offset is not None else x

@@ -13,7 +13,14 @@ import cutlass.utils as utils
 import torch
 
 from src.kernels import constants
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
+from src.kernels._cute_common import (
+    DTYPE_FP32,
+    ceil_div,
+    dtype_code,
+    launch_compiled,
+    make_aligned_smem_struct,
+    raw_cuda_stream,
+)
 from src.kernels._cute_dsl_primitives import (
     cp_async_cg_16_pred,
     cp_async_commit,
@@ -111,26 +118,6 @@ _EPI_WORDS_32_STREAM = 128 + 2 * (_BM_32 * _SX_STREAM_F32_STRIDE) + 2 * (_BK_32 
 
 def _as_f32_contig(t: torch.Tensor) -> torch.Tensor:
     return t if (t.dtype == torch.float32 and t.is_contiguous()) else t.float().contiguous()
-
-
-def _trimul_chunked(c: int) -> bool:
-    """Validate triangle multiplication channel count without importing Triton."""
-    if c <= constants.TRIMUL_CHANNEL_CHUNK:
-        if c < 1 or (c & (c - 1)):
-            raise ValueError(f"C at most {constants.TRIMUL_CHANNEL_CHUNK} must be a power of 2, got {c}")
-        return False
-    if c % constants.TRIMUL_CHANNEL_CHUNK:
-        raise ValueError(f"C above {constants.TRIMUL_CHANNEL_CHUNK} must be a multiple of "
-                         f"{constants.TRIMUL_CHANNEL_CHUNK}, got {c}")
-    return True
-
-
-def _make_tm_smem(words: int):
-    @cute.struct
-    class _TrimulSmem:
-        buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, words], 128]
-
-    return _TrimulSmem
 
 
 @cute.jit
@@ -726,7 +713,7 @@ class _TrimulProjectKernel:
         grid_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_tm_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         if cutlass.const_expr(self.is_fp32):
             self.kernel_fp32(
                 x_ptr, sc_ptr, of_ptr, glu_ptr, mask_ptr, out_ptr,
@@ -1411,7 +1398,7 @@ class _TrimulContractKernel:
         grid_x: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_tm_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         if cutlass.const_expr(self.is_fp32):
             self.kernel_fp32(
                 a_ptr, b_ptr, out_ptr, M, N, K,
@@ -2293,7 +2280,7 @@ class _TrimulEpilogueKernel:
         grid_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_tm_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         if cutlass.const_expr(self.is_fp32):
             self.kernel_fp32(
                 cij_ptr, x_ptr, lsc_ptr, lof_ptr, csc_ptr, cof_ptr, wo_ptr, wg_ptr, out_ptr,
@@ -2905,7 +2892,7 @@ def project(
     del block_m, block_n, num_warps
     a, b, c = (int(v) for v in x.shape)
     n_out = int(glu.shape[2])
-    chunked = _trimul_chunked(c)
+    chunked = constants.trimul_chunked(c)
     m = a * b
     if out is None:
         out = torch.empty((n_out, m), device=x.device, dtype=x.dtype)
@@ -2995,6 +2982,7 @@ def project(
         out.stride(1),
         grid_m,
         stream,
+        device=out.device,
     )
     return out
 
@@ -3005,8 +2993,14 @@ def contract(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None) 
     n = int(b.shape[2])
     if tuple(b.shape[:2]) != (z, k):
         raise ValueError(f"a {tuple(a.shape)} and b {tuple(b.shape)} do not chain")
+    if a.dtype != b.dtype:
+        raise TypeError(f"a and b must have identical dtype, got {a.dtype} and {b.dtype}")
+    if a.device != b.device:
+        raise ValueError(f"a and b must be on the same device, got {a.device} and {b.device}")
     if out is None:
         out = torch.empty((z, m, n), device=a.device, dtype=a.dtype)
+    elif out.device != a.device:
+        raise ValueError(f"out must be on {a.device}, got {out.device}")
     if z == 0 or m == 0 or n == 0:
         return out
 
@@ -3040,6 +3034,7 @@ def contract(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None) 
 
     vec_out = (
         (not is_fp32)
+        and (out_dt != DTYPE_FP32)
         and (out.stride(2) == 1)
         and ((out.data_ptr() % 4) == 0)
         and ((out.stride(0) * 2) % 4 == 0)
@@ -3080,6 +3075,7 @@ def contract(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None) 
         num_n,
         grid_x,
         stream,
+        device=out.device,
     )
     return out
 
@@ -3105,7 +3101,7 @@ def epilogue(
     del block_m, block_n, num_warps
     c, m = (int(v) for v in cij.shape)
     a, b = int(x.shape[0]), int(x.shape[1])
-    chunked = _trimul_chunked(c)
+    chunked = constants.trimul_chunked(c)
     if cij.stride(1) != 1:
         raise ValueError("cij must be contiguous along its rows (stride(1) == 1)")
     if m == 0 or c == 0:
@@ -3224,6 +3220,7 @@ def epilogue(
             out_rows.stride(2),
             grid_m,
             stream,
+            device=out_rows.device,
         )
 
     if not (chunked and out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()):

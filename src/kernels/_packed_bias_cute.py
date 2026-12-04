@@ -22,6 +22,7 @@ from src.kernels._cute_common import (
     ceil_div,
     dtype_code,
     launch_compiled,
+    make_aligned_smem_struct,
     raw_cuda_stream,
 )
 from src.kernels._cute_dsl_primitives import (
@@ -79,14 +80,6 @@ _BK = 64
 _BK_32 = 32
 _NEGINF_BITS = -8388608  # 0xFF800000
 _POSINF_BITS = 2139095040  # 0x7F800000
-
-
-def _make_pb_smem(words: int):
-    @cute.struct
-    class _PbSmem:
-        buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, words], 128]
-
-    return _PbSmem
 
 
 # ------------------------------------------------------------------ Row-band packers
@@ -846,7 +839,7 @@ class _PackedBiasFwd16Kernel:
         grid_x: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_pb_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         self.kernel(
             q_ptr, k_ptr, v_ptr, mask_ptr, out_ptr,
             bc_ptr, bp0_ptr, bp1_ptr, i4c_ptr, i4s_ptr, ht_ptr, hs_ptr,
@@ -1506,7 +1499,7 @@ class _PackedBiasFwd32Kernel:
         grid_x: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_pb_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         self.kernel(
             q_ptr, k_ptr, v_ptr, mask_ptr, out_ptr,
             bc_ptr, bp0_ptr, bp1_ptr, i4c_ptr, i4s_ptr, ht_ptr, hs_ptr,
@@ -2071,6 +2064,7 @@ def launch_pack_int4_rows(
         grid_x,
         ng,
         stream,
+        device=bias_rows.device,
     )
 
 
@@ -2143,6 +2137,7 @@ def launch_pack_u2max_and_residual_rows(
         grid_x,
         ng,
         stream,
+        device=bias_rows.device,
     )
 
 
@@ -2367,6 +2362,7 @@ def launch_attention(
             ),
             "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqiiiiiiiiffiiQ",
             *pb32_args,
+            device=out.device,
         )
         return out
 
@@ -2417,5 +2413,6 @@ def launch_attention(
         ),
         "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqiiiiiiiiffiQ",
         *common_args,
+        device=out.device,
     )
     return out

@@ -84,7 +84,7 @@ KERNEL_CONSTANTS = {
 }
 
 
-@pytest.mark.parametrize("name", [pytest.param("RTX_4090_SHARED_MEMORY", id="RTX_4090_SHARED_MEMORY")])
+@pytest.mark.parametrize("name", sorted(KERNEL_CONSTANTS))
 def test_kernel_constant_keeps_its_value(name):
     assert same(getattr(kernel_constants, name), KERNEL_CONSTANTS[name])
 

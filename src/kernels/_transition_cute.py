@@ -13,7 +13,14 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 import torch
 
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
+from src.kernels._cute_common import (
+    DTYPE_FP32,
+    ceil_div,
+    dtype_code,
+    launch_compiled,
+    make_aligned_smem_struct,
+    raw_cuda_stream,
+)
 from src.kernels._cute_dsl_primitives import (
     cp_async_cg_16_pred,
     cp_async_commit,
@@ -76,14 +83,6 @@ _WORDS_16_CACHED_256 = 128 + 8 * _SLAB_WORDS_16 + _WORK_WORDS_16  # 12,416 words
 _WORDS_16_STREAM = 128 + _SLAB_WORDS_16 + _WORK_WORDS_16  # 5,248 words (20,992 B)
 # FP32: 64 + 32*20 + 2*(16*36) + 32*36 + 32*68 = 5184 words (20,736 B)
 _WORDS_32 = 64 + _BM_32 * _SX_STRIDE_32 + 2 * (_BK_32 * _SW1_STRIDE_32) + _BM_32 * _SH_STRIDE_32 + _BI_32 * _SW2_STRIDE_32
-
-
-def _make_trans_smem(words: int):
-    @cute.struct
-    class _TransSmem:
-        buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, words], 128]
-
-    return _TransSmem
 
 
 @cute.jit
@@ -759,7 +758,7 @@ class _TransitionKernel:
         grid_n: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        self.storage = _make_trans_smem(self.words)
+        self.storage = make_aligned_smem_struct(self.words)
         if cutlass.const_expr(self.is_fp32):
             self.kernel_fp32(
                 x_ptr,
@@ -1466,6 +1465,7 @@ def launch(
         grid_m,
         grid_n,
         stream,
+        device=out.device,
     )
 
     if residual and grid_n > 1:
