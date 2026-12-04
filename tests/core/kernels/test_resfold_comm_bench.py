@@ -115,3 +115,22 @@ def test_build_e2e_summary_projects_blocks_and_waits():
     assert hm["trunk_quant_s_R"] == pytest.approx(scale * 0.005, abs=1e-3)
     assert hm["diff_cpu_pack_s_R"] == pytest.approx(0.4, abs=1e-3)
     assert hm["e2e_pcie_gib_R"] == pytest.approx(scale * 0.0625 + 1.2, abs=1e-3)
+
+
+def test_nvidia_smi_target_maps_sf_card_bus_and_cuda_visible_devices(monkeypatch):
+    monkeypatch.setenv("SF_CARD_BUS", "00000000:38:00.0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,3")
+    assert cb._nvidia_smi_target(0) == "00000000:38:00.0"
+    assert cb._nvidia_smi_target(1) == "3"
+
+    monkeypatch.delenv("SF_CARD_BUS", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,3")
+    assert cb._nvidia_smi_target(0) == "1"
+    assert cb._nvidia_smi_target(1) == "3"
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-abc")
+    assert cb._nvidia_smi_target(0) == "GPU-abc"
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert cb._nvidia_smi_target(0) == "0"
+    assert cb._nvidia_smi_target(2) == "2"

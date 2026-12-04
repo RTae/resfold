@@ -155,6 +155,17 @@ def _cleanup_cuda(device: torch.device) -> None:
         torch.cuda.empty_cache()
 
 
+def _nvidia_smi_target(idx: int) -> str:
+    """Resolve PyTorch local device index to the physical nvidia-smi GPU selector."""
+    card_bus = os.environ.get("SF_CARD_BUS", "").strip()
+    if idx == 0 and card_bus:
+        return card_bus
+    visible = [tok.strip() for tok in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if tok.strip()]
+    if 0 <= idx < len(visible):
+        return visible[idx]
+    return str(idx)
+
+
 def _nvidia_smi_hw(device: torch.device) -> dict[str, Any]:
     if device.type != "cuda":
         return {
@@ -183,7 +194,7 @@ def _nvidia_smi_hw(device: torch.device) -> dict[str, Any]:
     try:
         q = "pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max"
         out = subprocess.run(
-            ["nvidia-smi", "-i", str(idx), f"--query-gpu={q}", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "-i", _nvidia_smi_target(idx), f"--query-gpu={q}", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
             check=True,
