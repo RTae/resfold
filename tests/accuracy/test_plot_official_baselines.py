@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[2]
 AUDITED_JSON = REPO / "benchmarks" / "result-data" / "official_baselines_pro6000_9real.json"
 
 
-def test_plot_official_baselines_writes_png_and_header_free_pdf(tmp_path, capsys):
+def test_plot_official_baselines_writes_five_png_and_header_free_pdf(tmp_path, capsys):
     doc = pb.load_data(AUDITED_JSON)
     assert len(doc["rows"]) == 45
     # Memory counters remain strictly separated between AF3 (XLA) and PyTorch runtimes.
@@ -51,14 +51,14 @@ def test_plot_official_baselines_writes_png_and_header_free_pdf(tmp_path, capsys
     ):
         assert expected in stdout
 
-    png = tmp_path / "fig-official-baselines-pro6000.png"
-    pdf = tmp_path / "fig-official-baselines-pro6000.pdf"
-    assert png.is_file() and png.stat().st_size > 30_000
-    assert pdf.is_file() and pdf.stat().st_size > 10_000
-
     pdftotext = shutil.which("pdftotext")
-    if pdftotext:
-        txt = subprocess.run([pdftotext, str(pdf), "-"], capture_output=True, text=True, check=True).stdout
-        assert "Official five-model baselines on RTX PRO 6000" not in txt
-        assert "Ceilings [fit, OOM)" not in txt
-        assert "Never ratio XLA to PyTorch" not in txt
+    for stem in pb.STEMS:
+        png = tmp_path / f"{stem}.png"
+        pdf = tmp_path / f"{stem}.pdf"
+        assert png.is_file() and png.stat().st_size > 20_000, f"missing or tiny {png}"
+        assert pdf.is_file() and pdf.stat().st_size > 8_000, f"missing or tiny {pdf}"
+        if pdftotext:
+            txt = subprocess.run([pdftotext, str(pdf), "-"], capture_output=True, text=True, check=True).stdout
+            assert pb.TITLES[stem] not in txt, f"header leaked into {pdf}"
+            assert "95.0 GiB usable" not in txt, f"subtitle leaked into {pdf}"
+            assert "Never ratio XLA" not in txt, f"footnote leaked into {pdf}"
