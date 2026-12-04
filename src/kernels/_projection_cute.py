@@ -153,13 +153,13 @@ class _ProjectionKernel:
                 k = k0 + mk
                 val = cutlass.Float32(0.0)
                 if m < M and k < K:
-                    m64 = cutlass.Int64(m)
-                    outer = m64 // inner64
-                    inner = m64 - outer * inner64
-                    ptr = x_ptr + (
-                        outer * x_s0 + inner * x_s1 + cutlass.Int64(k) * x_s2
+                    x_m64 = cutlass.Int64(m)
+                    x_outer = x_m64 // inner64
+                    x_inner = x_m64 - x_outer * inner64
+                    x_lptr = x_ptr + (
+                        x_outer * x_s0 + x_inner * x_s1 + cutlass.Int64(k) * x_s2
                     ) * cutlass.Int64(self.x_elem_bytes)
-                    val = ld_elem_f32(ptr, self.x_dt)
+                    val = ld_elem_f32(x_lptr, self.x_dt)
                 st_shared_f32(sx_u32 + (mr * _SX_STRIDE + mk) * 4, val)
 
             # Load W[k, n] tile [32, 16] into shared memory (4 elements per thread)
@@ -171,8 +171,8 @@ class _ProjectionKernel:
                 n = n0 + nr
                 val = cutlass.Float32(0.0)
                 if k < K and n < Nout:
-                    ptr = w_ptr + (cutlass.Int64(k) * w_s0 + cutlass.Int64(n) * w_s1) * cutlass.Int64(4)
-                    val = ld_global_f32(ptr)
+                    w_lptr = w_ptr + (cutlass.Int64(k) * w_s0 + cutlass.Int64(n) * w_s1) * cutlass.Int64(4)
+                    val = ld_global_f32(w_lptr)
                 if cutlass.const_expr(self.allow_tf32):
                     st_shared_f32(sw_u32 + (nr * _SW_STRIDE_TF32 + nk) * 4, val)
                 else:
@@ -181,23 +181,23 @@ class _ProjectionKernel:
             cute.arch.sync_threads()
 
             if cutlass.const_expr(self.allow_tf32):
-                gid = lane >> 2
-                tid = lane & 3
+                k_gid = lane >> 2
+                k_tid = lane & 3
                 sx_w = sx_u32 + (warp * 16 * _SX_STRIDE) * 4
                 for kk_idx in cutlass.range_constexpr(4):
                     kk = kk_idx * 8
-                    r0_off = (gid * _SX_STRIDE + kk + tid) * 4
-                    r1_off = ((gid + 8) * _SX_STRIDE + kk + tid) * 4
+                    r0_off = (k_gid * _SX_STRIDE + kk + k_tid) * 4
+                    r1_off = ((k_gid + 8) * _SX_STRIDE + kk + k_tid) * 4
                     a0 = f32_to_tf32_bits(ld_shared_f32(sx_w + r0_off))
                     a1 = f32_to_tf32_bits(ld_shared_f32(sx_w + r1_off))
                     a2 = f32_to_tf32_bits(ld_shared_f32(sx_w + r0_off + 16))
                     a3 = f32_to_tf32_bits(ld_shared_f32(sx_w + r1_off + 16))
-                    for j in cutlass.range_constexpr(2):
-                        n_off = j * 8
-                        w0_off = ((n_off + gid) * _SW_STRIDE_TF32 + kk + tid) * 4
+                    for k_j in cutlass.range_constexpr(2):
+                        n_off = k_j * 8
+                        w0_off = ((n_off + k_gid) * _SW_STRIDE_TF32 + kk + k_tid) * 4
                         b0 = f32_to_tf32_bits(ld_shared_f32(sw_u32 + w0_off))
                         b1 = f32_to_tf32_bits(ld_shared_f32(sw_u32 + w0_off + 16))
-                        base = j * 4
+                        k_base = k_j * 4
                         d0, d1, d2, d3 = mma_m16n8k8_tf32_f32(
                             a0,
                             a1,
@@ -205,24 +205,24 @@ class _ProjectionKernel:
                             a3,
                             b0,
                             b1,
-                            acc[base + 0],
-                            acc[base + 1],
-                            acc[base + 2],
-                            acc[base + 3],
+                            acc[k_base + 0],
+                            acc[k_base + 1],
+                            acc[k_base + 2],
+                            acc[k_base + 3],
                         )
-                        acc[base + 0] = d0
-                        acc[base + 1] = d1
-                        acc[base + 2] = d2
-                        acc[base + 3] = d3
+                        acc[k_base + 0] = d0
+                        acc[k_base + 1] = d1
+                        acc[k_base + 2] = d2
+                        acc[k_base + 3] = d3
             else:
-                tr = lane >> 2
-                tc = lane & 3
-                col_base = tc * 4
-                r_lo_loc = warp * 16 + tr
+                k_tr = lane >> 2
+                k_tc = lane & 3
+                k_col_base = k_tc * 4
+                r_lo_loc = warp * 16 + k_tr
                 r_hi_loc = r_lo_loc + 8
                 sx_lo = sx_u32 + (r_lo_loc * _SX_STRIDE) * 4
                 sx_hi = sx_u32 + (r_hi_loc * _SX_STRIDE) * 4
-                sw_c = sw_u32 + col_base * 4
+                sw_c = sw_u32 + k_col_base * 4
                 for kk in cutlass.range_constexpr(_BK):
                     a_lo = ld_shared_f32(sx_lo + kk * 4)
                     a_hi = ld_shared_f32(sx_hi + kk * 4)
@@ -252,36 +252,36 @@ class _ProjectionKernel:
                 c1 = c0 + 1
                 base = j * 4
                 if r_lo < M:
-                    r64 = cutlass.Int64(r_lo)
-                    outer = r64 // inner64
-                    inner = r64 - outer * inner64
-                    row_ptr = out_ptr + (outer * o_s0 + inner * o_s1) * cutlass.Int64(self.out_elem_bytes)
+                    rlo64 = cutlass.Int64(r_lo)
+                    outer_lo = rlo64 // inner64
+                    inner_lo = rlo64 - outer_lo * inner64
+                    row_lo_ptr = out_ptr + (outer_lo * o_s0 + inner_lo * o_s1) * cutlass.Int64(self.out_elem_bytes)
                     if c0 < Nout:
                         st_elem_f32(
-                            row_ptr + cutlass.Int64(c0) * o_s2 * cutlass.Int64(self.out_elem_bytes),
+                            row_lo_ptr + cutlass.Int64(c0) * o_s2 * cutlass.Int64(self.out_elem_bytes),
                             acc[base + 0],
                             self.out_dt,
                         )
                     if c1 < Nout:
                         st_elem_f32(
-                            row_ptr + cutlass.Int64(c1) * o_s2 * cutlass.Int64(self.out_elem_bytes),
+                            row_lo_ptr + cutlass.Int64(c1) * o_s2 * cutlass.Int64(self.out_elem_bytes),
                             acc[base + 1],
                             self.out_dt,
                         )
                 if r_hi < M:
-                    r64 = cutlass.Int64(r_hi)
-                    outer = r64 // inner64
-                    inner = r64 - outer * inner64
-                    row_ptr = out_ptr + (outer * o_s0 + inner * o_s1) * cutlass.Int64(self.out_elem_bytes)
+                    rhi64 = cutlass.Int64(r_hi)
+                    outer_hi = rhi64 // inner64
+                    inner_hi = rhi64 - outer_hi * inner64
+                    row_hi_ptr = out_ptr + (outer_hi * o_s0 + inner_hi * o_s1) * cutlass.Int64(self.out_elem_bytes)
                     if c0 < Nout:
                         st_elem_f32(
-                            row_ptr + cutlass.Int64(c0) * o_s2 * cutlass.Int64(self.out_elem_bytes),
+                            row_hi_ptr + cutlass.Int64(c0) * o_s2 * cutlass.Int64(self.out_elem_bytes),
                             acc[base + 2],
                             self.out_dt,
                         )
                     if c1 < Nout:
                         st_elem_f32(
-                            row_ptr + cutlass.Int64(c1) * o_s2 * cutlass.Int64(self.out_elem_bytes),
+                            row_hi_ptr + cutlass.Int64(c1) * o_s2 * cutlass.Int64(self.out_elem_bytes),
                             acc[base + 3],
                             self.out_dt,
                         )
@@ -289,32 +289,32 @@ class _ProjectionKernel:
             tr = lane >> 2
             tc = lane & 3
             col_base = n0 + tc * 4
-            r_lo = m0 + warp * 16 + tr
-            r_hi = r_lo + 8
-            if r_lo < M:
-                r64 = cutlass.Int64(r_lo)
-                outer = r64 // inner64
-                inner = r64 - outer * inner64
-                row_ptr = out_ptr + (outer * o_s0 + inner * o_s1) * cutlass.Int64(self.out_elem_bytes)
-                for c_off in cutlass.range_constexpr(4):
-                    col = col_base + c_off
-                    if col < Nout:
+            r_lo_ie = m0 + warp * 16 + tr
+            r_hi_ie = r_lo_ie + 8
+            if r_lo_ie < M:
+                ie_rlo64 = cutlass.Int64(r_lo_ie)
+                ie_outer_lo = ie_rlo64 // inner64
+                ie_inner_lo = ie_rlo64 - ie_outer_lo * inner64
+                ie_row_lo_ptr = out_ptr + (ie_outer_lo * o_s0 + ie_inner_lo * o_s1) * cutlass.Int64(self.out_elem_bytes)
+                for c_off_lo in cutlass.range_constexpr(4):
+                    col_lo = col_base + c_off_lo
+                    if col_lo < Nout:
                         st_elem_f32(
-                            row_ptr + cutlass.Int64(col) * o_s2 * cutlass.Int64(self.out_elem_bytes),
-                            acc[c_off],
+                            ie_row_lo_ptr + cutlass.Int64(col_lo) * o_s2 * cutlass.Int64(self.out_elem_bytes),
+                            acc[c_off_lo],
                             self.out_dt,
                         )
-            if r_hi < M:
-                r64 = cutlass.Int64(r_hi)
-                outer = r64 // inner64
-                inner = r64 - outer * inner64
-                row_ptr = out_ptr + (outer * o_s0 + inner * o_s1) * cutlass.Int64(self.out_elem_bytes)
-                for c_off in cutlass.range_constexpr(4):
-                    col = col_base + c_off
-                    if col < Nout:
+            if r_hi_ie < M:
+                ie_rhi64 = cutlass.Int64(r_hi_ie)
+                ie_outer_hi = ie_rhi64 // inner64
+                ie_inner_hi = ie_rhi64 - ie_outer_hi * inner64
+                ie_row_hi_ptr = out_ptr + (ie_outer_hi * o_s0 + ie_inner_hi * o_s1) * cutlass.Int64(self.out_elem_bytes)
+                for c_off_hi in cutlass.range_constexpr(4):
+                    col_hi = col_base + c_off_hi
+                    if col_hi < Nout:
                         st_elem_f32(
-                            row_ptr + cutlass.Int64(col) * o_s2 * cutlass.Int64(self.out_elem_bytes),
-                            acc[4 + c_off],
+                            ie_row_hi_ptr + cutlass.Int64(col_hi) * o_s2 * cutlass.Int64(self.out_elem_bytes),
+                            acc[4 + c_off_hi],
                             self.out_dt,
                         )
 

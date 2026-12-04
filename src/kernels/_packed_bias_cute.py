@@ -332,10 +332,10 @@ class _PackU2MaxAndResidualRowsKernel:
                 )
             b_val = bf16_u16_to_f32(f32_to_bf16_u16(x_f32))
 
-            hi_w = warp_max_f32(b_val if vk else neg_inf)
-            lo_w = warp_min_f32(b_val if vk else pos_inf)
-            hi = hi_w if (has_v and r_valid) else cutlass.Float32(0.0)
-            lo = lo_w if (has_v and r_valid) else cutlass.Float32(0.0)
+            hi_w = warp_max_f32(cutlass.Float32(cutlass.select_(vk, b_val, neg_inf)))
+            lo_w = warp_min_f32(cutlass.Float32(cutlass.select_(vk, b_val, pos_inf)))
+            hi = cutlass.Float32(cutlass.select_(has_v & r_valid, hi_w, 0.0))
+            lo = cutlass.Float32(cutlass.select_(has_v & r_valid, lo_w, 0.0))
 
             raw_step = max_f32(div_rn_f32(hi - lo, cutlass.Float32(3.0)), scale_floor)
             step_bits = (f32_as_i32(raw_step) + cutlass.Int32(0x0000FFFF)) & cutlass.Int32(-65536)
@@ -362,7 +362,7 @@ class _PackU2MaxAndResidualRowsKernel:
                     st_global_u16(ost_head + (r_global64 * sosr + grp64 * sosg) * cutlass.Int64(2), f32_to_bf16_u16(step))
 
             # Single-pass 16x16 INT4 residual across halves (lanes 0..15 -> tj0, lanes 16..31 -> tj1)
-            rem = (x_f32 - (hi - s32_to_f32(q_i) * step)) if (r_valid and vk) else cutlass.Float32(0.0)
+            rem = cutlass.Float32(cutlass.select_(r_valid & vk, x_f32 - (hi - s32_to_f32(q_i) * step), 0.0))
             amax_h = group16_max_f32(abs_f32(rem))
             nz = amax_h > cutlass.Float32(0.0)
             raw_sc = min_f32(div_rn_f32(amax_h, int4_bias), fp16_max) if nz else cutlass.Float32(1.0)
@@ -385,6 +385,65 @@ class _PackU2MaxAndResidualRowsKernel:
 
 
 # ------------------------------------------------------------------ Packed-bias coordinate decoder helper
+
+
+@cute.jit
+def _decode_i4_pair_l2(
+    codes_ptr: cutlass.Int64,
+    scale_ptr: cutlass.Int64,
+    slot_h: cutlass.Int64,
+    q_row: cutlass.Int32,
+    k_c0: cutlass.Int32,
+    sc_h: cutlass.Int64,
+    sc_q: cutlass.Int64,
+    ss_h: cutlass.Int64,
+    ss_q: cutlass.Int64,
+    s_dt: int,
+):
+    """Unpack aligned INT4 base column pair ``(k_c0, k_c0 + 1)`` for query ``q_row`` in log2 units."""
+    log2_e = cutlass.Float32(constants.LOG2_E)
+    q64 = cutlass.Int64(q_row)
+    grp64 = cutlass.Int64(k_c0 >> 5)
+    int4_bias = cutlass.Float32(float(constants.PACKED_BIAS_INT4_BIAS))
+    sb_bytes = cutlass.Int64(4 if s_dt == DTYPE_FP32 else 2)
+    byte_idx = cutlass.Int64(k_c0 >> 1)
+    p_i4 = ld_global_u8(codes_ptr + slot_h * sc_h + q64 * sc_q + byte_idx)
+    sc = ld_elem_f32(scale_ptr + (slot_h * ss_h + q64 * ss_q + grp64) * sb_bytes, s_dt) * log2_e
+    v0 = (s32_to_f32(p_i4 & 15) - int4_bias) * sc
+    v1 = (s32_to_f32((p_i4 >> 4) & 15) - int4_bias) * sc
+    return v0, v1
+
+
+@cute.jit
+def _decode_u2_pair_l2(
+    codes_ptr: cutlass.Int64,
+    bp0_ptr: cutlass.Int64,
+    bp1_ptr: cutlass.Int64,
+    slot_h: cutlass.Int64,
+    q_row: cutlass.Int32,
+    k_c0: cutlass.Int32,
+    sbc_h: cutlass.Int64,
+    sbc_q: cutlass.Int64,
+    sbs_h: cutlass.Int64,
+    sbs_q: cutlass.Int64,
+    bp0_dt: int,
+    bp1_dt: int,
+):
+    """Unpack aligned U2-max base column pair ``(k_c0, k_c0 + 1)`` for query ``q_row`` in log2 units."""
+    log2_e = cutlass.Float32(constants.LOG2_E)
+    q64 = cutlass.Int64(q_row)
+    grp64 = cutlass.Int64(k_c0 >> 5)
+    bp0_bytes = cutlass.Int64(4 if bp0_dt == DTYPE_FP32 else 2)
+    bp1_bytes = cutlass.Int64(4 if bp1_dt == DTYPE_FP32 else 2)
+    hi = ld_elem_f32(bp0_ptr + (slot_h * sbs_h + q64 * sbs_q + grp64) * bp0_bytes, bp0_dt) * log2_e
+    st = ld_elem_f32(bp1_ptr + (slot_h * sbs_h + q64 * sbs_q + grp64) * bp1_bytes, bp1_dt) * log2_e
+    p_u2 = ld_global_u8(codes_ptr + slot_h * sbc_h + q64 * sbc_q + cutlass.Int64(k_c0 >> 2))
+    sh0 = (k_c0 & 2) << 1  # 0 when col%4==0, 4 when col%4==2
+    q0 = (p_u2 >> sh0) & 3
+    q1 = (p_u2 >> (sh0 + 2)) & 3
+    v0 = hi - s32_to_f32(q0) * st
+    v1 = hi - s32_to_f32(q1) * st
+    return v0, v1
 
 
 @cute.jit
@@ -412,37 +471,25 @@ def _decode_base_pair_l2(
     i4s_dt: int,
 ):
     """Unpack aligned column pair ``(k_c0, k_c0 + 1)`` for query ``q_row`` in log2 units."""
-    log2_e = cutlass.Float32(constants.LOG2_E)
-    q64 = cutlass.Int64(q_row)
-    grp64 = cutlass.Int64(k_c0 >> 5)
-    int4_bias = cutlass.Float32(float(constants.PACKED_BIAS_INT4_BIAS))
-
-    is_i4 = (cutlass.Int32(1) if base_mode == 1 else (cutlass.Int32(0) if base_mode == 0 else use_int4))
-    if is_i4 != 0:
-        c_ptr = (base_codes_ptr if base_mode != 2 else i4_codes_ptr) + slot_h * (sbc_h if base_mode != 2 else si4c_h)
-        s_ptr = (bp0_ptr if base_mode != 2 else i4_scale_ptr) + slot_h * (sbs_h if base_mode != 2 else si4s_h)
-        cq = sbc_q if base_mode != 2 else si4c_q
-        sq = sbs_q if base_mode != 2 else si4s_q
-        sb_bytes = cutlass.Int64(4 if (bp0_dt if base_mode != 2 else i4s_dt) == DTYPE_FP32 else 2)
-        s_dt = bp0_dt if base_mode != 2 else i4s_dt
-        byte_idx = cutlass.Int64(k_c0 >> 1)
-        p = ld_global_u8(c_ptr + q64 * cq + byte_idx)
-        sc = ld_elem_f32(s_ptr + (q64 * sq + grp64) * sb_bytes, s_dt) * log2_e
-        v0 = (s32_to_f32(p & 15) - int4_bias) * sc
-        v1 = (s32_to_f32((p >> 4) & 15) - int4_bias) * sc
-        return v0, v1
+    if cutlass.const_expr(base_mode == 1):
+        return _decode_i4_pair_l2(
+            base_codes_ptr, bp0_ptr, slot_h, q_row, k_c0, sbc_h, sbc_q, sbs_h, sbs_q, bp0_dt
+        )
+    elif cutlass.const_expr(base_mode == 0):
+        return _decode_u2_pair_l2(
+            base_codes_ptr, bp0_ptr, bp1_ptr, slot_h, q_row, k_c0, sbc_h, sbc_q, sbs_h, sbs_q, bp0_dt, bp1_dt
+        )
     else:
-        c_ptr = base_codes_ptr + slot_h * sbc_h
-        hi_ptr = bp0_ptr + slot_h * sbs_h * cutlass.Int64(2 if bp0_dt != DTYPE_FP32 else 4)
-        st_ptr = bp1_ptr + slot_h * sbs_h * cutlass.Int64(2 if bp1_dt != DTYPE_FP32 else 4)
-        hi = ld_elem_f32(hi_ptr + (q64 * sbs_q + grp64) * cutlass.Int64(2 if bp0_dt != DTYPE_FP32 else 4), bp0_dt) * log2_e
-        st = ld_elem_f32(st_ptr + (q64 * sbs_q + grp64) * cutlass.Int64(2 if bp1_dt != DTYPE_FP32 else 4), bp1_dt) * log2_e
-        p = ld_global_u8(c_ptr + q64 * sbc_q + cutlass.Int64(k_c0 >> 2))
-        sh0 = (k_c0 & 2) << 1  # 0 when col%4==0, 4 when col%4==2
-        q0 = (p >> sh0) & 3
-        q1 = (p >> (sh0 + 2)) & 3
-        v0 = hi - s32_to_f32(q0) * st
-        v1 = hi - s32_to_f32(q1) * st
+        v0 = cutlass.Float32(0.0)
+        v1 = cutlass.Float32(0.0)
+        if use_int4 != 0:
+            v0, v1 = _decode_i4_pair_l2(
+                i4_codes_ptr, i4_scale_ptr, slot_h, q_row, k_c0, si4c_h, si4c_q, si4s_h, si4s_q, i4s_dt
+            )
+        else:
+            v0, v1 = _decode_u2_pair_l2(
+                base_codes_ptr, bp0_ptr, bp1_ptr, slot_h, q_row, k_c0, sbc_h, sbc_q, sbs_h, sbs_q, bp0_dt, bp1_dt
+            )
         return v0, v1
 
 
@@ -698,7 +745,7 @@ class _PackedBiasFwd16Kernel:
 
         b_base = rb * self.rows
         rem_b = B - b_base
-        count = rem_b if rem_b < self.rows else cutlass.Int32(self.rows)
+        count = cutlass.Int32(cutlass.select_(rem_b < self.rows, rem_b, cutlass.Int32(self.rows)))
 
         neg_inf = i32_as_f32(cutlass.Int32(_NEGINF_BITS))
         log2_e = cutlass.Float32(constants.LOG2_E)
@@ -719,23 +766,23 @@ class _PackedBiasFwd16Kernel:
 
         q_elems = _BQ * self.d_pad
         q_iters = (q_elems + _THREADS - 1) // _THREADS
-        for r_idx in cutlass.range_constexpr(self.rows):
-            br = b_base + (r_idx if r_idx < count else (count - 1))
-            qb = q_ptr + (cutlass.Int64(br) * sq0 + h64 * sq1) * cutlass.Int64(2)
-            sq_r = sq_base_u32 + (r_idx * sq_stride_words) * 4
-            for it in cutlass.range_constexpr(q_iters):
-                flat = tidx + it * _THREADS
-                if flat < q_elems:
-                    qr = flat // self.d_pad
-                    qd = flat % self.d_pad
-                    qg = q0 + qr
-                    vq = cutlass.Float32(0.0)
-                    if qg < N and qd < D:
-                        vq = ld_elem_f32(
-                            qb + (cutlass.Int64(qg) * sq2 + cutlass.Int64(qd) * sq3) * cutlass.Int64(2),
+        for p_r in cutlass.range_constexpr(self.rows):
+            p_br = b_base + cutlass.Int32(cutlass.select_(p_r < count, cutlass.Int32(p_r), count - 1))
+            p_qb = q_ptr + (cutlass.Int64(p_br) * sq0 + h64 * sq1) * cutlass.Int64(2)
+            sq_r = sq_base_u32 + (p_r * sq_stride_words) * 4
+            for p_it in cutlass.range_constexpr(q_iters):
+                p_flat = tidx + p_it * _THREADS
+                if p_flat < q_elems:
+                    p_qr = p_flat // self.d_pad
+                    p_qd = p_flat % self.d_pad
+                    p_qg = q0 + p_qr
+                    p_vq = cutlass.Float32(0.0)
+                    if p_qg < N and p_qd < D:
+                        p_vq = ld_elem_f32(
+                            p_qb + (cutlass.Int64(p_qg) * sq2 + cutlass.Int64(p_qd) * sq3) * cutlass.Int64(2),
                             self.in_dt,
                         )
-                    st_shared_half_from_f32(sq_r + (qr * (self.d_stride_u32 * 2) + qd) * 2, vq, self.in_dt)
+                    st_shared_half_from_f32(sq_r + (p_qr * (self.d_stride_u32 * 2) + p_qd) * 2, p_vq, self.in_dt)
 
         cute.arch.sync_threads()
 
@@ -787,32 +834,32 @@ class _PackedBiasFwd16Kernel:
                     st_shared_f32(sbias_u32 + (qr_loc * self.bias_stride_f32 + kp_loc + 1) * 4, bv1)
 
             for r_idx in cutlass.range_constexpr(self.rows):
-                br = b_base + (r_idx if r_idx < count else (count - 1))
+                br = b_base + cutlass.Int32(cutlass.select_(r_idx < count, cutlass.Int32(r_idx), count - 1))
                 br64 = cutlass.Int64(br)
                 kb = k_ptr + (br64 * sk0 + h64 * sk1) * cutlass.Int64(2)
                 vb = v_ptr + (br64 * sv0 + h64 * sv1) * cutlass.Int64(2)
                 mb = mask_ptr + br64 * sm0
 
-                for it in cutlass.range_constexpr(kv_iters):
-                    flat = tidx + it * _THREADS
-                    if flat < kv_elems:
-                        kr = flat // self.d_pad
-                        kd = flat % self.d_pad
-                        kg = start + kr
+                for it_k in cutlass.range_constexpr(kv_iters):
+                    flat_k = tidx + it_k * _THREADS
+                    if flat_k < kv_elems:
+                        kr_k = flat_k // self.d_pad
+                        kd_k = flat_k % self.d_pad
+                        kg_k = start + kr_k
                         vk = cutlass.Float32(0.0)
-                        if kg < N and kd < D:
+                        if kg_k < N and kd_k < D:
                             vk = ld_elem_f32(
-                                kb + (cutlass.Int64(kg) * sk2 + cutlass.Int64(kd) * sk3) * cutlass.Int64(2),
+                                kb + (cutlass.Int64(kg_k) * sk2 + cutlass.Int64(kd_k) * sk3) * cutlass.Int64(2),
                                 self.in_dt,
                             )
-                        st_shared_half_from_f32(skv_u32 + (kr * (self.d_stride_u32 * 2) + kd) * 2, vk, self.in_dt)
+                        st_shared_half_from_f32(skv_u32 + (kr_k * (self.d_stride_u32 * 2) + kd_k) * 2, vk, self.in_dt)
 
                 if cutlass.const_expr(self.has_mask):
                     if tidx < _BK:
-                        kg = start + tidx
+                        kg_m = start + tidx
                         keep_i = cutlass.Int32(0)
-                        if kg < N:
-                            if ld_global_u8(mb + cutlass.Int64(kg) * sm1) != 0:
+                        if kg_m < N:
+                            if ld_global_u8(mb + cutlass.Int64(kg_m) * sm1) != 0:
                                 keep_i = cutlass.Int32(1)
                         st_shared_f32(smask_u32 + tidx * 4, i32_as_f32(keep_i))
 
@@ -840,19 +887,19 @@ class _PackedBiasFwd16Kernel:
 
                 cute.arch.sync_threads()
 
-                for it in cutlass.range_constexpr(kv_iters):
-                    flat = tidx + it * _THREADS
-                    if flat < kv_elems:
-                        kr = flat // self.d_pad
-                        kd = flat % self.d_pad
-                        kg = start + kr
+                for it_v in cutlass.range_constexpr(kv_iters):
+                    flat_v = tidx + it_v * _THREADS
+                    if flat_v < kv_elems:
+                        kr_v = flat_v // self.d_pad
+                        kd_v = flat_v % self.d_pad
+                        kg_v = start + kr_v
                         vv = cutlass.Float32(0.0)
-                        if kg < N and kd < D:
+                        if kg_v < N and kd_v < D:
                             vv = ld_elem_f32(
-                                vb + (cutlass.Int64(kg) * sv2 + cutlass.Int64(kd) * sv3) * cutlass.Int64(2),
+                                vb + (cutlass.Int64(kg_v) * sv2 + cutlass.Int64(kd_v) * sv3) * cutlass.Int64(2),
                                 self.in_dt,
                             )
-                        st_shared_half_from_f32(skv_u32 + (kd * (self.v_stride_u32 * 2) + kr) * 2, vv, self.in_dt)
+                        st_shared_half_from_f32(skv_u32 + (kd_v * (self.v_stride_u32 * 2) + kr_v) * 2, vv, self.in_dt)
 
                 row_lo_loc = warp * 16 + gid
                 row_hi_loc = row_lo_loc + 8
@@ -947,17 +994,17 @@ class _PackedBiasFwd16Kernel:
                 all_inf1 = f32_as_i32(m_new1) == cutlass.Int32(_NEGINF_BITS)
                 prev_inf0 = f32_as_i32(m_prev0) == cutlass.Int32(_NEGINF_BITS)
                 prev_inf1 = f32_as_i32(m_prev1) == cutlass.Int32(_NEGINF_BITS)
-                alpha0 = cutlass.Float32(0.0) if (all_inf0 or prev_inf0) else exp2_f32(m_prev0 - m_new0)
-                alpha1 = cutlass.Float32(0.0) if (all_inf1 or prev_inf1) else exp2_f32(m_prev1 - m_new1)
+                alpha0 = cutlass.Float32(cutlass.select_(all_inf0 | prev_inf0, 0.0, exp2_f32(m_prev0 - m_new0)))
+                alpha1 = cutlass.Float32(cutlass.select_(all_inf1 | prev_inf1, 0.0, exp2_f32(m_prev1 - m_new1)))
 
                 rsum0 = cutlass.Float32(0.0)
                 rsum1 = cutlass.Float32(0.0)
                 for kj in cutlass.range_constexpr(8):
                     base = kj * 4
-                    p00 = cutlass.Float32(0.0) if all_inf0 else exp2_f32(scores[base + 0] - m_new0)
-                    p01 = cutlass.Float32(0.0) if all_inf0 else exp2_f32(scores[base + 1] - m_new0)
-                    p10 = cutlass.Float32(0.0) if all_inf1 else exp2_f32(scores[base + 2] - m_new1)
-                    p11 = cutlass.Float32(0.0) if all_inf1 else exp2_f32(scores[base + 3] - m_new1)
+                    p00 = cutlass.Float32(cutlass.select_(all_inf0, 0.0, exp2_f32(scores[base + 0] - m_new0)))
+                    p01 = cutlass.Float32(cutlass.select_(all_inf0, 0.0, exp2_f32(scores[base + 1] - m_new0)))
+                    p10 = cutlass.Float32(cutlass.select_(all_inf1, 0.0, exp2_f32(scores[base + 2] - m_new1)))
+                    p11 = cutlass.Float32(cutlass.select_(all_inf1, 0.0, exp2_f32(scores[base + 3] - m_new1)))
                     scores[base + 0] = p00
                     scores[base + 1] = p01
                     scores[base + 2] = p10
@@ -1003,31 +1050,31 @@ class _PackedBiasFwd16Kernel:
 
         q_row_lo = q0 + warp * 16 + gid
         q_row_hi = q_row_lo + 8
-        for r_idx in cutlass.range_constexpr(self.rows):
-            if r_idx < count:
-                br64 = cutlass.Int64(b_base + r_idx)
-                ob = out_ptr + (br64 * so0 + h64 * so1) * cutlass.Int64(2)
-                lv0 = l_reg[r_idx * 2 + 0]
-                lv1 = l_reg[r_idx * 2 + 1]
-                inv_l0 = div_rn_f32(cutlass.Float32(1.0), lv0) if lv0 > cutlass.Float32(0.0) else cutlass.Float32(0.0)
-                inv_l1 = div_rn_f32(cutlass.Float32(1.0), lv1) if lv1 > cutlass.Float32(0.0) else cutlass.Float32(0.0)
-                acc_base = r_idx * acc_stride
-                for dj in cutlass.range_constexpr(d_n8):
-                    d0 = dj * 8 + 2 * tid
+        for ep_r in cutlass.range_constexpr(self.rows):
+            if ep_r < count:
+                ep_br64 = cutlass.Int64(b_base + ep_r)
+                ob = out_ptr + (ep_br64 * so0 + h64 * so1) * cutlass.Int64(2)
+                lv0 = l_reg[ep_r * 2 + 0]
+                lv1 = l_reg[ep_r * 2 + 1]
+                inv_l0 = cutlass.Float32(cutlass.select_(lv0 > cutlass.Float32(0.0), div_rn_f32(cutlass.Float32(1.0), lv0), 0.0))
+                inv_l1 = cutlass.Float32(cutlass.select_(lv1 > cutlass.Float32(0.0), div_rn_f32(cutlass.Float32(1.0), lv1), 0.0))
+                ep_acc_base = ep_r * acc_stride
+                for ep_dj in cutlass.range_constexpr(d_n8):
+                    d0 = ep_dj * 8 + 2 * tid
                     d1 = d0 + 1
-                    db = acc_base + dj * 4
+                    ep_db = ep_acc_base + ep_dj * 4
                     if q_row_lo < N:
-                        rptr = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(2)
+                        rptr_lo = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(2)
                         if d0 < D:
-                            st_elem_f32(rptr + cutlass.Int64(d0) * so3 * cutlass.Int64(2), acc_o[db + 0] * inv_l0, self.out_dt)
+                            st_elem_f32(rptr_lo + cutlass.Int64(d0) * so3 * cutlass.Int64(2), acc_o[ep_db + 0] * inv_l0, self.out_dt)
                         if d1 < D:
-                            st_elem_f32(rptr + cutlass.Int64(d1) * so3 * cutlass.Int64(2), acc_o[db + 1] * inv_l0, self.out_dt)
+                            st_elem_f32(rptr_lo + cutlass.Int64(d1) * so3 * cutlass.Int64(2), acc_o[ep_db + 1] * inv_l0, self.out_dt)
                     if q_row_hi < N:
-                        rptr = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(2)
+                        rptr_hi = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(2)
                         if d0 < D:
-                            st_elem_f32(rptr + cutlass.Int64(d0) * so3 * cutlass.Int64(2), acc_o[db + 2] * inv_l1, self.out_dt)
+                            st_elem_f32(rptr_hi + cutlass.Int64(d0) * so3 * cutlass.Int64(2), acc_o[ep_db + 2] * inv_l1, self.out_dt)
                         if d1 < D:
-                            st_elem_f32(rptr + cutlass.Int64(d1) * so3 * cutlass.Int64(2), acc_o[db + 3] * inv_l1, self.out_dt)
+                            st_elem_f32(rptr_hi + cutlass.Int64(d1) * so3 * cutlass.Int64(2), acc_o[ep_db + 3] * inv_l1, self.out_dt)
 
 
 class _PackedBiasFwd32Kernel:
@@ -1246,7 +1293,7 @@ class _PackedBiasFwd32Kernel:
 
         b_base = rb * self.rows
         rem_b = B - b_base
-        count = rem_b if rem_b < self.rows else cutlass.Int32(self.rows)
+        count = cutlass.Int32(cutlass.select_(rem_b < self.rows, rem_b, cutlass.Int32(self.rows)))
 
         neg_inf = i32_as_f32(cutlass.Int32(_NEGINF_BITS))
         log2_e = cutlass.Float32(constants.LOG2_E)
@@ -1270,23 +1317,23 @@ class _PackedBiasFwd32Kernel:
         q_elems = _BQ * self.d_pad
         q_iters = (q_elems + _THREADS - 1) // _THREADS
         if cutlass.const_expr(self.q_shared_all_rows):
-            for r_idx in cutlass.range_constexpr(self.rows):
-                br = b_base + (r_idx if r_idx < count else (count - 1))
-                qb = q_ptr + (cutlass.Int64(br) * sq0 + h64 * sq1) * cutlass.Int64(4)
-                sq_r = sq_base_u32 + (r_idx * sq_stride_words) * 4
-                for it in cutlass.range_constexpr(q_iters):
-                    flat = tidx + it * _THREADS
-                    if flat < q_elems:
-                        qr = flat // self.d_pad
-                        qd = flat % self.d_pad
-                        qg = q0 + qr
-                        vq = cutlass.Float32(0.0)
-                        if qg < N and qd < D:
-                            vq = ld_elem_f32(
-                                qb + (cutlass.Int64(qg) * sq2 + cutlass.Int64(qd) * sq3) * cutlass.Int64(4),
+            for p_r in cutlass.range_constexpr(self.rows):
+                p_br = b_base + cutlass.Int32(cutlass.select_(p_r < count, cutlass.Int32(p_r), count - 1))
+                p_qb = q_ptr + (cutlass.Int64(p_br) * sq0 + h64 * sq1) * cutlass.Int64(4)
+                sq_r = sq_base_u32 + (p_r * sq_stride_words) * 4
+                for p_it in cutlass.range_constexpr(q_iters):
+                    p_flat = tidx + p_it * _THREADS
+                    if p_flat < q_elems:
+                        p_qr = p_flat // self.d_pad
+                        p_qd = p_flat % self.d_pad
+                        p_qg = q0 + p_qr
+                        p_vq = cutlass.Float32(0.0)
+                        if p_qg < N and p_qd < D:
+                            p_vq = ld_elem_f32(
+                                p_qb + (cutlass.Int64(p_qg) * sq2 + cutlass.Int64(p_qd) * sq3) * cutlass.Int64(4),
                                 DTYPE_FP32,
                             )
-                        st_shared_f32(sq_r + (qr * self.d_stride + qd) * 4, vq)
+                        st_shared_f32(sq_r + (p_qr * self.d_stride + p_qd) * 4, p_vq)
 
             cute.arch.sync_threads()
 
@@ -1339,47 +1386,47 @@ class _PackedBiasFwd32Kernel:
                             st_shared_f32(sbias_u32 + (qr_loc * self.bias_stride + kp_loc + 1) * 4, bv1)
 
                     for r_idx in cutlass.range_constexpr(self.rows):
-                        br = b_base + (r_idx if r_idx < count else (count - 1))
+                        br = b_base + cutlass.Int32(cutlass.select_(r_idx < count, cutlass.Int32(r_idx), count - 1))
                         br64 = cutlass.Int64(br)
                         if cutlass.const_expr(not self.q_shared_all_rows):
                             qb = q_ptr + (br64 * sq0 + h64 * sq1) * cutlass.Int64(4)
-                            for it in cutlass.range_constexpr(q_iters):
-                                flat = tidx + it * _THREADS
-                                if flat < q_elems:
-                                    qr = flat // self.d_pad
-                                    qd = flat % self.d_pad
-                                    qg = q0 + qr
-                                    vq = cutlass.Float32(0.0)
-                                    if qg < N and qd < D:
-                                        vq = ld_elem_f32(
-                                            qb + (cutlass.Int64(qg) * sq2 + cutlass.Int64(qd) * sq3) * cutlass.Int64(4),
+                            for it_q in cutlass.range_constexpr(q_iters):
+                                flat_q = tidx + it_q * _THREADS
+                                if flat_q < q_elems:
+                                    qr_q = flat_q // self.d_pad
+                                    qd_q = flat_q % self.d_pad
+                                    qg_q = q0 + qr_q
+                                    vq_q = cutlass.Float32(0.0)
+                                    if qg_q < N and qd_q < D:
+                                        vq_q = ld_elem_f32(
+                                            qb + (cutlass.Int64(qg_q) * sq2 + cutlass.Int64(qd_q) * sq3) * cutlass.Int64(4),
                                             DTYPE_FP32,
                                         )
-                                    st_shared_f32(sq_base_u32 + (qr * self.d_stride + qd) * 4, vq)
+                                    st_shared_f32(sq_base_u32 + (qr_q * self.d_stride + qd_q) * 4, vq_q)
                         kb = k_ptr + (br64 * sk0 + h64 * sk1) * cutlass.Int64(4)
                         vb = v_ptr + (br64 * sv0 + h64 * sv1) * cutlass.Int64(4)
                         mb = mask_ptr + br64 * sm0
 
-                        for it in cutlass.range_constexpr(kv_iters):
-                            flat = tidx + it * _THREADS
-                            if flat < kv_elems:
-                                kr = flat // self.d_pad
-                                kd = flat % self.d_pad
-                                kg = start + kr
+                        for it_k in cutlass.range_constexpr(kv_iters):
+                            flat_k = tidx + it_k * _THREADS
+                            if flat_k < kv_elems:
+                                kr_k = flat_k // self.d_pad
+                                kd_k = flat_k % self.d_pad
+                                kg_k = start + kr_k
                                 vk = cutlass.Float32(0.0)
-                                if kg < N and kd < D:
+                                if kg_k < N and kd_k < D:
                                     vk = ld_elem_f32(
-                                        kb + (cutlass.Int64(kg) * sk2 + cutlass.Int64(kd) * sk3) * cutlass.Int64(4),
+                                        kb + (cutlass.Int64(kg_k) * sk2 + cutlass.Int64(kd_k) * sk3) * cutlass.Int64(4),
                                         DTYPE_FP32,
                                     )
-                                st_shared_f32(skv_u32 + (kr * self.d_stride + kd) * 4, vk)
+                                st_shared_f32(skv_u32 + (kr_k * self.d_stride + kd_k) * 4, vk)
 
                         if cutlass.const_expr(self.has_mask):
                             if tidx < _BK_32:
-                                kg = start + tidx
+                                kg_m = start + tidx
                                 keep_i = cutlass.Int32(0)
-                                if kg < N:
-                                    if ld_global_u8(mb + cutlass.Int64(kg) * sm1) != 0:
+                                if kg_m < N:
+                                    if ld_global_u8(mb + cutlass.Int64(kg_m) * sm1) != 0:
                                         keep_i = cutlass.Int32(1)
                                 st_shared_f32(smask_u32 + tidx * 4, i32_as_f32(keep_i))
 
@@ -1433,22 +1480,22 @@ class _PackedBiasFwd32Kernel:
 
                         cute.arch.sync_threads()
 
-                        for it in cutlass.range_constexpr(kv_iters):
-                            flat = tidx + it * _THREADS
-                            if flat < kv_elems:
-                                kr = flat // self.d_pad
-                                kd = flat % self.d_pad
-                                kg = start + kr
+                        for it_v in cutlass.range_constexpr(kv_iters):
+                            flat_v = tidx + it_v * _THREADS
+                            if flat_v < kv_elems:
+                                kr_v = flat_v // self.d_pad
+                                kd_v = flat_v % self.d_pad
+                                kg_v = start + kr_v
                                 vv = cutlass.Float32(0.0)
-                                if kg < N and kd < D:
+                                if kg_v < N and kd_v < D:
                                     vv = ld_elem_f32(
-                                        vb + (cutlass.Int64(kg) * sv2 + cutlass.Int64(kd) * sv3) * cutlass.Int64(4),
+                                        vb + (cutlass.Int64(kg_v) * sv2 + cutlass.Int64(kd_v) * sv3) * cutlass.Int64(4),
                                         DTYPE_FP32,
                                     )
                                 if cutlass.const_expr(self.allow_tf32):
-                                    st_shared_f32(skv_u32 + (kd * self.v_stride_tf32 + kr) * 4, vv)
+                                    st_shared_f32(skv_u32 + (kd_v * self.v_stride_tf32 + kr_v) * 4, vv)
                                 else:
-                                    st_shared_f32(skv_u32 + (kr * self.v_stride_ieee + kd) * 4, vv)
+                                    st_shared_f32(skv_u32 + (kr_v * self.v_stride_ieee + kd_v) * 4, vv)
 
                         row_lo_loc = warp * 16 + gid
                         row_hi_loc = row_lo_loc + 8
@@ -1542,8 +1589,8 @@ class _PackedBiasFwd32Kernel:
                         all_inf1 = f32_as_i32(m_new1) == cutlass.Int32(_NEGINF_BITS)
                         prev_inf0 = f32_as_i32(m_prev0) == cutlass.Int32(_NEGINF_BITS)
                         prev_inf1 = f32_as_i32(m_prev1) == cutlass.Int32(_NEGINF_BITS)
-                        alpha0 = cutlass.Float32(0.0) if (all_inf0 or prev_inf0) else exp2_f32(m_prev0 - m_new0)
-                        alpha1 = cutlass.Float32(0.0) if (all_inf1 or prev_inf1) else exp2_f32(m_prev1 - m_new1)
+                        alpha0 = cutlass.Float32(cutlass.select_(all_inf0 | prev_inf0, 0.0, exp2_f32(m_prev0 - m_new0)))
+                        alpha1 = cutlass.Float32(cutlass.select_(all_inf1 | prev_inf1, 0.0, exp2_f32(m_prev1 - m_new1)))
 
                         rsum0 = cutlass.Float32(0.0)
                         rsum1 = cutlass.Float32(0.0)
@@ -1551,10 +1598,10 @@ class _PackedBiasFwd32Kernel:
                             base = kj * 4
                             k_loc0 = kj * 8 + 2 * tid
                             k_loc1 = k_loc0 + 1
-                            p00 = cutlass.Float32(0.0) if all_inf0 else exp2_f32(scores[base + 0] - m_new0)
-                            p01 = cutlass.Float32(0.0) if all_inf0 else exp2_f32(scores[base + 1] - m_new0)
-                            p10 = cutlass.Float32(0.0) if all_inf1 else exp2_f32(scores[base + 2] - m_new1)
-                            p11 = cutlass.Float32(0.0) if all_inf1 else exp2_f32(scores[base + 3] - m_new1)
+                            p00 = cutlass.Float32(cutlass.select_(all_inf0, 0.0, exp2_f32(scores[base + 0] - m_new0)))
+                            p01 = cutlass.Float32(cutlass.select_(all_inf0, 0.0, exp2_f32(scores[base + 1] - m_new0)))
+                            p10 = cutlass.Float32(cutlass.select_(all_inf1, 0.0, exp2_f32(scores[base + 2] - m_new1)))
+                            p11 = cutlass.Float32(cutlass.select_(all_inf1, 0.0, exp2_f32(scores[base + 3] - m_new1)))
                             scores[base + 0] = p00
                             scores[base + 1] = p01
                             scores[base + 2] = p10
@@ -1632,31 +1679,31 @@ class _PackedBiasFwd32Kernel:
 
         q_row_lo = q0 + warp * 16 + gid
         q_row_hi = q_row_lo + 8
-        for r_idx in cutlass.range_constexpr(self.rows):
-            if r_idx < count:
-                br64 = cutlass.Int64(b_base + r_idx)
-                ob = out_ptr + (br64 * so0 + h64 * so1) * cutlass.Int64(4)
-                lv0 = l_reg[r_idx * 2 + 0]
-                lv1 = l_reg[r_idx * 2 + 1]
-                inv_l0 = div_rn_f32(cutlass.Float32(1.0), lv0) if lv0 > cutlass.Float32(0.0) else cutlass.Float32(0.0)
-                inv_l1 = div_rn_f32(cutlass.Float32(1.0), lv1) if lv1 > cutlass.Float32(0.0) else cutlass.Float32(0.0)
-                acc_base = r_idx * acc_stride
-                for dj in cutlass.range_constexpr(d_n8):
-                    d0 = dj * 8 + 2 * tid
-                    d1 = d0 + 1
-                    db = acc_base + dj * 4
+        for ep_r in cutlass.range_constexpr(self.rows):
+            if ep_r < count:
+                ep_br64 = cutlass.Int64(b_base + ep_r)
+                ob = out_ptr + (ep_br64 * so0 + h64 * so1) * cutlass.Int64(4)
+                lv0 = l_reg[ep_r * 2 + 0]
+                lv1 = l_reg[ep_r * 2 + 1]
+                inv_l0 = cutlass.Float32(cutlass.select_(lv0 > cutlass.Float32(0.0), div_rn_f32(cutlass.Float32(1.0), lv0), 0.0))
+                inv_l1 = cutlass.Float32(cutlass.select_(lv1 > cutlass.Float32(0.0), div_rn_f32(cutlass.Float32(1.0), lv1), 0.0))
+                ep_acc_base = ep_r * acc_stride
+                for ep_dj in cutlass.range_constexpr(d_n8):
+                    ep_d0 = ep_dj * 8 + 2 * tid
+                    ep_d1 = ep_d0 + 1
+                    ep_db = ep_acc_base + ep_dj * 4
                     if q_row_lo < N:
-                        rptr = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(4)
-                        if d0 < D:
-                            st_elem_f32(rptr + cutlass.Int64(d0) * so3 * cutlass.Int64(4), acc_o[db + 0] * inv_l0, DTYPE_FP32)
-                        if d1 < D:
-                            st_elem_f32(rptr + cutlass.Int64(d1) * so3 * cutlass.Int64(4), acc_o[db + 1] * inv_l0, DTYPE_FP32)
+                        rptr_lo = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(4)
+                        if ep_d0 < D:
+                            st_elem_f32(rptr_lo + cutlass.Int64(ep_d0) * so3 * cutlass.Int64(4), acc_o[ep_db + 0] * inv_l0, DTYPE_FP32)
+                        if ep_d1 < D:
+                            st_elem_f32(rptr_lo + cutlass.Int64(ep_d1) * so3 * cutlass.Int64(4), acc_o[ep_db + 1] * inv_l0, DTYPE_FP32)
                     if q_row_hi < N:
-                        rptr = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(4)
-                        if d0 < D:
-                            st_elem_f32(rptr + cutlass.Int64(d0) * so3 * cutlass.Int64(4), acc_o[db + 2] * inv_l1, DTYPE_FP32)
-                        if d1 < D:
-                            st_elem_f32(rptr + cutlass.Int64(d1) * so3 * cutlass.Int64(4), acc_o[db + 3] * inv_l1, DTYPE_FP32)
+                        rptr_hi = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(4)
+                        if ep_d0 < D:
+                            st_elem_f32(rptr_hi + cutlass.Int64(ep_d0) * so3 * cutlass.Int64(4), acc_o[ep_db + 2] * inv_l1, DTYPE_FP32)
+                        if ep_d1 < D:
+                            st_elem_f32(rptr_hi + cutlass.Int64(ep_d1) * so3 * cutlass.Int64(4), acc_o[ep_db + 3] * inv_l1, DTYPE_FP32)
 
 
 # ------------------------------------------------------------------ Public launchers
