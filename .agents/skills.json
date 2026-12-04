@@ -5,7 +5,7 @@
       "include_only": [
         "unslop",
         "paper-figures",
-        "excalidraw-slide-pictures",
+        "drawdy-slide-pictures",
         "owner-approval-gates",
         "slurm-shared-node-scheduling",
         "gpu-ab-kernel-timing"
