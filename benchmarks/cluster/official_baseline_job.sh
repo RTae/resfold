@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Slurm batch wrapper for official unmodified AlphaFold 3, Boltz-2, and OpenFold3 baselines.
+# Slurm batch wrapper for official unmodified AlphaFold 3, Boltz-2, OpenFold3, and BioNeMo IR (bioir_boltz2, bioir_openfold3) baselines.
 #
 # Submit after owner approval (logs and outputs under /mnt/fuse4_data/tae):
 #
 # 1) CPU prep stage:
-#   ssh -n fuse 'sbatch -p Star --nodelist=fuse3 --cpus-per-task=8 --mem=64G -t 02:00:00 -J baseline-prep -o /mnt/fuse4_data/tae/logs/baseline-prep-%j.log --export=ALL,BASELINE_STAGE=prep,BASELINE_OUT=/mnt/fuse4_data/tae/runs/official_baseline_pro6000,BASELINE_PREPARED_DIR=/home/tae/protein-sequence-input-data /home/tae/resfold/benchmarks/cluster/official_baseline_job.sh'
+#   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --cpus-per-task=8 --mem=64G -t 02:00:00 -J baseline-prep -o /mnt/fuse4_data/tae/logs/baseline-prep-%j.log --export=ALL,BASELINE_STAGE=prep,BASELINE_MODELS=all,BASELINE_OUT=/mnt/fuse4_data/tae/runs/official_baseline_pro6000,BASELINE_PREPARED_DIR=/home/tae/protein-sequence-input-data /home/tae/resfold/benchmarks/cluster/official_baseline_job.sh'
 #
-# 2) GPU fold stage on fuse3 RTX PRO 6000 (pro6000-one, 96 GB; set BASELINE_STOP_AFTER_OOM=1 to record OOM ceiling and skip larger targets):
-#   ssh -n fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=256G --open-mode=append -t 12:00:00 -J baseline-fold -o /mnt/fuse4_data/tae/logs/baseline-fold-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-one,BASELINE_STAGE=fold,BASELINE_OUT=/mnt/fuse4_data/tae/runs/official_baseline_pro6000,BASELINE_PREPARED_DIR=/home/tae/protein-sequence-input-data,BASELINE_STOP_AFTER_OOM=1,BASELINE_ALLOW_PARTIAL=1 /home/tae/resfold/benchmarks/cluster/official_baseline_job.sh'
+# 2) GPU fold stage on fuse3 RTX PRO 6000 (SF_CARD=pro6000, 96 GB, MaxTime=08:00:00; use SF_CARD=pro6000-one + PRO6000:1 only if the second card is held):
+#   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=256G --open-mode=append -t 08:00:00 -J baseline-fold -o /mnt/fuse4_data/tae/logs/baseline-fold-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BASELINE_STAGE=fold,BASELINE_MODELS=all,BASELINE_OUT=/mnt/fuse4_data/tae/runs/official_baseline_pro6000,BASELINE_PREPARED_DIR=/home/tae/protein-sequence-input-data,BASELINE_STOP_AFTER_OOM=1,BASELINE_ALLOW_PARTIAL=1 /home/tae/resfold/benchmarks/cluster/official_baseline_job.sh'
 #
 # 3) CPU score + Markdown report stage:
-#   ssh -n fuse 'sbatch -p Star --nodelist=fuse3 --cpus-per-task=8 --mem=64G -t 01:00:00 -J baseline-score -o /mnt/fuse4_data/tae/logs/baseline-score-%j.log --export=ALL,BASELINE_STAGE=score,BASELINE_OUT=/mnt/fuse4_data/tae/runs/official_baseline_pro6000,BASELINE_ALLOW_PARTIAL=1,BASELINE_MARKDOWN_OUT=/mnt/fuse4_data/tae/runs/official_baseline_pro6000/official_baselines.md /home/tae/resfold/benchmarks/cluster/official_baseline_job.sh'
+#   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --cpus-per-task=8 --mem=64G -t 01:00:00 -J baseline-score -o /mnt/fuse4_data/tae/logs/baseline-score-%j.log --export=ALL,BASELINE_STAGE=score,BASELINE_MODELS=all,BASELINE_OUT=/mnt/fuse4_data/tae/runs/official_baseline_pro6000,BASELINE_ALLOW_PARTIAL=1,BASELINE_MARKDOWN_OUT=/mnt/fuse4_data/tae/runs/official_baseline_pro6000/official_baselines.md /home/tae/resfold/benchmarks/cluster/official_baseline_job.sh'
 
 set -euo pipefail
 

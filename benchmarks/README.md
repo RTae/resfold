@@ -42,12 +42,14 @@ Verify `control_bf16` alongside ResFold CPU-GPU split-precision arms (`resfold_m
 
 ## Benchmark
 
-Prepare inputs on a CPU job, score predicted structures, and inspect numerical output differences with standalone benchmark utilities:
+Prepare the shared 9 whole-PDB assemblies into `/home/tae/protein-sequence-input-data` (read by both `resfold bench` and the optional 5-model official baselines), run ResFold multi-length benchmarks, or score predicted structures with standalone utilities:
 
 ```bash
-bash benchmarks/inputs/prepare_inputs.sh --fold-inputs FOLD_INPUTS_DIR --out OUT_DIR --complexes 8AQL --dry-run
+bash benchmarks/inputs/prepare_inputs.sh --pdb-list 2k:30GD,4k:10FD,8k:8VB4,12k:9R9H,16k:8WHT,20k:31LI,24k:9K09,28k:9CBA,32k:9E7Z --models af3,openfold3,boltz2 --layout flat --out /home/tae/protein-sequence-input-data --dry-run
 bash benchmarks/accuracy/score.sh all AF3:RUN_DIR:TARGETS.tsv
 ```
+
+See [inputs/README.md](inputs/README.md) for shared input preparation, [run/README.md](run/README.md) for `resfold run` and `resfold bench`, and [accuracy/README.md](accuracy/README.md) for structure scoring and reproducing the optional 5-model official baseline sweep.
 
 Report primary `max_memory_allocated` alongside secondary `max_memory_reserved` per named stage, synchronize before reading timers, and pair timing comparisons within one job on one card. Use [accuracy/compare_outputs.py](accuracy/compare_outputs.py) for numerical output comparisons and [accuracy/verdict.py](accuracy/verdict.py) for accuracy checks.
 
