@@ -1101,3 +1101,43 @@ def test_cute_attention_and_packed_bias_parity_and_mixed_out_cuda():
     got_pb_c = pb_mod.packed_bias_attention(q16.to(torch.bfloat16), k16.to(torch.bfloat16), v16.to(torch.bfloat16), p_u2_c, mask_mode="additive", backend="cute")
     got_pb_t = pb_mod.packed_bias_attention(q16.to(torch.bfloat16), k16.to(torch.bfloat16), v16.to(torch.bfloat16), p_u2_t, mask_mode="additive", backend="triton")
     torch.testing.assert_close(got_pb_c.float(), got_pb_t.float(), atol=3e-2, rtol=3e-2)
+
+
+def test_make_aligned_smem_struct_evaluates_annotations_eagerly(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from src.kernels import _cute_common as cute_common
+
+    seen_ann: list[object] = []
+
+    class _Indexable:
+        def __class_getitem__(cls, item):
+            return ("indexed", cls.__name__, item)
+
+    class _MemRange(_Indexable):
+        pass
+
+    class _Align(_Indexable):
+        pass
+
+    def _struct(cls):
+        seen_ann.append(cls.__annotations__["buf"])
+        return cls
+
+    _struct.MemRange = _MemRange
+    _struct.Align = _Align
+
+    fake_cutlass = ModuleType("cutlass")
+    fake_cutlass.Int32 = object()
+    fake_cute = ModuleType("cutlass.cute")
+    fake_cute.struct = _struct
+    fake_cutlass.cute = fake_cute
+
+    monkeypatch.setitem(sys.modules, "cutlass", fake_cutlass)
+    monkeypatch.setitem(sys.modules, "cutlass.cute", fake_cute)
+
+    out = cute_common.make_aligned_smem_struct(64)
+    assert out.__name__ == "_AlignedSmem"
+    assert len(seen_ann) == 1 and not isinstance(seen_ann[0], str)
+    assert seen_ann[0] == ("indexed", "_Align", (("indexed", "_MemRange", (fake_cutlass.Int32, 64)), 128))

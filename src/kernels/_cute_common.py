@@ -207,12 +207,12 @@ def make_aligned_smem_struct(words: int):
     import cutlass.cute as cute
 
     n_words = int(words)
-
-    @cute.struct
-    class _AlignedSmem:
-        buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, n_words], 128]
-
-    return _AlignedSmem
+    aligned_cls = type(
+        "_AlignedSmem",
+        (),
+        {"__annotations__": {"buf": cute.struct.Align[cute.struct.MemRange[cutlass.Int32, n_words], 128]}},
+    )
+    return cute.struct(aligned_cls)
 
 
 def _normalize_cuda_device(device) -> torch.device | None:
