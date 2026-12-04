@@ -71,6 +71,44 @@ def test_parity_stage_cli_and_tensor_err_stats():
     assert 0.9 < stats["cosine_sim"] <= 1.0
 
 
+def test_parity_stage_helpers_unpack_pairformer_and_extract_pair():
+    from src.runtime.host_grid import HostGrid
+    from src.runtime.residual_pair_stream import ResidualPairStream
+
+    t = torch.randn(4, 16, dtype=torch.bfloat16)
+    assert mod._unpack_pairformer_single((object(), t)) is t
+    assert mod._unpack_pairformer_single(t) is t
+    with pytest.raises(TypeError, match="Tensor"):
+        mod._unpack_pairformer_single((object(), "not-a-tensor"))
+
+    z = (torch.randn(8, 8, 128) * 0.1).to(dtype=torch.bfloat16)
+    out_tensor = mod._extract_pair_cpu(z)
+    assert out_tensor.device.type == "cpu"
+    assert tuple(out_tensor.shape) == (8, 8, 128)
+    assert torch.equal(out_tensor, z)
+
+    grid = HostGrid(8, 128, torch.bfloat16, pin=False)
+    try:
+        grid.copy_from_dense(z)
+        out_grid = mod._extract_pair_cpu(grid)
+    finally:
+        grid.close()
+    assert out_grid.device.type == "cpu"
+    assert tuple(out_grid.shape) == (8, 8, 128)
+    assert torch.equal(out_grid, z)
+
+    stream = ResidualPairStream(8, "cpu", 4, fmt="mxfp8_i4lo", backend="torch")
+    try:
+        stream.initialize_from_tensor(z, band_rows=4)
+        out_stream = mod._extract_pair_cpu(stream)
+    finally:
+        stream.close()
+    assert out_stream.device.type == "cpu"
+    assert tuple(out_stream.shape) == (8, 8, 128)
+    assert bool(out_stream.isfinite().all().item())
+    assert float((out_stream.float() - z.float()).abs().max().item()) < 0.05
+
+
 def test_evt_self_gpu_us_and_cupti_summary_extract():
     dev_evt = SimpleNamespace(
         key="void _FlashFwd16Kernel()",

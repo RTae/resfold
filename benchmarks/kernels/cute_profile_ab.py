@@ -809,6 +809,28 @@ def _tensor_err_stats(got: torch.Tensor, ref: torch.Tensor) -> dict[str, Any]:
     }
 
 
+def _unpack_pairformer_single(res: Any) -> torch.Tensor:
+    """Return the single-track tensor from ``stream_pairformer_iteration``'s ``(stream, single)`` or bare tensor."""
+    single = res[1] if isinstance(res, tuple) and len(res) == 2 else res
+    if not isinstance(single, torch.Tensor):
+        raise TypeError(f"expected single-track Tensor from pairformer iteration, got {type(single).__name__}")
+    return single
+
+
+def _extract_pair_cpu(pair_obj: Any) -> torch.Tensor:
+    """Materialize a dense CPU pair tensor from a Tensor, HostGrid, or ResidualPairStream."""
+    from src.runtime.host_grid import HostGrid
+    from src.runtime.residual_pair_stream import ResidualPairStream
+
+    if isinstance(pair_obj, ResidualPairStream):
+        hg = pair_obj.export_to_host_grid(pin=False)
+        try:
+            return hg.to_dense().detach().cpu()
+        finally:
+            hg.close()
+    return (pair_obj.to_dense() if isinstance(pair_obj, HostGrid) else pair_obj).detach().cpu()
+
+
 def run_parity_stage(
     *,
     input_path: Path | None,
@@ -849,7 +871,6 @@ def run_parity_stage(
     from src.models.af3.stream_trunk import stream_pairformer_iteration
     from src.models.af3.trunk import TRUNK_PAIRFORMER_SCOPE
     from src.models.af3.weights import ParamScope
-    from src.runtime.host_grid import HostGrid
     from src.runtime.memory import close_pair
     from src.runtime.policy import FastPolicy
     from src.runtime.resfold import ResFoldConfig
@@ -950,6 +971,7 @@ def run_parity_stage(
     ops_parity["residual_pair_mxfp8_i4lo"] = {
         "exact_bit_match": bool(torch.equal(rp_hi_t, rp_hi_c) and torch.equal(rp_lo_t, rp_lo_c)),
     }
+    print(f"[parity] ops_n2560_real_mask: {json.dumps(ops_parity, sort_keys=True)}", flush=True)
     del x_ln, out_tri_ln, out_cute_ln, bias_strided_tri, bias_strided_cute, go, gg, res_tri, res_cute
     del q, k, v, bias_fa, km, tm_act, rp_hi_t, rp_lo_t, rp_hi_c, rp_lo_c
     gc.collect()
@@ -966,14 +988,12 @@ def run_parity_stage(
         stream = ResidualPairStream(n_tokens, device, band_rows, fmt="mxfp8_i4lo", backend=bk)
         try:
             stream.initialize_from_tensor(z_init, band_rows=band_rows)
-            s_out = stream_pairformer_iteration(
-                p0, stream, pair_mask, single_act.clone(), seq_mask, policy=policy, chained=True
+            s_out = _unpack_pairformer_single(
+                stream_pairformer_iteration(
+                    p0, stream, pair_mask, single_act.clone(), seq_mask, policy=policy, chained=True
+                )
             )
-            hg = stream.export_to_host_grid(pin=False)
-            try:
-                p_dense = hg.to_dense().cpu()
-            finally:
-                hg.close()
+            p_dense = _extract_pair_cpu(stream)
             blk_out[bk] = (s_out.detach().cpu(), p_dense)
         finally:
             stream.close()
@@ -983,6 +1003,7 @@ def run_parity_stage(
         "single": _tensor_err_stats(blk_out["cute"][0], blk_out["triton"][0]),
         "pair": _tensor_err_stats(blk_out["cute"][1], blk_out["triton"][1]),
     }
+    print(f"[parity] trunk_block0_real_weights: {json.dumps(block0_parity, sort_keys=True)}", flush=True)
     del blk_out, single_act, z_init
     gc.collect()
     torch.cuda.empty_cache()
@@ -1026,9 +1047,6 @@ def run_parity_stage(
             "packed_host_bases": plan.packed_bases_on_host,
         }
         return mdl, skw
-
-    def _extract_pair_cpu(pair_obj: Any) -> torch.Tensor:
-        return (pair_obj.to_dense() if isinstance(pair_obj, HostGrid) else pair_obj).detach().cpu()
 
     mdl_tri, skw_tri = _make_model("triton")
     mdl_cute, skw_cute = _make_model("cute")
