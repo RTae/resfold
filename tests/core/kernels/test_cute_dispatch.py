@@ -347,3 +347,164 @@ def test_cute_aot_disk_cache_roundtrip_invalidation_and_fallback(monkeypatch, tm
     _cute_common.get_compiled(cache, ("flash16", 1), builder_v2, 10, 20)
     assert len(load_calls) == loads_before
     assert len(compile_calls) == 6
+
+
+def _const_int(node: ast.AST | None) -> int | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+    ):
+        return -node.operand.value
+    return None
+
+
+def _tuple_arg_len(expr: ast.AST, env: dict[str, int]) -> int | None:
+    if isinstance(expr, ast.Name):
+        return env.get(expr.id)
+    if not isinstance(expr, ast.Tuple):
+        return None
+    total = 0
+    for elt in expr.elts:
+        if not isinstance(elt, ast.Starred):
+            total += 1
+            continue
+        val = elt.value
+        if isinstance(val, ast.Name):
+            n = env.get(val.id)
+            if n is None:
+                return None
+            total += n
+        elif (
+            isinstance(val, ast.Subscript)
+            and isinstance(val.value, ast.Name)
+            and isinstance(val.slice, ast.Slice)
+            and val.slice.step is None
+        ):
+            base = env.get(val.value.id)
+            lo = _const_int(val.slice.lower)
+            hi = _const_int(val.slice.upper)
+            if base is None or (val.slice.lower is not None and lo is None) or (val.slice.upper is not None and hi is None):
+                return None
+            total += len(range(base)[slice(lo, hi)])
+        else:
+            return None
+    return total
+
+
+def _check_init_call(sig: tuple[list[str], int, set[str], set[str]], call_node: ast.Call, desc: str) -> None:
+    pos_names, pos_req, kwonly_req, kw_allowed = sig
+    n_pos = len(call_node.args)
+    assert n_pos <= len(pos_names), f"{desc}: passed {n_pos} positional args, max {len(pos_names)}"
+    kw_names = {kw.arg for kw in call_node.keywords if kw.arg is not None}
+    assert kw_names <= kw_allowed, f"{desc}: unexpected kwargs {sorted(kw_names - kw_allowed)}"
+    dup = set(pos_names[:n_pos]) & kw_names
+    assert not dup, f"{desc}: duplicate positional+kw args {sorted(dup)}"
+    missing = (set(pos_names[n_pos:pos_req]) | kwonly_req) - kw_names
+    assert not missing, f"{desc}: missing required init args {sorted(missing)}"
+
+
+def _walk_launcher_stmts(
+    stmts: list[ast.stmt],
+    env: dict[str, int],
+    fn_name: str,
+    classes: dict[str, tuple[tuple[list[str], int, set[str], set[str]] | None, int]],
+    checked: list[tuple[str, str]],
+    filename: str,
+) -> None:
+    compound = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
+    for stmt in stmts:
+        if isinstance(stmt, ast.FunctionDef):
+            _walk_launcher_stmts(stmt.body, dict(env), stmt.name, classes, checked, filename)
+            continue
+        if isinstance(stmt, compound):
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if sub:
+                    _walk_launcher_stmts(sub, env, fn_name, classes, checked, filename)
+            for handler in getattr(stmt, "handlers", ()):
+                _walk_launcher_stmts(handler.body, env, fn_name, classes, checked, filename)
+            continue
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            n = _tuple_arg_len(stmt.value, env)
+            if n is not None:
+                env[stmt.targets[0].id] = n
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "get_compiled"
+                and len(node.args) >= 4
+            ):
+                lam = node.args[2]
+                assert isinstance(lam, ast.Lambda) and isinstance(lam.body, ast.Call), (
+                    f"{filename}:{node.lineno} {fn_name}: unexpected get_compiled builder {ast.dump(lam)}"
+                )
+                assert isinstance(lam.body.func, ast.Name), (
+                    f"{filename}:{node.lineno} {fn_name}: non-Name kernel class {ast.dump(lam.body.func)}"
+                )
+                kname = lam.body.func.id
+                assert kname in classes, f"{filename}:{node.lineno} {fn_name}: unknown kernel class {kname}"
+                init_sig, exp_call = classes[kname]
+                if init_sig is not None:
+                    _check_init_call(init_sig, lam.body, f"{filename}:{node.lineno} {fn_name}->{kname}.__init__")
+                call_passed = 0
+                for arg in node.args[3:]:
+                    if isinstance(arg, ast.Starred):
+                        n = _tuple_arg_len(arg.value, env)
+                        assert n is not None, (
+                            f"{filename}:{node.lineno} {fn_name}->{kname}: unresolved starred arg {ast.dump(arg)}"
+                        )
+                        call_passed += n
+                    else:
+                        call_passed += 1
+                assert call_passed == exp_call, (
+                    f"{filename}:{node.lineno} {fn_name}->{kname}.__call__: "
+                    f"passed {call_passed} args, expected {exp_call}"
+                )
+                checked.append((filename, kname))
+
+
+def test_cute_kernel_launcher_arg_counts_match_signatures() -> None:
+    """Verify every ``get_compiled`` call in ``_*_cute.py`` matches its kernel ``__init__`` and ``__call__`` arities."""
+    checked: list[tuple[str, str]] = []
+    for path in sorted(KERNELS_DIR.glob("_*_cute.py")):
+        tree = ast.parse(path.read_text(), filename=str(path))
+        classes: dict[str, tuple[tuple[list[str], int, set[str], set[str]] | None, int]] = {}
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            init_sig: tuple[list[str], int, set[str], set[str]] | None = None
+            call_n: int | None = None
+            for item in node.body:
+                if not isinstance(item, ast.FunctionDef):
+                    continue
+                if item.name == "__init__":
+                    pos_names = [a.arg for a in item.args.args if a.arg != "self"]
+                    pos_req = len(pos_names) - len(item.args.defaults)
+                    kwonly_req = {
+                        a.arg
+                        for a, d in zip(item.args.kwonlyargs, item.args.kw_defaults, strict=True)
+                        if d is None
+                    }
+                    kw_allowed = set(pos_names) | {a.arg for a in item.args.kwonlyargs}
+                    init_sig = (pos_names, pos_req, kwonly_req, kw_allowed)
+                elif item.name == "__call__":
+                    call_n = len([a for a in item.args.args if a.arg != "self"])
+            if call_n is not None:
+                classes[node.name] = (init_sig, call_n)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                _walk_launcher_stmts(node.body, {}, node.name, classes, checked, path.name)
+
+    assert len(checked) >= 15
+    assert ("_packed_bias_cute.py", "_PackedBiasFwd16Kernel") in checked
+    assert ("_packed_bias_cute.py", "_PackedBiasFwd32Kernel") in checked
+    assert ("_flash_cute.py", "_FlashFwd16Kernel") in checked
+    assert ("_flash_cute.py", "_FlashFwd32Kernel") in checked
+    assert ("_linear_cute.py", "_LnLinearKernel") in checked

@@ -843,7 +843,6 @@ class _PackedBiasFwd16Kernel:
         RBLKS: cutlass.Int32,
         scale: cutlass.Float32,
         mask_value: cutlass.Float32,
-        res_mode_i32: cutlass.Int32,
         grid_x: cutlass.Int32,
         stream: cuda.CUstream,
     ):
@@ -854,7 +853,7 @@ class _PackedBiasFwd16Kernel:
             rc_ptr, rs_ptr, sm_ptr, bh_ptr, hrs_ptr,
             sq0, sq1, sq2, sq3, sk0, sk1, sk2, sk3, sv0, sv1, sv2, sv3, sm0, sm1, so0, so1, so2, so3,
             sbc_h, sbc_q, sbs_h, sbs_q, si4c_h, si4c_q, si4s_h, si4s_q, srs_s, srs_h, srsc_s, srsc_h,
-            B, N, D, NT, NQ_BLKS, NK_BLKS, RBLKS, scale, mask_value, res_mode_i32,
+            B, N, D, NT, NQ_BLKS, NK_BLKS, RBLKS, scale, mask_value,
         ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream)
 
     @cute.kernel
@@ -916,7 +915,6 @@ class _PackedBiasFwd16Kernel:
         RBLKS: cutlass.Int32,
         scale: cutlass.Float32,
         mask_value: cutlass.Float32,
-        res_mode_i32: cutlass.Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         pid, _, _ = cute.arch.block_idx()
@@ -946,13 +944,16 @@ class _PackedBiasFwd16Kernel:
             slot_h = h64
             use_int4 = cutlass.Int32(1) if self.base_mode == 1 else cutlass.Int32(0)
 
-        res_h = h64
-        head_has_res = cutlass.Int32(0)
-        if res_mode_i32 == 2:
-            res_h = cutlass.Int64(ld_global_b32(hrs_ptr + h64 * cutlass.Int64(4)))
-            head_has_res = cutlass.Int32(1) if res_h >= 0 else cutlass.Int32(0)
-        elif res_mode_i32 == 1:
-            head_has_res = cutlass.Int32(1)
+        if cutlass.const_expr(self.has_res):
+            if cutlass.const_expr(self.has_head_res_map):
+                res_h = cutlass.Int64(ld_global_b32(hrs_ptr + h64 * cutlass.Int64(4)))
+                head_has_res = res_h >= 0
+            else:
+                res_h = h64
+                head_has_res = True
+        else:
+            res_h = h64
+            head_has_res = False
 
         b_base = rb * self.rows
         rem_b = B - b_base
