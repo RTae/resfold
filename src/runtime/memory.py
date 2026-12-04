@@ -79,6 +79,21 @@ def to_host_grid(pair: torch.Tensor, *, dtype: torch.dtype | None = None, band_r
             done = grid.store_rows(0, n, pair.contiguous())
             if done is not None:
                 done.synchronize()
+        elif pair.is_cuda and dtype != pair.dtype:
+            buf_rows = min(band_rows, n)
+            stage_bufs = [torch.empty((buf_rows, n, pair.shape[2]), device=pair.device, dtype=dtype) for _ in range(2)]
+            events: list[torch.cuda.Event | None] = [None, None]
+            current = torch.cuda.current_stream(pair.device)
+            slot = 0
+            for start, stop in band_bounds(n, band_rows):
+                if events[slot] is not None:
+                    current.wait_event(events[slot])
+                dst = stage_bufs[slot][: stop - start]
+                dst.copy_(pair[start:stop])
+                events[slot] = grid.store_rows(start, stop, dst)
+                slot ^= 1
+            grid.stream("store", pair.device).synchronize()
+            del stage_bufs
         else:
             for start, stop in band_bounds(n, band_rows):
                 grid.store_rows(start, stop, pair[start:stop].to(dtype).contiguous())

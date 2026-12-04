@@ -356,6 +356,9 @@ def test_lockstep_runs_every_loop_to_its_end():
 
     assert list(lockstep(loop("a", 3), loop("b", 3))) == [(0, 0), (1, 1), (2, 2)]
     assert ended == ["a", "b"]  # zip would never resume b after a ends
+    for _ in lockstep(loop("c", 3), loop("d", 3)):
+        break
+    assert ended == ["a", "b", "c", "d"]
     with pytest.raises(ValueError, match="same number of bands"):
         list(lockstep(range(2), range(3)))
 

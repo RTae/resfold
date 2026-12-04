@@ -799,6 +799,7 @@ class PackedLogitWriter:
                     0,
                     valid_k=valid_k,
                     backend=backend,
+                    allow_tail=(row_start + r == self.n),
                 )
         pin_c = self._pin_res_codes[slot].data.view(
             self._max_band_tiles, self.num_heads, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2
@@ -1064,11 +1065,11 @@ class PackedLogitWriter:
                         s_sub = hres_s.index_select(1, res_idx_cpu).contiguous()
                         rmax = s_sub.amax(dim=(1, 2)).contiguous()
                         res_slot_of = {h: i for i, h in enumerate(res_heads)}
-                        hmap = torch.tensor(
-                            [res_slot_of.get(h, -1) for h in range(self.num_heads)],
-                            dtype=torch.int32,
-                            device=self.device,
-                        )
+                        hmap_vals = [res_slot_of.get(h, -1) for h in range(self.num_heads)]
+                        h_res_len = len(res_heads)
+                        if not all(-1 <= v < h_res_len for v in hmap_vals):
+                            raise ValueError(f"head_to_res_slot entries must lie in [-1, {h_res_len})")
+                        hmap = torch.tensor(hmap_vals, dtype=torch.int32, device=self.device)
                     else:
                         c_sub = s_sub = rmax = hmap = None
                     del hres_c, hres_s
@@ -1268,17 +1269,34 @@ class PackedLogitSession:
         nt = self.cache.nt
         n_blk = math.ceil(nt / (PACKED_BIAS_BLOCK_K // PACKED_BIAS_TILE))
         dev = self.cache.device
-        slot0 = HostTensor(nt * nt, torch.int32, pin=True)
-        self._load_stream = slot0.stream("load", dev)
-        self._pin_slots = [slot0, HostTensor(nt * nt, torch.int32, pin=True)]
-        self._pin_blks = [HostTensor(n_blk * n_blk, torch.uint8, pin=True) for _ in range(2)]
-        for _ in range(2):
-            gs = torch.empty((nt, nt), dtype=torch.int32, device=dev)
-            gb = torch.empty((n_blk, n_blk), dtype=torch.uint8, device=dev)
-            gs.record_stream(self._load_stream)
-            gb.record_stream(self._load_stream)
-            self._gpu_slots.append(gs)
-            self._gpu_blks.append(gb)
+        new_pins: list[HostTensor] = []
+        try:
+            slot0 = HostTensor(nt * nt, torch.int32, pin=True)
+            new_pins.append(slot0)
+            self._load_stream = slot0.stream("load", dev)
+            slot1 = HostTensor(nt * nt, torch.int32, pin=True)
+            new_pins.append(slot1)
+            self._pin_slots = [slot0, slot1]
+            self._pin_blks = []
+            for _ in range(2):
+                pb = HostTensor(n_blk * n_blk, torch.uint8, pin=True)
+                new_pins.append(pb)
+                self._pin_blks.append(pb)
+            for _ in range(2):
+                gs = torch.empty((nt, nt), dtype=torch.int32, device=dev)
+                gb = torch.empty((n_blk, n_blk), dtype=torch.uint8, device=dev)
+                gs.record_stream(self._load_stream)
+                gb.record_stream(self._load_stream)
+                self._gpu_slots.append(gs)
+                self._gpu_blks.append(gb)
+        except BaseException:
+            for p in new_pins:
+                p.close()
+            self._pin_slots.clear()
+            self._pin_blks.clear()
+            self._gpu_slots.clear()
+            self._gpu_blks.clear()
+            raise
 
     def _ensure_cuda_slabs(self, units_need: int) -> None:
         u_alloc = max(units_need, 1)
@@ -1306,15 +1324,29 @@ class PackedLogitSession:
         code_elems = new_cap * PACKED_BIAS_TILE * (PACKED_BIAS_TILE // 2)
         scale_elems = new_cap * PACKED_BIAS_TILE
         assert self._load_stream is not None
-        for _ in range(2):
-            self._pin_codes.append(HostTensor(code_elems, torch.uint8, pin=True))
-            self._pin_scales.append(HostTensor(scale_elems, torch.float16, pin=True))
-            gc = torch.empty((new_cap, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2), dtype=torch.uint8, device=dev)
-            gs = torch.empty((new_cap, PACKED_BIAS_TILE), dtype=torch.float16, device=dev)
-            gc.record_stream(self._load_stream)
-            gs.record_stream(self._load_stream)
-            self._gpu_codes.append(gc)
-            self._gpu_scales.append(gs)
+        new_pins: list[HostTensor] = []
+        try:
+            for _ in range(2):
+                pc = HostTensor(code_elems, torch.uint8, pin=True)
+                new_pins.append(pc)
+                ps = HostTensor(scale_elems, torch.float16, pin=True)
+                new_pins.append(ps)
+                self._pin_codes.append(pc)
+                self._pin_scales.append(ps)
+                gc = torch.empty((new_cap, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2), dtype=torch.uint8, device=dev)
+                gs = torch.empty((new_cap, PACKED_BIAS_TILE), dtype=torch.float16, device=dev)
+                gc.record_stream(self._load_stream)
+                gs.record_stream(self._load_stream)
+                self._gpu_codes.append(gc)
+                self._gpu_scales.append(gs)
+        except BaseException:
+            for p in new_pins:
+                p.close()
+            self._pin_codes.clear()
+            self._pin_scales.clear()
+            self._gpu_codes.clear()
+            self._gpu_scales.clear()
+            raise
         self._unit_cap = new_cap
 
     def _ensure_cuda_base_slots(self) -> None:
@@ -1337,51 +1369,74 @@ class PackedLogitSession:
                 if base.u2_base is not None:
                     max_u2 = max(max_u2, base.u2_base.num_heads)
         ng = n_pad // PACKED_BIAS_GROUP
-        if max_i4 > 0:
-            c_elems = max_i4 * n_pad * (n_pad // 2)
-            s_elems = max_i4 * n_pad * ng
-            for _ in range(2):
-                p_c = HostTensor(c_elems, torch.uint8, pin=True)
-                p_s = HostTensor(s_elems, torch.float16, pin=True)
-                if self._load_stream is None:
-                    self._load_stream = p_c.stream("load", dev)
-                g_c = torch.empty(c_elems, dtype=torch.uint8, device=dev)
-                g_s = torch.empty(s_elems, dtype=torch.float16, device=dev)
-                g_c.record_stream(self._load_stream)
-                g_s.record_stream(self._load_stream)
-                self._base_pin_i4_codes.append(p_c)
-                self._base_pin_i4_scale.append(p_s)
-                self._base_gpu_i4_codes.append(g_c)
-                self._base_gpu_i4_scale.append(g_s)
-        if max_u2 > 0:
-            c_elems = max_u2 * n_pad * (n_pad // 4)
-            s_elems = max_u2 * n_pad * ng
-            for _ in range(2):
-                p_c = HostTensor(c_elems, torch.uint8, pin=True)
-                p_hi = HostTensor(s_elems, torch.bfloat16, pin=True)
-                p_st = HostTensor(s_elems, torch.bfloat16, pin=True)
-                if self._load_stream is None:
-                    self._load_stream = p_c.stream("load", dev)
-                g_c = torch.empty(c_elems, dtype=torch.uint8, device=dev)
-                g_hi = torch.empty(s_elems, dtype=torch.bfloat16, device=dev)
-                g_st = torch.empty(s_elems, dtype=torch.bfloat16, device=dev)
-                g_c.record_stream(self._load_stream)
-                g_hi.record_stream(self._load_stream)
-                g_st.record_stream(self._load_stream)
-                self._base_pin_u2_codes.append(p_c)
-                self._base_pin_u2_hi.append(p_hi)
-                self._base_pin_u2_step.append(p_st)
-                self._base_gpu_u2_codes.append(g_c)
-                self._base_gpu_u2_hi.append(g_hi)
-                self._base_gpu_u2_step.append(g_st)
-        if has_tiered:
-            for base in self.cache.bases:
-                if isinstance(base, PackedTieredBias):
-                    self._base_gpu_tier.append(base.head_tier.to(dev))
-                    self._base_gpu_hslot.append(base.head_slot.to(dev))
-                else:
-                    self._base_gpu_tier.append(None)
-                    self._base_gpu_hslot.append(None)
+        new_pins: list[HostTensor] = []
+        try:
+            if max_i4 > 0:
+                c_elems = max_i4 * n_pad * (n_pad // 2)
+                s_elems = max_i4 * n_pad * ng
+                for _ in range(2):
+                    p_c = HostTensor(c_elems, torch.uint8, pin=True)
+                    new_pins.append(p_c)
+                    p_s = HostTensor(s_elems, torch.float16, pin=True)
+                    new_pins.append(p_s)
+                    if self._load_stream is None:
+                        self._load_stream = p_c.stream("load", dev)
+                    g_c = torch.empty(c_elems, dtype=torch.uint8, device=dev)
+                    g_s = torch.empty(s_elems, dtype=torch.float16, device=dev)
+                    g_c.record_stream(self._load_stream)
+                    g_s.record_stream(self._load_stream)
+                    self._base_pin_i4_codes.append(p_c)
+                    self._base_pin_i4_scale.append(p_s)
+                    self._base_gpu_i4_codes.append(g_c)
+                    self._base_gpu_i4_scale.append(g_s)
+            if max_u2 > 0:
+                c_elems = max_u2 * n_pad * (n_pad // 4)
+                s_elems = max_u2 * n_pad * ng
+                for _ in range(2):
+                    p_c = HostTensor(c_elems, torch.uint8, pin=True)
+                    new_pins.append(p_c)
+                    p_hi = HostTensor(s_elems, torch.bfloat16, pin=True)
+                    new_pins.append(p_hi)
+                    p_st = HostTensor(s_elems, torch.bfloat16, pin=True)
+                    new_pins.append(p_st)
+                    if self._load_stream is None:
+                        self._load_stream = p_c.stream("load", dev)
+                    g_c = torch.empty(c_elems, dtype=torch.uint8, device=dev)
+                    g_hi = torch.empty(s_elems, dtype=torch.bfloat16, device=dev)
+                    g_st = torch.empty(s_elems, dtype=torch.bfloat16, device=dev)
+                    g_c.record_stream(self._load_stream)
+                    g_hi.record_stream(self._load_stream)
+                    g_st.record_stream(self._load_stream)
+                    self._base_pin_u2_codes.append(p_c)
+                    self._base_pin_u2_hi.append(p_hi)
+                    self._base_pin_u2_step.append(p_st)
+                    self._base_gpu_u2_codes.append(g_c)
+                    self._base_gpu_u2_hi.append(g_hi)
+                    self._base_gpu_u2_step.append(g_st)
+            if has_tiered:
+                for base in self.cache.bases:
+                    if isinstance(base, PackedTieredBias):
+                        self._base_gpu_tier.append(base.head_tier.to(dev))
+                        self._base_gpu_hslot.append(base.head_slot.to(dev))
+                    else:
+                        self._base_gpu_tier.append(None)
+                        self._base_gpu_hslot.append(None)
+        except BaseException:
+            for p in new_pins:
+                p.close()
+            self._base_pin_i4_codes.clear()
+            self._base_pin_i4_scale.clear()
+            self._base_gpu_i4_codes.clear()
+            self._base_gpu_i4_scale.clear()
+            self._base_pin_u2_codes.clear()
+            self._base_pin_u2_hi.clear()
+            self._base_pin_u2_step.clear()
+            self._base_gpu_u2_codes.clear()
+            self._base_gpu_u2_hi.clear()
+            self._base_gpu_u2_step.clear()
+            self._base_gpu_tier.clear()
+            self._base_gpu_hslot.clear()
+            raise
         self._base_slots_ready = True
 
     def _stage_base_to_slot(
@@ -1667,7 +1722,7 @@ class PackedLogitSession:
                 scales_slab = hs_b.index_select(0, ids_b).contiguous()
                 self._pcie_h2d_bytes += int(codes_slab.nbytes + scales_slab.nbytes)
                 hmap = None if head_maps is None else head_maps[blk_idx]
-                sp = SparseResidualTiles(
+                sp = SparseResidualTiles.from_validated(
                     codes=codes_slab,
                     scales=scales_slab,
                     slot_map=sc_b,
@@ -1821,7 +1876,7 @@ class PackedLogitSession:
                 k_b, h_res_b = staged_shape[cur]
                 units = k_b * h_res_b
                 hmap = None if head_maps is None else head_maps[blk_idx]
-                sp_gpu = SparseResidualTiles(
+                sp_gpu = SparseResidualTiles.from_validated(
                     codes=self._gpu_codes[cur][:units].view(k_b, h_res_b, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2),
                     scales=self._gpu_scales[cur][:units].view(k_b, h_res_b, PACKED_BIAS_TILE),
                     slot_map=self._gpu_slots[cur],

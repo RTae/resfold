@@ -873,18 +873,24 @@ def lockstep(*band_iterables) -> Iterator[tuple]:
     the current stream wait for its copies. The loops must have the same number of bands.
     """
     loops = [iter(bands) for bands in band_iterables]
-    while True:
-        items, ended = [], []
+    try:
+        while True:
+            items, ended = [], []
+            for loop in loops:
+                try:
+                    items.append(next(loop))
+                except StopIteration:
+                    ended.append(loop)
+            if ended:
+                if len(ended) != len(loops):
+                    raise ValueError("band loops in lockstep must have the same number of bands")
+                return
+            yield tuple(items)
+    finally:
         for loop in loops:
-            try:
-                items.append(next(loop))
-            except StopIteration:
-                ended.append(loop)
-        if ended:
-            if len(ended) != len(loops):
-                raise ValueError("band loops in lockstep must have the same number of bands")
-            return
-        yield tuple(items)
+            close = getattr(loop, "close", None)
+            if callable(close):
+                close()
 
 
 def read_bands(grid: HostGrid, axis: str, band_rows: int, device, *,

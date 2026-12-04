@@ -54,3 +54,15 @@ def test_pair_bias_attention_bands_matches_whole():
         bands.add(start, stop, logits[:, start:stop, :])
     got = bands.finish()
     torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+
+def test_rowwise_gather_validates_band_rows_and_bounds():
+    from src.ops.bands import rowwise_gather
+
+    fn = lambda sl: torch.zeros(sl.stop - sl.start, 4, 2)  # noqa: E731
+    for bad_band in (0, -2, True):
+        with pytest.raises(ValueError, match="band_rows"):
+            rowwise_gather(fn, 6, 4, torch.tensor([0]), bad_band)
+    for bad_idx in (-1, 24):
+        with pytest.raises(ValueError, match="out of bounds"):
+            rowwise_gather(fn, 6, 4, torch.tensor([bad_idx]), 3)

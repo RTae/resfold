@@ -169,7 +169,7 @@ class SparseResidualTiles:
     nt: int
     head_to_res_slot: torch.Tensor | None = None  # optional [H] int32 (-1 skips head, else 0..H_res-1)
 
-    def __post_init__(self) -> None:
+    def _validate_meta(self) -> None:
         _check_pos_int(self.k_active, "k_active", allow_zero=True)
         _check_pos_int(self.nt, "nt")
         if self.codes.ndim != 4 or self.codes.dtype != torch.uint8:
@@ -206,9 +206,37 @@ class SparseResidualTiles:
                 raise ValueError("head_to_res_slot must be non-empty")
             if self.head_to_res_slot.device != dev:
                 raise ValueError("head_to_res_slot must share a device with codes")
+
+    def __post_init__(self) -> None:
+        self._validate_meta()
+        if self.head_to_res_slot is not None:
             h_res = self.codes.shape[1]
             if not bool(((self.head_to_res_slot >= -1) & (self.head_to_res_slot < h_res)).all()):
                 raise ValueError(f"head_to_res_slot entries must lie in [-1, {h_res})")
+
+    @classmethod
+    def from_validated(
+        cls,
+        *,
+        codes: torch.Tensor,
+        scales: torch.Tensor,
+        slot_map: torch.Tensor,
+        blk_has_res: torch.Tensor,
+        k_active: int,
+        nt: int,
+        head_to_res_slot: torch.Tensor | None = None,
+    ) -> SparseResidualTiles:
+        """Construct staged residual tiles without device-syncing metadata validation."""
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "codes", codes)
+        object.__setattr__(obj, "scales", scales)
+        object.__setattr__(obj, "slot_map", slot_map)
+        object.__setattr__(obj, "blk_has_res", blk_has_res)
+        object.__setattr__(obj, "k_active", int(k_active))
+        object.__setattr__(obj, "nt", int(nt))
+        object.__setattr__(obj, "head_to_res_slot", head_to_res_slot)
+        obj._validate_meta()
+        return obj
 
     @property
     def nbytes(self) -> int:
@@ -570,10 +598,11 @@ def pack_u2max_and_residual_rows(
     *,
     valid_k: torch.Tensor | None = None,
     backend: str = "torch",
+    allow_tail: bool = False,
 ) -> None:
     """Pack a row band ``bias_rows [H, R, N]`` into ``u2_max (1x32)`` base + ``16x16`` INT4 residual tiles.
 
-    Requires ``row_start % 16 == 0`` and ``(row_stop % 16 == 0 or row_stop == N)``. Writes
+    Requires ``row_start % 16 == 0`` and ``(row_stop % 16 == 0 or row_stop == N or allow_tail)``. Writes
     ``out_codes/out_hi/out_step[:, row_start:row_stop]`` and populates ``out_res_codes``
     (``[n_row_tiles * NT, H, 16, 8]``) and ``out_res_scales`` (``[n_row_tiles * NT, H, 16]``) in
     row-major ``(ti, tj)`` tile order. On ``backend="triton"``, computes ``rem = bias - dequant(u2)``
@@ -586,7 +615,7 @@ def pack_u2max_and_residual_rows(
         raise ValueError(f"row_start + R ({row_stop}) exceeds N ({n})")
     if row_start % PACKED_BIAS_TILE != 0:
         raise ValueError(f"row_start must be a multiple of {PACKED_BIAS_TILE}, got {row_start}")
-    if row_stop % PACKED_BIAS_TILE != 0 and row_stop != n:
+    if row_stop % PACKED_BIAS_TILE != 0 and row_stop != n and not allow_tail:
         raise ValueError(
             f"row_stop ({row_stop}) must be a multiple of {PACKED_BIAS_TILE} or equal to N ({n})"
         )

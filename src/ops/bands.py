@@ -59,7 +59,15 @@ def rowwise_gather(fn, n: int, cols: int, index, band_rows: int | None):
     :func:`rowwise_slices` bit for bit. The entries are sorted once by the row they read, so each band gathers only
     its own entries.
     """
+    if band_rows is not None and (isinstance(band_rows, bool) or band_rows < 1):
+        raise ValueError(f"band_rows must be >= 1, got {band_rows!r}")
     flat = index.reshape(-1)
+    total = n * cols
+    if flat.numel() > 0:
+        lo = int(flat.min().item())
+        hi = int(flat.max().item())
+        if lo < 0 or hi >= total:
+            raise ValueError(f"rowwise_gather index out of bounds [0, {total}): min={lo}, max={hi}")
     if band_rows is None or band_rows >= n:
         whole = fn(slice(0, n))
         return whole.flatten(0, 1).index_select(0, flat.to(whole.device)).reshape(*index.shape, *whole.shape[2:])

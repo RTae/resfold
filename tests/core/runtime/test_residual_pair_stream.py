@@ -566,3 +566,21 @@ def test_residual_pair_stream_records_pack_unpack_and_overlap_toggle_on_cuda():
         assert _rel_rmse(out_ser, out_ov) < 1e-4
     finally:
         set_recorder(prev)
+
+
+def test_host_grid_fp32_cast_exports_match_dense_and_support_cuda():
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    z = torch.randn(13, 13, 128, dtype=torch.bfloat16, device=dev)
+    g1 = runtime_memory.to_host_grid(z, dtype=torch.float32, band_rows=4)
+    try:
+        torch.testing.assert_close(g1.to_dense(), z.cpu().float())
+    finally:
+        g1.close()
+
+    with ResidualPairStream(13, dev, 4, fmt="mxfp8_i4lo", backend="triton" if dev == "cuda" else "torch") as stream:
+        stream.initialize_from_tensor(z)
+        g2 = stream.export_to_host_grid(dtype=torch.float32, band_rows=4)
+        try:
+            torch.testing.assert_close(g2.to_dense(), stream.whole().cpu().float())
+        finally:
+            g2.close()

@@ -356,6 +356,10 @@ def test_cute_fp16_switch_validation_and_template_head_passthrough(monkeypatch):
         triangle_ops.triangle_attention(act32, mask32, w32, transpose=False, band_rows=4, backend="triton",
                                         fast_variance=True, key_mask_swapped=True, bias_from_untransposed=True,
                                         mask_mode="additive")
+    with pytest.raises(NotImplementedError, match="AF3 conventions"):
+        triangle_ops.triangle_attention(act32, mask32, w32, transpose=True, band_rows=4, backend="triton",
+                                        fast_variance=True, key_mask_swapped=False, bias_from_untransposed=True,
+                                        mask_mode="where")
 
 
 def test_cute_fp16_switch_dispatches_once_per_call_and_checks_status(monkeypatch):

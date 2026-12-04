@@ -362,3 +362,51 @@ def test_compact_band_packing_and_host_bases_session_parity(fmt):
             assert tel["gpu_base_nbytes"] == 0
             assert tel["host_base_nbytes"] == c_gpu.gpu_nbytes
             assert tel["pcie_h2d_bytes"] >= c_gpu.gpu_nbytes
+
+
+def test_pack_u2max_allow_tail_and_from_validated_avoids_all_sync(monkeypatch):
+    h, r, n = 2, 5, 37
+    n_pad = padded_size(n, PACKED_BIAS_GROUP)
+    ng = n_pad // PACKED_BIAS_GROUP
+    nt = math.ceil(n / PACKED_BIAS_TILE)
+    bias_tail = torch.randn((h, r, n), dtype=torch.bfloat16)
+    c = torch.zeros((h, r, n_pad // 4), dtype=torch.uint8)
+    hi = torch.zeros((h, r, ng), dtype=torch.bfloat16)
+    st = torch.zeros((h, r, ng), dtype=torch.bfloat16)
+    rc = torch.zeros((1 * nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2), dtype=torch.uint8)
+    rs = torch.zeros((1 * nt, h, PACKED_BIAS_TILE), dtype=torch.float16)
+    with pytest.raises(ValueError, match="multiple of"):
+        pack_u2max_and_residual_rows(bias_tail, c, hi, st, rc, rs, 0)
+    pack_u2max_and_residual_rows(bias_tail, c, hi, st, rc, rs, 0, allow_tail=True)
+
+    called_all = [False]
+    orig_all = torch.Tensor.all
+
+    def _no_all(self, *args, **kwargs):
+        called_all[0] = True
+        return orig_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _no_all)
+    sp = SparseResidualTiles.from_validated(
+        codes=torch.zeros((1, 1, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2), dtype=torch.uint8),
+        scales=torch.zeros((1, 1, PACKED_BIAS_TILE), dtype=torch.float16),
+        slot_map=torch.full((nt, nt), -1, dtype=torch.int32),
+        blk_has_res=torch.zeros((math.ceil(nt / 4), math.ceil(nt / 4)), dtype=torch.uint8),
+        k_active=0,
+        nt=nt,
+        head_to_res_slot=torch.tensor([0, -1], dtype=torch.int32),
+    )
+    assert not called_all[0] and sp.head_to_res_slot is not None
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+def test_cuda_host_bases_tail_band_writer_non_multiple_of_16():
+    h, n = 2, 37
+    bias = torch.randn((h, n, n), device="cuda", dtype=torch.bfloat16)
+    writer = PackedLogitWriter(1, h, n, "u2max-3d", "cuda", band_rows=16, host_bases=True)
+    for r0 in range(0, n, 16):
+        r1 = min(n, r0 + 16)
+        writer.write_band(0, r0, bias[:, r0:r1, :])
+    with writer.finish() as cache:
+        assert cache.bases_on_host and cache.n == n

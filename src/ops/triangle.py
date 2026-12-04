@@ -47,7 +47,16 @@ attention_tile = TRIANGLE_ATTENTION_TILE
 attention_cute_fp16: str | dict | None = None
 
 
-def _resolve_cute_fp16(spec, *, dtype, dim: int, backend: str, mask_mode: str, bias_from_untransposed: bool):
+def _resolve_cute_fp16(
+    spec,
+    *,
+    dtype,
+    dim: int,
+    backend: str,
+    mask_mode: str,
+    bias_from_untransposed: bool,
+    key_mask_swapped: bool,
+):
     if spec is None:
         return None
     if isinstance(spec, str):
@@ -67,10 +76,11 @@ def _resolve_cute_fp16(spec, *, dtype, dim: int, backend: str, mask_mode: str, b
         raise NotImplementedError(f"attention_cute_fp16 requires backend 'triton' or 'cute', got {backend!r}")
     if dtype not in (torch.bfloat16, torch.float16):
         raise NotImplementedError(f"attention_cute_fp16 requires bfloat16 or float16 inputs, got {dtype}")
-    if mask_mode != "where" or not bias_from_untransposed:
+    if mask_mode != "where" or not bias_from_untransposed or not key_mask_swapped:
         raise NotImplementedError(
-            f"attention_cute_fp16 requires AF3 conventions (mask_mode='where', bias_from_untransposed=True), "
-            f"got mask_mode={mask_mode!r}, bias_from_untransposed={bias_from_untransposed!r}"
+            f"attention_cute_fp16 requires AF3 conventions (mask_mode='where', bias_from_untransposed=True, "
+            f"key_mask_swapped=True), got mask_mode={mask_mode!r}, "
+            f"bias_from_untransposed={bias_from_untransposed!r}, key_mask_swapped={key_mask_swapped!r}"
         )
     return cfg
 
@@ -168,6 +178,7 @@ class TriangleAttentionBands:
             backend=backend,
             mask_mode=mask_mode,
             bias_from_untransposed=bias_from_untransposed,
+            key_mask_swapped=key_mask_swapped,
         )
         if key_mask_swapped:
             self.key_mask = pair_mask.transpose(0, 1).to(torch.bool)  # modules.py:222: swapped, never swapped back
@@ -242,7 +253,6 @@ class TriangleAttentionBands:
         proj = layer_norm_linear(rows, self.w.norm_scale, self.w.norm_offset, self.w_qkvg,
                                  fast_variance=self.fast_variance, backend=self.backend)
         q, k, v, gate = proj.split(hd, dim=-1)
-        out = torch.empty((*rows.shape[:2], hd), device=rows.device, dtype=rows.dtype)
         if self._cute_fp16 is not None:
             call = self.prepare_bias(bias) if isinstance(bias, torch.Tensor) else bias
             cfg = self._cute_fp16
@@ -258,8 +268,9 @@ class TriangleAttentionBands:
             out_band = out_f16.permute(2, 0, 1, 3) if transpose else out_f16.permute(0, 2, 1, 3)
             gated_projection(out_band.reshape(*rows.shape[:2], hd).to(rows.dtype), gate, self.w_out,
                              residual=rows, out=rows, backend=self.backend)
-            del proj, q, k, v, gate, out, qh, kh, vh, out_f16, out_band
+            del proj, q, k, v, gate, qh, kh, vh, out_f16, out_band
             return
+        out = torch.empty((*rows.shape[:2], hd), device=rows.device, dtype=rows.dtype)
 
         key_mask = self.key_mask
         if transpose and not self.key_mask_swapped:

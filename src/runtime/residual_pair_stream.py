@@ -682,19 +682,38 @@ class ResidualPairStream(BandStream):
             cuda = self.device.type == "cuda"
             recorder = _active_recorder() if cuda else None
             current = torch.cuda.current_stream(self.device) if cuda else None
+            stage_bufs: list[torch.Tensor] | None = None
+            stage_events: list[torch.cuda.Event | None] = [None, None]
+            stage_slot = 0
             for start, stop, band in self.read(chunk_rows, exact=True):
-                chunk = band if band.dtype == target_dtype else band.to(target_dtype).contiguous()
-                done = grid.store_rows(start, stop, chunk)
-                if done is not None and chunk is band:
-                    # The next read band overwrites self._work_buf, so wait until D2H finishes reading it.
-                    _wait_recorded(recorder, current, "update", "inner", done)
-            if done is not None:
+                if cuda and band.dtype != target_dtype:
+                    if stage_bufs is None:
+                        stage_bufs = [
+                            torch.empty((chunk_rows, self._n, _C), device=self.device, dtype=target_dtype)
+                            for _ in range(2)
+                        ]
+                    prev_ev = stage_events[stage_slot]
+                    if prev_ev is not None:
+                        _wait_recorded(recorder, current, "update", "inner", prev_ev)
+                    dst = stage_bufs[stage_slot][: stop - start]
+                    dst.copy_(band)
+                    stage_events[stage_slot] = grid.store_rows(start, stop, dst)
+                    stage_slot ^= 1
+                else:
+                    chunk = band if band.dtype == target_dtype else band.to(target_dtype).contiguous()
+                    done = grid.store_rows(start, stop, chunk)
+                    if done is not None and chunk is band:
+                        # The next read band overwrites self._work_buf, so wait until D2H finishes reading it.
+                        _wait_recorded(recorder, current, "update", "inner", done)
+            pending = [ev for ev in (done, *stage_events) if ev is not None]
+            for ev in pending:
                 if recorder is None:
-                    done.synchronize()
+                    ev.synchronize()
                 else:
                     t_w = time.perf_counter()
-                    done.synchronize()
+                    ev.synchronize()
                     recorder.host_wait(time.perf_counter() - t_w)
+            stage_bufs = None
         except BaseException:
             grid.close()
             raise
