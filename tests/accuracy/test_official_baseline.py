@@ -1676,4 +1676,69 @@ def test_af3_parse_absl_flags_without_cli_args(monkeypatch: pytest.MonkeyPatch) 
     assert seen == [["af3.py"]]
 
 
+def test_af3_ensure_terms_of_use_path_redirects_to_repo_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    repo_dir = tmp_path / "af3_repo"
+    cpp_dir = repo_dir / "src" / "alphafold3"
+    cpp_dir.mkdir(parents=True)
+    (repo_dir / "OUTPUT_TERMS_OF_USE.md").write_text("terms", encoding="utf-8")
+    orig_so = str(cpp_dir / "cpp.abi3.so")
+
+    fake_cpp = types.SimpleNamespace(__file__=orig_so)
+    fake_pkg = types.SimpleNamespace(cpp=fake_cpp)
+    monkeypatch.setitem(sys.modules, "alphafold3", fake_pkg)
+    monkeypatch.setitem(sys.modules, "alphafold3.cpp", fake_cpp)
+
+    with af3._ensure_af3_terms_of_use_path(repo_dir):
+        redirected = Path(fake_cpp.__file__)
+        assert redirected.parent == repo_dir
+        assert (redirected.parent / "OUTPUT_TERMS_OF_USE.md").is_file()
+
+    assert fake_cpp.__file__ == orig_so
+
+
+def test_render_markdown_deduplicates_commits_and_uses_device_kind(tmp_path: Path) -> None:
+    full_sha = "a6a44929b669ad8ebc998db61b836ddb107cc53c"
+    md = score_baseline._render_markdown_summary(
+        title="Official Baselines",
+        dataset_note="targets.tsv",
+        models=["af3"],
+        seeds=[1],
+        specs=[{"id": "T1"}],
+        summary_rows=[],
+        records_meta=[
+            {
+                "model": "af3",
+                "resfold_commit": full_sha,
+                "gpu": {
+                    "available": True,
+                    "device_kind": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                    "pci_bus_id": "38:00.0",
+                },
+                "workload": {"samples": 5, "steps": 200, "recycles": 10},
+                "official_repo": {"commit": _common.OFFICIAL_SOURCES["af3"]["commit"]},
+            },
+            {
+                "model": "af3",
+                "resfold_commit": full_sha,
+                "gpu": {
+                    "available": True,
+                    "device_kind": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                    "pci_bus_id": "38:00.0",
+                },
+                "workload": {"samples": 5, "steps": 200, "recycles": 10},
+                "official_repo": {"commit": _common.OFFICIAL_SOURCES["af3"]["commit"]},
+            },
+        ],
+        csv_out=tmp_path / "baseline_summary.csv",
+        json_out=tmp_path / "baseline_summary.json",
+    )
+    assert "- **Hardware:** NVIDIA RTX PRO 6000 Blackwell Server Edition (`38:00.0`)" in md
+    assert md.count("a6a44929b669") == 1
+
+
+
 

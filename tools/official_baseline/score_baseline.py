@@ -414,7 +414,7 @@ def _render_markdown_summary(
     for meta in records_meta:
         gpu = meta.get("gpu") or {}
         if gpu.get("available"):
-            name = gpu.get("name") or "unknown GPU"
+            name = gpu.get("name") or gpu.get("device_kind") or "unknown GPU"
             bus = gpu.get("pci_bus_id") or "bus unknown"
             label = f"{name} (`{bus}`)"
             if label not in gpu_labels:
@@ -426,8 +426,10 @@ def _render_markdown_summary(
             if w_str not in workload_labels:
                 workload_labels.append(w_str)
         rf_commit = meta.get("resfold_commit")
-        if rf_commit and str(rf_commit) not in resfold_commits:
-            resfold_commits.append(str(rf_commit)[:12])
+        if rf_commit:
+            short_rf = str(rf_commit)[:12]
+            if short_rf not in resfold_commits:
+                resfold_commits.append(short_rf)
         off = meta.get("official_repo") or {}
         if off.get("commit") and meta.get("model"):
             upstream_commits[str(meta["model"])] = str(off["commit"])[:12]

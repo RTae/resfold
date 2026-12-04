@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as dt
 import importlib.util
@@ -12,6 +13,7 @@ import os
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +119,28 @@ def _parse_absl_flags_without_cli_args(prog: str) -> None:
         return
     if not absl_flags.FLAGS.is_parsed():
         absl_flags.FLAGS([prog])
+
+
+@contextlib.contextmanager
+def _ensure_af3_terms_of_use_path(af3_repo: Path) -> Iterator[None]:
+    """Point run_alphafold.write_outputs at repo-root OUTPUT_TERMS_OF_USE.md when src/ lacks a copy."""
+    import alphafold3.cpp as af3_cpp
+
+    orig_file = getattr(af3_cpp, "__file__", None)
+    if orig_file and (Path(orig_file).parent / "OUTPUT_TERMS_OF_USE.md").is_file():
+        yield
+        return
+    if not (af3_repo / "OUTPUT_TERMS_OF_USE.md").is_file():
+        yield
+        return
+    af3_cpp.__file__ = str(af3_repo / "__cpp_terms_proxy__.so")
+    try:
+        yield
+    finally:
+        if orig_file is None:
+            delattr(af3_cpp, "__file__")
+        else:
+            af3_cpp.__file__ = orig_file
 
 
 def _find_weight_file(model_dir: Path) -> tuple[Path, list[Path]]:
@@ -331,7 +355,9 @@ def main(argv: list[str] | None = None) -> int:
             gpu_info = {
                 "available": True,
                 "backend": jax.default_backend(),
+                "name": str(device.device_kind),
                 "device_kind": str(device.device_kind),
+                "pci_bus_id": os.environ.get("SF_CARD_BUS"),
                 "platform_version": str(getattr(device, "platform_version", "")),
                 "jax_version": str(jax.__version__),
             }
@@ -409,17 +435,18 @@ def main(argv: list[str] | None = None) -> int:
                 af3_model.Model.get_inference_result(batch=example, result=result_np, target_name=fold_input.name)
             )
             run_alphafold.write_fold_input_json(fold_input, struct_dir)
-            run_alphafold.write_outputs(
-                all_inference_results=[
-                    run_alphafold.ResultsForSeed(
-                        seed=args.seed, inference_results=inference_results, full_fold_input=fold_input
-                    )
-                ],
-                output_dir=struct_dir,
-                job_name=name,
-                compress_large_output_files=run_alphafold._COMPRESS_LARGE_OUTPUT_FILES.default,
-                save_terms_of_use=run_alphafold._SAVE_TERMS_OF_USE.default,
-            )
+            with _ensure_af3_terms_of_use_path(af3_repo):
+                run_alphafold.write_outputs(
+                    all_inference_results=[
+                        run_alphafold.ResultsForSeed(
+                            seed=args.seed, inference_results=inference_results, full_fold_input=fold_input
+                        )
+                    ],
+                    output_dir=struct_dir,
+                    job_name=name,
+                    compress_large_output_files=run_alphafold._COMPRESS_LARGE_OUTPUT_FILES.default,
+                    save_terms_of_use=run_alphafold._SAVE_TERMS_OF_USE.default,
+                )
             write_s = time.perf_counter() - t_write
 
             structures = [
