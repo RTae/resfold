@@ -626,7 +626,7 @@ def _trans_load_w2_scalar(
         c_glob = n0 + nc
         vw = cutlass.Float32(0.0)
         if ii < inter_dim and c_glob < C:
-            vw = ld_elem_f32(w2_ptr + (cutlass.Int64(ii) * w2_s0 + cutlass.Int64(c_glob)) * cutlass.Int64(2), w2_dt)
+            vw = ld_elem_f32(w2_ptr + (cutlass.Int64(ii) * w2_s0 + cutlass.Int64(c_glob) * w2_s1) * cutlass.Int64(2), w2_dt)
         half = nc >> 6
         nc_sub = nc & 63
         swz_c = (nc_sub >> 3) ^ (ki & 7)

@@ -34,7 +34,11 @@ else
   export JAX_PLATFORMS=cpu
   export SF_REPO="$REPO"
   export SF_DATA="${SF_DATA:-/mnt/fuse4_data/tae}"
-  export PY="${PY:-/home/tae/boltz-cp/.venv/bin/python}"
+  if [[ -d /mnt/fuse4_data/tae ]] && [[ "$BENCH_BACKEND" == "cute" || "${RESFOLD_BACKEND:-}" == "cute" ]]; then
+    export PY="${PY:-/mnt/fuse4_data/tae/venvs/streamfold-cute020-py312-20261028/bin/python}"
+  else
+    export PY="${PY:-/home/tae/boltz-cp/.venv/bin/python}"
+  fi
   export PYTHONPATH="$SF_REPO${PYTHONPATH:+:$PYTHONPATH}"
   export PYTHONDONTWRITEBYTECODE=1
   cd "$SF_REPO"

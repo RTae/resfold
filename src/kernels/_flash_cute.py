@@ -1678,6 +1678,8 @@ def launch(
     in_dt = dtype_code(q.dtype)
     out_dt = dtype_code(out.dtype)
     has_bias = bias is not None
+    if has_bias and tuple(bias.shape) != (batch, heads, tq, tk):
+        bias = bias.expand(batch, heads, tq, tk)
     bias_dt = dtype_code(bias.dtype) if has_bias else in_dt
     bias_arg = bias if has_bias else q
     bias_strides = bias.stride() if has_bias else (0, 0, 0, 0)
@@ -1701,7 +1703,6 @@ def launch(
     nq = ceil_div(tq, _BQ)
     eff_rows = int(rows) if rows is not None else 1
     num_b = ceil_div(batch, eff_rows) if rows is not None else batch
-    grid_x = (heads * num_b * nq) if grouped else nq
     grid_x = (heads * num_b * nq) if grouped else nq
     grid_y = 1 if grouped else (num_b * heads)
     stream = raw_cuda_stream(q.device)

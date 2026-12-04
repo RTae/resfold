@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import importlib
 import importlib.util
+import re
 import struct
 import sys
 import threading
@@ -1008,13 +1009,31 @@ def test_cute_residual_pair_and_dense_ops_parity_cuda():
     out_lt = fl_mod.layer_norm_linear(x_l, sc, of, wl, bias=bl, fast_variance=True, backend="torch")
     torch.testing.assert_close(out_lc.float(), out_lt.float(), atol=5e-2, rtol=5e-2)
 
-    o_g = torch.randn((32, 32), generator=g, device=dev, dtype=torch.bfloat16)
-    gate = torch.randn((32, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    o_g = torch.randn((2, 16, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    gate = torch.randn((2, 16, 32), generator=g, device=dev, dtype=torch.bfloat16)
     wg = torch.randn((32, 64), generator=g, device=dev, dtype=torch.bfloat16)
     res_g = torch.randn((2, 16, 64), generator=g, device=dev, dtype=torch.bfloat16)
     out_gc = fl_mod.gated_projection(o_g, gate, wg, residual=res_g, backend="cute")
     out_gt = fl_mod.gated_projection(o_g, gate, wg, residual=res_g, backend="torch")
     torch.testing.assert_close(out_gc.float(), out_gt.float(), atol=5e-2, rtol=5e-2)
+
+    # Boltz-2 / OpenFold3 transposed weights (.t()) and two-pass variance (fast_variance=False)
+    wl_small_t = torch.randn((16, 64), generator=g, device=dev, dtype=torch.bfloat16).t()
+    bl_small = torch.randn((16,), generator=g, device=dev, dtype=torch.bfloat16)
+    out_lsc = fl_mod.layer_norm_linear(x_l, sc, of, wl_small_t, bias=bl_small, fast_variance=False, backend="cute")
+    out_lst = fl_mod.layer_norm_linear(x_l, sc, of, wl_small_t, bias=bl_small, fast_variance=False, backend="torch")
+    torch.testing.assert_close(out_lsc.float(), out_lst.float(), atol=5e-2, rtol=5e-2)
+
+    wl_gen_t = torch.randn((64, 64), generator=g, device=dev, dtype=torch.bfloat16).t()
+    bl_gen = torch.randn((64,), generator=g, device=dev, dtype=torch.bfloat16)
+    out_lgc = fl_mod.layer_norm_linear(x_l, sc, of, wl_gen_t, bias=bl_gen, fast_variance=False, backend="cute")
+    out_lgt = fl_mod.layer_norm_linear(x_l, sc, of, wl_gen_t, bias=bl_gen, fast_variance=False, backend="torch")
+    torch.testing.assert_close(out_lgc.float(), out_lgt.float(), atol=5e-2, rtol=5e-2)
+
+    wg_t = torch.randn((64, 32), generator=g, device=dev, dtype=torch.bfloat16).t()
+    out_gtc = fl_mod.gated_projection(o_g, gate, wg_t, residual=res_g, backend="cute")
+    out_gtt = fl_mod.gated_projection(o_g, gate, wg_t, residual=res_g, backend="torch")
+    torch.testing.assert_close(out_gtc.float(), out_gtt.float(), atol=5e-2, rtol=5e-2)
 
     # 4. _transition_cute
     w1 = torch.randn((64, 2, 128), generator=g, device=dev, dtype=torch.bfloat16)
@@ -1022,6 +1041,11 @@ def test_cute_residual_pair_and_dense_ops_parity_cuda():
     out_tc = ft_mod.fused_transition(x_l, sc, of, w1, w2, activation="swish", fast_variance=True, backend="cute")
     out_tt = ft_mod.fused_transition(x_l, sc, of, w1, w2, activation="swish", fast_variance=True, backend="torch")
     torch.testing.assert_close(out_tc.float(), out_tt.float(), atol=8e-2, rtol=5e-2)
+
+    w2_t = torch.randn((64, 128), generator=g, device=dev, dtype=torch.bfloat16).t()
+    out_ttc = ft_mod.fused_transition(x_l, sc, of, w1, w2_t, activation="swish", fast_variance=False, backend="cute")
+    out_ttt = ft_mod.fused_transition(x_l, sc, of, w1, w2_t, activation="swish", fast_variance=False, backend="torch")
+    torch.testing.assert_close(out_ttc.float(), out_ttt.float(), atol=8e-2, rtol=5e-2)
 
     # 5. _trimul_cute (+ mixed-dtype contract check)
     c_tm = 32
@@ -1040,6 +1064,20 @@ def test_cute_residual_pair_and_dense_ops_parity_cuda():
     out_tmc = tm_mod.triangle_multiplication(act_tm, mask_tm, tm_w, outgoing=True, fast_variance=True, backend="cute")
     out_tmt = tm_mod.triangle_multiplication(act_tm, mask_tm, tm_w, outgoing=True, fast_variance=True, backend="torch")
     torch.testing.assert_close(out_tmc.float(), out_tmt.float(), atol=1e-1, rtol=5e-2)
+
+    tm_w_t = tm_mod.TriangleMultiplicationWeights(
+        ln_scale=tm_w.ln_scale,
+        ln_offset=tm_w.ln_offset,
+        w_projection=tm_w.w_projection,
+        w_gate=tm_w.w_gate,
+        center_scale=tm_w.center_scale,
+        center_offset=tm_w.center_offset,
+        w_output=torch.randn((c_tm, c_tm), generator=g, device=dev, dtype=torch.bfloat16).t(),
+        w_gating=torch.randn((c_tm, c_tm), generator=g, device=dev, dtype=torch.bfloat16).t(),
+    )
+    out_tmtc = tm_mod.triangle_multiplication(act_tm, mask_tm, tm_w_t, outgoing=True, fast_variance=False, backend="cute")
+    out_tmtt = tm_mod.triangle_multiplication(act_tm, mask_tm, tm_w_t, outgoing=True, fast_variance=False, backend="torch")
+    torch.testing.assert_close(out_tmtc.float(), out_tmtt.float(), atol=1e-1, rtol=5e-2)
 
     a16 = torch.randn((2, 32, 32), generator=g, device=dev, dtype=torch.bfloat16)
     b16 = torch.randn((2, 32, 32), generator=g, device=dev, dtype=torch.bfloat16)
@@ -1087,6 +1125,17 @@ def test_cute_attention_and_packed_bias_parity_and_mixed_out_cuda():
         out=torch.empty((2, 4, 32, 32), device=dev, dtype=torch.bfloat16),
     )
     torch.testing.assert_close(out32_bf16.float(), ref16, atol=3e-2, rtol=3e-2)
+
+    # Non-multiple-of-16 keys (vec_mask=False) + transposed bias + additive mask (Boltz-2 / OF3 preview2 ending node)
+    qn = torch.randn((2, 4, 74, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    kn = torch.randn((2, 4, 74, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    vn = torch.randn((2, 4, 74, 32), generator=g, device=dev, dtype=torch.bfloat16)
+    bn_t = torch.randn((4, 74, 74), generator=g, device=dev, dtype=torch.bfloat16).transpose(-1, -2)[None].expand(2, 4, 74, 74)
+    mn = torch.rand((2, 74), generator=g, device=dev) > 0.25
+    mn[:, 0] = True
+    got_n = fa_mod.flash_attention(qn, kn, vn, bias=bn_t, key_mask=mn, mask_mode="additive", backend="cute")
+    ref_n = fa_mod.reference_attention(qn.float(), kn.float(), vn.float(), bias=bn_t.float(), key_mask=mn, mask_mode="additive")
+    torch.testing.assert_close(got_n.float(), ref_n, atol=3e-2, rtol=3e-2)
 
     # 7. _packed_bias_cute
     bias_pb = torch.randn((4, 32, 32), generator=g, device=dev, dtype=torch.float32)
@@ -1141,3 +1190,22 @@ def test_make_aligned_smem_struct_evaluates_annotations_eagerly(monkeypatch):
     assert out.__name__ == "_AlignedSmem"
     assert len(seen_ann) == 1 and not isinstance(seen_ann[0], str)
     assert seen_ann[0] == ("indexed", "_Align", (("indexed", "_MemRange", (fake_cutlass.Int32, 64)), 128))
+
+
+def test_cute_kernels_use_all_stride_parameters() -> None:
+    """Guard every CuTe production kernel/helper against accepting a stride arg it forgets to apply."""
+    stride_re = re.compile(r"^(?:.+_s[0-3]|s[qkvbmo][0-3]|.*stride.*)$")
+    checked = 0
+    for name in sorted(EXPECTED_SYMBOLS):
+        path = KERNELS_DIR / name
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            args = [a.arg for a in node.args.args + node.args.kwonlyargs if a.arg != "self"]
+            used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            for arg in args:
+                if stride_re.match(arg):
+                    checked += 1
+                    assert arg in used, f"{name}:{node.lineno} ({node.name}) leaves stride arg {arg!r} unused"
+    assert checked >= 400
