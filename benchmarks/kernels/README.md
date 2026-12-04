@@ -18,6 +18,16 @@ Run every CUDA transfer benchmark inside an approved Slurm job on the matching c
 uv run python benchmarks/kernels/offload_copy_bench.py --tokens 2048 4096 --rounds 5 --out runs/offload_copy.csv
 ```
 
+### ResFold Trunk Z & Diffusion L host-communication profiling
+
+[resfold_comm_bench.py](resfold_comm_bench.py) measures Host-GPU PCIe volume, achieved `%` of the card's measured Gen5 ceiling, overlap `%` (`overlap=True` vs `False`), GPU pack/unpack kernel time (`ResidualPairStream`), and CPU sparse-tile gather/wait time (`PackedLogitSession`):
+
+```bash
+uv run python benchmarks/kernels/resfold_comm_bench.py --tokens 2048 4096 8192 10240 --out-json runs/comm.json --out-csv runs/comm.csv
+```
+
+Slurm submission wrapper on `fuse3`: [resfold_comm_bench_job.sh](../cluster/resfold_comm_bench_job.sh).
+
 Note 17's kept Hopper SM90 CUTLASS CuTe FP16-accumulator triangle-attention champion lives in `src/kernels/triattn_cute.py`.
 
 ## Test

@@ -56,6 +56,15 @@ def _wait_recorded(recorder, current, ring_kind: str, band: str, event) -> None:
         recorder.stall(ring_kind, band, before, recorder.event(current))
 
 
+def _run_recorded_kernel(recorder, stream, kind: str, fn, *args, **kwargs):
+    if recorder is None:
+        return fn(*args, **kwargs)
+    k_start = recorder.event(stream)
+    out = fn(*args, **kwargs)
+    recorder.kernel(kind, k_start, recorder.event(stream))
+    return out
+
+
 class ResidualPairStream(BandStream):
     """A :class:`BandStream` backed by packed GPU ``z_hi`` and pinned host residual ``lo_grid``.
 
@@ -254,16 +263,27 @@ class ResidualPairStream(BandStream):
 
         if hi_only:
             if self.hi_grid is None:
+                rec_hi = _active_recorder() if self.device.type == "cuda" else None
+                cur_hi = torch.cuda.current_stream(self.device) if rec_hi is not None else None
                 for item in items:
                     work = self._work_tensor(work_shape(item))
-                    unpack_residual_pair_hi_band(
-                        gpu_hi_slice(item), out=work, fmt=self.fmt, backend=self._kernel_backend
+                    _run_recorded_kernel(
+                        rec_hi,
+                        cur_hi,
+                        "unpack_hi",
+                        unpack_residual_pair_hi_band,
+                        gpu_hi_slice(item),
+                        out=work,
+                        fmt=self.fmt,
+                        backend=self._kernel_backend,
                     )
                     self.gpu_hi_only_read_bands += 1
                     yield (*item, work)
                 return
 
             if self.device.type == "cuda":
+                rec_hi = _active_recorder()
+                cur_hi = torch.cuda.current_stream(self.device) if rec_hi is not None else None
                 max_hi = max(
                     host_grid_shape(self.hi_grid, it)[0]
                     * host_grid_shape(self.hi_grid, it)[1]
@@ -297,8 +317,15 @@ class ResidualPairStream(BandStream):
                 try:
                     for *item_parts, z_hi_band in hi_iter:
                         work = self._work_tensor(work_shape(tuple(item_parts)))
-                        unpack_residual_pair_hi_band(
-                            z_hi_band, out=work, fmt=self.fmt, backend=self._kernel_backend
+                        _run_recorded_kernel(
+                            rec_hi,
+                            cur_hi,
+                            "unpack_hi",
+                            unpack_residual_pair_hi_band,
+                            z_hi_band,
+                            out=work,
+                            fmt=self.fmt,
+                            backend=self._kernel_backend,
                         )
                         self.gpu_hi_only_read_bands += 1
                         self.host_hi_h2d_bands += 1
@@ -320,6 +347,8 @@ class ResidualPairStream(BandStream):
             return
 
         if self.device.type == "cuda":
+            rec = _active_recorder()
+            cur = torch.cuda.current_stream(self.device) if rec is not None else None
             count = ring_buffers(write_back=write_back, prefetch_depth=self.prefetch_depth)
             max_lo = max(
                 host_grid_shape(self.lo_grid, it)[0]
@@ -358,14 +387,30 @@ class ResidualPairStream(BandStream):
                         z_hi_slice = gpu_hi_slice(item)
                         work = self._work_tensor(work_shape(item))
                         if load:
-                            unpack_residual_pair_band(
-                                z_hi_slice, z_lo_band, out=work, fmt=self.fmt, backend=self._kernel_backend
+                            _run_recorded_kernel(
+                                rec,
+                                cur,
+                                "unpack",
+                                unpack_residual_pair_band,
+                                z_hi_slice,
+                                z_lo_band,
+                                out=work,
+                                fmt=self.fmt,
+                                backend=self._kernel_backend,
                             )
                             self.pcie_h2d_bands += 1
                         yield (*item, work)
                         if write_back:
-                            pack_residual_pair_band(
-                                work, z_hi_slice, z_lo_band, fmt=self.fmt, backend=self._kernel_backend
+                            _run_recorded_kernel(
+                                rec,
+                                cur,
+                                "pack",
+                                pack_residual_pair_band,
+                                work,
+                                z_hi_slice,
+                                z_lo_band,
+                                fmt=self.fmt,
+                                backend=self._kernel_backend,
                             )
                             self.pcie_d2h_bands += 1
                 finally:
@@ -410,15 +455,31 @@ class ResidualPairStream(BandStream):
                     z_lo_band = lo_entry[-1]
                     work = self._work_tensor(work_shape(item))
                     if load:
-                        unpack_residual_pair_band(
-                            z_hi_slice, z_lo_band, out=work, fmt=self.fmt, backend=self._kernel_backend
+                        _run_recorded_kernel(
+                            rec,
+                            cur,
+                            "unpack",
+                            unpack_residual_pair_band,
+                            z_hi_slice,
+                            z_lo_band,
+                            out=work,
+                            fmt=self.fmt,
+                            backend=self._kernel_backend,
                         )
                         self.pcie_h2d_bands += 1
                         self.host_hi_h2d_bands += 1
                     yield (*item, work)
                     if write_back:
-                        pack_residual_pair_band(
-                            work, z_hi_slice, z_lo_band, fmt=self.fmt, backend=self._kernel_backend
+                        _run_recorded_kernel(
+                            rec,
+                            cur,
+                            "pack",
+                            pack_residual_pair_band,
+                            work,
+                            z_hi_slice,
+                            z_lo_band,
+                            fmt=self.fmt,
+                            backend=self._kernel_backend,
                         )
                         self.pcie_d2h_bands += 1
                         self.host_hi_d2h_bands += 1
@@ -518,7 +579,16 @@ class ResidualPairStream(BandStream):
             if hi_done is not None:
                 _wait_recorded(recorder, current, "read_only", "first", hi_done)
                 self.host_hi_h2d_bands += 1
-            unpack_residual_pair_hi_band(z_hi_slice, out=out, fmt=self.fmt, backend=self._kernel_backend)
+            _run_recorded_kernel(
+                recorder,
+                current,
+                "unpack_hi",
+                unpack_residual_pair_hi_band,
+                z_hi_slice,
+                out=out,
+                fmt=self.fmt,
+                backend=self._kernel_backend,
+            )
             self.gpu_hi_only_read_bands += 1
             return out
         z_lo_band = torch.empty(band_shape, dtype=torch.uint8, device=self.device)
@@ -528,7 +598,17 @@ class ResidualPairStream(BandStream):
             self.host_hi_h2d_bands += 1
         if done is not None:
             _wait_recorded(recorder, current, "read_only", "first", done)
-        unpack_residual_pair_band(z_hi_slice, z_lo_band, out=out, fmt=self.fmt, backend=self._kernel_backend)
+        _run_recorded_kernel(
+            recorder,
+            current,
+            "unpack",
+            unpack_residual_pair_band,
+            z_hi_slice,
+            z_lo_band,
+            out=out,
+            fmt=self.fmt,
+            backend=self._kernel_backend,
+        )
         self.pcie_h2d_bands += 1
         return out
 

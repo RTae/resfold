@@ -31,11 +31,12 @@ from collections import defaultdict
 
 import torch
 
-__all__ = ["BANDS", "COPY_ITEMS", "COPY_KINDS", "RING_KINDS", "Recorder", "band_position", "get_recorder",
+__all__ = ["BANDS", "COPY_ITEMS", "COPY_KINDS", "KERNEL_KINDS", "RING_KINDS", "Recorder", "band_position", "get_recorder",
            "set_recorder", "union_seconds"]
 
 COPY_KINDS = ("load", "store")
 COPY_ITEMS = ("band", "tile", "slab", "slice")
+KERNEL_KINDS = ("pack", "unpack", "unpack_hi")
 RING_KINDS = ("read_only", "update")
 BANDS = ("first", "inner", "last")
 RING_END = "end"
@@ -86,6 +87,7 @@ class Recorder:
         self._phases: list[str] = []
         self._copies: list[tuple] = []
         self._stalls: list[tuple] = []
+        self._kernels: list[tuple] = []
         self._host = defaultdict(float)
 
     def event(self, stream=None):
@@ -133,6 +135,16 @@ class Recorder:
     def page_lock(self, seconds: float) -> None:
         self._host[(self._phase_of_now(), "page_lock_s")] += seconds
 
+    def cpu_pack(self, seconds: float) -> None:
+        """Record CPU-side staging/gathering/packing wall seconds for the current phase."""
+        self._host[(self._phase_of_now(), "cpu_pack_s")] += max(0.0, float(seconds))
+
+    def kernel(self, kind: str, start, end) -> None:
+        """Record a stream-timed pack/unpack kernel interval for the current phase."""
+        if kind not in KERNEL_KINDS:
+            raise ValueError(f"a kernel is one of {KERNEL_KINDS}, not {kind!r}")
+        self._kernels.append((self._phase_of_now(), kind, start, end))
+
     def _seconds(self, event) -> float:
         return self.origin.elapsed_time(event) / 1e3
 
@@ -168,6 +180,37 @@ class Recorder:
                 page_lock_s=self._host.get((name, "page_lock_s"), 0.0), loads=len(sizes["load"]),
                 stores=len(sizes["store"]), gib_loaded=sum(sizes["load"]) / 2**30,
                 gib_stored=sum(sizes["store"]) / 2**30)
+        return out
+
+    def overhead(self) -> dict:
+        """``{phase: {pack_s, unpack_s, unpack_hi_s, quant_s, cpu_pack_s, pack_calls, unpack_calls,
+        unpack_hi_calls}}`` in phase order. Call it after a synchronize."""
+        names = list(self._phases)
+        for record in (*self._copies, *self._stalls, *self._kernels):
+            if record[0] not in names:
+                names.append(record[0])
+        for phase, _ in self._host:
+            if phase not in names:
+                names.append(phase)
+        out: dict = {}
+        for name in names:
+            durations = dict.fromkeys(KERNEL_KINDS, 0.0)
+            calls = dict.fromkeys(KERNEL_KINDS, 0)
+            for p, kind, s, e in self._kernels:
+                if p != name:
+                    continue
+                durations[kind] += self._seconds(e) - self._seconds(s)
+                calls[kind] += 1
+            out[name] = {
+                "pack_s": durations["pack"],
+                "unpack_s": durations["unpack"],
+                "unpack_hi_s": durations["unpack_hi"],
+                "quant_s": durations["pack"] + durations["unpack"] + durations["unpack_hi"],
+                "cpu_pack_s": self._host.get((name, "cpu_pack_s"), 0.0),
+                "pack_calls": calls["pack"],
+                "unpack_calls": calls["unpack"],
+                "unpack_hi_calls": calls["unpack_hi"],
+            }
         return out
 
     def items(self) -> dict:

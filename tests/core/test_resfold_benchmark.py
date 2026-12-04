@@ -466,3 +466,51 @@ def test_summarize_communication_and_paired_summary(tmp_path):
     md_text = (tmp_path / "summary" / "benchmark_summary.md").read_text(encoding="utf-8")
     assert "Per-Case Communication (PCIe Traffic, Fetch Rate, Wait-for-Data)" in md_text
     assert "5.00x" in md_text
+
+
+def test_summarize_communication_records_quant_cpu_pack_and_pcie_utilization():
+    from src.runtime.offload_events import Recorder
+
+    class _FakeEv:
+        def __init__(self, ms: float = 0.0, enable_timing: bool = True) -> None:
+            del enable_timing
+            self.ms = ms
+
+        def record(self, _stream=None) -> None:
+            return None
+
+        def elapsed_time(self, other: _FakeEv) -> float:
+            return other.ms - self.ms
+
+    rec = Recorder(_FakeEv)
+    rec.phase("trunk")
+    rec.copy("load", _FakeEv(0.0), _FakeEv(20.0), 2.0 * (2**30))
+    rec.copy("store", _FakeEv(20.0), _FakeEv(30.0), 1.0 * (2**30))
+    rec.kernel("pack", _FakeEv(0.0), _FakeEv(100.0))
+    rec.kernel("unpack", _FakeEv(0.0), _FakeEv(150.0))
+    rec.kernel("unpack_hi", _FakeEv(0.0), _FakeEv(50.0))
+    rec.phase("diff")
+    rec.copy("load", _FakeEv(0.0), _FakeEv(10.0), 0.25 * (2**30))
+    rec.cpu_pack(0.04)
+
+    summary = bench.summarize_communication(
+        rec,
+        {"trunk": "trunk", "diff": "diffusion"},
+        2.0,
+        None,
+        pcie_peak_h2d_gib_per_s=200.0,
+        pcie_peak_d2h_gib_per_s=200.0,
+    )
+    assert summary["pack_s"] == pytest.approx(0.1)
+    assert summary["unpack_s"] == pytest.approx(0.15)
+    assert summary["unpack_hi_s"] == pytest.approx(0.05)
+    assert summary["quant_s"] == pytest.approx(0.3)
+    assert summary["cpu_pack_s"] == pytest.approx(0.04)
+    assert summary["quant_pct_of_wall"] == pytest.approx(15.0)
+    assert summary["cpu_pack_pct_of_wall"] == pytest.approx(2.0)
+    assert summary["h2d_gib_per_s"] == pytest.approx(75.0)
+    assert summary["d2h_gib_per_s"] == pytest.approx(100.0)
+    assert summary["h2d_util_pct"] == pytest.approx(37.5)
+    assert summary["d2h_util_pct"] == pytest.approx(50.0)
+    assert summary["by_phase"]["trunk"]["quant_s"] == pytest.approx(0.3)
+    assert summary["by_phase"]["diffusion"]["cpu_pack_s"] == pytest.approx(0.04)

@@ -326,3 +326,58 @@ def test_a_band_ring_gives_the_same_bytes_with_and_without_the_recorder(monkeypa
     positions = [band for _, ring, band, _, _ in recorder._stalls if ring == kind]
     assert positions == [band_position(k, count) for k in range(count)] + ["end"]
     assert trunk["stall"][kind]["first"] >= 0.0 and trunk["ring_end_wait_s"] >= 0.0
+
+
+def test_overhead_tracks_kernel_pack_unpack_and_cpu_staging():
+    class _MsEvent:
+        def __init__(self, ms: float = 0.0, enable_timing: bool = True) -> None:
+            del enable_timing
+            self.ms = ms
+
+        def record(self, _stream=None) -> None:
+            return None
+
+        def elapsed_time(self, other: "_MsEvent") -> float:
+            return other.ms - self.ms
+
+    rec = Recorder(_MsEvent)
+    rec.phase("trunk")
+    rec.kernel("pack", _MsEvent(1.0), _MsEvent(5.5))
+    rec.kernel("unpack", _MsEvent(10.0), _MsEvent(12.25))
+    rec.kernel("unpack_hi", _MsEvent(20.0), _MsEvent(21.25))
+    rec.phase("diffusion")
+    rec.cpu_pack(0.015)
+    rec.cpu_pack(0.025)
+    rec.cpu_pack(-1.0)  # negative durations are clamped at zero
+
+    with pytest.raises(ValueError, match="a kernel is one of"):
+        rec.kernel("bogus", _MsEvent(0.0), _MsEvent(1.0))
+
+    summary_keys = set(rec.summary()["trunk"].keys())
+    assert summary_keys == {
+        "copy_s",
+        "load_s",
+        "store_s",
+        "stall_s",
+        "stall",
+        "ring_end_wait_s",
+        "host_wait_s",
+        "page_lock_s",
+        "loads",
+        "stores",
+        "gib_loaded",
+        "gib_stored",
+    }
+
+    ov = rec.overhead()
+    assert ov["trunk"]["pack_s"] == pytest.approx(0.0045)
+    assert ov["trunk"]["unpack_s"] == pytest.approx(0.00225)
+    assert ov["trunk"]["unpack_hi_s"] == pytest.approx(0.00125)
+    assert ov["trunk"]["quant_s"] == pytest.approx(0.008)
+    assert ov["trunk"]["pack_calls"] == 1
+    assert ov["trunk"]["unpack_calls"] == 1
+    assert ov["trunk"]["unpack_hi_calls"] == 1
+    assert ov["trunk"]["cpu_pack_s"] == 0.0
+
+    assert ov["diffusion"]["cpu_pack_s"] == pytest.approx(0.04)
+    assert ov["diffusion"]["quant_s"] == 0.0

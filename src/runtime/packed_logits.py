@@ -13,6 +13,7 @@ Model-independent Layer 3 runtime for Gate 54 / Gate 54b / Gate 56:
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Iterator, Sequence
 
 import torch
@@ -1138,6 +1139,7 @@ class PackedLogitSession:
         r_cut: float = DEFAULT_CONTACT_RADIUS,
         sigma_cut: float = DEFAULT_SIGMA_CUT,
         res_keep_frac: float | None = None,
+        overlap: bool = True,
         tile: int = PACKED_BIAS_TILE,
     ) -> None:
         if cache.closed:
@@ -1156,6 +1158,7 @@ class PackedLogitSession:
         self.r_cut = float(r_cut)
         self.sigma_cut = float(sigma_cut)
         self.res_keep_frac = eff_keep
+        self.overlap = bool(overlap)
         self.tile = int(tile)
         self._closed = False
         self._prev_centroids: dict[int, torch.Tensor] = {}
@@ -1211,6 +1214,7 @@ class PackedLogitSession:
         """Return compact session execution & bandwidth telemetry."""
         return {
             "fmt": self.cache.fmt,
+            "overlap": bool(self.overlap),
             "steps_total": int(self._steps_total),
             "steps_with_res": int(self._steps_with_res),
             "mean_active_tile_frac": (
@@ -1388,14 +1392,23 @@ class PackedLogitSession:
         load_stream: torch.cuda.Stream,
         gpu_free_ev: torch.cuda.Event,
     ) -> tuple[PackedInt4Bias | PackedU2MaxBias | PackedTieredBias, torch.cuda.Event]:
+        recorder = get_recorder()
+        if recorder is not None and _capturing():
+            recorder = None
         prev = self._base_pin_free[buf_slot]
         if prev is not None:
-            prev.synchronize()
+            if recorder is not None:
+                t_w = time.perf_counter()
+                prev.synchronize()
+                recorder.host_wait(time.perf_counter() - t_w)
+            else:
+                prev.synchronize()
 
         n = self.cache.n
         n_pad = base.n_pad
         ng = n_pad // PACKED_BIAS_GROUP
         dev = self.cache.device
+        t_cpu = time.perf_counter() if recorder is not None else 0.0
 
         # Copy CPU pageable tensors into pinned staging BEFORE queuing non_blocking H2D on load_stream.
         pin_i4 = None
@@ -1444,6 +1457,9 @@ class PackedLogitSession:
                 ps.copy_(i4.scale)
                 pin_i4 = (pc, ps, cn, sn)
 
+        if recorder is not None:
+            recorder.cpu_pack(time.perf_counter() - t_cpu)
+
         def _copy_i4(i4: PackedInt4Bias, staged_i4) -> PackedInt4Bias:
             pc, ps, cn, sn = staged_i4
             gc = self._base_gpu_i4_codes[buf_slot][:cn].view_as(i4.codes)
@@ -1463,9 +1479,6 @@ class PackedLogitSession:
             return PackedU2MaxBias(codes=gc, hi=gh, step=gst, n=n)
 
         self._pcie_h2d_bytes += int(base.nbytes)
-        recorder = get_recorder()
-        if recorder is not None and _capturing():
-            recorder = None
         with torch.cuda.device(dev), torch.cuda.stream(load_stream):
             load_stream.wait_event(gpu_free_ev)
             if recorder is not None:
@@ -1518,16 +1531,23 @@ class PackedLogitSession:
             None,
         ]
         try:
-            staged[0] = self._stage_base_to_slot(0, self.cache.bases[0], 0, load_stream, gpu_free[0])
+            if self.overlap:
+                staged[0] = self._stage_base_to_slot(0, self.cache.bases[0], 0, load_stream, gpu_free[0])
             for blk_idx in range(len(self.cache.bases)):
-                cur = blk_idx & 1
-                nxt = cur ^ 1
-                cur_entry = staged[cur]
-                assert cur_entry is not None
-                gpu_base, done = cur_entry
-                if blk_idx + 1 < len(self.cache.bases):
-                    staged[nxt] = self._stage_base_to_slot(
-                        blk_idx + 1, self.cache.bases[blk_idx + 1], nxt, load_stream, gpu_free[nxt]
+                if self.overlap:
+                    cur = blk_idx & 1
+                    nxt = cur ^ 1
+                    cur_entry = staged[cur]
+                    assert cur_entry is not None
+                    gpu_base, done = cur_entry
+                    if blk_idx + 1 < len(self.cache.bases):
+                        staged[nxt] = self._stage_base_to_slot(
+                            blk_idx + 1, self.cache.bases[blk_idx + 1], nxt, load_stream, gpu_free[nxt]
+                        )
+                else:
+                    cur = 0
+                    gpu_base, done = self._stage_base_to_slot(
+                        blk_idx, self.cache.bases[blk_idx], 0, load_stream, gpu_free[0]
                     )
                 _wait_recorded(
                     recorder, compute_stream, band_position(blk_idx, len(self.cache.bases)), event=done
@@ -1554,7 +1574,13 @@ class PackedLogitSession:
 
     def _iter_u2max_blocks(self, sigma: float | torch.Tensor, *, slot: int = 0) -> Iterator[PackedBlockBias]:
         self._steps_total += 1
+        recorder = get_recorder()
+        if recorder is not None and (self.cache.device.type != "cuda" or _capturing()):
+            recorder = None
+        t_sel0 = time.perf_counter() if recorder is not None else 0.0
         tables = self.active_tiles_for_step(sigma, slot=slot)
+        if recorder is not None:
+            recorder.cpu_pack(time.perf_counter() - t_sel0)
         if tables is None:
             if not self.cache.bases_on_host:
                 for base in self.cache.bases:
@@ -1581,6 +1607,7 @@ class PackedLogitSession:
         num_blocks = len(self.cache.bases)
         nt = self.cache.nt
 
+        t_prune0 = time.perf_counter() if recorder is not None else 0.0
         blk_active_ids: list[torch.Tensor | None] = [None] * num_blocks
         blk_slot_cpu: list[torch.Tensor | None] = [None] * num_blocks
         blk_has_cpu: list[torch.Tensor | None] = [None] * num_blocks
@@ -1608,6 +1635,8 @@ class PackedLogitSession:
             active_indices.append(b)
             active_bh_tiles += k_b * h_res_b
             max_units = max(max_units, k_b * h_res_b)
+        if recorder is not None:
+            recorder.cpu_pack(time.perf_counter() - t_prune0)
 
         if not active_indices:
             if not self.cache.bases_on_host:
@@ -1688,8 +1717,14 @@ class PackedLogitSession:
 
             prev_pin = self._pin_free[buf_slot]
             if prev_pin is not None:
-                prev_pin.synchronize()
+                if recorder is not None:
+                    t_w = time.perf_counter()
+                    prev_pin.synchronize()
+                    recorder.host_wait(time.perf_counter() - t_w)
+                else:
+                    prev_pin.synchronize()
 
+            t_pack = time.perf_counter() if recorder is not None else 0.0
             k_b = int(ids_b.numel())
             h_res_b = int(hc_b.shape[1])
             units = k_b * h_res_b
@@ -1705,6 +1740,8 @@ class PackedLogitSession:
             pin_s = self._pin_scales[buf_slot].data[: units * PACKED_BIAS_TILE].view(k_b, h_res_b, PACKED_BIAS_TILE)
             torch.index_select(hc_b, 0, ids_b, out=pin_c)
             torch.index_select(hs_b, 0, ids_b, out=pin_s)
+            if recorder is not None:
+                recorder.cpu_pack(time.perf_counter() - t_pack)
 
             gpu_c = self._gpu_codes[buf_slot][:units].view(k_b, h_res_b, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2)
             gpu_s = self._gpu_scales[buf_slot][:units].view(k_b, h_res_b, PACKED_BIAS_TILE)
@@ -1734,26 +1771,34 @@ class PackedLogitSession:
 
         try:
             active_pos = 0
-            _stage(active_indices[0], 0)
-            if self.cache.bases_on_host:
-                staged_base[0] = self._stage_base_to_slot(
-                    0, self.cache.bases[0], 0, load_stream, base_gpu_free[0]
-                )
+            if self.overlap:
+                _stage(active_indices[0], 0)
+                if self.cache.bases_on_host:
+                    staged_base[0] = self._stage_base_to_slot(
+                        0, self.cache.bases[0], 0, load_stream, base_gpu_free[0]
+                    )
             for blk_idx, base in enumerate(self.cache.bases):
                 if self.cache.bases_on_host:
-                    b_cur = blk_idx & 1
-                    b_nxt = b_cur ^ 1
-                    b_entry = staged_base[b_cur]
-                    assert b_entry is not None
-                    cur_base, base_done = b_entry
-                    if blk_idx + 1 < num_blocks:
-                        staged_base[b_nxt] = self._stage_base_to_slot(
-                            blk_idx + 1, self.cache.bases[blk_idx + 1], b_nxt, load_stream, base_gpu_free[b_nxt]
+                    if self.overlap:
+                        b_cur = blk_idx & 1
+                        b_nxt = b_cur ^ 1
+                        b_entry = staged_base[b_cur]
+                        assert b_entry is not None
+                        cur_base, base_done = b_entry
+                        if blk_idx + 1 < num_blocks:
+                            staged_base[b_nxt] = self._stage_base_to_slot(
+                                blk_idx + 1, self.cache.bases[blk_idx + 1], b_nxt, load_stream, base_gpu_free[b_nxt]
+                            )
+                    else:
+                        b_cur = 0
+                        cur_base, base_done = self._stage_base_to_slot(
+                            blk_idx, self.cache.bases[blk_idx], 0, load_stream, base_gpu_free[0]
                         )
                     _wait_recorded(
                         recorder, compute_stream, band_position(blk_idx, num_blocks), event=base_done
                     )
                 else:
+                    b_cur = 0
                     cur_base = base
 
                 if active_pos >= len(active_indices) or blk_idx != active_indices[active_pos]:
@@ -1761,10 +1806,14 @@ class PackedLogitSession:
                     if self.cache.bases_on_host:
                         b_used = torch.cuda.Event()
                         b_used.record(compute_stream)
-                        base_gpu_free[blk_idx & 1] = b_used
+                        base_gpu_free[b_cur] = b_used
                     continue
-                cur = active_pos & 1
-                nxt = cur ^ 1
+                if not self.overlap:
+                    _stage(blk_idx, 0)
+                    cur = 0
+                else:
+                    cur = active_pos & 1
+                    nxt = cur ^ 1
                 assert copy_done[cur] is not None and staged_shape[cur] is not None
                 _wait_recorded(
                     recorder, compute_stream, band_position(active_pos, len(active_indices)), event=copy_done[cur]
@@ -1786,9 +1835,9 @@ class PackedLogitSession:
                 used.record(compute_stream)
                 gpu_free[cur] = used
                 if self.cache.bases_on_host:
-                    base_gpu_free[blk_idx & 1] = used
+                    base_gpu_free[b_cur] = used
                 active_pos += 1
-                if active_pos < len(active_indices):
+                if self.overlap and active_pos < len(active_indices):
                     _stage(active_indices[active_pos], nxt)
         finally:
             _wait_recorded(recorder, compute_stream, "end", stream=load_stream)

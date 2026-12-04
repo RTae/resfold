@@ -23,6 +23,12 @@ To render multi-length benchmark speed, peak memory, and E2E accuracy figures fr
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_resfold_benchmark.py --summary OUT_DIR/summary/benchmark_summary.json --official-summary BASELINE_DIR/summary/baseline_summary.json --out-dir OUT_DIR/figures
 ```
 
+To render the four standalone Host-GPU communication figures (`fig-comm-trunk-{breakdown,bandwidth}`, `fig-comm-diff-{breakdown,bandwidth}`) from [resfold_comm_bench.py](../kernels/resfold_comm_bench.py) using [plot_comm_profile.py](plot_comm_profile.py):
+
+```bash
+MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_comm_profile.py --data COMM.json --out-dir OUT_DIR
+```
+
 To render the audited five-model official baseline summary across the nine real assemblies on RTX PRO 6000 using [plot_official_baselines.py](plot_official_baselines.py):
 
 ```bash

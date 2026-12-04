@@ -153,6 +153,8 @@ CSV_COLUMNS = (
     "comm_exposed_wait_s",
     "comm_wait_pct",
     "comm_overlap_pct",
+    "comm_quant_s",
+    "comm_cpu_pack_s",
     "trunk_comm_h2d_gib",
     "trunk_comm_wait_s",
     "diffusion_comm_h2d_gib",
@@ -886,12 +888,21 @@ _COMM_SCALAR_KEYS = (
     "h2d_gib_per_s",
     "d2h_gib_per_s",
     "total_gib_per_s",
+    "h2d_util_pct",
+    "d2h_util_pct",
     "stall_s",
     "ring_end_wait_s",
     "host_wait_s",
     "page_lock_s",
+    "pack_s",
+    "unpack_s",
+    "unpack_hi_s",
+    "quant_s",
+    "cpu_pack_s",
     "exposed_wait_s",
     "wait_pct_of_wall",
+    "quant_pct_of_wall",
+    "cpu_pack_pct_of_wall",
     "overlap_pct",
 )
 
@@ -914,12 +925,22 @@ def _build_comm_metrics(
     ring_end_wait_s: float,
     host_wait_s: float,
     page_lock_s: float,
+    pack_s: float = 0.0,
+    unpack_s: float = 0.0,
+    unpack_hi_s: float = 0.0,
+    cpu_pack_s: float = 0.0,
     loads: int,
     stores: int,
     wall_s: float | None = None,
+    pcie_peak_h2d_gib_per_s: float | None = None,
+    pcie_peak_d2h_gib_per_s: float | None = None,
 ) -> dict[str, Any]:
     total_gib = h2d_gib + d2h_gib
     exposed_wait_s = stall_s + ring_end_wait_s + host_wait_s
+    quant_s = pack_s + unpack_s + unpack_hi_s
+    h2d_rate = h2d_gib / load_s if load_s > 0 else None
+    d2h_rate = d2h_gib / store_s if store_s > 0 else None
+    w_pos = float(wall_s) if wall_s is not None and float(wall_s) > 0 else None
     return {
         "h2d_gib": round(h2d_gib, 6),
         "d2h_gib": round(d2h_gib, 6),
@@ -927,20 +948,33 @@ def _build_comm_metrics(
         "load_s": round(load_s, 6),
         "store_s": round(store_s, 6),
         "copy_s": round(copy_s, 6),
-        "h2d_gib_per_s": round(h2d_gib / load_s, 4) if load_s > 0 else None,
-        "d2h_gib_per_s": round(d2h_gib / store_s, 4) if store_s > 0 else None,
+        "h2d_gib_per_s": round(h2d_rate, 4) if h2d_rate is not None else None,
+        "d2h_gib_per_s": round(d2h_rate, 4) if d2h_rate is not None else None,
         "total_gib_per_s": round(total_gib / copy_s, 4) if copy_s > 0 else None,
+        "h2d_util_pct": (
+            round(100.0 * h2d_rate / float(pcie_peak_h2d_gib_per_s), 4)
+            if h2d_rate is not None and pcie_peak_h2d_gib_per_s is not None and float(pcie_peak_h2d_gib_per_s) > 0
+            else None
+        ),
+        "d2h_util_pct": (
+            round(100.0 * d2h_rate / float(pcie_peak_d2h_gib_per_s), 4)
+            if d2h_rate is not None and pcie_peak_d2h_gib_per_s is not None and float(pcie_peak_d2h_gib_per_s) > 0
+            else None
+        ),
         "stall_s": round(stall_s, 6),
         "ring_end_wait_s": round(ring_end_wait_s, 6),
         "host_wait_s": round(host_wait_s, 6),
         "page_lock_s": round(page_lock_s, 6),
+        "pack_s": round(pack_s, 6),
+        "unpack_s": round(unpack_s, 6),
+        "unpack_hi_s": round(unpack_hi_s, 6),
+        "quant_s": round(quant_s, 6),
+        "cpu_pack_s": round(cpu_pack_s, 6),
         "exposed_wait_s": round(exposed_wait_s, 6),
-        "wait_pct_of_wall": (
-            round(100.0 * exposed_wait_s / float(wall_s), 4) if wall_s is not None and float(wall_s) > 0 else None
-        ),
-        "overlap_pct": (
-            round(100.0 * max(0.0, copy_s - stall_s) / copy_s, 4) if copy_s > 0 else None
-        ),
+        "wait_pct_of_wall": round(100.0 * exposed_wait_s / w_pos, 4) if w_pos is not None else None,
+        "quant_pct_of_wall": round(100.0 * quant_s / w_pos, 4) if w_pos is not None else None,
+        "cpu_pack_pct_of_wall": round(100.0 * cpu_pack_s / w_pos, 4) if w_pos is not None else None,
+        "overlap_pct": round(100.0 * max(0.0, copy_s - stall_s) / copy_s, 4) if copy_s > 0 else None,
         "loads": int(loads),
         "stores": int(stores),
     }
@@ -951,6 +985,9 @@ def summarize_communication(
     seg_to_phase: Mapping[str, str],
     wall_s: float | None,
     diffusion_telemetry: Mapping[str, Any] | None = None,
+    *,
+    pcie_peak_h2d_gib_per_s: float | None = None,
+    pcie_peak_d2h_gib_per_s: float | None = None,
 ) -> dict[str, Any]:
     """Summarize Host-GPU copy volume, achieved fetch/store rates, and exposed wait stalls."""
     tel = diffusion_telemetry or {}
@@ -977,8 +1014,12 @@ def summarize_communication(
 
     raw_sum = recorder.summary()
     raw_items = recorder.items()
+    raw_over = recorder.overhead()
     phase_acc: dict[str, dict[str, float | int]] = {}
-    for seg, vals in raw_sum.items():
+    all_segs = tuple(dict.fromkeys((*raw_sum.keys(), *raw_over.keys())))
+    for seg in all_segs:
+        vals = raw_sum.get(seg, {})
+        ovals = raw_over.get(seg, {})
         ph = _map_seg(seg)
         acc = phase_acc.setdefault(
             ph,
@@ -992,6 +1033,10 @@ def summarize_communication(
                 "ring_end_wait_s": 0.0,
                 "host_wait_s": 0.0,
                 "page_lock_s": 0.0,
+                "pack_s": 0.0,
+                "unpack_s": 0.0,
+                "unpack_hi_s": 0.0,
+                "cpu_pack_s": 0.0,
                 "loads": 0,
                 "stores": 0,
             },
@@ -1005,10 +1050,21 @@ def summarize_communication(
         acc["ring_end_wait_s"] = float(acc["ring_end_wait_s"]) + float(vals.get("ring_end_wait_s", 0.0))
         acc["host_wait_s"] = float(acc["host_wait_s"]) + float(vals.get("host_wait_s", 0.0))
         acc["page_lock_s"] = float(acc["page_lock_s"]) + float(vals.get("page_lock_s", 0.0))
+        acc["pack_s"] = float(acc["pack_s"]) + float(ovals.get("pack_s", 0.0))
+        acc["unpack_s"] = float(acc["unpack_s"]) + float(ovals.get("unpack_s", 0.0))
+        acc["unpack_hi_s"] = float(acc["unpack_hi_s"]) + float(ovals.get("unpack_hi_s", 0.0))
+        acc["cpu_pack_s"] = float(acc["cpu_pack_s"]) + float(ovals.get("cpu_pack_s", 0.0))
         acc["loads"] = int(acc["loads"]) + int(vals.get("loads", 0))
         acc["stores"] = int(acc["stores"]) + int(vals.get("stores", 0))
 
-    by_phase = {ph: _build_comm_metrics(**acc) for ph, acc in phase_acc.items()}  # type: ignore[arg-type]
+    by_phase = {
+        ph: _build_comm_metrics(
+            **acc,  # type: ignore[arg-type]
+            pcie_peak_h2d_gib_per_s=pcie_peak_h2d_gib_per_s,
+            pcie_peak_d2h_gib_per_s=pcie_peak_d2h_gib_per_s,
+        )
+        for ph, acc in phase_acc.items()
+    }
     totals = {
         k: (
             sum(int(a[k]) for a in phase_acc.values())
@@ -1017,10 +1073,16 @@ def summarize_communication(
         )
         for k in (
             "h2d_gib", "d2h_gib", "load_s", "store_s", "copy_s",
-            "stall_s", "ring_end_wait_s", "host_wait_s", "page_lock_s", "loads", "stores",
+            "stall_s", "ring_end_wait_s", "host_wait_s", "page_lock_s",
+            "pack_s", "unpack_s", "unpack_hi_s", "cpu_pack_s", "loads", "stores",
         )
     }
-    overall = _build_comm_metrics(**totals, wall_s=wall_s)  # type: ignore[arg-type]
+    overall = _build_comm_metrics(
+        **totals,  # type: ignore[arg-type]
+        wall_s=wall_s,
+        pcie_peak_h2d_gib_per_s=pcie_peak_h2d_gib_per_s,
+        pcie_peak_d2h_gib_per_s=pcie_peak_d2h_gib_per_s,
+    )
 
     item_acc: dict[str, dict[str, Any]] = {}
     for seg, items_map in raw_items.items():
@@ -1074,7 +1136,7 @@ def _aggregate_comm_repeats(exec_comm: Sequence[Mapping[str, Any]]) -> dict[str,
     enabled = any(bool(x.get("enabled")) for x in exec_comm)
     out: dict[str, Any] = {"enabled": enabled}
     for key in _COMM_SCALAR_KEYS:
-        digits = 4 if key.endswith("_per_s") or key.endswith("_pct") or key == "wait_pct_of_wall" else 6
+        digits = 4 if key.endswith("_per_s") or "_pct" in key else 6
         out[key] = _med_key(exec_comm, key, digits) if enabled else None
     out["loads"] = int(round(statistics_median([int(x.get("loads", 0)) for x in exec_comm]))) if enabled else 0
     out["stores"] = int(round(statistics_median([int(x.get("stores", 0)) for x in exec_comm]))) if enabled else 0
@@ -1085,11 +1147,13 @@ def _aggregate_comm_repeats(exec_comm: Sequence[Mapping[str, Any]]) -> dict[str,
         ph_docs = [c["by_phase"][ph] for c in exec_comm if ph in (c.get("by_phase") or {})]
         ph_out: dict[str, Any] = {}
         for key in _COMM_SCALAR_KEYS:
-            if key == "wait_pct_of_wall":
+            if key in ("wait_pct_of_wall", "quant_pct_of_wall", "cpu_pack_pct_of_wall"):
                 continue
             digits = 4 if key.endswith("_per_s") or key.endswith("_pct") else 6
             ph_out[key] = _med_key(ph_docs, key, digits)
         ph_out["wait_pct_of_wall"] = None
+        ph_out["quant_pct_of_wall"] = None
+        ph_out["cpu_pack_pct_of_wall"] = None
         ph_out["loads"] = int(round(statistics_median([int(d.get("loads", 0)) for d in ph_docs])))
         ph_out["stores"] = int(round(statistics_median([int(d.get("stores", 0)) for d in ph_docs])))
         by_phase[ph] = ph_out
@@ -1853,6 +1917,8 @@ def _score_and_aggregate(
                         "comm_exposed_wait_s": comm.get("exposed_wait_s"),
                         "comm_wait_pct": comm.get("wait_pct_of_wall"),
                         "comm_overlap_pct": comm.get("overlap_pct"),
+                        "comm_quant_s": comm.get("quant_s"),
+                        "comm_cpu_pack_s": comm.get("cpu_pack_s"),
                         "trunk_comm_h2d_gib": c_tr.get("h2d_gib"),
                         "trunk_comm_wait_s": c_tr.get("exposed_wait_s"),
                         "diffusion_comm_h2d_gib": c_df.get("h2d_gib"),

@@ -286,3 +286,101 @@ def test_cuda_writer_and_3way_session_match_cpu_bit_for_bit(n):
         cache_gpu.close()
         cache_cpu.close()
     assert cache_gpu.closed and cache_cpu.closed
+
+
+def test_packed_logit_session_overlap_false_matches_overlap_true_on_cpu():
+    g = torch.Generator(device="cpu").manual_seed(77)
+    num_blocks, h, n, b_sz, d = 2, 4, 32, 1, 8
+    biases = [(torch.randn((h, n, n), generator=g) * 1.5).to(torch.bfloat16) for _ in range(num_blocks)]
+    valid_k = torch.ones(n, dtype=torch.bool)
+    coords = torch.randn((b_sz, n, 3), generator=g) * 8.0
+
+    w = PackedLogitWriter(num_blocks, h, n, "u2max-3d", "cpu", band_rows=16)
+    for r0 in range(0, n, 16):
+        r1 = min(n, r0 + 16)
+        for blk in range(num_blocks):
+            w.write_band(blk, r0, biases[blk][:, r0:r1, :], valid_k=valid_k, backend="torch")
+    cache = w.finish()
+    try:
+        q = torch.randn((b_sz, h, n, d), generator=g) * 0.4
+        k = torch.randn((b_sz, h, n, d), generator=g) * 0.4
+        v = torch.randn((b_sz, h, n, d), generator=g) * 0.4
+        km = valid_k[None].expand(b_sz, n).contiguous()
+        sigma = torch.tensor(0.5)
+
+        with (
+            PackedLogitSession(cache, r_cut=12.0, sigma_cut=16.0, overlap=True) as sess_ov,
+            PackedLogitSession(cache, r_cut=12.0, sigma_cut=16.0, overlap=False) as sess_ser,
+        ):
+            assert sess_ov.telemetry()["overlap"] is True
+            assert sess_ser.telemetry()["overlap"] is False
+            sess_ov.update_centroids(coords, valid_k, slot=0)
+            out_ov = [
+                packed_bias_attention(q, k, v, b, key_mask=km, mask_mode="additive", backend="torch")
+                for b in sess_ov.blocks_for_step(sigma, slot=0)
+            ]
+            sess_ser.update_centroids(coords, valid_k, slot=0)
+            out_ser = [
+                packed_bias_attention(q, k, v, b, key_mask=km, mask_mode="additive", backend="torch")
+                for b in sess_ser.blocks_for_step(sigma, slot=0)
+            ]
+            for a, b in zip(out_ov, out_ser, strict=True):
+                assert torch.equal(a, b)
+            assert sess_ser.telemetry()["steps_total"] == sess_ov.telemetry()["steps_total"] == 1
+            assert sess_ser.telemetry()["mean_active_tile_frac"] == sess_ov.telemetry()["mean_active_tile_frac"]
+    finally:
+        cache.close()
+    assert cache.closed
+
+
+@pytest.mark.cuda
+@needs_cuda_triton
+def test_cuda_packed_logit_session_overlap_false_matches_true_and_records_cpu_pack():
+    g = torch.Generator(device="cpu").manual_seed(79)
+    num_blocks, h, n, b_sz, d = 3, 8, 45, 2, 48
+    biases = [(torch.randn((h, n, n), generator=g) * 2.0).to(torch.bfloat16) for _ in range(num_blocks)]
+    valid_k_cpu = torch.ones(n, dtype=torch.bool)
+    coords_gpu = (torch.randn((b_sz, n, 3), generator=g) * 8.0).cuda()
+    valid_k_gpu = valid_k_cpu.cuda()
+
+    w = PackedLogitWriter(num_blocks, h, n, "u2max-3d", "cuda", band_rows=32)
+    for r0 in range(0, n, 32):
+        r1 = min(n, r0 + 32)
+        for blk in range(num_blocks):
+            w.write_band(blk, r0, biases[blk][:, r0:r1, :].cuda(), valid_k=valid_k_gpu, backend="triton")
+    cache = w.finish()
+    try:
+        q = (torch.randn((b_sz, h, n, d), generator=g) * 0.4).cuda()
+        k = (torch.randn((b_sz, h, n, d), generator=g) * 0.4).cuda()
+        v = (torch.randn((b_sz, h, n, d), generator=g) * 0.4).cuda()
+        km = valid_k_gpu[None].expand(b_sz, n).contiguous()
+        sigma = torch.tensor(0.5, device="cuda")
+
+        with (
+            PackedLogitSession(cache, r_cut=12.0, sigma_cut=16.0, overlap=True) as sess_ov,
+            PackedLogitSession(cache, r_cut=12.0, sigma_cut=16.0, overlap=False) as sess_ser,
+        ):
+            rec = Recorder()
+            prev = set_recorder(rec)
+            try:
+                rec.phase("diff")
+                sess_ov.update_centroids(coords_gpu, valid_k_gpu, slot=0)
+                out_ov = [
+                    packed_bias_attention(q, k, v, b, key_mask=km, mask_mode="additive", backend="triton")
+                    for b in sess_ov.blocks_for_step(sigma, slot=0)
+                ]
+                sess_ser.update_centroids(coords_gpu, valid_k_gpu, slot=0)
+                out_ser = [
+                    packed_bias_attention(q, k, v, b, key_mask=km, mask_mode="additive", backend="triton")
+                    for b in sess_ser.blocks_for_step(sigma, slot=0)
+                ]
+                torch.cuda.synchronize()
+            finally:
+                set_recorder(prev)
+            for a, b in zip(out_ov, out_ser, strict=True):
+                assert torch.equal(a, b)
+            assert rec.summary()["diff"]["loads"] > 0
+            assert rec.overhead()["diff"]["cpu_pack_s"] > 0.0
+    finally:
+        cache.close()
+    assert cache.closed

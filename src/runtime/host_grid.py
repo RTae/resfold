@@ -1139,8 +1139,10 @@ class SliceWriter:
             self._current.wait_stream(self._store)
 
 
-def slice_buffers(stack: HostStack, group: int, device) -> list[torch.Tensor]:
-    """The buffers of :func:`read_slices` for groups of ``group`` slices: :data:`READ_ONLY_RING_BUFFERS` flat tensors of
+def slice_buffers(
+    stack: HostStack, group: int, device, *, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH
+) -> list[torch.Tensor]:
+    """The buffers of :func:`read_slices` for groups of ``group`` slices: :func:`ring_buffers` flat tensors of
     the stack's dtype on ``device``, each of one group's values.
 
     Make them once, before the reads and outside a CUDA graph capture. On a GPU each buffer is marked here, once, as
@@ -1150,8 +1152,9 @@ def slice_buffers(stack: HostStack, group: int, device) -> list[torch.Tensor]:
     if not 0 < group <= stack.count:
         raise ValueError(f"a group holds 1 to {stack.count} slices, got {group}")
     device = _cuda_device(device)
+    count = ring_buffers(write_back=False, prefetch_depth=prefetch_depth)
     buffers = [torch.empty(group * stack.side * stack.side, dtype=stack.dtype, device=device)
-               for _ in range(READ_ONLY_RING_BUFFERS)]
+               for _ in range(count)]
     if device.type == "cuda":
         load = stack.stream("load", device)
         for buf in buffers:
@@ -1159,25 +1162,28 @@ def slice_buffers(stack: HostStack, group: int, device) -> list[torch.Tensor]:
     return buffers
 
 
-def read_slices(stack: HostStack, group: int, device, *, buffers) -> Iterator[tuple[int, int, torch.Tensor]]:
+def read_slices(
+    stack: HostStack, group: int, device, *, buffers, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH
+) -> Iterator[tuple[int, int, torch.Tensor]]:
     """Every group of ``group`` slices of ``stack`` on ``device``, in order, for reading only: ``(first, stop, slices)``.
 
     ``slices`` is a contiguous ``[stop - first, side, side]`` view of one of ``buffers`` (:func:`slice_buffers`), which
     a later group reuses, so the consumer keeps only what it computes from a group. On a GPU the stack's load stream
-    copies group ``k + 1`` while the current stream computes group ``k``. The load of group ``k + 1`` waits for the
-    event after group ``k - 1`` computed, the last read of its buffer, and the current stream waits for the load of
-    group ``k``. The end of the loop, also an early ``break`` or an error, makes the current stream wait for the load
-    stream. Every wait is a CUDA event, and no load marks its buffer again, so a CUDA graph can capture a whole loop:
-    the load stream forks from the current stream and joins it again. Run the loop to its end inside a capture, so the
-    join is captured. On the CPU each group is a plain copy into its buffer.
+    copies group ``k + prefetch_depth`` while the current stream computes group ``k`` (or waits synchronously when
+    ``prefetch_depth=0``). The load of a group waits for the event after the previous consumer on its buffer finished,
+    and the current stream waits for the load of group ``k``. The end of the loop, also an early ``break`` or an error,
+    makes the current stream wait for the load stream. Every wait is a CUDA event, and no load marks its buffer again,
+    so a CUDA graph can capture a whole loop: the load stream forks from the current stream and joins it again. Run the
+    loop to its end inside a capture, so the join is captured. On the CPU each group is a plain copy into its buffer.
     """
     device = _cuda_device(device)
     bounds = band_bounds(stack.count, group)
     numel = group * stack.side * stack.side
-    buffers = list(buffers)[:READ_ONLY_RING_BUFFERS]
-    if len(buffers) < READ_ONLY_RING_BUFFERS or any(
+    req_count = ring_buffers(write_back=False, prefetch_depth=prefetch_depth)
+    buffers = list(buffers)[:req_count]
+    if len(buffers) < req_count or any(
             buf.ndim != 1 or buf.numel() < numel or buf.dtype != stack.dtype or buf.device != device for buf in buffers):
-        raise ValueError(f"read_slices needs {READ_ONLY_RING_BUFFERS} flat {stack.dtype} buffers on {device} of at "
+        raise ValueError(f"read_slices needs {req_count} flat {stack.dtype} buffers on {device} of at "
                          f"least {numel} values each (slice_buffers)")
     count = len(buffers)
 
@@ -1194,6 +1200,9 @@ def read_slices(stack: HostStack, group: int, device, *, buffers) -> Iterator[tu
         raise ValueError(f"slices are read to the CPU or to a CUDA device, not {device}")
     current = torch.cuda.current_stream(device)
     load_stream = stack.stream("load", device)
+    recorder = get_recorder()
+    if recorder is not None and _capturing():
+        recorder = None
     begin = torch.cuda.Event()
     begin.record(current)  # the buffers' earlier work on the current stream
     free = [begin] * count  # the event after which each buffer may take a new group
@@ -1205,15 +1214,25 @@ def read_slices(stack: HostStack, group: int, device, *, buffers) -> Iterator[tu
                                   record_stream=False)
 
     try:
-        load(0)
+        for k in range(min(prefetch_depth, len(bounds))):
+            load(k)
         for k, (first, stop) in enumerate(bounds):
-            if k + 1 < len(bounds):
-                load(k + 1)  # into the buffer of group k - 1
+            if k + prefetch_depth < len(bounds):
+                load(k + prefetch_depth)  # into a free buffer (or same buffer synchronously when prefetch_depth == 0)
             slot = k % count
-            current.wait_event(loaded[slot])
+            if recorder is None:
+                current.wait_event(loaded[slot])
+            else:
+                before = recorder.event(current)
+                current.wait_event(loaded[slot])
+                recorder.stall("read_only", band_position(k, len(bounds)), before, recorder.event(current))
             yield first, stop, view(slot, first, stop)
             computed = torch.cuda.Event()
             computed.record(current)
             free[slot] = computed
     finally:
+        if recorder is not None:
+            before = recorder.event(current)
         current.wait_stream(load_stream)
+        if recorder is not None:
+            recorder.stall("read_only", "end", before, recorder.event(current))

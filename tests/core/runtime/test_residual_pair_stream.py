@@ -529,3 +529,40 @@ def test_stacks_host_chained_triton_uses_hi_only_reads_on_cuda():
         got_pair = stream.whole()
         assert stream.gpu_hi_only_read_bands > 0
         assert _rel_rmse(got_pair, want_pair) < 0.05 and _rel_rmse(got_single, want_single) < 0.05
+
+
+@pytest.mark.cuda
+@needs_cuda
+def test_residual_pair_stream_records_pack_unpack_and_overlap_toggle_on_cuda():
+    from src.runtime.offload_events import Recorder, set_recorder
+
+    n, band = 32, 16
+    z = torch.randn(n, n, 128, dtype=torch.bfloat16, device="cuda", generator=torch.Generator("cuda").manual_seed(61))
+    ov_rec = Recorder()
+    prev = set_recorder(ov_rec)
+    try:
+        ov_rec.phase("trunk")
+        with ResidualPairStream(n, "cuda", band, fmt="mxfp8_i4lo", backend="triton", prefetch_depth=1) as stream:
+            stream.initialize_from_tensor(z)
+            for _, _, band_t in stream.update("rows"):
+                band_t.add_(0.125)
+            _ = list(stream.read(exact=False))
+            out_ov = stream.whole().clone()
+        ov_summary = ov_rec.summary()["trunk"]
+        ov_overhead = ov_rec.overhead()["trunk"]
+        assert ov_summary["loads"] > 0
+        assert ov_overhead["pack_calls"] > 0 and ov_overhead["unpack_calls"] > 0 and ov_overhead["unpack_hi_calls"] > 0
+        assert ov_overhead["quant_s"] > 0.0
+
+        ser_rec = Recorder()
+        set_recorder(ser_rec)
+        ser_rec.phase("trunk")
+        with ResidualPairStream(n, "cuda", band, fmt="mxfp8_i4lo", backend="triton", prefetch_depth=0) as ser_stream:
+            ser_stream.initialize_from_tensor(z)
+            for _, _, band_t in ser_stream.update("rows"):
+                band_t.add_(0.125)
+            out_ser = ser_stream.whole().clone()
+        assert ser_rec.summary()["trunk"]["loads"] > 0
+        assert _rel_rmse(out_ser, out_ov) < 1e-4
+    finally:
+        set_recorder(prev)
