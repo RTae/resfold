@@ -64,7 +64,7 @@ Inside a Slurm job on `fuse`, [../cluster/gpu_env.sh](../cluster/gpu_env.sh) set
    ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd,8k_8vb4,12k_9r9h sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G -t 08:00:00 -J resfold-bench -o /mnt/fuse4_data/tae/measure/logs/resfold-bench-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-bench-af3-pro6000 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
    ```
 
-Supported arms are `control_bf16`, `resfold_mxfp8_int4`, `resfold_mxfp8_u2_3d`, `resfold_mxfp8_u2_pruned`, `resfold_mxfp8_head_mixed`, and `resfold_int4_head_mixed`. Every `resfold_*` arm runs through `ResFoldConfig` and each model's `resfold_fold` entrypoint, while `control_bf16` is isolated inside `resfold_e2e.py` / `resfold_benchmark.py` as the legacy BF16 comparison baseline.
+Supported arms are `control_bf16`, `resfold_mxfp8_int4`, `resfold_mxfp8_u2_3d`, `resfold_mxfp8_u2_pruned`, `resfold_mxfp8_head_mixed`, `resfold_int4_int4`, `resfold_int4_head_mixed`, and `resfold_int4_u2_only`. Every `resfold_*` arm runs through `ResFoldConfig` and each model's `resfold_fold` entrypoint, while `control_bf16` is isolated inside `resfold_e2e.py` / `resfold_benchmark.py` as the legacy BF16 comparison baseline.
 
 ## Test
 

@@ -16,7 +16,7 @@ Inside a Slurm job on `fuse`, [cluster/gpu_env.sh](cluster/gpu_env.sh) sets thes
 
 ## How to run
 
-Verify `control_bf16` alongside ResFold CPU-GPU split-precision arms (`resfold_mxfp8_int4`, `resfold_mxfp8_u2_3d`, `resfold_mxfp8_u2_pruned`, `resfold_mxfp8_head_mixed`, `resfold_int4_head_mixed`) at sequence lengths `2048,4096,8192` using `resfold e2e`:
+Verify `control_bf16` alongside ResFold CPU-GPU split-precision arms (`resfold_mxfp8_int4`, `resfold_mxfp8_u2_3d`, `resfold_mxfp8_u2_pruned`, `resfold_mxfp8_head_mixed`, `resfold_int4_int4`, `resfold_int4_head_mixed`, `resfold_int4_u2_only`) at sequence lengths `2048,4096,8192` using `resfold e2e`:
 
 1. Run a local CPU smoke check on small deterministic synthetic batches:
 
@@ -54,6 +54,18 @@ See [inputs/README.md](inputs/README.md) for shared input preparation, [run/READ
 Report primary `max_memory_allocated` alongside secondary `max_memory_reserved` per named stage, synchronize before reading timers, and pair timing comparisons within one job on one card. Use [accuracy/compare_outputs.py](accuracy/compare_outputs.py) for numerical output comparisons and [accuracy/verdict.py](accuracy/verdict.py) for accuracy checks.
 
 Source [cluster/job_monitor.sh](cluster/job_monitor.sh) inside a job to sample GPU state (`SF_CARD_BUS`) and detect PCIe link drops. Use [cluster/cuda_tool.sh](cluster/cuda_tool.sh) to resolve `nsys` or `ncu`, [cluster/node_load.sh](cluster/node_load.sh) to sample node CPU load, and [cluster/pcie_probe.py](cluster/pcie_probe.py) to measure pinned host-device transfer rates inside an approved GPU job.
+
+### Optional 4-bit and minimum-bit diffusion sweep
+
+To measure the lowest diffusion bit-width on AlphaFold 3 that preserves TM-score, CA lDDT, RMSD, and covalent geometry (`BENCH_MONLIB` when available) against full BF16 and 8-bit MXFP8 references, run a two-stage sweep with [cluster/resfold_benchmark_job.sh](cluster/resfold_benchmark_job.sh):
+
+1. Stage A (accuracy cliff on `2k_30gd,4k_10fd`): compare `control_bf16` (16-bit baseline), `resfold_mxfp8_head_mixed` (8-bit trunk reference), `resfold_int4_int4` (pure 4-bit end-to-end, zero diffusion PCIe), `resfold_int4_head_mixed` (default 15%/15%, plus tighter sweeps via `BENCH_TIER_INT4_FRAC=0.05 BENCH_TIER_U2_3D_FRAC=0.10` and `BENCH_TIER_INT4_FRAC=0.0 BENCH_TIER_U2_3D_FRAC=0.10`), and `resfold_int4_u2_only` (pure 2-bit diffusion base with zero host residuals).
+
+   ```bash
+   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=control_bf16,resfold_mxfp8_head_mixed,resfold_int4_int4,resfold_int4_head_mixed,resfold_int4_u2_only sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G -t 08:00:00 -J resfold-bit-cliff -o /mnt/fuse4_data/tae/measure/logs/resfold-bit-cliff-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-bit-cliff-af3-pro6000 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+   ```
+
+2. Stage B (full length-ladder scaling across `2k_30gd` through `32k_9e7z` with `BENCH_STOP_AFTER_OOM=1`): carry forward only `control_bf16`, `resfold_mxfp8_head_mixed`, `resfold_int4_int4`, and the Stage-A minimum-bit winner for peak memory, ceiling, and compute-time curves.
 
 ## Folder map
 

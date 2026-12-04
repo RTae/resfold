@@ -86,6 +86,8 @@ class ArmSpec(NamedTuple):
     name: str
     residual_pair_format: str | None
     packed_cache: str | None
+    tier_int4_frac: float | None = None
+    tier_u2_3d_frac: float | None = None
 
 
 ARM_SPECS: dict[str, ArmSpec] = {
@@ -94,7 +96,9 @@ ARM_SPECS: dict[str, ArmSpec] = {
     "resfold_mxfp8_u2_3d": ArmSpec("resfold_mxfp8_u2_3d", "mxfp8_i4lo", "u2max-3d"),
     "resfold_mxfp8_u2_pruned": ArmSpec("resfold_mxfp8_u2_pruned", "mxfp8_i4lo", "u2max-3d-res"),
     "resfold_mxfp8_head_mixed": ArmSpec("resfold_mxfp8_head_mixed", "mxfp8_i4lo", "u2max-3d-tiered"),
+    "resfold_int4_int4": ArmSpec("resfold_int4_int4", "int4_i8lo", "int4"),
     "resfold_int4_head_mixed": ArmSpec("resfold_int4_head_mixed", "int4_i8lo", "u2max-3d-tiered"),
+    "resfold_int4_u2_only": ArmSpec("resfold_int4_u2_only", "int4_i8lo", "u2max-3d-tiered", 0.0, 0.0),
 }
 
 DEFAULT_ARMS = ("control_bf16", "resfold_mxfp8_u2_pruned", "resfold_mxfp8_head_mixed")
@@ -660,8 +664,8 @@ def _run_resfold_arm(
         r_cut=packed_r_cut,
         sigma_cut=packed_sigma_cut,
         res_keep_frac=packed_res_keep_frac,
-        tier_int4_frac=packed_tier_int4_frac,
-        tier_u2_3d_frac=packed_tier_u2_3d_frac,
+        tier_int4_frac=packed_tier_int4_frac if arm.tier_int4_frac is None else arm.tier_int4_frac,
+        tier_u2_3d_frac=packed_tier_u2_3d_frac if arm.tier_u2_3d_frac is None else arm.tier_u2_3d_frac,
         band_rows=band_rows,
         trimul_band_rows=trimul_band,
         backend=backend,

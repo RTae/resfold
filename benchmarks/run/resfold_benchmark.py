@@ -868,8 +868,8 @@ def _make_resfold_cfg(args, arm) -> ResFoldConfig:
         r_cut=args.r_cut,
         sigma_cut=args.sigma_cut,
         res_keep_frac=args.res_keep_frac,
-        tier_int4_frac=args.tier_int4_frac,
-        tier_u2_3d_frac=args.tier_u2_3d_frac,
+        tier_int4_frac=args.tier_int4_frac if arm.tier_int4_frac is None else arm.tier_int4_frac,
+        tier_u2_3d_frac=args.tier_u2_3d_frac if arm.tier_u2_3d_frac is None else arm.tier_u2_3d_frac,
         band_rows=args.band_rows,
         trimul_band_rows=args.trimul_band,
         backend=args.backend,
@@ -1249,6 +1249,9 @@ def _verify_cell_arm(arm, steps: int, coords: torch.Tensor, telemetry: Mapping[s
 
 
 def _cell_config_signature(args, arm_name: str, case: CaseSpec, seed: int) -> dict[str, Any]:
+    arm = e2e_driver.ARM_SPECS[arm_name]
+    eff_i4 = args.tier_int4_frac if arm.tier_int4_frac is None else arm.tier_int4_frac
+    eff_u2 = args.tier_u2_3d_frac if arm.tier_u2_3d_frac is None else arm.tier_u2_3d_frac
     return {
         "model": args.model,
         "arm": arm_name,
@@ -1268,8 +1271,8 @@ def _cell_config_signature(args, arm_name: str, case: CaseSpec, seed: int) -> di
         "r_cut": float(args.r_cut),
         "sigma_cut": float(args.sigma_cut),
         "res_keep_frac": args.res_keep_frac,
-        "tier_int4_frac": float(args.tier_int4_frac),
-        "tier_u2_3d_frac": float(args.tier_u2_3d_frac),
+        "tier_int4_frac": float(eff_i4),
+        "tier_u2_3d_frac": float(eff_u2),
         "comm_events": not bool(getattr(args, "no_comm_events", False)),
     }
 

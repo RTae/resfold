@@ -133,3 +133,43 @@ def test_resfold_e2e_driver_explicit_inputs_openfold3(tmp_path, monkeypatch):
     assert payload["lengths"]["24"]["input"] == str(paths[1])
     assert payload["lengths"]["16"]["arms"]["resfold_mxfp8_head_mixed"]["passed"] is True
     assert payload["lengths"]["24"]["arms"]["resfold_mxfp8_head_mixed"]["passed"] is True
+
+
+def test_resfold_e2e_int4_and_u2_only_arms(tmp_path):
+    mod = _load_driver()
+    parsed = mod.parse_arms("resfold_int4_int4,resfold_int4_u2_only")
+    assert parsed[0].residual_pair_format == "int4_i8lo"
+    assert parsed[0].packed_cache == "int4"
+    assert parsed[0].tier_int4_frac is None and parsed[0].tier_u2_3d_frac is None
+    assert parsed[1].residual_pair_format == "int4_i8lo"
+    assert parsed[1].packed_cache == "u2max-3d-tiered"
+    assert parsed[1].tier_int4_frac == 0.0 and parsed[1].tier_u2_3d_frac == 0.0
+
+    out_path = tmp_path / "af3_4bit_2bit.json"
+    rc = cli.main([
+        "e2e",
+        "--model", "af3",
+        "--synthetic",
+        "--tokens", "16",
+        "--arms", "resfold_int4_int4,resfold_int4_u2_only",
+        "--recycles", "0",
+        "--steps", "2",
+        "--samples", "1",
+        "--band-rows", "16",
+        "--trimul-band", "16",
+        "--device", "cpu",
+        "--backend", "torch",
+        "--out", str(out_path),
+    ])
+    assert rc == 0
+    payload = json.loads(out_path.read_text())
+    arms_out = payload["lengths"]["16"]["arms"]
+    assert arms_out["resfold_int4_int4"]["passed"] is True
+    assert arms_out["resfold_int4_int4"]["diffusion_telemetry"]["fmt"] == "int4"
+    assert arms_out["resfold_int4_u2_only"]["passed"] is True
+    tel = arms_out["resfold_int4_u2_only"]["diffusion_telemetry"]
+    assert tel["fmt"] == "u2max-3d-tiered"
+    tc = tel["tier_counts"]
+    assert tc["int4"] == 0
+    assert tc["u2_3d"] == 0
+    assert tc["u2_only"] == tc["total"] > 0
