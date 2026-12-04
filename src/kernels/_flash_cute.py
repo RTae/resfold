@@ -14,7 +14,7 @@ import cutlass.utils as utils
 import torch
 
 from src.kernels import constants
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, current_cu_stream, dtype_code, get_compiled
+from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
 from src.kernels._cute_dsl_primitives import (
     abs_f32,
     clamp_f32,
@@ -1657,60 +1657,58 @@ def launch(
     eff_rows = int(rows) if rows is not None else 1
     num_b = ceil_div(batch, eff_rows) if rows is not None else batch
     grid_x = (heads * num_b * nq) if grouped else nq
+    grid_x = (heads * num_b * nq) if grouped else nq
     grid_y = 1 if grouped else (num_b * heads)
-    stream = current_cu_stream(q.device)
+    stream = raw_cuda_stream(q.device)
 
     if in_dt == DTYPE_FP32:
         key = ("flash32", bias_dt, d_tiles, bool(allow_tf32), has_bias, has_mask, bool(additive), grouped)
-        args = (
-            cutlass.Int64(q.data_ptr()),
-            cutlass.Int64(k.data_ptr()),
-            cutlass.Int64(v.data_ptr()),
-            cutlass.Int64(bias_arg.data_ptr()),
-            cutlass.Int64(mask_arg.data_ptr()),
-            cutlass.Int64(out.data_ptr()),
-            cutlass.Int32(heads),
-            cutlass.Int32(tq),
-            cutlass.Int32(tk),
-            cutlass.Int32(d),
-            cutlass.Int32(num_b),
-            cutlass.Int32(nq),
-            cutlass.Int32(g_val),
-            cutlass.Float32(float(scale)),
-            cutlass.Float32(float(mask_value)),
-            cutlass.Int64(q.stride(0)),
-            cutlass.Int64(q.stride(1)),
-            cutlass.Int64(q.stride(2)),
-            cutlass.Int64(q.stride(3)),
-            cutlass.Int64(k.stride(0)),
-            cutlass.Int64(k.stride(1)),
-            cutlass.Int64(k.stride(2)),
-            cutlass.Int64(k.stride(3)),
-            cutlass.Int64(v.stride(0)),
-            cutlass.Int64(v.stride(1)),
-            cutlass.Int64(v.stride(2)),
-            cutlass.Int64(v.stride(3)),
-            cutlass.Int64(bias_strides[0]),
-            cutlass.Int64(bias_strides[1]),
-            cutlass.Int64(bias_strides[2]),
-            cutlass.Int64(bias_strides[3]),
-            cutlass.Int64(mask_strides[0]),
-            cutlass.Int64(mask_strides[1]),
-            cutlass.Int64(out.stride(0)),
-            cutlass.Int64(out.stride(1)),
-            cutlass.Int64(out.stride(2)),
-            cutlass.Int64(out.stride(3)),
-            cutlass.Int32(grid_x),
-            cutlass.Int32(grid_y),
-            stream,
-        )
-        compiled = get_compiled(
+        launch_compiled(
             _COMPILED_FLASH,
             key,
             lambda: _FlashFwd32Kernel(bias_dt, d_tiles, bool(allow_tf32), has_bias, has_mask, bool(additive), grouped),
-            *args,
+            "qqqqqqiiiiiiiffqqqqqqqqqqqqqqqqqqqqqqiiQ",
+            q.data_ptr(),
+            k.data_ptr(),
+            v.data_ptr(),
+            bias_arg.data_ptr(),
+            mask_arg.data_ptr(),
+            out.data_ptr(),
+            heads,
+            tq,
+            tk,
+            d,
+            num_b,
+            nq,
+            g_val,
+            float(scale),
+            float(mask_value),
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            q.stride(3),
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            k.stride(3),
+            v.stride(0),
+            v.stride(1),
+            v.stride(2),
+            v.stride(3),
+            bias_strides[0],
+            bias_strides[1],
+            bias_strides[2],
+            bias_strides[3],
+            mask_strides[0],
+            mask_strides[1],
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            grid_x,
+            grid_y,
+            stream,
         )
-        compiled(*args)
         return out
 
     def _is_16b_4d(t: torch.Tensor) -> bool:
@@ -1775,59 +1773,56 @@ def launch(
         "flash16", in_dt, bias_dt, out_dt, d_pad, eff_rows, has_bias, has_mask,
         bool(additive), grouped, vec_qkv, vec_bias, vec_out, bq, vec_mask,
     )
-    args = (
-        cutlass.Int64(q.data_ptr()),
-        cutlass.Int64(k.data_ptr()),
-        cutlass.Int64(v.data_ptr()),
-        cutlass.Int64(bias_arg.data_ptr()),
-        cutlass.Int64(mask_arg.data_ptr()),
-        cutlass.Int64(out.data_ptr()),
-        cutlass.Int32(batch),
-        cutlass.Int32(heads),
-        cutlass.Int32(tq),
-        cutlass.Int32(tk),
-        cutlass.Int32(d),
-        cutlass.Int32(num_b),
-        cutlass.Int32(nq),
-        cutlass.Int32(g_val),
-        cutlass.Float32(float(scale)),
-        cutlass.Float32(float(mask_value)),
-        cutlass.Int64(q.stride(0)),
-        cutlass.Int64(q.stride(1)),
-        cutlass.Int64(q.stride(2)),
-        cutlass.Int64(q.stride(3)),
-        cutlass.Int64(k.stride(0)),
-        cutlass.Int64(k.stride(1)),
-        cutlass.Int64(k.stride(2)),
-        cutlass.Int64(k.stride(3)),
-        cutlass.Int64(v.stride(0)),
-        cutlass.Int64(v.stride(1)),
-        cutlass.Int64(v.stride(2)),
-        cutlass.Int64(v.stride(3)),
-        cutlass.Int64(bias_strides[0]),
-        cutlass.Int64(bias_strides[1]),
-        cutlass.Int64(bias_strides[2]),
-        cutlass.Int64(bias_strides[3]),
-        cutlass.Int64(mask_strides[0]),
-        cutlass.Int64(mask_strides[1]),
-        cutlass.Int64(out.stride(0)),
-        cutlass.Int64(out.stride(1)),
-        cutlass.Int64(out.stride(2)),
-        cutlass.Int64(out.stride(3)),
-        cutlass.Int32(grid_x),
-        cutlass.Int32(grid_y),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_FLASH,
         key,
         lambda: _FlashFwd16Kernel(
             in_dt, bias_dt, out_dt, d_pad, eff_rows, has_bias, has_mask,
             bool(additive), grouped, vec_qkv, vec_bias, vec_out, bq, vec_mask,
         ),
-        *args,
+        "qqqqqqiiiiiiiiffqqqqqqqqqqqqqqqqqqqqqqiiQ",
+        q.data_ptr(),
+        k.data_ptr(),
+        v.data_ptr(),
+        bias_arg.data_ptr(),
+        mask_arg.data_ptr(),
+        out.data_ptr(),
+        batch,
+        heads,
+        tq,
+        tk,
+        d,
+        num_b,
+        nq,
+        g_val,
+        float(scale),
+        float(mask_value),
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        q.stride(3),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        k.stride(3),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        v.stride(3),
+        bias_strides[0],
+        bias_strides[1],
+        bias_strides[2],
+        bias_strides[3],
+        mask_strides[0],
+        mask_strides[1],
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        out.stride(3),
+        grid_x,
+        grid_y,
+        stream,
     )
-    compiled(*args)
     return out
 
 
@@ -1848,29 +1843,26 @@ def stage_bias_fp16(
     kv_arg = key_valid.to(torch.uint8).contiguous() if has_kv else bias
     grid_x = heads * n_qt
     grid_y = n_kt * 4
-    stream = current_cu_stream(staged.device)
+    stream = raw_cuda_stream(staged.device)
 
     key = ("stage_bias_fp16", bias_dt, has_kv)
-    args = (
-        cutlass.Int64(bias.data_ptr()),
-        cutlass.Int64(kv_arg.data_ptr()),
-        cutlass.Int64(staged.data_ptr()),
-        cutlass.Int32(n),
-        cutlass.Int32(n_qt),
-        cutlass.Int32(n_kt),
-        cutlass.Int64(bias.stride(0)),
-        cutlass.Int64(bias.stride(1)),
-        cutlass.Int64(bias.stride(2)),
-        cutlass.Float32(float(inv_scale)),
-        cutlass.Int32(grid_x),
-        cutlass.Int32(grid_y),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_FLASH,
         key,
         lambda: _StageBiasFp16CuteKernel(bias_dt, has_kv),
-        *args,
+        "qqqiiiqqqfiiQ",
+        bias.data_ptr(),
+        kv_arg.data_ptr(),
+        staged.data_ptr(),
+        n,
+        n_qt,
+        n_kt,
+        bias.stride(0),
+        bias.stride(1),
+        bias.stride(2),
+        float(inv_scale),
+        grid_x,
+        grid_y,
+        stream,
     )
-    compiled(*args)
     return staged

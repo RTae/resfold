@@ -6,12 +6,15 @@ Mirrors ``src/kernels/_triton_common.py`` with zero top-level ``cutlass`` or
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
 import inspect
+import math
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -195,6 +198,184 @@ def _aot_cache_id(
     h.update("\n".join(parts).encode("utf-8"))
     digest = h.hexdigest()
     return digest, f"rf_{digest[:24]}"
+
+
+def raw_cuda_stream(device) -> int:
+    """Return raw integer CUDA stream handle on ``device`` without constructing wrapper objects."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    idx = dev.index if dev.index is not None else int(torch.cuda.current_device())
+    try:
+        fn = torch._C._cuda_getCurrentRawStream
+    except AttributeError:
+        return int(torch.cuda.current_stream(dev).cuda_stream)
+    try:
+        return int(fn(idx))
+    except RuntimeError:
+        return int(torch.cuda.current_stream(dev).cuda_stream)
+
+
+def _box_cute_args(fmt: str, raw_args: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Box raw Python scalars into CUTLASS DSL scalar types on compile/cache miss only."""
+    if len(fmt) != len(raw_args):
+        raise ValueError(f"CuTe format length {len(fmt)} != argument count {len(raw_args)}")
+    import cuda.bindings.driver as cuda_driver
+    import cutlass
+
+    boxed: list[Any] = []
+    for ch, val in zip(fmt, raw_args, strict=True):
+        if ch == "q":
+            boxed.append(cutlass.Int64(int(val)))
+        elif ch == "i":
+            boxed.append(cutlass.Int32(int(val)))
+        elif ch == "f":
+            boxed.append(cutlass.Float32(float(val)))
+        elif ch == "Q":
+            boxed.append(cuda_driver.CUstream(int(val)))
+        else:
+            raise ValueError(f"unsupported CuTe scalar format code {ch!r}")
+    return tuple(boxed)
+
+
+_STRUCT_ELEMENT_CTYPES: dict[str, Any] = {
+    "q": ctypes.c_int64,
+    "i": ctypes.c_int32,
+    "f": ctypes.c_float,
+    "Q": ctypes.c_uint64,
+}
+
+
+def _aligned_struct_offsets(fmt: str) -> tuple[int, ...]:
+    """Compute naturally aligned byte offsets matching ``struct.Struct('@' + fmt)``."""
+    off = 0
+    offs: list[int] = []
+    for ch in fmt:
+        sz = struct.calcsize("@" + ch)
+        off = (off + sz - 1) & ~(sz - 1)
+        offs.append(off)
+        off += sz
+    return tuple(offs)
+
+
+def _values_match(ch: str, expected: Any, actual: Any) -> bool:
+    if ch == "f":
+        exp_f = struct.unpack("<f", struct.pack("<f", float(expected)))[0]
+        act_f = float(actual)
+        if math.isnan(exp_f) and math.isnan(act_f):
+            return True
+        return act_f == exp_f
+    return int(actual) == int(expected)
+
+
+class _FastCuteCallable:
+    """Zero-allocation direct C-ABI launcher bound once per compiled CuTe kernel."""
+
+    def __init__(
+        self,
+        compiled: Any,
+        fmt: str,
+        boxed_sample_args: tuple[Any, ...],
+        raw_sample_args: tuple[Any, ...],
+    ) -> None:
+        if len(fmt) != len(raw_sample_args):
+            raise ValueError(f"format length {len(fmt)} != raw args {len(raw_sample_args)}")
+        for ch in fmt:
+            if ch not in _STRUCT_ELEMENT_CTYPES:
+                raise ValueError(f"unsupported format code {ch!r}")
+
+        self._compiled = compiled
+        self._executor = compiled.to(None)
+        jit_mod = getattr(self._executor, "jit_module", None)
+        self._capi_func = getattr(jit_mod, "capi_func", None) if jit_mod is not None else None
+        if self._capi_func is None:
+            self._capi_func = self._executor.capi_func
+        has_cuda_result = bool(getattr(self._executor, "_has_cuda_result", self._capi_func.restype is not None))
+        self._cuda_result_type = self._capi_func.restype if has_cuda_result else None
+        kptrs = getattr(self._executor, "_kernel_ptrs", None)
+        self._kernel_ptrs: tuple[int, ...] = (
+            tuple(p.value if isinstance(p, ctypes.c_void_p) else int(p) for p in kptrs) if kptrs else ()
+        )
+
+        # Verify at bind time that our packed struct layout matches CUTLASS's generated C ABI 1:1.
+        exe_args, _adapted_keepalive = compiled.generate_execution_args(*boxed_sample_args)
+        if len(exe_args) != len(fmt):
+            raise RuntimeError(
+                f"CuTe ABI arity mismatch: generate_execution_args returned {len(exe_args)} slots, expected {len(fmt)}"
+            )
+        for idx, (ch, raw_val, slot_ptr) in enumerate(zip(fmt, raw_sample_args, exe_args, strict=True)):
+            addr = slot_ptr.value if isinstance(slot_ptr, ctypes.c_void_p) else int(slot_ptr)
+            if not addr:
+                raise RuntimeError(f"CuTe ABI slot {idx} ({ch!r}) has null C pointer")
+            actual_val = _STRUCT_ELEMENT_CTYPES[ch].from_address(addr).value
+            if not _values_match(ch, raw_val, actual_val):
+                raise RuntimeError(
+                    f"CuTe ABI value mismatch at slot {idx} ({ch!r}): raw={raw_val!r} != exe_arg={actual_val!r}"
+                )
+        del _adapted_keepalive
+
+        self._fmt = fmt
+        self._packer = struct.Struct("@" + fmt)
+        self._pack_into = self._packer.pack_into
+        self._offsets = _aligned_struct_offsets(fmt)
+        self._owner_tid = threading.get_ident()
+        self._owner_slot = self._alloc_slot_buffers()
+        self._tls = threading.local()
+
+    def _alloc_slot_buffers(self) -> tuple[Any, Any, Any]:
+        buf = ctypes.create_string_buffer(self._packer.size)
+        base = ctypes.addressof(buf)
+        cuda_res = self._cuda_result_type() if self._cuda_result_type is not None else None
+        n_args = len(self._offsets)
+        total_args = n_args + (1 if cuda_res is not None else 0) + len(self._kernel_ptrs)
+        packed_args = (ctypes.c_void_p * total_args)()
+        for i, off in enumerate(self._offsets):
+            packed_args[i] = base + off
+        idx = n_args
+        if cuda_res is not None:
+            packed_args[idx] = ctypes.addressof(cuda_res)
+            idx += 1
+        for kptr in self._kernel_ptrs:
+            packed_args[idx] = kptr
+            idx += 1
+        return buf, cuda_res, packed_args
+
+    def __call__(self, *raw_args: Any) -> None:
+        if threading.get_ident() == self._owner_tid:
+            buf, cuda_res, packed_args = self._owner_slot
+        else:
+            slot = getattr(self._tls, "slot", None)
+            if slot is None:
+                slot = self._alloc_slot_buffers()
+                self._tls.slot = slot
+            buf, cuda_res, packed_args = slot
+        self._pack_into(buf, 0, *raw_args)
+        self._capi_func(packed_args)
+        if cuda_res is not None:
+            rc = cuda_res.value
+            if rc != 0:
+                raise RuntimeError(f"CuTe kernel launch failed with CUDA error code {rc}")
+
+
+def launch_compiled(cache: dict, key: tuple, builder_fn: Callable[[], Any], fmt: str, *raw_args: Any) -> None:
+    """Lookup/compile a cached CuTe kernel (with AOT ``.o`` disk cache) and invoke via fast C-ABI."""
+    fn = cache.get(key)
+    if fn is not None:
+        fn(*raw_args)
+        return
+
+    boxed = _box_cute_args(fmt, raw_args)
+    tmp_cache: dict = {}
+    compiled = get_compiled(tmp_cache, key, builder_fn, *boxed)
+    fast_enabled = os.environ.get("RESFOLD_CUTE_FAST_LAUNCH", "1").strip().lower() not in {"0", "false", "off", "no"}
+    if fast_enabled and hasattr(compiled, "to") and hasattr(compiled, "generate_execution_args"):
+        fn = _FastCuteCallable(compiled, fmt, boxed, raw_args)
+    else:
+
+        def _fallback_call(*ra: Any) -> None:
+            compiled(*_box_cute_args(fmt, ra))
+
+        fn = _fallback_call
+    cache[key] = fn
+    fn(*raw_args)
 
 
 def get_compiled(cache: dict, key: tuple, builder_fn: Callable[[], Any], *args):

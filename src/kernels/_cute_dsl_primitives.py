@@ -990,6 +990,22 @@ def exp2_f32(x, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def rcp_approx_f32(x, *, loc=None, ip=None):
+    return cutlass.Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [cutlass.Float32(x).ir_value(loc=loc, ip=ip)],
+            "rcp.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def sqrt_rn_f32(x, *, loc=None, ip=None):
     return cutlass.Float32(
         llvm.inline_asm(
@@ -1158,6 +1174,14 @@ def group16_max_f32(x):
 
 
 @cute.jit
+def group16_sum_f32(x):
+    v = quad_sum_f32(x)
+    v = v + shfl_bfly_f32(v, 4)
+    v = v + shfl_bfly_f32(v, 8)
+    return v
+
+
+@cute.jit
 def warp_sum_f32(x):
     v = quad_sum_f32(x)
     v = v + shfl_bfly_f32(v, 4)
@@ -1189,6 +1213,13 @@ def sigmoid_f32(x):
     return div_rn_f32(
         cutlass.Float32(1.0),
         cutlass.Float32(1.0) + exp2_f32(cutlass.Float32(x) * cutlass.Float32(-LOG2_E_F32)),
+    )
+
+
+@cute.jit
+def sigmoid_approx_f32(x):
+    return rcp_approx_f32(
+        cutlass.Float32(1.0) + exp2_f32(cutlass.Float32(x) * cutlass.Float32(-LOG2_E_F32))
     )
 
 

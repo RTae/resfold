@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import importlib
+import struct
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -409,11 +412,35 @@ def _check_init_call(sig: tuple[list[str], int, set[str], set[str]], call_node: 
     assert not missing, f"{desc}: missing required init args {sorted(missing)}"
 
 
+_ANNOT_TO_FMT = {
+    "Int64": "q",
+    "Int32": "i",
+    "Float32": "f",
+    "CUstream": "Q",
+}
+
+
+def _call_param_fmt(fn_node: ast.FunctionDef) -> list[str | None]:
+    fmt_chars: list[str | None] = []
+    for arg in fn_node.args.args:
+        if arg.arg == "self":
+            continue
+        ann = arg.annotation
+        if isinstance(ann, ast.Attribute):
+            tname = ann.attr
+        elif isinstance(ann, ast.Name):
+            tname = ann.id
+        else:
+            tname = None
+        fmt_chars.append(_ANNOT_TO_FMT.get(tname) if tname is not None else None)
+    return fmt_chars
+
+
 def _walk_launcher_stmts(
     stmts: list[ast.stmt],
     env: dict[str, int],
     fn_name: str,
-    classes: dict[str, tuple[tuple[list[str], int, set[str], set[str]] | None, int]],
+    classes: dict[str, tuple[tuple[list[str], int, set[str], set[str]] | None, list[str | None]]],
     checked: list[tuple[str, str]],
     filename: str,
 ) -> None:
@@ -435,52 +462,71 @@ def _walk_launcher_stmts(
             if n is not None:
                 env[stmt.targets[0].id] = n
         for node in ast.walk(stmt):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "get_compiled"
-                and len(node.args) >= 4
-            ):
-                lam = node.args[2]
-                assert isinstance(lam, ast.Lambda) and isinstance(lam.body, ast.Call), (
-                    f"{filename}:{node.lineno} {fn_name}: unexpected get_compiled builder {ast.dump(lam)}"
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                continue
+            is_get = node.func.id == "get_compiled" and len(node.args) >= 4
+            is_fast = node.func.id == "launch_compiled" and len(node.args) >= 5
+            if not (is_get or is_fast):
+                continue
+            lam = node.args[2]
+            assert isinstance(lam, ast.Lambda) and isinstance(lam.body, ast.Call), (
+                f"{filename}:{node.lineno} {fn_name}: unexpected {node.func.id} builder {ast.dump(lam)}"
+            )
+            assert isinstance(lam.body.func, ast.Name), (
+                f"{filename}:{node.lineno} {fn_name}: non-Name kernel class {ast.dump(lam.body.func)}"
+            )
+            kname = lam.body.func.id
+            assert kname in classes, f"{filename}:{node.lineno} {fn_name}: unknown kernel class {kname}"
+            init_sig, exp_fmt = classes[kname]
+            if init_sig is not None:
+                _check_init_call(init_sig, lam.body, f"{filename}:{node.lineno} {fn_name}->{kname}.__init__")
+            raw_arg_start = 4 if is_fast else 3
+            call_passed = 0
+            for arg in node.args[raw_arg_start:]:
+                if isinstance(arg, ast.Starred):
+                    n = _tuple_arg_len(arg.value, env)
+                    assert n is not None, (
+                        f"{filename}:{node.lineno} {fn_name}->{kname}: unresolved starred arg {ast.dump(arg)}"
+                    )
+                    call_passed += n
+                else:
+                    call_passed += 1
+            if is_fast:
+                fmt_node = node.args[3]
+                assert isinstance(fmt_node, ast.Constant) and isinstance(fmt_node.value, str), (
+                    f"{filename}:{node.lineno} {fn_name}->{kname}: non-constant fmt {ast.dump(fmt_node)}"
                 )
-                assert isinstance(lam.body.func, ast.Name), (
-                    f"{filename}:{node.lineno} {fn_name}: non-Name kernel class {ast.dump(lam.body.func)}"
-                )
-                kname = lam.body.func.id
-                assert kname in classes, f"{filename}:{node.lineno} {fn_name}: unknown kernel class {kname}"
-                init_sig, exp_call = classes[kname]
-                if init_sig is not None:
-                    _check_init_call(init_sig, lam.body, f"{filename}:{node.lineno} {fn_name}->{kname}.__init__")
-                call_passed = 0
-                for arg in node.args[3:]:
-                    if isinstance(arg, ast.Starred):
-                        n = _tuple_arg_len(arg.value, env)
-                        assert n is not None, (
-                            f"{filename}:{node.lineno} {fn_name}->{kname}: unresolved starred arg {ast.dump(arg)}"
-                        )
-                        call_passed += n
-                    else:
-                        call_passed += 1
-                assert call_passed == exp_call, (
+                fmt = fmt_node.value
+                assert len(fmt) == len(exp_fmt) == call_passed, (
                     f"{filename}:{node.lineno} {fn_name}->{kname}.__call__: "
-                    f"passed {call_passed} args, expected {exp_call}"
+                    f"fmt len {len(fmt)}, passed {call_passed}, expected {len(exp_fmt)}"
                 )
-                checked.append((filename, kname))
+                assert all(ch is not None for ch in exp_fmt), (
+                    f"{filename}:{node.lineno} {fn_name}->{kname}.__call__: non-scalar parameter annotation in {exp_fmt!r}"
+                )
+                assert list(fmt) == exp_fmt, (
+                    f"{filename}:{node.lineno} {fn_name}->{kname}.__call__: "
+                    f"fmt {list(fmt)!r} != expected {exp_fmt!r}"
+                )
+            else:
+                assert call_passed == len(exp_fmt), (
+                    f"{filename}:{node.lineno} {fn_name}->{kname}.__call__: "
+                    f"passed {call_passed} args, expected {len(exp_fmt)}"
+                )
+            checked.append((filename, kname))
 
 
 def test_cute_kernel_launcher_arg_counts_match_signatures() -> None:
-    """Verify every ``get_compiled`` call in ``_*_cute.py`` matches its kernel ``__init__`` and ``__call__`` arities."""
+    """Verify every ``get_compiled``/``launch_compiled`` call in ``_*_cute.py`` matches its kernel signature."""
     checked: list[tuple[str, str]] = []
     for path in sorted(KERNELS_DIR.glob("_*_cute.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
-        classes: dict[str, tuple[tuple[list[str], int, set[str], set[str]] | None, int]] = {}
+        classes: dict[str, tuple[tuple[list[str], int, set[str], set[str]] | None, list[str | None]]] = {}
         for node in tree.body:
             if not isinstance(node, ast.ClassDef):
                 continue
             init_sig: tuple[list[str], int, set[str], set[str]] | None = None
-            call_n: int | None = None
+            call_fmt: list[str | None] | None = None
             for item in node.body:
                 if not isinstance(item, ast.FunctionDef):
                     continue
@@ -495,9 +541,9 @@ def test_cute_kernel_launcher_arg_counts_match_signatures() -> None:
                     kw_allowed = set(pos_names) | {a.arg for a in item.args.kwonlyargs}
                     init_sig = (pos_names, pos_req, kwonly_req, kw_allowed)
                 elif item.name == "__call__":
-                    call_n = len([a for a in item.args.args if a.arg != "self"])
-            if call_n is not None:
-                classes[node.name] = (init_sig, call_n)
+                    call_fmt = _call_param_fmt(item)
+            if call_fmt is not None:
+                classes[node.name] = (init_sig, call_fmt)
         for node in tree.body:
             if isinstance(node, ast.FunctionDef):
                 _walk_launcher_stmts(node.body, {}, node.name, classes, checked, path.name)
@@ -507,7 +553,9 @@ def test_cute_kernel_launcher_arg_counts_match_signatures() -> None:
     assert ("_packed_bias_cute.py", "_PackedBiasFwd32Kernel") in checked
     assert ("_flash_cute.py", "_FlashFwd16Kernel") in checked
     assert ("_flash_cute.py", "_FlashFwd32Kernel") in checked
+    assert ("_projection_cute.py", "_ProjectionKernel") in checked
     assert ("_linear_cute.py", "_LnLinearKernel") in checked
+    assert ("_linear_cute.py", "_LnLinearSmallN16Kernel") in checked
 
 
 def _stmt_assigned_names(nodes: list[ast.stmt]) -> set[str]:
@@ -586,7 +634,7 @@ def test_cute_dynamic_scf_regions_do_not_leak_uninitialized_vars() -> None:
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
                 for item in node.body:
-                    if isinstance(item, ast.FunctionDef) and item.name == "kernel":
+                    if isinstance(item, ast.FunctionDef) and item.name.startswith("kernel"):
                         params = {a.arg for a in item.args.args}
                         _check_dynamic_scf_stmts(item.body, params, [], name, f"{node.name}.{item.name}")
                         audited += 1
@@ -600,3 +648,209 @@ def test_cute_dynamic_scf_regions_do_not_leak_uninitialized_vars() -> None:
                     _check_dynamic_scf_stmts(node.body, params, [], name, node.name)
                     audited += 1
     assert audited >= 15
+
+
+def test_aligned_struct_offsets_matches_ctypes_structure() -> None:
+    """Natural padding offsets must match C ABI struct member offsets across mixed widths."""
+    ctype_map = {
+        "q": ctypes.c_int64,
+        "i": ctypes.c_int32,
+        "f": ctypes.c_float,
+        "Q": ctypes.c_uint64,
+    }
+    for fmt in ("qi", "iq", "qiq", "ifq", "qqqqiiifQ"):
+        fields = [(f"f{i}", ctype_map[ch]) for i, ch in enumerate(fmt)]
+
+        class _NativeStruct(ctypes.Structure):
+            _fields_ = fields
+
+        offs = _cute_common._aligned_struct_offsets(fmt)
+        assert offs == tuple(getattr(_NativeStruct, f"f{i}").offset for i in range(len(fmt)))
+        raw_vals = tuple(
+            float(i + 0.25) if ch == "f" else (1000 + i)
+            for i, ch in enumerate(fmt)
+        )
+        packed = struct.pack("@" + fmt, *raw_vals)
+        padded = packed.ljust(ctypes.sizeof(_NativeStruct), b"\x00")
+        s_inst = _NativeStruct.from_buffer_copy(padded)
+        for i, ch in enumerate(fmt):
+            got = getattr(s_inst, f"f{i}")
+            assert _cute_common._values_match(ch, raw_vals[i], got)
+
+
+def _install_fake_cutlass_scalar_modules(monkeypatch):
+    def _scalar(tag: str, conv):
+        class _Scalar:
+            def __init__(self, v):
+                self.tag = tag
+                self.value = conv(v)
+
+        return _Scalar
+
+    fake_driver = ModuleType("cuda.bindings.driver")
+    fake_driver.CUstream = _scalar("CUstream", int)  # type: ignore[attr-defined]
+    fake_bindings = ModuleType("cuda.bindings")
+    fake_bindings.driver = fake_driver  # type: ignore[attr-defined]
+    fake_cuda = ModuleType("cuda")
+    fake_cuda.bindings = fake_bindings  # type: ignore[attr-defined]
+
+    fake_cute = ModuleType("cutlass.cute")
+    fake_cutlass = ModuleType("cutlass")
+    fake_cutlass.Int64 = _scalar("Int64", int)  # type: ignore[attr-defined]
+    fake_cutlass.Int32 = _scalar("Int32", int)  # type: ignore[attr-defined]
+    fake_cutlass.Float32 = _scalar("Float32", float)  # type: ignore[attr-defined]
+    fake_cutlass.cute = fake_cute  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_bindings)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", fake_driver)
+    monkeypatch.setitem(sys.modules, "cutlass", fake_cutlass)
+    monkeypatch.setitem(sys.modules, "cutlass.cute", fake_cute)
+    return fake_cutlass, fake_cute, fake_driver
+
+
+def _make_fake_fast_compiled(fmt: str, *, next_rc: list[int] | None = None, kptr_val: int = 0xCAFEBABE):
+    calls: list[tuple[tuple[object, ...], list[int]]] = []
+    fallback_calls: list[tuple[object, ...]] = []
+    ctype_map = {
+        "q": ctypes.c_int64,
+        "i": ctypes.c_int32,
+        "f": ctypes.c_float,
+        "Q": ctypes.c_uint64,
+    }
+    rc_state = next_rc if next_rc is not None else [0]
+
+    class _FakeCapiFunc:
+        restype = ctypes.c_int32
+
+        def __call__(self, packed_args):
+            n = len(fmt)
+            vals = []
+            for idx, ch in enumerate(fmt):
+                ptr = ctypes.cast(packed_args[idx], ctypes.POINTER(ctype_map[ch]))
+                vals.append(ptr.contents.value)
+            res_ptr = ctypes.cast(packed_args[n], ctypes.POINTER(ctypes.c_int32))
+            res_ptr.contents.value = rc_state[0]
+            kptrs = [int(packed_args[n + 1])]
+            calls.append((tuple(vals), kptrs))
+
+    executor = SimpleNamespace(
+        capi_func=_FakeCapiFunc(),
+        _has_cuda_result=True,
+        _kernel_ptrs=(ctypes.c_void_p(kptr_val),),
+    )
+
+    class _FakeCompiled:
+        def to(self, _dev):
+            return executor
+
+        def generate_execution_args(self, *boxed_args):
+            boxes = [ctype_map[ch](arg.value) for ch, arg in zip(fmt, boxed_args, strict=True)]
+            ptrs = [ctypes.c_void_p(ctypes.addressof(b)) for b in boxes]
+            return ptrs, boxes
+
+        def __call__(self, *boxed_args):
+            fallback_calls.append(tuple(a.value for a in boxed_args))
+
+    return _FakeCompiled(), calls, fallback_calls, rc_state
+
+
+def test_fast_cute_callable_launch_tls_and_abi_guards(monkeypatch):
+    """Verify _FastCuteCallable C-ABI bind verification, TLS threads, and CUDA error reporting."""
+    fake_cutlass, _, fake_driver = _install_fake_cutlass_scalar_modules(monkeypatch)
+    fmt = "qifQ"
+    compiled, calls, _, rc_state = _make_fake_fast_compiled(fmt)
+    raw0 = (0x100020, 42, 0.25, 0x9988)
+    boxed0 = (
+        fake_cutlass.Int64(raw0[0]),
+        fake_cutlass.Int32(raw0[1]),
+        fake_cutlass.Float32(raw0[2]),
+        fake_driver.CUstream(raw0[3]),
+    )
+    fast = _cute_common._FastCuteCallable(compiled, fmt, boxed0, raw0)
+
+    # Owner-thread repeated calls pack live scalars into the reusable buffer.
+    fast(0x1111, 7, 1.5, 0x2222)
+    fast(0x3333, 9, -2.5, 0x4444)
+
+    # Worker thread uses isolated TLS buffers.
+    def _worker():
+        fast(0x5555, 11, 3.25, 0x6666)
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    t.join()
+
+    assert [c[0] for c in calls] == [
+        (0x1111, 7, 1.5, 0x2222),
+        (0x3333, 9, -2.5, 0x4444),
+        (0x5555, 11, 3.25, 0x6666),
+    ]
+    assert all(c[1] == [0xCAFEBABE] for c in calls)
+
+    # Nonzero CUDA result must raise cleanly.
+    rc_state[0] = 700
+    with pytest.raises(RuntimeError, match="CUDA error code 700"):
+        fast(0x1, 2, 0.5, 0x3)
+    rc_state[0] = 0
+
+    # Unsupported format code and ABI verification failures raise loudly.
+    with pytest.raises(ValueError, match="unsupported format code"):
+        _cute_common._FastCuteCallable(compiled, "qizQ", boxed0, raw0)
+    with pytest.raises(RuntimeError, match="ABI value mismatch"):
+        _cute_common._FastCuteCallable(compiled, fmt, boxed0, (0x100020, 43, 0.25, 0x9988))
+
+    monkeypatch.setattr(compiled, "generate_execution_args", lambda *_a: ([ctypes.c_void_p(1)], []))
+    with pytest.raises(RuntimeError, match="ABI arity mismatch"):
+        _cute_common._FastCuteCallable(compiled, fmt, boxed0, raw0)
+
+    monkeypatch.setattr(compiled, "generate_execution_args", lambda *_a: ([ctypes.c_void_p(0)] * 4, []))
+    with pytest.raises(RuntimeError, match="null C pointer"):
+        _cute_common._FastCuteCallable(compiled, fmt, boxed0, raw0)
+
+
+def test_launch_compiled_fast_and_fallback_paths(monkeypatch, tmp_path):
+    """Verify launch_compiled binds once, avoids re-boxing on fast hits, and honors RESFOLD_CUTE_FAST_LAUNCH=0."""
+    _install_fake_cutlass_scalar_modules(monkeypatch)
+    fake_cute = sys.modules["cutlass.cute"]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setenv("RESFOLD_CUTE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("RESFOLD_CUTE_DISK_CACHE", "0")
+
+    fmt = "qifQ"
+    compiled, calls, fallback_calls, _ = _make_fake_fast_compiled(fmt)
+    compile_count = [0]
+
+    def _fake_compile(_kern, *args):
+        compile_count[0] += 1
+        assert len(args) == len(fmt)
+        return compiled
+
+    fake_cute.compile = _fake_compile  # type: ignore[attr-defined]
+    cache: dict = {}
+
+    monkeypatch.setenv("RESFOLD_CUTE_FAST_LAUNCH", "1")
+    _cute_common.launch_compiled(cache, ("k", 1), lambda: "builder", fmt, 100, 2, 0.5, 99)
+    _cute_common.launch_compiled(cache, ("k", 1), lambda: "builder", fmt, 200, 4, 1.5, 88)
+    assert compile_count[0] == 1
+    assert isinstance(cache[("k", 1)], _cute_common._FastCuteCallable)
+    assert [c[0] for c in calls] == [(100, 2, 0.5, 99), (200, 4, 1.5, 88)]
+    assert fallback_calls == []
+
+    monkeypatch.setenv("RESFOLD_CUTE_FAST_LAUNCH", "0")
+    _cute_common.launch_compiled(cache, ("k", 2), lambda: "builder", fmt, 300, 6, 2.5, 77)
+    assert compile_count[0] == 2
+    assert fallback_calls == [(300, 6, 2.5, 77)]
+
+
+def test_raw_cuda_stream_fast_and_fallback_paths(monkeypatch):
+    """Verify raw_cuda_stream uses fast _C helper and falls back cleanly on RuntimeError."""
+    monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", lambda idx: 0xAA00 + idx, raising=False)
+    assert _cute_common.raw_cuda_stream(torch.device("cuda:3")) == 0xAA03
+
+    def _raise_runtime(_idx):
+        raise RuntimeError("no cuda context")
+
+    monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", _raise_runtime, raising=False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: SimpleNamespace(cuda_stream=0xBB00 + (dev.index or 0)))
+    assert _cute_common.raw_cuda_stream("cuda:2") == 0xBB02

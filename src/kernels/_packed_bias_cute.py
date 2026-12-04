@@ -20,9 +20,9 @@ from src.kernels._cute_common import (
     DTYPE_FP16,
     DTYPE_FP32,
     ceil_div,
-    current_cu_stream,
     dtype_code,
-    get_compiled,
+    launch_compiled,
+    raw_cuda_stream,
 )
 from src.kernels._cute_dsl_primitives import (
     abs_f32,
@@ -2042,39 +2042,36 @@ def launch_pack_int4_rows(
     in_dt = dtype_code(bias_rows.dtype)
     nr_blks = ceil_div(r, constants.PACKED_BIAS_TILE)
     grid_x = h * nr_blks
-    stream = current_cu_stream(bias_rows.device)
+    stream = raw_cuda_stream(bias_rows.device)
 
     key = ("pack_int4", in_dt, has_vk)
-    args = (
-        cutlass.Int64(bias_rows.data_ptr()),
-        cutlass.Int64(vk_arg.data_ptr()),
-        cutlass.Int64(out_codes.data_ptr()),
-        cutlass.Int64(out_scale.data_ptr()),
-        cutlass.Int64(bias_rows.stride(0)),
-        cutlass.Int64(bias_rows.stride(1)),
-        cutlass.Int64(bias_rows.stride(2)),
-        cutlass.Int64(out_codes.stride(0)),
-        cutlass.Int64(out_codes.stride(1)),
-        cutlass.Int64(out_codes.stride(2)),
-        cutlass.Int64(out_scale.stride(0)),
-        cutlass.Int64(out_scale.stride(1)),
-        cutlass.Int64(out_scale.stride(2)),
-        cutlass.Int32(h),
-        cutlass.Int32(r),
-        cutlass.Int32(n),
-        cutlass.Int32(int(row_start)),
-        cutlass.Int32(nr_blks),
-        cutlass.Int32(grid_x),
-        cutlass.Int32(ng),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_PB,
         key,
         lambda: _PackInt4RowsKernel(in_dt, has_vk),
-        *args,
+        "qqqqqqqqqqqqqiiiiiiiQ",
+        bias_rows.data_ptr(),
+        vk_arg.data_ptr(),
+        out_codes.data_ptr(),
+        out_scale.data_ptr(),
+        bias_rows.stride(0),
+        bias_rows.stride(1),
+        bias_rows.stride(2),
+        out_codes.stride(0),
+        out_codes.stride(1),
+        out_codes.stride(2),
+        out_scale.stride(0),
+        out_scale.stride(1),
+        out_scale.stride(2),
+        h,
+        r,
+        n,
+        int(row_start),
+        nr_blks,
+        grid_x,
+        ng,
+        stream,
     )
-    compiled(*args)
 
 
 def launch_pack_u2max_and_residual_rows(
@@ -2103,53 +2100,50 @@ def launch_pack_u2max_and_residual_rows(
     )
     in_dt = dtype_code(bias_rows.dtype)
     grid_x = h * n_row_tiles
-    stream = current_cu_stream(bias_rows.device)
+    stream = raw_cuda_stream(bias_rows.device)
 
     key = ("pack_u2res", in_dt, has_vk)
-    args = (
-        cutlass.Int64(bias_rows.data_ptr()),
-        cutlass.Int64(vk_arg.data_ptr()),
-        cutlass.Int64(out_codes.data_ptr()),
-        cutlass.Int64(out_hi.data_ptr()),
-        cutlass.Int64(out_step.data_ptr()),
-        cutlass.Int64(out_res_codes.data_ptr()),
-        cutlass.Int64(out_res_scales.data_ptr()),
-        cutlass.Int64(bias_rows.stride(0)),
-        cutlass.Int64(bias_rows.stride(1)),
-        cutlass.Int64(bias_rows.stride(2)),
-        cutlass.Int64(out_codes.stride(0)),
-        cutlass.Int64(out_codes.stride(1)),
-        cutlass.Int64(out_codes.stride(2)),
-        cutlass.Int64(out_hi.stride(0)),
-        cutlass.Int64(out_hi.stride(1)),
-        cutlass.Int64(out_hi.stride(2)),
-        cutlass.Int64(out_step.stride(0)),
-        cutlass.Int64(out_step.stride(1)),
-        cutlass.Int64(out_step.stride(2)),
-        cutlass.Int64(out_res_codes.stride(0)),
-        cutlass.Int64(out_res_codes.stride(1)),
-        cutlass.Int64(out_res_codes.stride(2)),
-        cutlass.Int64(out_res_codes.stride(3)),
-        cutlass.Int64(out_res_scales.stride(0)),
-        cutlass.Int64(out_res_scales.stride(1)),
-        cutlass.Int64(out_res_scales.stride(2)),
-        cutlass.Int32(h),
-        cutlass.Int32(r),
-        cutlass.Int32(n),
-        cutlass.Int32(nt),
-        cutlass.Int32(n_row_tiles),
-        cutlass.Int32(int(row_start)),
-        cutlass.Int32(grid_x),
-        cutlass.Int32(ng),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_PB,
         key,
         lambda: _PackU2MaxAndResidualRowsKernel(in_dt, has_vk),
-        *args,
+        "qqqqqqqqqqqqqqqqqqqqqqqqqqiiiiiiiiQ",
+        bias_rows.data_ptr(),
+        vk_arg.data_ptr(),
+        out_codes.data_ptr(),
+        out_hi.data_ptr(),
+        out_step.data_ptr(),
+        out_res_codes.data_ptr(),
+        out_res_scales.data_ptr(),
+        bias_rows.stride(0),
+        bias_rows.stride(1),
+        bias_rows.stride(2),
+        out_codes.stride(0),
+        out_codes.stride(1),
+        out_codes.stride(2),
+        out_hi.stride(0),
+        out_hi.stride(1),
+        out_hi.stride(2),
+        out_step.stride(0),
+        out_step.stride(1),
+        out_step.stride(2),
+        out_res_codes.stride(0),
+        out_res_codes.stride(1),
+        out_res_codes.stride(2),
+        out_res_codes.stride(3),
+        out_res_scales.stride(0),
+        out_res_scales.stride(1),
+        out_res_scales.stride(2),
+        h,
+        r,
+        n,
+        nt,
+        n_row_tiles,
+        int(row_start),
+        grid_x,
+        ng,
+        stream,
     )
-    compiled(*args)
 
 
 def launch_attention(
@@ -2292,88 +2286,88 @@ def launch_attention(
     rsc_dt = dtype_code(r_scales.dtype)
     d_tiles = ceil_div(d, 16)
     grid_x = h * nq_blks * rblks
-    stream = current_cu_stream(q.device)
+    stream = raw_cuda_stream(q.device)
 
     common_args = (
-        cutlass.Int64(q.data_ptr()),
-        cutlass.Int64(k.data_ptr()),
-        cutlass.Int64(v.data_ptr()),
-        cutlass.Int64(mask_arg.data_ptr()),
-        cutlass.Int64(out.data_ptr()),
-        cutlass.Int64(base_codes.data_ptr()),
-        cutlass.Int64(bp0.data_ptr()),
-        cutlass.Int64(bp1.data_ptr()),
-        cutlass.Int64(i4_codes.data_ptr()),
-        cutlass.Int64(i4_scale.data_ptr()),
-        cutlass.Int64(head_tier.data_ptr()),
-        cutlass.Int64(head_slot.data_ptr()),
-        cutlass.Int64(r_codes.data_ptr()),
-        cutlass.Int64(r_scales.data_ptr()),
-        cutlass.Int64(slot_map.data_ptr()),
-        cutlass.Int64(blk_has.data_ptr()),
-        cutlass.Int64(head_res_slot.data_ptr()),
-        cutlass.Int64(q.stride(0)),
-        cutlass.Int64(q.stride(1)),
-        cutlass.Int64(q.stride(2)),
-        cutlass.Int64(q.stride(3)),
-        cutlass.Int64(k.stride(0)),
-        cutlass.Int64(k.stride(1)),
-        cutlass.Int64(k.stride(2)),
-        cutlass.Int64(k.stride(3)),
-        cutlass.Int64(v.stride(0)),
-        cutlass.Int64(v.stride(1)),
-        cutlass.Int64(v.stride(2)),
-        cutlass.Int64(v.stride(3)),
-        cutlass.Int64(smb),
-        cutlass.Int64(smk),
-        cutlass.Int64(out.stride(0)),
-        cutlass.Int64(out.stride(1)),
-        cutlass.Int64(out.stride(2)),
-        cutlass.Int64(out.stride(3)),
-        cutlass.Int64(sbc_h),
-        cutlass.Int64(sbc_q),
-        cutlass.Int64(sbs_h),
-        cutlass.Int64(sbs_q),
-        cutlass.Int64(si4c_h),
-        cutlass.Int64(si4c_q),
-        cutlass.Int64(si4s_h),
-        cutlass.Int64(si4s_q),
-        cutlass.Int64(srs_s),
-        cutlass.Int64(srs_h),
-        cutlass.Int64(srsc_s),
-        cutlass.Int64(srsc_h),
-        cutlass.Int32(b),
-        cutlass.Int32(h),
-        cutlass.Int32(n),
-        cutlass.Int32(d),
-        cutlass.Int32(nt),
-        cutlass.Int32(nq_blks),
-        cutlass.Int32(nk_blks),
-        cutlass.Int32(rblks),
-        cutlass.Float32(float(scale)),
-        cutlass.Float32(float(mask_value)),
-        cutlass.Int32(grid_x),
+        q.data_ptr(),
+        k.data_ptr(),
+        v.data_ptr(),
+        mask_arg.data_ptr(),
+        out.data_ptr(),
+        base_codes.data_ptr(),
+        bp0.data_ptr(),
+        bp1.data_ptr(),
+        i4_codes.data_ptr(),
+        i4_scale.data_ptr(),
+        head_tier.data_ptr(),
+        head_slot.data_ptr(),
+        r_codes.data_ptr(),
+        r_scales.data_ptr(),
+        slot_map.data_ptr(),
+        blk_has.data_ptr(),
+        head_res_slot.data_ptr(),
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        q.stride(3),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        k.stride(3),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        v.stride(3),
+        smb,
+        smk,
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        out.stride(3),
+        sbc_h,
+        sbc_q,
+        sbs_h,
+        sbs_q,
+        si4c_h,
+        si4c_q,
+        si4s_h,
+        si4s_q,
+        srs_s,
+        srs_h,
+        srsc_s,
+        srsc_h,
+        b,
+        h,
+        n,
+        d,
+        nt,
+        nq_blks,
+        nk_blks,
+        rblks,
+        float(scale),
+        float(mask_value),
+        grid_x,
         stream,
     )
 
     if in_dt == DTYPE_FP32:
         pb32_rsc_dt = rsc_dt if has_res else DTYPE_FP16
         res_mode_i32 = 0 if not has_res else (2 if has_head_res_map else 1)
-        pb32_args = (*common_args[:-2], cutlass.Int32(res_mode_i32), common_args[-2], common_args[-1])
+        pb32_args = (*common_args[:-2], res_mode_i32, common_args[-2], common_args[-1])
         key = (
             "pb32", bp0_dt, bp1_dt, i4s_dt, pb32_rsc_dt, d_tiles, int(rows), base_mode,
             bool(allow_tf32), has_mask,
         )
-        compiled = get_compiled(
+        launch_compiled(
             _COMPILED_PB,
             key,
             lambda: _PackedBiasFwd32Kernel(
                 bp0_dt, bp1_dt, i4s_dt, pb32_rsc_dt, d_tiles, int(rows), base_mode,
                 bool(allow_tf32), has_mask,
             ),
+            "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqiiiiiiiiffiiQ",
             *pb32_args,
         )
-        compiled(*pb32_args)
         return out
 
     vec_q = (
@@ -2414,14 +2408,14 @@ def launch_attention(
         "pb16", in_dt, out_dt, bp0_dt, bp1_dt, i4s_dt, rsc_dt, d_tiles, int(rows), base_mode,
         has_res, has_head_res_map, has_mask, vec_q, vec_kv, vec_out,
     )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_PB,
         key,
         lambda: _PackedBiasFwd16Kernel(
             in_dt, out_dt, bp0_dt, bp1_dt, i4s_dt, rsc_dt, d_tiles, int(rows), base_mode,
             has_res, has_head_res_map, has_mask, vec_q, vec_kv, vec_out,
         ),
+        "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqiiiiiiiiffiQ",
         *common_args,
     )
-    compiled(*common_args)
     return out

@@ -13,7 +13,7 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 import torch
 
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, current_cu_stream, dtype_code, get_compiled
+from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
 from src.kernels._cute_dsl_primitives import (
     cp_async_cg_16_pred,
     cp_async_commit,
@@ -1397,12 +1397,12 @@ def launch(
             )
         )
     )
-    stream = current_cu_stream(x.device)
+    stream = raw_cuda_stream(x.device)
 
-    sc_ptr = cutlass.Int64(scale.data_ptr()) if has_scale else cutlass.Int64(0)
-    sc_s0 = cutlass.Int64(scale.stride(0)) if has_scale else cutlass.Int64(0)
-    of_ptr = cutlass.Int64(offset.data_ptr()) if has_offset else cutlass.Int64(0)
-    of_s0 = cutlass.Int64(offset.stride(0)) if has_offset else cutlass.Int64(0)
+    sc_ptr = scale.data_ptr() if has_scale else 0
+    sc_s0 = scale.stride(0) if has_scale else 0
+    of_ptr = offset.data_ptr() if has_offset else 0
+    of_s0 = offset.stride(0) if has_offset else 0
 
     key = (
         in_dt,
@@ -1421,33 +1421,7 @@ def launch(
         vec_w,
         vec_out,
     )
-    args = (
-        cutlass.Int64(x.data_ptr()),
-        sc_ptr,
-        of_ptr,
-        cutlass.Int64(w1.data_ptr()),
-        cutlass.Int64(w2.data_ptr()),
-        cutlass.Int64(out.data_ptr()),
-        cutlass.Int32(M),
-        cutlass.Int32(C),
-        cutlass.Int32(inter_dim),
-        cutlass.Float32(float(eps)),
-        cutlass.Int64(x.stride(0)),
-        cutlass.Int64(x.stride(1)),
-        sc_s0,
-        of_s0,
-        cutlass.Int64(w1.stride(0)),
-        cutlass.Int64(w1.stride(1)),
-        cutlass.Int64(w1.stride(2)),
-        cutlass.Int64(w2.stride(0)),
-        cutlass.Int64(w2.stride(1)),
-        cutlass.Int64(out.stride(0)),
-        cutlass.Int64(out.stride(1)),
-        cutlass.Int32(grid_m),
-        cutlass.Int32(grid_n),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_TRANS,
         key,
         lambda: _TransitionKernel(
@@ -1467,9 +1441,32 @@ def launch(
             vec_w,
             vec_out,
         ),
-        *args,
+        "qqqqqqiiifqqqqqqqqqqqiiQ",
+        x.data_ptr(),
+        sc_ptr,
+        of_ptr,
+        w1.data_ptr(),
+        w2.data_ptr(),
+        out.data_ptr(),
+        M,
+        C,
+        inter_dim,
+        float(eps),
+        x.stride(0),
+        x.stride(1),
+        sc_s0,
+        of_s0,
+        w1.stride(0),
+        w1.stride(1),
+        w1.stride(2),
+        w2.stride(0),
+        w2.stride(1),
+        out.stride(0),
+        out.stride(1),
+        grid_m,
+        grid_n,
+        stream,
     )
-    compiled(*args)
 
     if residual and grid_n > 1:
         x.add_(out)

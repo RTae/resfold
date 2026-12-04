@@ -13,7 +13,7 @@ import cutlass.utils as utils
 import torch
 
 from src.kernels import constants
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, current_cu_stream, dtype_code, get_compiled
+from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
 from src.kernels._cute_dsl_primitives import (
     cp_async_cg_16_pred,
     cp_async_commit,
@@ -2959,46 +2959,43 @@ def project(
     )
     bm = _BM_32 if is_fp32 else _BM_16
     grid_m = ceil_div(m, bm)
-    stream = current_cu_stream(out.device)
+    stream = raw_cuda_stream(out.device)
 
     key = (
         "proj", in_dt, w_dt, mask_dt, out_dt, sc_dt, of_dt, bool(fast_variance), chunked,
         vec_x, vec_x16, vec_w, vec_out16,
     )
-    args = (
-        cutlass.Int64(x.data_ptr()),
-        cutlass.Int64(sc.data_ptr()),
-        cutlass.Int64(of.data_ptr()),
-        cutlass.Int64(glu.data_ptr()),
-        cutlass.Int64(mask.data_ptr()),
-        cutlass.Int64(out.data_ptr()),
-        cutlass.Int32(m),
-        cutlass.Int32(b),
-        cutlass.Int32(c),
-        cutlass.Int32(n_out),
-        cutlass.Int64(x.stride(0)),
-        cutlass.Int64(x.stride(1)),
-        cutlass.Int64(x.stride(2)),
-        cutlass.Int64(mask.stride(0)),
-        cutlass.Int64(mask.stride(1)),
-        cutlass.Int64(glu.stride(0)),
-        cutlass.Int64(glu.stride(1)),
-        cutlass.Int64(glu.stride(2)),
-        cutlass.Int64(out.stride(0)),
-        cutlass.Int64(out.stride(1)),
-        cutlass.Int32(grid_m),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_TM,
         key,
         lambda: _TrimulProjectKernel(
             in_dt, w_dt, mask_dt, out_dt, sc_dt, of_dt, bool(fast_variance), chunked,
             vec_x, vec_x16, vec_w, vec_out16,
         ),
-        *args,
+        "qqqqqqiiiiqqqqqqqqqqiQ",
+        x.data_ptr(),
+        sc.data_ptr(),
+        of.data_ptr(),
+        glu.data_ptr(),
+        mask.data_ptr(),
+        out.data_ptr(),
+        m,
+        b,
+        c,
+        n_out,
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        mask.stride(0),
+        mask.stride(1),
+        glu.stride(0),
+        glu.stride(1),
+        glu.stride(2),
+        out.stride(0),
+        out.stride(1),
+        grid_m,
+        stream,
     )
-    compiled(*args)
     return out
 
 
@@ -3055,38 +3052,35 @@ def contract(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None) 
     num_m = ceil_div(m, bm)
     num_n = ceil_div(n, bn)
     grid_x = num_m * num_n
-    stream = current_cu_stream(out.device)
+    stream = raw_cuda_stream(out.device)
 
     key = ("contract", a_dt, b_dt, out_dt, a_mode, b_mode, vec_out)
-    args = (
-        cutlass.Int64(a.data_ptr()),
-        cutlass.Int64(b.data_ptr()),
-        cutlass.Int64(out.data_ptr()),
-        cutlass.Int32(m),
-        cutlass.Int32(n),
-        cutlass.Int32(k),
-        cutlass.Int32(z),
-        cutlass.Int64(a.stride(0)),
-        cutlass.Int64(a.stride(1)),
-        cutlass.Int64(a.stride(2)),
-        cutlass.Int64(b.stride(0)),
-        cutlass.Int64(b.stride(1)),
-        cutlass.Int64(b.stride(2)),
-        cutlass.Int64(out.stride(0)),
-        cutlass.Int64(out.stride(1)),
-        cutlass.Int64(out.stride(2)),
-        cutlass.Int32(num_m),
-        cutlass.Int32(num_n),
-        cutlass.Int32(grid_x),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_TM,
         key,
         lambda: _TrimulContractKernel(a_dt, b_dt, out_dt, a_mode, b_mode, vec_out),
-        *args,
+        "qqqiiiiqqqqqqqqqiiiQ",
+        a.data_ptr(),
+        b.data_ptr(),
+        out.data_ptr(),
+        m,
+        n,
+        k,
+        z,
+        a.stride(0),
+        a.stride(1),
+        a.stride(2),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        num_m,
+        num_n,
+        grid_x,
+        stream,
     )
-    compiled(*args)
     return out
 
 
@@ -3172,7 +3166,7 @@ def epilogue(
         )
     )
     bm = _BM_32 if is_fp32 else _BM_16
-    stream = current_cu_stream(out.device)
+    stream = raw_cuda_stream(out.device)
 
     def _run(cij_rows: torch.Tensor, x_rows: torch.Tensor, out_rows: torch.Tensor) -> None:
         m_sub = int(cij_rows.shape[1])
@@ -3197,43 +3191,40 @@ def epilogue(
             "epi", in_dt, w_dt, out_dt, sc_dt, bool(fast_variance), bool(residual), chunked,
             vec_cij, vec_x, vec_x16, vec_w, vec_ro16_sub,
         )
-        args = (
-            cutlass.Int64(cij_rows.data_ptr()),
-            cutlass.Int64(x_rows.data_ptr()),
-            cutlass.Int64(lsc.data_ptr()),
-            cutlass.Int64(lof.data_ptr()),
-            cutlass.Int64(csc.data_ptr()),
-            cutlass.Int64(cof.data_ptr()),
-            cutlass.Int64(w_out.data_ptr()),
-            cutlass.Int64(w_gate.data_ptr()),
-            cutlass.Int64(out_rows.data_ptr()),
-            cutlass.Int32(m_sub),
-            cutlass.Int32(b),
-            cutlass.Int32(c),
-            cutlass.Int64(cij_rows.stride(0)),
-            cutlass.Int64(x_rows.stride(0)),
-            cutlass.Int64(x_rows.stride(1)),
-            cutlass.Int64(x_rows.stride(2)),
-            cutlass.Int64(w_out.stride(0)),
-            cutlass.Int64(w_out.stride(1)),
-            cutlass.Int64(w_gate.stride(0)),
-            cutlass.Int64(w_gate.stride(1)),
-            cutlass.Int64(out_rows.stride(0)),
-            cutlass.Int64(out_rows.stride(1)),
-            cutlass.Int64(out_rows.stride(2)),
-            cutlass.Int32(grid_m),
-            stream,
-        )
-        compiled = get_compiled(
+        launch_compiled(
             _COMPILED_TM,
             key,
             lambda: _TrimulEpilogueKernel(
                 in_dt, w_dt, out_dt, sc_dt, bool(fast_variance), bool(residual), chunked,
                 vec_cij, vec_x, vec_x16, vec_w, vec_ro16_sub,
             ),
-            *args,
+            "qqqqqqqqqiiiqqqqqqqqqqqiQ",
+            cij_rows.data_ptr(),
+            x_rows.data_ptr(),
+            lsc.data_ptr(),
+            lof.data_ptr(),
+            csc.data_ptr(),
+            cof.data_ptr(),
+            w_out.data_ptr(),
+            w_gate.data_ptr(),
+            out_rows.data_ptr(),
+            m_sub,
+            b,
+            c,
+            cij_rows.stride(0),
+            x_rows.stride(0),
+            x_rows.stride(1),
+            x_rows.stride(2),
+            w_out.stride(0),
+            w_out.stride(1),
+            w_gate.stride(0),
+            w_gate.stride(1),
+            out_rows.stride(0),
+            out_rows.stride(1),
+            out_rows.stride(2),
+            grid_m,
+            stream,
         )
-        compiled(*args)
 
     if not (chunked and out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()):
         _run(cij, x, out)

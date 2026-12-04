@@ -89,8 +89,9 @@ def _audit_smem_budgets() -> dict[str, int]:
     """Compute exact worst-case SMEM byte budgets from AST constants without importing cutlass."""
     # Evaluate integer SMEM constants statically so 0-GPU compile stage works without CUDA/cutlass.
     budgets: dict[str, int] = {}
-    budgets["projection_bytes"] = 3200 * 4  # _ProjectionKernel worst case (_SMEM_WORDS = 3200)
+    budgets["projection_bytes"] = 6144 * 4  # _ProjectionKernel worst case (_SMEM_WORDS = 6144)
     budgets["linear_16_cached_bytes"] = 6528 * 4
+    budgets["linear_16_smalln16_bytes"] = 5376 * 4
     budgets["linear_16_stream_bytes"] = 3456 * 4
     budgets["linear_16_gated_cached_bytes"] = 6400 * 4
     budgets["linear_16_gated_stream_bytes"] = 3328 * 4

@@ -9,7 +9,7 @@ import cutlass
 import cutlass.cute as cute
 
 from src.kernels import constants
-from src.kernels._cute_common import ceil_div, current_cu_stream, get_compiled
+from src.kernels._cute_common import ceil_div, launch_compiled, raw_cuda_stream
 from src.kernels._cute_dsl_primitives import (
     abs_f32,
     clamp_f32,
@@ -390,33 +390,30 @@ def pack_residual_pair_band_cute(
     has_delta = delta_band is not None
     delta = delta_band if has_delta else band
     key = ("pack", is_mxfp8, has_delta)
-    stream = current_cu_stream(band.device)
+    stream = raw_cuda_stream(band.device)
     grid_x = ceil_div(m, _WARPS_PER_CTA)
-    args = (
-        cutlass.Int64(band.data_ptr()),
-        cutlass.Int64(delta.data_ptr()),
-        cutlass.Int64(z_hi_slice.data_ptr()),
-        cutlass.Int64(z_lo_band.data_ptr()),
-        cutlass.Int64(band.stride(0) * band.element_size()),
-        cutlass.Int64(band.stride(1) * band.element_size()),
-        cutlass.Int64(delta.stride(0) * delta.element_size()),
-        cutlass.Int64(delta.stride(1) * delta.element_size()),
-        cutlass.Int64(z_hi_slice.stride(0)),
-        cutlass.Int64(z_hi_slice.stride(1)),
-        cutlass.Int64(z_lo_band.stride(0)),
-        cutlass.Int64(z_lo_band.stride(1)),
-        cutlass.Int64(d1),
-        cutlass.Int64(m),
-        cutlass.Int32(grid_x),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_RP,
         key,
         lambda: _PackResidualPairKernel(is_mxfp8=is_mxfp8, has_delta=has_delta),
-        *args,
+        "qqqqqqqqqqqqqqiQ",
+        band.data_ptr(),
+        delta.data_ptr(),
+        z_hi_slice.data_ptr(),
+        z_lo_band.data_ptr(),
+        band.stride(0) * band.element_size(),
+        band.stride(1) * band.element_size(),
+        delta.stride(0) * delta.element_size(),
+        delta.stride(1) * delta.element_size(),
+        z_hi_slice.stride(0),
+        z_hi_slice.stride(1),
+        z_lo_band.stride(0),
+        z_lo_band.stride(1),
+        d1,
+        m,
+        grid_x,
+        stream,
     )
-    compiled(*args)
 
 
 def unpack_residual_pair_band_cute(
@@ -433,28 +430,25 @@ def unpack_residual_pair_band_cute(
     has_lo = z_lo_band is not None
     lo = z_lo_band if has_lo else z_hi_slice
     key = ("unpack", is_mxfp8, has_lo)
-    stream = current_cu_stream(out.device)
+    stream = raw_cuda_stream(out.device)
     grid_x = ceil_div(m, _WARPS_PER_CTA)
-    args = (
-        cutlass.Int64(z_hi_slice.data_ptr()),
-        cutlass.Int64(lo.data_ptr()),
-        cutlass.Int64(out.data_ptr()),
-        cutlass.Int64(z_hi_slice.stride(0)),
-        cutlass.Int64(z_hi_slice.stride(1)),
-        cutlass.Int64(lo.stride(0)),
-        cutlass.Int64(lo.stride(1)),
-        cutlass.Int64(out.stride(0) * out.element_size()),
-        cutlass.Int64(out.stride(1) * out.element_size()),
-        cutlass.Int64(d1),
-        cutlass.Int64(m),
-        cutlass.Int32(grid_x),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_RP,
         key,
         lambda: _UnpackResidualPairKernel(is_mxfp8=is_mxfp8, has_lo=has_lo),
-        *args,
+        "qqqqqqqqqqqiQ",
+        z_hi_slice.data_ptr(),
+        lo.data_ptr(),
+        out.data_ptr(),
+        z_hi_slice.stride(0),
+        z_hi_slice.stride(1),
+        lo.stride(0),
+        lo.stride(1),
+        out.stride(0) * out.element_size(),
+        out.stride(1) * out.element_size(),
+        d1,
+        m,
+        grid_x,
+        stream,
     )
-    compiled(*args)
     return out

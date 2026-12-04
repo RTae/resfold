@@ -15,12 +15,13 @@ import cutlass.utils as utils
 import torch
 
 from src.kernels import constants
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, current_cu_stream, dtype_code, get_compiled
+from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
 from src.kernels._cute_dsl_primitives import (
     cp_async_cg_16_pred,
     cp_async_commit,
     cp_async_wait_group_0,
     div_rn_f32,
+    group16_sum_f32,
     i32_as_f32,
     ld_elem_f32,
     ld_global_f32,
@@ -29,7 +30,6 @@ from src.kernels._cute_dsl_primitives import (
     ld_shared_f32,
     ld_shared_half_as_f32,
     ld_shared_i64,
-    ld_shared_v2_b32,
     ld_shared_v4_b32,
     ldmatrix_m8n8_x4_b16,
     ldmatrix_m8n8_x4_trans_b16,
@@ -37,10 +37,12 @@ from src.kernels._cute_dsl_primitives import (
     mma_m16n8k16_f32,
     pack_halfx2_f32,
     round_to_dtype_f32,
+    sigmoid_approx_f32,
     sigmoid_f32,
     smem_ptr_u32,
     sqrt_rn_f32,
     st_elem_f32,
+    st_global_b32,
     st_global_v4_b32,
     st_shared_b32,
     st_shared_f32,
@@ -57,6 +59,8 @@ _WARPS_32 = 4
 _THREADS_32 = _WARPS_32 * 32
 _WARPS_16 = 8
 _THREADS_16 = _WARPS_16 * 32
+_WARPS_SMALL_N16 = 4
+_THREADS_SMALL_N16 = _WARPS_SMALL_N16 * 32
 
 # 16-bit MMA tile (BF16 / FP16): BM=64, BN=64, BK=32, 8 warps (4x2), swizzled SMEM + ldmatrix + cp.async
 _BM_16 = 64
@@ -67,6 +71,11 @@ _SX_SLAB_WORDS_16 = 1024  # [64, 32] x 2B = 4096 B
 _SW_STAGE_WORDS_16 = 1024  # [32, 64] x 2B = 4096 B
 _WORDS_16_CACHED = _LN_HDR_WORDS_16 + 4 * _SX_SLAB_WORDS_16 + 2 * _SW_STAGE_WORDS_16  # 6528 words (26,112 B)
 _WORDS_16_STREAM = _LN_HDR_WORDS_16 + _SX_SLAB_WORDS_16 + 2 * _SW_STAGE_WORDS_16  # 3456 words (13,824 B)
+_LN_SMALLN16_HDR_WORDS = 256  # sXPtr[64](512B) + sOPtr[64](512B) = 1024 B
+_SW_SMALLN16_SLAB_WORDS = 256  # [32, 16] x 2B = 1024 B
+_WORDS_16_SMALLN16 = (
+    _LN_SMALLN16_HDR_WORDS + 4 * _SX_SLAB_WORDS_16 + 4 * _SW_SMALLN16_SLAB_WORDS
+)  # 5376 words (21,504 B)
 _GP_HDR_WORDS_16 = 256  # sRPtr[64](512B) + sOPtr[64](512B) = 1024 B
 _GP_WORDS_16_CACHED = _GP_HDR_WORDS_16 + 4 * _SX_SLAB_WORDS_16 + 2 * _SW_STAGE_WORDS_16  # 6400 words (25,600 B)
 _GP_WORDS_16_STREAM = _GP_HDR_WORDS_16 + _SX_SLAB_WORDS_16 + 2 * _SW_STAGE_WORDS_16  # 3328 words (13,312 B)
@@ -323,8 +332,7 @@ def _ln_fill_sx_cached_vec(
 
 
 @cute.jit
-def _ln_fill_sx_cached_v16_8w(
-    x_ptr: cutlass.Int64,
+def _ln_fill_sx_cached_v16(
     sx_ptr_u32: cutlass.Int32,
     sx_u32: cutlass.Int32,
     scale_ptr: cutlass.Int64,
@@ -336,8 +344,8 @@ def _ln_fill_sx_cached_v16_8w(
     offset_s0: cutlass.Int64,
     m0: cutlass.Int32,
     tidx: cutlass.Int32,
-    warp: cutlass.Int32,
-    lane: cutlass.Int32,
+    iters: int,
+    row_step: int,
     in_dt: int,
     w_dt: int,
     scale_dt: int,
@@ -348,84 +356,157 @@ def _ln_fill_sx_cached_v16_8w(
     has_offset: bool,
     fast_variance: bool,
 ):
-    for it in cutlass.range_constexpr(4):
-        chunk_idx = tidx + it * _THREADS_16
-        mr = chunk_idx >> 4
-        k_chk16 = chunk_idx & 15
-        c_glob = k_chk16 * 8
-        slab = k_chk16 >> 2
-        chk = k_chk16 & 3
-        swz_c = chk ^ ((mr >> 1) & 3)
-        smem_addr = sx_u32 + slab * 4096 + mr * 64 + swz_c * 16
-        in_bounds = (m0 + mr < M) and (c_glob < C)
-        row_ptr = ld_shared_i64(sx_ptr_u32 + mr * 8)
-        safe_src = (row_ptr + cutlass.Int64(c_glob) * cutlass.Int64(2)) if in_bounds else x_ptr
-        valid_i32 = cutlass.Int32(1) if in_bounds else cutlass.Int32(0)
-        cp_async_cg_16_pred(smem_addr, safe_src, valid_i32)
-    cp_async_commit()
-    cp_async_wait_group_0()
-    cute.arch.sync_threads()
-
-    c_base = lane * 4
+    row_grp = tidx >> 4
+    sub = tidx & 15
+    c_base = sub * 8
     in_c = c_base < C
+    slab = sub >> 2
+    chk = sub & 3
+    c_byte_off = cutlass.Int64(c_base) * cutlass.Int64(2)
     inv_c = div_rn_f32(cutlass.Float32(1.0), cutlass.Float32(C))
+
     sc0 = cutlass.Float32(1.0)
     sc1 = cutlass.Float32(1.0)
     sc2 = cutlass.Float32(1.0)
     sc3 = cutlass.Float32(1.0)
+    sc4 = cutlass.Float32(1.0)
+    sc5 = cutlass.Float32(1.0)
+    sc6 = cutlass.Float32(1.0)
+    sc7 = cutlass.Float32(1.0)
     of0 = cutlass.Float32(0.0)
     of1 = cutlass.Float32(0.0)
     of2 = cutlass.Float32(0.0)
     of3 = cutlass.Float32(0.0)
+    of4 = cutlass.Float32(0.0)
+    of5 = cutlass.Float32(0.0)
+    of6 = cutlass.Float32(0.0)
+    of7 = cutlass.Float32(0.0)
     if in_c:
         if cutlass.const_expr(has_scale):
             sc0 = ld_elem_f32(scale_ptr + cutlass.Int64(c_base + 0) * scale_s0 * cutlass.Int64(scale_bytes), scale_dt)
             sc1 = ld_elem_f32(scale_ptr + cutlass.Int64(c_base + 1) * scale_s0 * cutlass.Int64(scale_bytes), scale_dt)
             sc2 = ld_elem_f32(scale_ptr + cutlass.Int64(c_base + 2) * scale_s0 * cutlass.Int64(scale_bytes), scale_dt)
             sc3 = ld_elem_f32(scale_ptr + cutlass.Int64(c_base + 3) * scale_s0 * cutlass.Int64(scale_bytes), scale_dt)
+            sc4 = ld_elem_f32(scale_ptr + cutlass.Int64(c_base + 4) * scale_s0 * cutlass.Int64(scale_bytes), scale_dt)
+            sc5 = ld_elem_f32(scale_ptr + cutlass.Int64(c_base + 5) * scale_s0 * cutlass.Int64(scale_bytes), scale_dt)
+            sc6 = ld_elem_f32(scale_ptr + cutlass.Int64(c_base + 6) * scale_s0 * cutlass.Int64(scale_bytes), scale_dt)
+            sc7 = ld_elem_f32(scale_ptr + cutlass.Int64(c_base + 7) * scale_s0 * cutlass.Int64(scale_bytes), scale_dt)
         if cutlass.const_expr(has_offset):
             of0 = ld_elem_f32(offset_ptr + cutlass.Int64(c_base + 0) * offset_s0 * cutlass.Int64(offset_bytes), offset_dt)
             of1 = ld_elem_f32(offset_ptr + cutlass.Int64(c_base + 1) * offset_s0 * cutlass.Int64(offset_bytes), offset_dt)
             of2 = ld_elem_f32(offset_ptr + cutlass.Int64(c_base + 2) * offset_s0 * cutlass.Int64(offset_bytes), offset_dt)
             of3 = ld_elem_f32(offset_ptr + cutlass.Int64(c_base + 3) * offset_s0 * cutlass.Int64(offset_bytes), offset_dt)
+            of4 = ld_elem_f32(offset_ptr + cutlass.Int64(c_base + 4) * offset_s0 * cutlass.Int64(offset_bytes), offset_dt)
+            of5 = ld_elem_f32(offset_ptr + cutlass.Int64(c_base + 5) * offset_s0 * cutlass.Int64(offset_bytes), offset_dt)
+            of6 = ld_elem_f32(offset_ptr + cutlass.Int64(c_base + 6) * offset_s0 * cutlass.Int64(offset_bytes), offset_dt)
+            of7 = ld_elem_f32(offset_ptr + cutlass.Int64(c_base + 7) * offset_s0 * cutlass.Int64(offset_bytes), offset_dt)
 
-    slab = lane >> 3
-    half_in_slab = lane & 7
-    chk = half_in_slab >> 1
-    sub_half = half_in_slab & 1
-
-    for rr in cutlass.range_constexpr(8):
-        mr = warp * 8 + rr
-        m = m0 + mr
+    for rr in cutlass.range_constexpr(iters):
+        mr = rr * row_step + row_grp
+        in_m = m0 + mr < M
         swz_c = chk ^ ((mr >> 1) & 3)
-        smem_addr = sx_u32 + slab * 4096 + mr * 64 + swz_c * 16 + sub_half * 8
-        p01 = cutlass.Int32(0)
-        p23 = cutlass.Int32(0)
-        if m < M:
-            x0 = cutlass.Float32(0.0)
-            x1 = cutlass.Float32(0.0)
-            x2 = cutlass.Float32(0.0)
-            x3 = cutlass.Float32(0.0)
-            if in_c:
-                w0, w1 = ld_shared_v2_b32(smem_addr)
-                x0, x1 = unpack_halfx2_f32(w0, in_dt)
-                x2, x3 = unpack_halfx2_f32(w1, in_dt)
-            mean_v = warp_sum_f32(x0 + x1 + x2 + x3) * inv_c
-            var_v = cutlass.Float32(0.0)
-            if cutlass.const_expr(fast_variance):
-                var_v = max_f32(warp_sum_f32(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) * inv_c - mean_v * mean_v, cutlass.Float32(0.0))
-            else:
-                d_sq = cutlass.Float32(0.0)
-                if in_c:
-                    d0, d1, d2, d3 = x0 - mean_v, x1 - mean_v, x2 - mean_v, x3 - mean_v
-                    d_sq = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3
-                var_v = warp_sum_f32(d_sq) * inv_c
-            rstd_v = div_rn_f32(cutlass.Float32(1.0), sqrt_rn_f32(var_v + eps))
-            if in_c:
-                p01 = pack_halfx2_f32((x0 - mean_v) * rstd_v * sc0 + of0, (x1 - mean_v) * rstd_v * sc1 + of1, w_dt)
-                p23 = pack_halfx2_f32((x2 - mean_v) * rstd_v * sc2 + of2, (x3 - mean_v) * rstd_v * sc3 + of3, w_dt)
-        st_shared_v2_b32(smem_addr, p01, p23)
+        smem_addr = sx_u32 + slab * 4096 + mr * 64 + swz_c * 16
+        x0 = cutlass.Float32(0.0)
+        x1 = cutlass.Float32(0.0)
+        x2 = cutlass.Float32(0.0)
+        x3 = cutlass.Float32(0.0)
+        x4 = cutlass.Float32(0.0)
+        x5 = cutlass.Float32(0.0)
+        x6 = cutlass.Float32(0.0)
+        x7 = cutlass.Float32(0.0)
+        p0 = cutlass.Int32(0)
+        p1 = cutlass.Int32(0)
+        p2 = cutlass.Int32(0)
+        p3 = cutlass.Int32(0)
+        if in_m and in_c:
+            row_ptr = ld_shared_i64(sx_ptr_u32 + mr * 8)
+            w0, w1, w2, w3 = ld_global_v4_b32(row_ptr + c_byte_off)
+            x0, x1 = unpack_halfx2_f32(w0, in_dt)
+            x2, x3 = unpack_halfx2_f32(w1, in_dt)
+            x4, x5 = unpack_halfx2_f32(w2, in_dt)
+            x6, x7 = unpack_halfx2_f32(w3, in_dt)
+
+        # Unconditional warp-uniform participation keeps full-warp shfl.sync safe on odd M.
+        mean_v = group16_sum_f32(x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7) * inv_c
+        var_v = cutlass.Float32(0.0)
+        if cutlass.const_expr(fast_variance):
+            sum_xx = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 + x4 * x4 + x5 * x5 + x6 * x6 + x7 * x7
+            var_v = max_f32(group16_sum_f32(sum_xx) * inv_c - mean_v * mean_v, cutlass.Float32(0.0))
+        else:
+            d_sq = cutlass.Float32(0.0)
+            if in_m and in_c:
+                d0, d1, d2, d3 = x0 - mean_v, x1 - mean_v, x2 - mean_v, x3 - mean_v
+                d4, d5, d6, d7 = x4 - mean_v, x5 - mean_v, x6 - mean_v, x7 - mean_v
+                d_sq = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7
+            var_v = group16_sum_f32(d_sq) * inv_c
+        rstd_v = div_rn_f32(cutlass.Float32(1.0), sqrt_rn_f32(var_v + eps))
+        if in_m and in_c:
+            p0 = pack_halfx2_f32((x0 - mean_v) * rstd_v * sc0 + of0, (x1 - mean_v) * rstd_v * sc1 + of1, w_dt)
+            p1 = pack_halfx2_f32((x2 - mean_v) * rstd_v * sc2 + of2, (x3 - mean_v) * rstd_v * sc3 + of3, w_dt)
+            p2 = pack_halfx2_f32((x4 - mean_v) * rstd_v * sc4 + of4, (x5 - mean_v) * rstd_v * sc5 + of5, w_dt)
+            p3 = pack_halfx2_f32((x6 - mean_v) * rstd_v * sc6 + of6, (x7 - mean_v) * rstd_v * sc7 + of7, w_dt)
+        st_shared_v4_b32(smem_addr, p0, p1, p2, p3)
     cute.arch.sync_threads()
+
+
+@cute.jit
+def _ln_fill_sx_cached_v16_8w(
+    sx_ptr_u32: cutlass.Int32,
+    sx_u32: cutlass.Int32,
+    scale_ptr: cutlass.Int64,
+    offset_ptr: cutlass.Int64,
+    M: cutlass.Int32,
+    C: cutlass.Int32,
+    eps: cutlass.Float32,
+    scale_s0: cutlass.Int64,
+    offset_s0: cutlass.Int64,
+    m0: cutlass.Int32,
+    tidx: cutlass.Int32,
+    in_dt: int,
+    w_dt: int,
+    scale_dt: int,
+    offset_dt: int,
+    scale_bytes: int,
+    offset_bytes: int,
+    has_scale: bool,
+    has_offset: bool,
+    fast_variance: bool,
+):
+    _ln_fill_sx_cached_v16(
+        sx_ptr_u32, sx_u32, scale_ptr, offset_ptr, M, C, eps, scale_s0, offset_s0,
+        m0, tidx, 4, 16, in_dt, w_dt, scale_dt, offset_dt,
+        scale_bytes, offset_bytes, has_scale, has_offset, fast_variance,
+    )
+
+
+@cute.jit
+def _ln_fill_sx_cached_v16_4w(
+    sx_ptr_u32: cutlass.Int32,
+    sx_u32: cutlass.Int32,
+    scale_ptr: cutlass.Int64,
+    offset_ptr: cutlass.Int64,
+    M: cutlass.Int32,
+    C: cutlass.Int32,
+    eps: cutlass.Float32,
+    scale_s0: cutlass.Int64,
+    offset_s0: cutlass.Int64,
+    m0: cutlass.Int32,
+    tidx: cutlass.Int32,
+    in_dt: int,
+    w_dt: int,
+    scale_dt: int,
+    offset_dt: int,
+    scale_bytes: int,
+    offset_bytes: int,
+    has_scale: bool,
+    has_offset: bool,
+    fast_variance: bool,
+):
+    _ln_fill_sx_cached_v16(
+        sx_ptr_u32, sx_u32, scale_ptr, offset_ptr, M, C, eps, scale_s0, offset_s0,
+        m0, tidx, 8, 8, in_dt, w_dt, scale_dt, offset_dt,
+        scale_bytes, offset_bytes, has_scale, has_offset, fast_variance,
+    )
 
 
 @cute.jit
@@ -958,8 +1039,8 @@ class _LnLinearKernel:
         c_tiles = (C + _BK_16 - 1) // _BK_16
         if cutlass.const_expr(self.cached and self.vec_x16):
             _ln_fill_sx_cached_v16_8w(
-                x_ptr, sx_ptr_u32, sx_u32, scale_ptr, offset_ptr, M, C, eps, scale_s0, offset_s0,
-                m0, tidx, warp, lane, self.in_dt, self.w_dt, self.scale_dt, self.offset_dt,
+                sx_ptr_u32, sx_u32, scale_ptr, offset_ptr, M, C, eps, scale_s0, offset_s0,
+                m0, tidx, self.in_dt, self.w_dt, self.scale_dt, self.offset_dt,
                 self.scale_bytes, self.offset_bytes, self.has_scale, self.has_offset, self.fast_variance,
             )
         elif cutlass.const_expr(self.cached and self.vec_x):
@@ -1248,10 +1329,10 @@ def _gp_fill_sx_cached_vec(
                 wg0, wg1 = ld_global_v2_b32(gate_ptr + (m64 * g_s0 + k64) * cutlass.Int64(2))
                 g0, g1 = unpack_halfx2_f32(wg0, g_dt)
                 g2, g3 = unpack_halfx2_f32(wg1, g_dt)
-                v0 = round_to_dtype_f32(v0 * round_to_dtype_f32(sigmoid_f32(g0), in_dt), in_dt)
-                v1 = round_to_dtype_f32(v1 * round_to_dtype_f32(sigmoid_f32(g1), in_dt), in_dt)
-                v2 = round_to_dtype_f32(v2 * round_to_dtype_f32(sigmoid_f32(g2), in_dt), in_dt)
-                v3 = round_to_dtype_f32(v3 * round_to_dtype_f32(sigmoid_f32(g3), in_dt), in_dt)
+                v0 = round_to_dtype_f32(v0 * round_to_dtype_f32(sigmoid_approx_f32(g0), in_dt), in_dt)
+                v1 = round_to_dtype_f32(v1 * round_to_dtype_f32(sigmoid_approx_f32(g1), in_dt), in_dt)
+                v2 = round_to_dtype_f32(v2 * round_to_dtype_f32(sigmoid_approx_f32(g2), in_dt), in_dt)
+                v3 = round_to_dtype_f32(v3 * round_to_dtype_f32(sigmoid_approx_f32(g3), in_dt), in_dt)
             p01 = pack_halfx2_f32(v0, v1, w_dt)
             p23 = pack_halfx2_f32(v2, v3, w_dt)
         st_shared_v2_b32(smem_addr, p01, p23)
@@ -1298,29 +1379,29 @@ def _gp_fill_sx_cached_v16_8w(
                 vo0, vo1 = unpack_halfx2_f32(o0, in_dt)
                 vg0, vg1 = unpack_halfx2_f32(g0, g_dt)
                 p0 = pack_halfx2_f32(
-                    round_to_dtype_f32(vo0 * round_to_dtype_f32(sigmoid_f32(vg0), in_dt), in_dt),
-                    round_to_dtype_f32(vo1 * round_to_dtype_f32(sigmoid_f32(vg1), in_dt), in_dt),
+                    round_to_dtype_f32(vo0 * round_to_dtype_f32(sigmoid_approx_f32(vg0), in_dt), in_dt),
+                    round_to_dtype_f32(vo1 * round_to_dtype_f32(sigmoid_approx_f32(vg1), in_dt), in_dt),
                     w_dt,
                 )
                 vo2, vo3 = unpack_halfx2_f32(o1, in_dt)
                 vg2, vg3 = unpack_halfx2_f32(g1, g_dt)
                 p1 = pack_halfx2_f32(
-                    round_to_dtype_f32(vo2 * round_to_dtype_f32(sigmoid_f32(vg2), in_dt), in_dt),
-                    round_to_dtype_f32(vo3 * round_to_dtype_f32(sigmoid_f32(vg3), in_dt), in_dt),
+                    round_to_dtype_f32(vo2 * round_to_dtype_f32(sigmoid_approx_f32(vg2), in_dt), in_dt),
+                    round_to_dtype_f32(vo3 * round_to_dtype_f32(sigmoid_approx_f32(vg3), in_dt), in_dt),
                     w_dt,
                 )
                 vo4, vo5 = unpack_halfx2_f32(o2, in_dt)
                 vg4, vg5 = unpack_halfx2_f32(g2, g_dt)
                 p2 = pack_halfx2_f32(
-                    round_to_dtype_f32(vo4 * round_to_dtype_f32(sigmoid_f32(vg4), in_dt), in_dt),
-                    round_to_dtype_f32(vo5 * round_to_dtype_f32(sigmoid_f32(vg5), in_dt), in_dt),
+                    round_to_dtype_f32(vo4 * round_to_dtype_f32(sigmoid_approx_f32(vg4), in_dt), in_dt),
+                    round_to_dtype_f32(vo5 * round_to_dtype_f32(sigmoid_approx_f32(vg5), in_dt), in_dt),
                     w_dt,
                 )
                 vo6, vo7 = unpack_halfx2_f32(o3, in_dt)
                 vg6, vg7 = unpack_halfx2_f32(g3, g_dt)
                 p3 = pack_halfx2_f32(
-                    round_to_dtype_f32(vo6 * round_to_dtype_f32(sigmoid_f32(vg6), in_dt), in_dt),
-                    round_to_dtype_f32(vo7 * round_to_dtype_f32(sigmoid_f32(vg7), in_dt), in_dt),
+                    round_to_dtype_f32(vo6 * round_to_dtype_f32(sigmoid_approx_f32(vg6), in_dt), in_dt),
+                    round_to_dtype_f32(vo7 * round_to_dtype_f32(sigmoid_approx_f32(vg7), in_dt), in_dt),
                     w_dt,
                 )
             elif cutlass.const_expr(in_dt == w_dt):
@@ -1377,10 +1458,10 @@ def _gp_fill_sx_slab_vec(
                 wg0, wg1 = ld_global_v2_b32(gate_ptr + (m64 * g_s0 + k64) * cutlass.Int64(2))
                 g0, g1 = unpack_halfx2_f32(wg0, g_dt)
                 g2, g3 = unpack_halfx2_f32(wg1, g_dt)
-                v0 = round_to_dtype_f32(v0 * round_to_dtype_f32(sigmoid_f32(g0), in_dt), in_dt)
-                v1 = round_to_dtype_f32(v1 * round_to_dtype_f32(sigmoid_f32(g1), in_dt), in_dt)
-                v2 = round_to_dtype_f32(v2 * round_to_dtype_f32(sigmoid_f32(g2), in_dt), in_dt)
-                v3 = round_to_dtype_f32(v3 * round_to_dtype_f32(sigmoid_f32(g3), in_dt), in_dt)
+                v0 = round_to_dtype_f32(v0 * round_to_dtype_f32(sigmoid_approx_f32(g0), in_dt), in_dt)
+                v1 = round_to_dtype_f32(v1 * round_to_dtype_f32(sigmoid_approx_f32(g1), in_dt), in_dt)
+                v2 = round_to_dtype_f32(v2 * round_to_dtype_f32(sigmoid_approx_f32(g2), in_dt), in_dt)
+                v3 = round_to_dtype_f32(v3 * round_to_dtype_f32(sigmoid_approx_f32(g3), in_dt), in_dt)
             p01 = pack_halfx2_f32(v0, v1, w_dt)
             p23 = pack_halfx2_f32(v2, v3, w_dt)
         st_shared_v2_b32(smem_addr, p01, p23)
@@ -1420,7 +1501,7 @@ def _gp_fill_sx_slab_scalar(
             vo = ld_elem_f32(o_ptr + (m64 * o_s0 + k64 * o_s1) * cutlass.Int64(in_bytes), in_dt)
             if cutlass.const_expr(has_gate):
                 vg = ld_elem_f32(gate_ptr + (m64 * g_s0 + k64 * g_s1) * cutlass.Int64(g_bytes), g_dt)
-                s = round_to_dtype_f32(sigmoid_f32(vg), in_dt)
+                s = round_to_dtype_f32(sigmoid_approx_f32(vg), in_dt)
                 vo = round_to_dtype_f32(vo * s, in_dt)
             val16 = vo
         swz_c = (mk_x >> 3) ^ ((mr_x >> 1) & 3)
@@ -1924,6 +2005,418 @@ class _GatedProjectionKernel:
                 cute.arch.sync_threads()
 
 
+def _ln_linear_vec_out_t16_conditions(
+    is_fp32: bool,
+    out_dt: int,
+    vec_out16: bool,
+    n_out: int,
+    b: int,
+    out: torch.Tensor,
+) -> bool:
+    return (
+        (not is_fp32)
+        and (out_dt != DTYPE_FP32)
+        and (not vec_out16)
+        and (n_out <= 32)
+        and (out.stride(1) == 1)
+        and ((out.data_ptr() % 16) == 0)
+        and ((out.stride(0) * 2) % 16 == 0)
+        and ((out.stride(2) * 2) % 16 == 0)
+        and ((b % _BM_16) == 0)
+    )
+
+
+class _LnLinearSmallN16Kernel:
+    """Specialized 128-thread LayerNorm + Linear for ``C <= 128``, ``N <= 16``, 16-bit weights."""
+
+    def __init__(
+        self,
+        in_dt: int,
+        w_dt: int,
+        out_dt: int,
+        scale_dt: int,
+        offset_dt: int,
+        bias_dt: int,
+        has_scale: bool,
+        has_offset: bool,
+        has_bias: bool,
+        fast_variance: bool,
+        vec_w: bool = False,
+        vec_out_pair: bool = False,
+        vec_out_t16: bool = False,
+    ):
+        self.in_dt = int(in_dt)
+        self.w_dt = int(w_dt)
+        self.out_dt = int(out_dt)
+        self.scale_dt = int(scale_dt)
+        self.offset_dt = int(offset_dt)
+        self.bias_dt = int(bias_dt)
+        self.has_scale = bool(has_scale)
+        self.has_offset = bool(has_offset)
+        self.has_bias = bool(has_bias)
+        self.fast_variance = bool(fast_variance)
+        self.vec_w = bool(vec_w)
+        self.vec_out_pair = bool(vec_out_pair)
+        self.vec_out_t16 = bool(vec_out_t16)
+        self.out_bytes = 4 if self.out_dt == DTYPE_FP32 else 2
+        self.scale_bytes = 4 if self.scale_dt == DTYPE_FP32 else 2
+        self.offset_bytes = 4 if self.offset_dt == DTYPE_FP32 else 2
+        self.bias_bytes = 4 if self.bias_dt == DTYPE_FP32 else 2
+        self.storage = None
+
+    @cute.jit
+    def __call__(
+        self,
+        x_ptr: cutlass.Int64,
+        scale_ptr: cutlass.Int64,
+        offset_ptr: cutlass.Int64,
+        w_ptr: cutlass.Int64,
+        bias_ptr: cutlass.Int64,
+        out_ptr: cutlass.Int64,
+        M: cutlass.Int32,
+        INNER: cutlass.Int32,
+        C: cutlass.Int32,
+        N: cutlass.Int32,
+        eps: cutlass.Float32,
+        x_s0: cutlass.Int64,
+        x_s1: cutlass.Int64,
+        scale_s0: cutlass.Int64,
+        offset_s0: cutlass.Int64,
+        w_s0: cutlass.Int64,
+        w_s1: cutlass.Int64,
+        bias_s0: cutlass.Int64,
+        o_s0: cutlass.Int64,
+        o_s1: cutlass.Int64,
+        o_s2: cutlass.Int64,
+        grid_x: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        self.storage = _make_linear_smem(_WORDS_16_SMALLN16)
+        self.kernel(
+            x_ptr,
+            scale_ptr,
+            offset_ptr,
+            w_ptr,
+            bias_ptr,
+            out_ptr,
+            M,
+            INNER,
+            C,
+            N,
+            eps,
+            x_s0,
+            x_s1,
+            scale_s0,
+            offset_s0,
+            w_s0,
+            w_s1,
+            bias_s0,
+            o_s0,
+            o_s1,
+            o_s2,
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS_SMALL_N16, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        x_ptr: cutlass.Int64,
+        scale_ptr: cutlass.Int64,
+        offset_ptr: cutlass.Int64,
+        w_ptr: cutlass.Int64,
+        bias_ptr: cutlass.Int64,
+        out_ptr: cutlass.Int64,
+        M: cutlass.Int32,
+        INNER: cutlass.Int32,
+        C: cutlass.Int32,
+        N: cutlass.Int32,
+        eps: cutlass.Float32,
+        x_s0: cutlass.Int64,
+        x_s1: cutlass.Int64,
+        scale_s0: cutlass.Int64,
+        offset_s0: cutlass.Int64,
+        w_s0: cutlass.Int64,
+        w_s1: cutlass.Int64,
+        bias_s0: cutlass.Int64,
+        o_s0: cutlass.Int64,
+        o_s1: cutlass.Int64,
+        o_s2: cutlass.Int64,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        pid_m, _, _ = cute.arch.block_idx()
+
+        m0 = pid_m * _BM_16
+        warp = cute.arch.make_warp_uniform(tidx // 32)
+        lane = tidx & 31
+        inner64 = cutlass.Int64(INNER)
+
+        storage = utils.SmemAllocator().allocate(self.storage)
+        smem_u32 = smem_ptr_u32(storage.buf.data_ptr())
+        sx_ptr_u32 = smem_u32
+        so_ptr_u32 = smem_u32 + 512
+        sx_u32 = smem_u32 + _LN_SMALLN16_HDR_WORDS * 4
+        sw_u32 = sx_u32 + 4 * _SX_SLAB_WORDS_16 * 4
+
+        # Phase 0: precompute row pointers and cooperatively load full W[C<=128, N<=16] once
+        if tidx < _BM_16:
+            m_row = m0 + tidx
+            xr_p = cutlass.Int64(0)
+            or_p = cutlass.Int64(0)
+            if m_row < M:
+                mr64 = cutlass.Int64(m_row)
+                outer_r = mr64 // inner64
+                inner_r = mr64 - outer_r * inner64
+                xr_p = x_ptr + (outer_r * x_s0 + inner_r * x_s1) * cutlass.Int64(2)
+                or_p = out_ptr + (outer_r * o_s0 + inner_r * o_s1) * cutlass.Int64(self.out_bytes)
+            st_shared_i64(sx_ptr_u32 + tidx * 8, xr_p)
+            st_shared_i64(so_ptr_u32 + tidx * 8, or_p)
+
+        slab = tidx >> 5
+        bk = tidx & 31
+        c_w = tidx
+        if cutlass.const_expr(self.vec_w):
+            for n_chk in cutlass.range_constexpr(2):
+                swz_c = n_chk ^ ((bk >> 2) & 1)
+                smem_w_addr = sw_u32 + slab * 1024 + bk * 32 + swz_c * 16
+                p0 = cutlass.Int32(0)
+                p1 = cutlass.Int32(0)
+                p2 = cutlass.Int32(0)
+                p3 = cutlass.Int32(0)
+                if c_w < C and n_chk * 8 < N:
+                    p0, p1, p2, p3 = ld_global_v4_b32(
+                        w_ptr + (cutlass.Int64(c_w) * w_s0 + cutlass.Int64(n_chk * 8)) * cutlass.Int64(2)
+                    )
+                st_shared_v4_b32(smem_w_addr, p0, p1, p2, p3)
+        else:
+            for n_chk in cutlass.range_constexpr(2):
+                swz_c = n_chk ^ ((bk >> 2) & 1)
+                st_shared_v4_b32(
+                    sw_u32 + slab * 1024 + bk * 32 + swz_c * 16,
+                    cutlass.Int32(0),
+                    cutlass.Int32(0),
+                    cutlass.Int32(0),
+                    cutlass.Int32(0),
+                )
+            if c_w < C:
+                for nc in cutlass.range_constexpr(16):
+                    if nc < N:
+                        wv = ld_elem_f32(
+                            w_ptr + (cutlass.Int64(c_w) * w_s0 + cutlass.Int64(nc) * w_s1) * cutlass.Int64(2),
+                            self.w_dt,
+                        )
+                        swz_nc = (nc >> 3) ^ ((bk >> 2) & 1)
+                        st_shared_half_from_f32(
+                            sw_u32 + slab * 1024 + bk * 32 + swz_nc * 16 + (nc & 7) * 2,
+                            wv,
+                            self.w_dt,
+                        )
+        cute.arch.sync_threads()
+
+        # Phase 1: single-pass 16-threads/row cached LayerNorm -> swizzled sX
+        _ln_fill_sx_cached_v16_4w(
+            sx_ptr_u32, sx_u32, scale_ptr, offset_ptr, M, C, eps, scale_s0, offset_s0,
+            m0, tidx, self.in_dt, self.w_dt, self.scale_dt, self.offset_dt,
+            self.scale_bytes, self.offset_bytes, self.has_scale, self.has_offset, self.fast_variance,
+        )
+
+        # Phase 2: 0-barrier MMA across all K slabs (4 warps cover 16 rows each x 16 cols)
+        acc16 = cute.make_rmem_tensor((8,), cutlass.Float32)
+        acc16.fill(0.0)
+        c_tiles = (C + _BK_16 - 1) // _BK_16
+        bk_sub = lane & 15
+        lane_hi = lane >> 4
+        ar_loc = warp * 16 + bk_sub
+        for c_blk in cutlass.range(c_tiles, unroll=1):
+            sx_slab = sx_u32 + c_blk * (_SX_SLAB_WORDS_16 * 4)
+            sw_slab = sw_u32 + c_blk * (_SW_SMALLN16_SLAB_WORDS * 4)
+            for ks in cutlass.range_constexpr(2):
+                bk0 = ks * 16 + bk_sub
+                b00, b01, b10, b11 = ldmatrix_m8n8_x4_trans_b16(
+                    sw_slab + bk0 * 32 + (lane_hi ^ ((bk0 >> 2) & 1)) * 16
+                )
+                k_chunk = ks * 2 + lane_hi
+                a0, a1, a2, a3 = ldmatrix_m8n8_x4_b16(
+                    sx_slab + (ar_loc * 4 + (k_chunk ^ ((ar_loc >> 1) & 3))) * 16
+                )
+                d0, d1, d2, d3 = mma_m16n8k16_f32(
+                    self.w_dt, a0, a1, a2, a3, b00, b01, acc16[0], acc16[1], acc16[2], acc16[3]
+                )
+                acc16[0], acc16[1], acc16[2], acc16[3] = d0, d1, d2, d3
+                d0, d1, d2, d3 = mma_m16n8k16_f32(
+                    self.w_dt, a0, a1, a2, a3, b10, b11, acc16[4], acc16[5], acc16[6], acc16[7]
+                )
+                acc16[4], acc16[5], acc16[6], acc16[7] = d0, d1, d2, d3
+
+        # Phase 3: epilogue (transposed vector coalescing, direct 32-bit packed pairs, or scalar)
+        gid = lane >> 2
+        tid = lane & 3
+        mr_lo = warp * 16 + gid
+        mr_hi = mr_lo + 8
+        if cutlass.const_expr((self.out_dt != DTYPE_FP32) and self.vec_out_t16):
+            cute.arch.sync_threads()
+            for ep_nj in cutlass.range_constexpr(2):
+                col_loc0 = ep_nj * 8 + 2 * tid
+                col_loc1 = col_loc0 + 1
+                ep_base = ep_nj * 4
+                if col_loc0 < N:
+                    b0_val = cutlass.Float32(0.0)
+                    if cutlass.const_expr(self.has_bias):
+                        b0_val = ld_elem_f32(
+                            bias_ptr + cutlass.Int64(col_loc0) * bias_s0 * cutlass.Int64(self.bias_bytes),
+                            self.bias_dt,
+                        )
+                    st_shared_half_from_f32(
+                        sx_u32 + (col_loc0 * 72 + mr_lo) * 2,
+                        round_to_dtype_f32(acc16[ep_base + 0], self.out_dt) + b0_val,
+                        self.out_dt,
+                    )
+                    st_shared_half_from_f32(
+                        sx_u32 + (col_loc0 * 72 + mr_hi) * 2,
+                        round_to_dtype_f32(acc16[ep_base + 2], self.out_dt) + b0_val,
+                        self.out_dt,
+                    )
+                if col_loc1 < N:
+                    b1_val = cutlass.Float32(0.0)
+                    if cutlass.const_expr(self.has_bias):
+                        b1_val = ld_elem_f32(
+                            bias_ptr + cutlass.Int64(col_loc1) * bias_s0 * cutlass.Int64(self.bias_bytes),
+                            self.bias_dt,
+                        )
+                    st_shared_half_from_f32(
+                        sx_u32 + (col_loc1 * 72 + mr_lo) * 2,
+                        round_to_dtype_f32(acc16[ep_base + 1], self.out_dt) + b1_val,
+                        self.out_dt,
+                    )
+                    st_shared_half_from_f32(
+                        sx_u32 + (col_loc1 * 72 + mr_hi) * 2,
+                        round_to_dtype_f32(acc16[ep_base + 3], self.out_dt) + b1_val,
+                        self.out_dt,
+                    )
+            cute.arch.sync_threads()
+
+            col_t = tidx >> 3
+            r_loc = (tidx & 7) * 8
+            if col_t < N and m0 + r_loc < M:
+                row0_ptr = ld_shared_i64(so_ptr_u32)
+                dst = row0_ptr + (cutlass.Int64(col_t) * o_s2 + cutlass.Int64(r_loc)) * cutlass.Int64(2)
+                if m0 + r_loc + 7 < M:
+                    v0, v1, v2, v3 = ld_shared_v4_b32(sx_u32 + (col_t * 72 + r_loc) * 2)
+                    st_global_v4_b32(dst, v0, v1, v2, v3)
+                else:
+                    for j_t in cutlass.range_constexpr(8):
+                        if m0 + r_loc + j_t < M:
+                            val_t = ld_shared_half_as_f32(
+                                sx_u32 + (col_t * 72 + r_loc + j_t) * 2, self.out_dt
+                            )
+                            st_elem_f32(dst + cutlass.Int64(j_t) * cutlass.Int64(2), val_t, self.out_dt)
+        elif cutlass.const_expr((self.out_dt != DTYPE_FP32) and self.vec_out_pair):
+            r_lo = m0 + mr_lo
+            r_hi = m0 + mr_hi
+            row_ptr_lo = ld_shared_i64(so_ptr_u32 + mr_lo * 8) if r_lo < M else cutlass.Int64(0)
+            row_ptr_hi = ld_shared_i64(so_ptr_u32 + mr_hi * 8) if r_hi < M else cutlass.Int64(0)
+            for ep_nj in cutlass.range_constexpr(2):
+                ep_c0 = ep_nj * 8 + 2 * tid
+                ep_c1 = ep_c0 + 1
+                ep_base = ep_nj * 4
+                if ep_c0 < N:
+                    b0_val = cutlass.Float32(0.0)
+                    b1_val = cutlass.Float32(0.0)
+                    if cutlass.const_expr(self.has_bias):
+                        b0_val = ld_elem_f32(
+                            bias_ptr + cutlass.Int64(ep_c0) * bias_s0 * cutlass.Int64(self.bias_bytes),
+                            self.bias_dt,
+                        )
+                        b1_val = ld_elem_f32(
+                            bias_ptr + cutlass.Int64(ep_c1) * bias_s0 * cutlass.Int64(self.bias_bytes),
+                            self.bias_dt,
+                        )
+                    if r_lo < M:
+                        st_global_b32(
+                            row_ptr_lo + cutlass.Int64(ep_c0) * cutlass.Int64(2),
+                            pack_halfx2_f32(
+                                round_to_dtype_f32(acc16[ep_base + 0], self.out_dt) + b0_val,
+                                round_to_dtype_f32(acc16[ep_base + 1], self.out_dt) + b1_val,
+                                self.out_dt,
+                            ),
+                        )
+                    if r_hi < M:
+                        st_global_b32(
+                            row_ptr_hi + cutlass.Int64(ep_c0) * cutlass.Int64(2),
+                            pack_halfx2_f32(
+                                round_to_dtype_f32(acc16[ep_base + 2], self.out_dt) + b0_val,
+                                round_to_dtype_f32(acc16[ep_base + 3], self.out_dt) + b1_val,
+                                self.out_dt,
+                            ),
+                        )
+        else:
+            r_lo = m0 + mr_lo
+            r_hi = m0 + mr_hi
+            row_ptr_lo = ld_shared_i64(so_ptr_u32 + mr_lo * 8) if r_lo < M else cutlass.Int64(0)
+            row_ptr_hi = ld_shared_i64(so_ptr_u32 + mr_hi * 8) if r_hi < M else cutlass.Int64(0)
+            for ep_nj in cutlass.range_constexpr(2):
+                ep_c0 = ep_nj * 8 + 2 * tid
+                ep_c1 = ep_c0 + 1
+                ep_base = ep_nj * 4
+                b0_val = cutlass.Float32(0.0)
+                b1_val = cutlass.Float32(0.0)
+                if cutlass.const_expr(self.has_bias):
+                    if ep_c0 < N:
+                        b0_val = ld_elem_f32(
+                            bias_ptr + cutlass.Int64(ep_c0) * bias_s0 * cutlass.Int64(self.bias_bytes),
+                            self.bias_dt,
+                        )
+                    if ep_c1 < N:
+                        b1_val = ld_elem_f32(
+                            bias_ptr + cutlass.Int64(ep_c1) * bias_s0 * cutlass.Int64(self.bias_bytes),
+                            self.bias_dt,
+                        )
+                if r_lo < M:
+                    if ep_c0 < N:
+                        v_lo0 = (
+                            round_to_dtype_f32(acc16[ep_base + 0], self.out_dt)
+                            if cutlass.const_expr(self.out_dt != DTYPE_FP32)
+                            else acc16[ep_base + 0]
+                        ) + b0_val
+                        st_elem_f32(
+                            row_ptr_lo + cutlass.Int64(ep_c0) * o_s2 * cutlass.Int64(self.out_bytes),
+                            v_lo0,
+                            self.out_dt,
+                        )
+                    if ep_c1 < N:
+                        v_lo1 = (
+                            round_to_dtype_f32(acc16[ep_base + 1], self.out_dt)
+                            if cutlass.const_expr(self.out_dt != DTYPE_FP32)
+                            else acc16[ep_base + 1]
+                        ) + b1_val
+                        st_elem_f32(
+                            row_ptr_lo + cutlass.Int64(ep_c1) * o_s2 * cutlass.Int64(self.out_bytes),
+                            v_lo1,
+                            self.out_dt,
+                        )
+                if r_hi < M:
+                    if ep_c0 < N:
+                        v_hi0 = (
+                            round_to_dtype_f32(acc16[ep_base + 2], self.out_dt)
+                            if cutlass.const_expr(self.out_dt != DTYPE_FP32)
+                            else acc16[ep_base + 2]
+                        ) + b0_val
+                        st_elem_f32(
+                            row_ptr_hi + cutlass.Int64(ep_c0) * o_s2 * cutlass.Int64(self.out_bytes),
+                            v_hi0,
+                            self.out_dt,
+                        )
+                    if ep_c1 < N:
+                        v_hi1 = (
+                            round_to_dtype_f32(acc16[ep_base + 3], self.out_dt)
+                            if cutlass.const_expr(self.out_dt != DTYPE_FP32)
+                            else acc16[ep_base + 3]
+                        ) + b1_val
+                        st_elem_f32(
+                            row_ptr_hi + cutlass.Int64(ep_c1) * o_s2 * cutlass.Int64(self.out_bytes),
+                            v_hi1,
+                            self.out_dt,
+                        )
+
+
 def ln_linear(
     x: torch.Tensor,
     scale: torch.Tensor | None,
@@ -1988,17 +2481,78 @@ def ln_linear(
         and ((out.stride(1) * 2) % 16 == 0)
         and ((out.stride(0) * 2) % 16 == 0)
     )
-    vec_out_t16 = (
+    vec_out_t16 = _ln_linear_vec_out_t16_conditions(is_fp32, out_dt, vec_out16, n_out, b, out)
+    vec_out_pair = (
         (not is_fp32)
         and (out_dt != DTYPE_FP32)
-        and (not vec_out16)
-        and (n_out <= 32)
-        and (out.stride(1) == 1)
-        and ((out.data_ptr() % 16) == 0)
-        and ((out.stride(0) * 2) % 16 == 0)
-        and ((out.stride(2) * 2) % 16 == 0)
-        and ((b % _BM_16) == 0)
+        and (not vec_out_t16)
+        and (out.stride(2) == 1)
+        and ((out.data_ptr() % 4) == 0)
+        and ((out.stride(1) * 2) % 4 == 0)
+        and ((out.stride(0) * 2) % 4 == 0)
+        and ((n_out % 2) == 0)
     )
+
+    sc_ptr = int(scale.data_ptr()) if has_scale else 0
+    sc_s0 = int(scale.stride(0)) if has_scale else 0
+    of_ptr = int(offset.data_ptr()) if has_offset else 0
+    of_s0 = int(offset.stride(0)) if has_offset else 0
+    bi_ptr = int(bias.data_ptr()) if has_bias else 0
+    bi_s0 = int(bias.stride(0)) if has_bias else 0
+    stream = raw_cuda_stream(out.device)
+
+    small_n16 = (not is_fp32) and cached and (n_out <= 16) and (w_dt != DTYPE_FP32) and vec_x16
+    if small_n16:
+        grid_m = ceil_div(m, _BM_16)
+        key_s = (
+            "ln_linear_small_n16",
+            in_dt,
+            w_dt,
+            out_dt,
+            scale_dt,
+            offset_dt,
+            bias_dt,
+            has_scale,
+            has_offset,
+            has_bias,
+            bool(fast_variance),
+            vec_w,
+            vec_out_pair,
+            vec_out_t16,
+        )
+        launch_compiled(
+            _COMPILED_LIN,
+            key_s,
+            lambda: _LnLinearSmallN16Kernel(
+                in_dt, w_dt, out_dt, scale_dt, offset_dt, bias_dt, has_scale, has_offset, has_bias,
+                bool(fast_variance), vec_w, vec_out_pair, vec_out_t16,
+            ),
+            "qqqqqqiiiifqqqqqqqqqqiQ",
+            x.data_ptr(),
+            sc_ptr,
+            of_ptr,
+            weight.data_ptr(),
+            bi_ptr,
+            out.data_ptr(),
+            m,
+            b,
+            c,
+            n_out,
+            float(eps),
+            int(x.stride(0)),
+            int(x.stride(1)),
+            sc_s0,
+            of_s0,
+            int(weight.stride(0)),
+            int(weight.stride(1)),
+            bi_s0,
+            int(out.stride(0)),
+            int(out.stride(1)),
+            int(out.stride(2)),
+            grid_m,
+            stream,
+        )
+        return out
 
     bm = _BM_32 if is_fp32 else _BM_16
     bn = _BN_32 if is_fp32 else _BN_16
@@ -2006,7 +2560,6 @@ def ln_linear(
     grid_n = ceil_div(n_out, bn)
     split_n_blocks = grid_n if ((not is_fp32) and grid_m < 192 and grid_n > 1) else 1
     grid_x = (grid_m * grid_n) if is_fp32 else (grid_m * split_n_blocks)
-    stream = current_cu_stream(out.device)
 
     key = (
         "ln_linear",
@@ -2027,51 +2580,41 @@ def ln_linear(
         vec_out16,
         vec_out_t16,
     )
-    sc_ptr = cutlass.Int64(scale.data_ptr()) if has_scale else cutlass.Int64(0)
-    sc_s0 = cutlass.Int64(scale.stride(0)) if has_scale else cutlass.Int64(0)
-    of_ptr = cutlass.Int64(offset.data_ptr()) if has_offset else cutlass.Int64(0)
-    of_s0 = cutlass.Int64(offset.stride(0)) if has_offset else cutlass.Int64(0)
-    bi_ptr = cutlass.Int64(bias.data_ptr()) if has_bias else cutlass.Int64(0)
-    bi_s0 = cutlass.Int64(bias.stride(0)) if has_bias else cutlass.Int64(0)
-
-    args = (
-        cutlass.Int64(x.data_ptr()),
-        sc_ptr,
-        of_ptr,
-        cutlass.Int64(weight.data_ptr()),
-        bi_ptr,
-        cutlass.Int64(out.data_ptr()),
-        cutlass.Int32(m),
-        cutlass.Int32(b),
-        cutlass.Int32(c),
-        cutlass.Int32(n_out),
-        cutlass.Float32(float(eps)),
-        cutlass.Int64(x.stride(0)),
-        cutlass.Int64(x.stride(1)),
-        cutlass.Int64(x.stride(2)),
-        sc_s0,
-        of_s0,
-        cutlass.Int64(weight.stride(0)),
-        cutlass.Int64(weight.stride(1)),
-        bi_s0,
-        cutlass.Int64(out.stride(0)),
-        cutlass.Int64(out.stride(1)),
-        cutlass.Int64(out.stride(2)),
-        cutlass.Int32(grid_n),
-        cutlass.Int32(split_n_blocks),
-        cutlass.Int32(grid_x),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_LIN,
         key,
         lambda: _LnLinearKernel(
             in_dt, w_dt, out_dt, scale_dt, offset_dt, bias_dt, has_scale, has_offset, has_bias,
             bool(fast_variance), cached, vec_x, vec_x16, vec_w, vec_out16, vec_out_t16,
         ),
-        *args,
+        "qqqqqqiiiifqqqqqqqqqqqiiiQ",
+        x.data_ptr(),
+        sc_ptr,
+        of_ptr,
+        weight.data_ptr(),
+        bi_ptr,
+        out.data_ptr(),
+        m,
+        b,
+        c,
+        n_out,
+        float(eps),
+        int(x.stride(0)),
+        int(x.stride(1)),
+        int(x.stride(2)),
+        sc_s0,
+        of_s0,
+        int(weight.stride(0)),
+        int(weight.stride(1)),
+        bi_s0,
+        int(out.stride(0)),
+        int(out.stride(1)),
+        int(out.stride(2)),
+        grid_n,
+        split_n_blocks,
+        grid_x,
+        stream,
     )
-    compiled(*args)
     return out
 
 
@@ -2104,17 +2647,17 @@ def gated_projection(
     res_dt = dtype_code(residual.dtype) if has_residual else out_dt
 
     if has_gate:
-        g_ptr = cutlass.Int64(gate.data_ptr())
+        g_ptr = int(gate.data_ptr())
         g_s0, g_s1 = int(gate.stride(0)), int(gate.stride(1))
     else:
-        g_ptr = cutlass.Int64(0)
+        g_ptr = 0
         g_s0 = g_s1 = 0
 
     if has_residual:
-        r_ptr = cutlass.Int64(residual.data_ptr())
+        r_ptr = int(residual.data_ptr())
         r_s0, r_s1, r_s2 = int(residual.stride(0)), int(residual.stride(1)), int(residual.stride(2))
     else:
-        r_ptr = cutlass.Int64(0)
+        r_ptr = 0
         r_s0 = r_s1 = r_s2 = 0
 
     is_fp32 = in_dt == DTYPE_FP32
@@ -2180,46 +2723,43 @@ def gated_projection(
     grid_m = ceil_div(m, bm)
     grid_n = ceil_div(n_out, bn)
     grid_x = (grid_m * grid_n) if is_fp32 else grid_m
-    stream = current_cu_stream(out.device)
+    stream = raw_cuda_stream(out.device)
 
     key = (
         "gated_proj", in_dt, g_dt, w_dt, res_dt, out_dt, has_gate, has_residual, cached,
         vec_og, vec_og16, vec_w, vec_ro16,
     )
-    args = (
-        cutlass.Int64(o.data_ptr()),
-        g_ptr,
-        cutlass.Int64(weight.data_ptr()),
-        r_ptr,
-        cutlass.Int64(out.data_ptr()),
-        cutlass.Int32(m),
-        cutlass.Int32(b),
-        cutlass.Int32(k),
-        cutlass.Int32(n_out),
-        cutlass.Int64(o.stride(0)),
-        cutlass.Int64(o.stride(1)),
-        cutlass.Int64(g_s0),
-        cutlass.Int64(g_s1),
-        cutlass.Int64(weight.stride(0)),
-        cutlass.Int64(weight.stride(1)),
-        cutlass.Int64(r_s0),
-        cutlass.Int64(r_s1),
-        cutlass.Int64(r_s2),
-        cutlass.Int64(out.stride(0)),
-        cutlass.Int64(out.stride(1)),
-        cutlass.Int64(out.stride(2)),
-        cutlass.Int32(grid_n),
-        cutlass.Int32(grid_x),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_LIN,
         key,
         lambda: _GatedProjectionKernel(
             in_dt, g_dt, w_dt, res_dt, out_dt, has_gate, has_residual, cached,
             vec_og, vec_og16, vec_w, vec_ro16,
         ),
-        *args,
+        "qqqqqiiiiqqqqqqqqqqqqiiQ",
+        o.data_ptr(),
+        g_ptr,
+        weight.data_ptr(),
+        r_ptr,
+        out.data_ptr(),
+        m,
+        b,
+        k,
+        n_out,
+        int(o.stride(0)),
+        int(o.stride(1)),
+        g_s0,
+        g_s1,
+        int(weight.stride(0)),
+        int(weight.stride(1)),
+        r_s0,
+        r_s1,
+        r_s2,
+        int(out.stride(0)),
+        int(out.stride(1)),
+        int(out.stride(2)),
+        grid_n,
+        grid_x,
+        stream,
     )
-    compiled(*args)
     return out

@@ -13,7 +13,7 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 import torch
 
-from src.kernels._cute_common import DTYPE_FP32, ceil_div, current_cu_stream, dtype_code, get_compiled
+from src.kernels._cute_common import DTYPE_FP32, ceil_div, dtype_code, launch_compiled, raw_cuda_stream
 from src.kernels._cute_dsl_primitives import (
     f32_as_i32,
     f32_to_tf32_bits,
@@ -21,6 +21,7 @@ from src.kernels._cute_dsl_primitives import (
     ld_elem_f32,
     ld_global_f32,
     ld_global_v4_b32,
+    ld_shared_b32,
     ld_shared_f32,
     ld_shared_i64,
     ld_shared_v4_b32,
@@ -30,6 +31,7 @@ from src.kernels._cute_dsl_primitives import (
     st_elem_f32,
     st_global_b32,
     st_global_v4_b32,
+    st_shared_b32,
     st_shared_f32,
     st_shared_i64,
     st_shared_v4_b32,
@@ -46,7 +48,8 @@ _HDR_WORDS = 256  # sXPtr[64](512B) + sOPtr[64](512B) = 1,024 B
 _SX_STRIDE = 36  # 64 x 36 = 2304 floats (padding removes shared bank conflicts)
 _SW_STRIDE_TF32 = 36  # 16 x 36 = 576 floats ([n_loc, k_loc])
 _SW_STRIDE_IEEE = 20  # 32 x 20 = 640 floats ([k_loc, n_loc], 16B aligned per row for v4 loads)
-_SMEM_WORDS = _HDR_WORDS + _BM * _SX_STRIDE + _BK * _SW_STRIDE_IEEE  # 3,200 words (12,800 B <= 101,376 B)
+_STAGE_WORDS = _BM * _SX_STRIDE + _BK * _SW_STRIDE_IEEE  # 2,944 words (11,776 B)
+_SMEM_WORDS = _HDR_WORDS + 2 * _STAGE_WORDS  # 6,144 words (24,576 B <= 101,376 B)
 
 
 def _make_proj_smem(words: int):
@@ -182,6 +185,10 @@ class _ProjectionKernel:
 
         for k_blk in cutlass.range(k_tiles, unroll=1):
             k0 = k_blk * _BK
+            stage = k_blk & 1
+            stage_byte_off = stage * (_STAGE_WORDS * 4)
+            sx_cur = sx_u32 + stage_byte_off
+            sw_cur = sw_u32 + stage_byte_off
 
             # Load X tile [64, 32] into shared memory via precomputed row pointers
             if cutlass.const_expr(self.vec_x and (self.x_dt == DTYPE_FP32)):
@@ -198,7 +205,12 @@ class _ProjectionKernel:
                     if m < M and k < K:
                         row_x = ld_shared_i64(sx_ptr_u32 + mr * 8)
                         w0, w1, w2, w3 = ld_global_v4_b32(row_x + cutlass.Int64(k) * cutlass.Int64(4))
-                    st_shared_v4_b32(sx_u32 + (mr * _SX_STRIDE + mk) * 4, w0, w1, w2, w3)
+                        if cutlass.const_expr(self.allow_tf32):
+                            w0 = f32_to_tf32_bits(i32_as_f32(w0))
+                            w1 = f32_to_tf32_bits(i32_as_f32(w1))
+                            w2 = f32_to_tf32_bits(i32_as_f32(w2))
+                            w3 = f32_to_tf32_bits(i32_as_f32(w3))
+                    st_shared_v4_b32(sx_cur + (mr * _SX_STRIDE + mk) * 4, w0, w1, w2, w3)
             elif cutlass.const_expr(self.vec_x):
                 for it in cutlass.range_constexpr(2):
                     chunk = tidx + it * _THREADS
@@ -206,14 +218,14 @@ class _ProjectionKernel:
                     mk = (chunk & 3) * 8
                     m = m0 + mr
                     k = k0 + mk
-                    v0 = cutlass.Float32(0.0)
-                    v1 = cutlass.Float32(0.0)
-                    v2 = cutlass.Float32(0.0)
-                    v3 = cutlass.Float32(0.0)
-                    v4 = cutlass.Float32(0.0)
-                    v5 = cutlass.Float32(0.0)
-                    v6 = cutlass.Float32(0.0)
-                    v7 = cutlass.Float32(0.0)
+                    x0 = cutlass.Int32(0)
+                    x1 = cutlass.Int32(0)
+                    x2 = cutlass.Int32(0)
+                    x3 = cutlass.Int32(0)
+                    x4 = cutlass.Int32(0)
+                    x5 = cutlass.Int32(0)
+                    x6 = cutlass.Int32(0)
+                    x7 = cutlass.Int32(0)
                     if m < M and k < K:
                         row_x = ld_shared_i64(sx_ptr_u32 + mr * 8)
                         p0, p1, p2, p3 = ld_global_v4_b32(row_x + cutlass.Int64(k) * cutlass.Int64(2))
@@ -221,14 +233,18 @@ class _ProjectionKernel:
                         v2, v3 = unpack_halfx2_f32(p1, self.x_dt)
                         v4, v5 = unpack_halfx2_f32(p2, self.x_dt)
                         v6, v7 = unpack_halfx2_f32(p3, self.x_dt)
-                    st_shared_v4_b32(
-                        sx_u32 + (mr * _SX_STRIDE + mk) * 4,
-                        f32_as_i32(v0), f32_as_i32(v1), f32_as_i32(v2), f32_as_i32(v3),
-                    )
-                    st_shared_v4_b32(
-                        sx_u32 + (mr * _SX_STRIDE + mk + 4) * 4,
-                        f32_as_i32(v4), f32_as_i32(v5), f32_as_i32(v6), f32_as_i32(v7),
-                    )
+                        if cutlass.const_expr(self.allow_tf32):
+                            x0, x1 = f32_to_tf32_bits(v0), f32_to_tf32_bits(v1)
+                            x2, x3 = f32_to_tf32_bits(v2), f32_to_tf32_bits(v3)
+                            x4, x5 = f32_to_tf32_bits(v4), f32_to_tf32_bits(v5)
+                            x6, x7 = f32_to_tf32_bits(v6), f32_to_tf32_bits(v7)
+                        else:
+                            x0, x1 = f32_as_i32(v0), f32_as_i32(v1)
+                            x2, x3 = f32_as_i32(v2), f32_as_i32(v3)
+                            x4, x5 = f32_as_i32(v4), f32_as_i32(v5)
+                            x6, x7 = f32_as_i32(v6), f32_as_i32(v7)
+                    st_shared_v4_b32(sx_cur + (mr * _SX_STRIDE + mk) * 4, x0, x1, x2, x3)
+                    st_shared_v4_b32(sx_cur + (mr * _SX_STRIDE + mk + 4) * 4, x4, x5, x6, x7)
             else:
                 for it in cutlass.range_constexpr(16):
                     flat = tidx + it * _THREADS
@@ -243,7 +259,10 @@ class _ProjectionKernel:
                             row_x + cutlass.Int64(k) * x_s2 * cutlass.Int64(self.x_elem_bytes),
                             self.x_dt,
                         )
-                    st_shared_f32(sx_u32 + (mr * _SX_STRIDE + mk) * 4, val)
+                    if cutlass.const_expr(self.allow_tf32):
+                        st_shared_b32(sx_cur + (mr * _SX_STRIDE + mk) * 4, f32_to_tf32_bits(val))
+                    else:
+                        st_shared_f32(sx_cur + (mr * _SX_STRIDE + mk) * 4, val)
 
             # Load W[k, n] tile [32, 16] into shared memory
             if cutlass.const_expr(self.vec_w):
@@ -260,12 +279,12 @@ class _ProjectionKernel:
                         w_ptr + (cutlass.Int64(k) * w_s0 + cutlass.Int64(n)) * cutlass.Int64(4)
                     )
                 if cutlass.const_expr(self.allow_tf32):
-                    st_shared_f32(sw_u32 + ((nr + 0) * _SW_STRIDE_TF32 + nk) * 4, i32_as_f32(w0_i))
-                    st_shared_f32(sw_u32 + ((nr + 1) * _SW_STRIDE_TF32 + nk) * 4, i32_as_f32(w1_i))
-                    st_shared_f32(sw_u32 + ((nr + 2) * _SW_STRIDE_TF32 + nk) * 4, i32_as_f32(w2_i))
-                    st_shared_f32(sw_u32 + ((nr + 3) * _SW_STRIDE_TF32 + nk) * 4, i32_as_f32(w3_i))
+                    st_shared_b32(sw_cur + ((nr + 0) * _SW_STRIDE_TF32 + nk) * 4, f32_to_tf32_bits(i32_as_f32(w0_i)))
+                    st_shared_b32(sw_cur + ((nr + 1) * _SW_STRIDE_TF32 + nk) * 4, f32_to_tf32_bits(i32_as_f32(w1_i)))
+                    st_shared_b32(sw_cur + ((nr + 2) * _SW_STRIDE_TF32 + nk) * 4, f32_to_tf32_bits(i32_as_f32(w2_i)))
+                    st_shared_b32(sw_cur + ((nr + 3) * _SW_STRIDE_TF32 + nk) * 4, f32_to_tf32_bits(i32_as_f32(w3_i)))
                 else:
-                    st_shared_v4_b32(sw_u32 + (nk * _SW_STRIDE_IEEE + nr) * 4, w0_i, w1_i, w2_i, w3_i)
+                    st_shared_v4_b32(sw_cur + (nk * _SW_STRIDE_IEEE + nr) * 4, w0_i, w1_i, w2_i, w3_i)
             else:
                 for it in cutlass.range_constexpr(4):
                     flat = tidx + it * _THREADS
@@ -278,29 +297,29 @@ class _ProjectionKernel:
                         w_lptr = w_ptr + (cutlass.Int64(k) * w_s0 + cutlass.Int64(n) * w_s1) * cutlass.Int64(4)
                         val = ld_global_f32(w_lptr)
                     if cutlass.const_expr(self.allow_tf32):
-                        st_shared_f32(sw_u32 + (nr * _SW_STRIDE_TF32 + nk) * 4, val)
+                        st_shared_b32(sw_cur + (nr * _SW_STRIDE_TF32 + nk) * 4, f32_to_tf32_bits(val))
                     else:
-                        st_shared_f32(sw_u32 + (nk * _SW_STRIDE_IEEE + nr) * 4, val)
+                        st_shared_f32(sw_cur + (nk * _SW_STRIDE_IEEE + nr) * 4, val)
 
             cute.arch.sync_threads()
 
             if cutlass.const_expr(self.allow_tf32):
                 k_gid = lane >> 2
                 k_tid = lane & 3
-                sx_w = sx_u32 + (warp * 16 * _SX_STRIDE) * 4
+                sx_w = sx_cur + (warp * 16 * _SX_STRIDE) * 4
                 for kk_idx in cutlass.range_constexpr(4):
                     kk = kk_idx * 8
                     r0_off = (k_gid * _SX_STRIDE + kk + k_tid) * 4
                     r1_off = ((k_gid + 8) * _SX_STRIDE + kk + k_tid) * 4
-                    a0 = f32_to_tf32_bits(ld_shared_f32(sx_w + r0_off))
-                    a1 = f32_to_tf32_bits(ld_shared_f32(sx_w + r1_off))
-                    a2 = f32_to_tf32_bits(ld_shared_f32(sx_w + r0_off + 16))
-                    a3 = f32_to_tf32_bits(ld_shared_f32(sx_w + r1_off + 16))
+                    a0 = ld_shared_b32(sx_w + r0_off)
+                    a1 = ld_shared_b32(sx_w + r1_off)
+                    a2 = ld_shared_b32(sx_w + r0_off + 16)
+                    a3 = ld_shared_b32(sx_w + r1_off + 16)
                     for k_j in cutlass.range_constexpr(2):
                         n_off = k_j * 8
                         w0_off = ((n_off + k_gid) * _SW_STRIDE_TF32 + kk + k_tid) * 4
-                        b0 = f32_to_tf32_bits(ld_shared_f32(sw_u32 + w0_off))
-                        b1 = f32_to_tf32_bits(ld_shared_f32(sw_u32 + w0_off + 16))
+                        b0 = ld_shared_b32(sw_cur + w0_off)
+                        b1 = ld_shared_b32(sw_cur + w0_off + 16)
                         k_base = k_j * 4
                         d0, d1, d2, d3 = mma_m16n8k8_tf32_f32(
                             a0,
@@ -324,9 +343,9 @@ class _ProjectionKernel:
                 k_col_base = k_tc * 4
                 r_lo_loc = warp * 16 + k_tr
                 r_hi_loc = r_lo_loc + 8
-                sx_lo = sx_u32 + (r_lo_loc * _SX_STRIDE) * 4
-                sx_hi = sx_u32 + (r_hi_loc * _SX_STRIDE) * 4
-                sw_c = sw_u32 + k_col_base * 4
+                sx_lo = sx_cur + (r_lo_loc * _SX_STRIDE) * 4
+                sx_hi = sx_cur + (r_hi_loc * _SX_STRIDE) * 4
+                sw_c = sw_cur + k_col_base * 4
                 for kk in cutlass.range_constexpr(_BK):
                     a_lo = ld_shared_f32(sx_lo + kk * 4)
                     a_hi = ld_shared_f32(sx_hi + kk * 4)
@@ -343,8 +362,6 @@ class _ProjectionKernel:
                     acc[5] = acc[5] + a_hi * b1
                     acc[6] = acc[6] + a_hi * b2
                     acc[7] = acc[7] + a_hi * b3
-
-            cute.arch.sync_threads()
 
         if cutlass.const_expr(self.allow_tf32):
             gid = lane >> 2
@@ -493,33 +510,30 @@ def project(
     grid_m = ceil_div(M, _BM)
     grid_n = ceil_div(Nout, _BN)
     grid_x = grid_m * grid_n
-    stream = current_cu_stream(out.device)
+    stream = raw_cuda_stream(out.device)
 
-    args = (
-        cutlass.Int64(x.data_ptr()),
-        cutlass.Int64(w_f32.data_ptr()),
-        cutlass.Int64(out.data_ptr()),
-        cutlass.Int32(M),
-        cutlass.Int32(B),
-        cutlass.Int32(K),
-        cutlass.Int32(Nout),
-        cutlass.Int64(xs[0]),
-        cutlass.Int64(xs[1]),
-        cutlass.Int64(xs[2]),
-        cutlass.Int64(ws[0]),
-        cutlass.Int64(ws[1]),
-        cutlass.Int64(os[0]),
-        cutlass.Int64(os[1]),
-        cutlass.Int64(os[2]),
-        cutlass.Int32(grid_n),
-        cutlass.Int32(grid_x),
-        stream,
-    )
-    compiled = get_compiled(
+    launch_compiled(
         _COMPILED_PROJ,
         key,
         lambda: _ProjectionKernel(use_tf32, x_dt, out_dt, vec_x, vec_w, vec_out),
-        *args,
+        "qqqiiiiqqqqqqqqiiQ",
+        x.data_ptr(),
+        w_f32.data_ptr(),
+        out.data_ptr(),
+        M,
+        B,
+        K,
+        Nout,
+        int(xs[0]),
+        int(xs[1]),
+        int(xs[2]),
+        int(ws[0]),
+        int(ws[1]),
+        int(os[0]),
+        int(os[1]),
+        int(os[2]),
+        grid_n,
+        grid_x,
+        stream,
     )
-    compiled(*args)
     return out
