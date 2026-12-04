@@ -1774,16 +1774,15 @@ class _PackedBiasFwd32Kernel:
                             for dd in cutlass.range(D, unroll=1):
                                 ql = ld_shared_f32(sq_w + (gid * self.d_stride + dd) * 4)
                                 qh = ld_shared_f32(sq_w + ((gid + 8) * self.d_stride + dd) * 4)
-                                for kj in cutlass.range_constexpr(4):
-                                    k_loc0 = kj * 8 + 2 * tid
-                                    k_loc1 = k_loc0 + 1
-                                    base = kj * 4
-                                    kl = ld_shared_f32(skv_u32 + (k_loc0 * self.d_stride + dd) * 4)
-                                    kh = ld_shared_f32(skv_u32 + (k_loc1 * self.d_stride + dd) * 4)
-                                    scores[base + 0] = scores[base + 0] + ql * kl
-                                    scores[base + 1] = scores[base + 1] + ql * kh
-                                    scores[base + 2] = scores[base + 2] + qh * kl
-                                    scores[base + 3] = scores[base + 3] + qh * kh
+                                for kj_q in cutlass.range_constexpr(4):
+                                    qk_loc0 = kj_q * 8 + 2 * tid
+                                    qk_loc1 = qk_loc0 + 1
+                                    kl = ld_shared_f32(skv_u32 + (qk_loc0 * self.d_stride + dd) * 4)
+                                    kh = ld_shared_f32(skv_u32 + (qk_loc1 * self.d_stride + dd) * 4)
+                                    scores[kj_q * 4 + 0] = scores[kj_q * 4 + 0] + ql * kl
+                                    scores[kj_q * 4 + 1] = scores[kj_q * 4 + 1] + ql * kh
+                                    scores[kj_q * 4 + 2] = scores[kj_q * 4 + 2] + qh * kl
+                                    scores[kj_q * 4 + 3] = scores[kj_q * 4 + 3] + qh * kh
 
                         cute.arch.sync_threads()
 
@@ -1967,18 +1966,17 @@ class _PackedBiasFwd32Kernel:
                                     w_lo1 = shfl_idx_f32(p01, src_lane)
                                     w_hi0 = shfl_idx_f32(p10, src_lane)
                                     w_hi1 = shfl_idx_f32(p11, src_lane)
-                                    for dj in cutlass.range_constexpr(d_n8):
-                                        d0 = dj * 8 + 2 * tid
-                                        d1 = d0 + 1
-                                        db = acc_base + dj * 4
-                                        v00 = ld_shared_f32(skv_u32 + (kk0 * self.v_stride_ieee + d0) * 4)
-                                        v01 = ld_shared_f32(skv_u32 + (kk0 * self.v_stride_ieee + d1) * 4)
-                                        v10 = ld_shared_f32(skv_u32 + (kk1 * self.v_stride_ieee + d0) * 4)
-                                        v11 = ld_shared_f32(skv_u32 + (kk1 * self.v_stride_ieee + d1) * 4)
-                                        acc_o[db + 0] = acc_o[db + 0] + w_lo0 * v00 + w_lo1 * v10
-                                        acc_o[db + 1] = acc_o[db + 1] + w_lo0 * v01 + w_lo1 * v11
-                                        acc_o[db + 2] = acc_o[db + 2] + w_hi0 * v00 + w_hi1 * v10
-                                        acc_o[db + 3] = acc_o[db + 3] + w_hi0 * v01 + w_hi1 * v11
+                                    for dj_v in cutlass.range_constexpr(d_n8):
+                                        d0_v = dj_v * 8 + 2 * tid
+                                        d1_v = d0_v + 1
+                                        v00 = ld_shared_f32(skv_u32 + (kk0 * self.v_stride_ieee + d0_v) * 4)
+                                        v01 = ld_shared_f32(skv_u32 + (kk0 * self.v_stride_ieee + d1_v) * 4)
+                                        v10 = ld_shared_f32(skv_u32 + (kk1 * self.v_stride_ieee + d0_v) * 4)
+                                        v11 = ld_shared_f32(skv_u32 + (kk1 * self.v_stride_ieee + d1_v) * 4)
+                                        acc_o[acc_base + dj_v * 4 + 0] = acc_o[acc_base + dj_v * 4 + 0] + w_lo0 * v00 + w_lo1 * v10
+                                        acc_o[acc_base + dj_v * 4 + 1] = acc_o[acc_base + dj_v * 4 + 1] + w_lo0 * v01 + w_lo1 * v11
+                                        acc_o[acc_base + dj_v * 4 + 2] = acc_o[acc_base + dj_v * 4 + 2] + w_hi0 * v00 + w_hi1 * v10
+                                        acc_o[acc_base + dj_v * 4 + 3] = acc_o[acc_base + dj_v * 4 + 3] + w_hi0 * v01 + w_hi1 * v11
 
                         cute.arch.sync_threads()
 

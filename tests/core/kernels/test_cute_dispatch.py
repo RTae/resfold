@@ -508,3 +508,95 @@ def test_cute_kernel_launcher_arg_counts_match_signatures() -> None:
     assert ("_flash_cute.py", "_FlashFwd16Kernel") in checked
     assert ("_flash_cute.py", "_FlashFwd32Kernel") in checked
     assert ("_linear_cute.py", "_LnLinearKernel") in checked
+
+
+def _stmt_assigned_names(nodes: list[ast.stmt]) -> set[str]:
+    out: set[str] = set()
+    for n in ast.walk(ast.Module(body=list(nodes), type_ignores=[])):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            out.add(n.id)
+    return out
+
+
+def _stmt_all_names(nodes: list[ast.stmt]) -> set[str]:
+    out: set[str] = set()
+    for n in ast.walk(ast.Module(body=list(nodes), type_ignores=[])):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+    return out
+
+
+def _is_dynamic_for(node: ast.stmt) -> bool:
+    if not isinstance(node, ast.For):
+        return False
+    it = node.iter
+    return not (isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) and it.func.attr == "range_constexpr")
+
+
+def _is_dynamic_if(node: ast.stmt) -> bool:
+    if not isinstance(node, ast.If):
+        return False
+    t = node.test
+    return not (isinstance(t, ast.Call) and isinstance(t.func, ast.Attribute) and t.func.attr == "const_expr")
+
+
+def _check_dynamic_scf_stmts(
+    stmts: list[ast.stmt],
+    defined_before: set[str],
+    after_stmts: list[ast.stmt],
+    filename: str,
+    fn_name: str,
+) -> None:
+    defined = set(defined_before)
+    for idx, stmt in enumerate(stmts):
+        rest = list(stmts[idx + 1 :]) + list(after_stmts)
+        rest_names = _stmt_all_names(rest)
+        if _is_dynamic_for(stmt):
+            assert isinstance(stmt, ast.For)
+            target_names = _stmt_assigned_names([ast.Assign(targets=[stmt.target], value=ast.Constant(0))])
+            assigned_inside = _stmt_assigned_names(stmt.body) | target_names
+            leaked = (assigned_inside - defined) & rest_names
+            assert not leaked, f"{filename}:{stmt.lineno} ({fn_name}): leaked vars {sorted(leaked)}"
+            _check_dynamic_scf_stmts(stmt.body, defined | target_names, rest, filename, fn_name)
+        elif isinstance(stmt, ast.For):
+            target_names = _stmt_assigned_names([ast.Assign(targets=[stmt.target], value=ast.Constant(0))])
+            _check_dynamic_scf_stmts(stmt.body, defined | target_names, rest, filename, fn_name)
+            defined |= _stmt_assigned_names(stmt.body) | target_names
+        elif _is_dynamic_if(stmt):
+            assert isinstance(stmt, ast.If)
+            assigned_inside = _stmt_assigned_names(stmt.body) | _stmt_assigned_names(stmt.orelse)
+            leaked = (assigned_inside - defined) & rest_names
+            assert not leaked, f"{filename}:{stmt.lineno} ({fn_name}): leaked vars {sorted(leaked)}"
+            _check_dynamic_scf_stmts(stmt.body, defined, rest, filename, fn_name)
+            _check_dynamic_scf_stmts(stmt.orelse, defined, rest, filename, fn_name)
+        elif isinstance(stmt, ast.If):
+            _check_dynamic_scf_stmts(stmt.body, defined, rest, filename, fn_name)
+            _check_dynamic_scf_stmts(stmt.orelse, defined, rest, filename, fn_name)
+            defined |= _stmt_assigned_names(stmt.body) | _stmt_assigned_names(stmt.orelse)
+        else:
+            defined |= _stmt_assigned_names([stmt])
+
+
+def test_cute_dynamic_scf_regions_do_not_leak_uninitialized_vars() -> None:
+    """Verify dynamic ``for`` and ``if`` regions in ``_*_cute.py`` do not leak uninitialized locals later."""
+    audited = 0
+    for name in sorted(EXPECTED_SYMBOLS):
+        path = KERNELS_DIR / name
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "kernel":
+                        params = {a.arg for a in item.args.args}
+                        _check_dynamic_scf_stmts(item.body, params, [], name, f"{node.name}.{item.name}")
+                        audited += 1
+            elif isinstance(node, ast.FunctionDef):
+                is_cute = any(
+                    isinstance(dec, ast.Attribute) and dec.attr in ("jit", "kernel")
+                    for dec in node.decorator_list
+                )
+                if is_cute:
+                    params = {a.arg for a in node.args.args}
+                    _check_dynamic_scf_stmts(node.body, params, [], name, node.name)
+                    audited += 1
+    assert audited >= 15
