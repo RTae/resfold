@@ -77,6 +77,7 @@ To measure the lowest diffusion bit-width on AlphaFold 3 that preserves TM-score
 | `accuracy/` | Structure and ligand scorers, official baseline runner, numerical comparators, target tables | [accuracy/README.md](accuracy/README.md) |
 | `kernels/` | Host-device band copy timing and shared CUDA timing helpers | [kernels/README.md](kernels/README.md) |
 | `figures/` | `figures4papers` style rules and plotting scripts | [figures/README.md](figures/README.md) |
+| `result-data/` | Audited benchmark result tables (JSON/CSV) backing paper figures | [figures/README.md](figures/README.md) |
 
 ## Test
 

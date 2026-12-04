@@ -23,6 +23,12 @@ To render multi-length benchmark speed, peak memory, and E2E accuracy figures fr
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_resfold_benchmark.py --summary OUT_DIR/summary/benchmark_summary.json --official-summary BASELINE_DIR/summary/baseline_summary.json --out-dir OUT_DIR/figures
 ```
 
+To render the audited five-model official baseline summary across the nine real assemblies on RTX PRO 6000 using [plot_official_baselines.py](plot_official_baselines.py):
+
+```bash
+MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_official_baselines.py --data benchmarks/result-data/official_baselines_pro6000_9real.json --out-dir OUT_DIR
+```
+
 To plot 2D pair-table and diffusion outlier maps with [plot_pair_zl_outlier.py](plot_pair_zl_outlier.py), pass explicit JSON inputs and `--option-a` or `--option-b`:
 
 ```bash
