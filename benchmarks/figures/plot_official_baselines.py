@@ -1,8 +1,14 @@
 """Plot audited 5-model official baselines on fuse3 RTX PRO 6000 (9 real assemblies).
 
 Reads ``benchmarks/result-data/official_baselines_pro6000_9real.json`` and writes
-``fig-official-baselines-pro6000.png`` (300 dpi with header and footnotes) plus
-header-free ``fig-official-baselines-pro6000.pdf`` using ``figstyle.py``.
+five focused ``figures4papers`` PNG (300 dpi with header and footnotes) and
+header-free PDF figures using ``figstyle.py``:
+
+- ``fig-official-baselines-ceilings``
+- ``fig-official-baselines-memory``
+- ``fig-official-baselines-time``
+- ``fig-official-baselines-accuracy``
+- ``fig-official-baselines-pareto``
 """
 
 from __future__ import annotations
@@ -20,41 +26,58 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import figstyle as fs  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
-from matplotlib.patches import Patch  # noqa: E402
+from matplotlib.patches import Patch, Rectangle  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_DATA = REPO / "benchmarks" / "result-data" / "official_baselines_pro6000_9real.json"
-STEM = "fig-official-baselines-pro6000"
-TITLE = "Official five-model baselines on RTX PRO 6000"
+STEMS: tuple[str, ...] = (
+    "fig-official-baselines-ceilings",
+    "fig-official-baselines-memory",
+    "fig-official-baselines-time",
+    "fig-official-baselines-accuracy",
+    "fig-official-baselines-pareto",
+)
+TITLES: dict[str, str] = {
+    "fig-official-baselines-ceilings": "Official five-model length ceiling map (2k to 32k)",
+    "fig-official-baselines-memory": "Official five-model peak GPU memory",
+    "fig-official-baselines-time": "Official five-model cold end-to-end time",
+    "fig-official-baselines-accuracy": "Official five-model fold accuracy (global vs. local)",
+    "fig-official-baselines-pareto": "Official baselines: runtime vs. fold accuracy",
+}
 
 MODELS: tuple[dict[str, Any], ...] = (
     {
         "key": "af3",
         "label": "Official AF3 (BF16, 10 rec.)",
+        "short": "Official AF3\n(BF16, 10 rec.)",
         "color": fs.PALETTE["red_strong"],
         "is_xla": True,
     },
     {
         "key": "boltz2",
         "label": "Native Boltz-2 (bf16-mixed)",
+        "short": "Native Boltz-2\n(bf16-mixed)",
         "color": fs.PALETTE["blue_main"],
         "is_xla": False,
     },
     {
         "key": "bioir_boltz2",
         "label": "BioIR Boltz-2 (bf16-mixed)",
+        "short": "BioIR Boltz-2\n(bf16-mixed)",
         "color": fs.PALETTE["blue_secondary"],
         "is_xla": False,
     },
     {
         "key": "openfold3",
         "label": "Native OpenFold3 (32-true)",
+        "short": "Native OpenFold3\n(32-true)",
         "color": fs.PALETTE["green_4"],
         "is_xla": False,
     },
     {
         "key": "bioir_openfold3",
         "label": "BioIR OpenFold3 (bf16-mixed)",
+        "short": "BioIR OpenFold3\n(bf16-mixed)",
         "color": fs.PALETTE["teal"],
         "is_xla": False,
     },
@@ -71,9 +94,17 @@ def _index_rows(doc: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
     return {(str(r["target"]), str(r["model"])): r for r in doc["rows"]}
 
 
-def _short_gpu(name: str) -> str:
-    s = name.strip().removeprefix("NVIDIA ").removesuffix(" Server Edition")
-    return s
+def _subtitle(doc: dict[str, Any]) -> str:
+    prov = doc["provenance"]
+    hw = prov["hardware"]
+    wl = prov["workload"]
+    rec = wl["recycles"]
+    usable_vram = float(hw["usable_vram_gib"])
+    return (
+        f"{hw['node']} RTX PRO 6000 ({usable_vram:.1f} GiB usable) · "
+        f"Seed {wl['seed']}, {wl['samples']}x{wl['steps']} steps, cold · "
+        f"AF3 {rec['af3']} / others {rec['boltz2']} rec."
+    )
 
 
 def _print_audited_summary(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]]) -> None:
@@ -100,92 +131,141 @@ def _print_audited_summary(doc: dict[str, Any], by_tm: dict[tuple[str, str], dic
                 f"  {t_key:8s} ({r['tokens']}) {m_key:15s} status={st:4s} {mem:26s} "
                 f"cold={cold:7s} tm={tm} lddt={lddt} rmsd={rmsd}"
             )
-    b2_2k = by_tm[("2k_30gd", "boltz2")]["cold_s"]
-    bb2_2k = by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"]
-    of3_2k = by_tm[("2k_30gd", "openfold3")]["cold_s"]
-    bof3_2k = by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"]
+    b2_2k_mem = float(by_tm[("2k_30gd", "boltz2")]["peak_allocated_gib"])
+    bb2_2k_mem = float(by_tm[("2k_30gd", "bioir_boltz2")]["peak_allocated_gib"])
+    of3_2k_mem = float(by_tm[("2k_30gd", "openfold3")]["peak_allocated_gib"])
+    bof3_2k_mem = float(by_tm[("2k_30gd", "bioir_openfold3")]["peak_allocated_gib"])
+    b2_2k = float(by_tm[("2k_30gd", "boltz2")]["cold_s"])
+    bb2_2k = float(by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"])
+    of3_2k = float(by_tm[("2k_30gd", "openfold3")]["cold_s"])
+    bof3_2k = float(by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"])
+    print(f"  BioIR Boltz-2 2k alloc reduction vs Native Boltz-2: {(1.0 - bb2_2k_mem / b2_2k_mem) * 100:.1f}%")
+    print(f"  BioIR OpenFold3 2k alloc reduction vs Native OpenFold3: {(1.0 - bof3_2k_mem / of3_2k_mem) * 100:.1f}%")
     print(f"  BioIR Boltz-2 2k speedup vs Native Boltz-2: {b2_2k / bb2_2k:.2f}x")
     print(f"  BioIR OpenFold3 2k speedup vs Native OpenFold3 (bf16 vs 32-true): {of3_2k / bof3_2k:.2f}x")
 
 
-def draw(doc: dict[str, Any], out_dir: Path) -> list[Path]:
-    """Render the four-panel official baselines figure in ``figures4papers`` style."""
-    fs.apply()
-    by_tm = _index_rows(doc)
-    _print_audited_summary(doc, by_tm)
+def _draw_ceilings(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
+    stem = "fig-official-baselines-ceilings"
+    targets = doc["targets"]
+    ceilings = doc["ceilings"]
+    usable_vram = float(doc["provenance"]["hardware"]["usable_vram_gib"])
 
-    prov = doc["provenance"]
-    hw = prov["hardware"]
-    wl = prov["workload"]
-    rec = wl["recycles"]
-    usable_vram = float(hw["usable_vram_gib"])
-
-    subtitle = (
-        f"{hw['node']} {_short_gpu(hw['gpu_name'])} 96 GiB ({usable_vram:.2f} GiB usable, {hw['pci_bus_id']}) · "
-        f"Seed {wl['seed']}, {wl['samples']} samples, {wl['steps']} steps, cold run · AF3 {rec['af3']} / others {rec['boltz2']} recycles"
-    )
-
-    fig, axes = plt.subplots(2, 2, figsize=(15.6, 11.2))
-    ax_mem, ax_time = axes[0, 0], axes[0, 1]
-    ax_tm, ax_lddt = axes[1, 0], axes[1, 1]
-
-    fs.header(fig, TITLE, subtitle)
+    fig, ax = plt.subplots(figsize=(13.6, 6.0))
+    fs.header(fig, TITLES[stem], _subtitle(doc))
     fs.footnote(
         fig,
-        "*Official AF3 reports XLA peak_bytes_in_use (hatched white/red); PyTorch models report allocated (solid) and reserved (cap). Never ratio XLA to PyTorch.",
-        "Ceilings [fit, OOM): Native Boltz-2 & Native OpenFold3 [2,248, 3,802); Official AF3, BioIR Boltz-2, & BioIR OpenFold3 [3,802, 8,256). 12k–32k skipped after OOM.",
+        f"*AF3 reports XLA peak_bytes_in_use; PyTorch reports alloc (fit) & resv (OOM) inside {usable_vram:.2f} GiB usable VRAM.",
+        "Stop-after-OOM ceiling brackets: all 5 baselines fail by 8k_8vb4 (8,256 tokens), leaving 12k to 32k unreachable.",
     )
 
-    # Top legends in two neat single-row tiers to prevent overlap with titles or header.
-    model_handles = [
-        Patch(facecolor=spec["color"], edgecolor="black", linewidth=1.3, label=spec["label"])
-        for spec in MODELS
+    legend_handles = [
+        Patch(facecolor=fs.tint(fs.PALETTE["blue_main"], 0.25), edgecolor=fs.PALETTE["blue_main"], linewidth=1.6, label="Fit (PyTorch alloc GiB)"),
+        Patch(facecolor="white", edgecolor=fs.PALETTE["red_strong"], hatch="///", linewidth=1.6, label="Fit (AF3 XLA in-use*)"),
+        Patch(facecolor=fs.PALETTE["red_1"], edgecolor=fs.PALETTE["red_strong"], linewidth=1.6, label="GPU OOM"),
+        Patch(facecolor="#F2F2F2", edgecolor=fs.PALETTE["neutral"], hatch="...", linewidth=1.2, label="Skipped after OOM"),
     ]
+    fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.54, 0.875), ncol=4, frameon=False, fontsize=12.0, columnspacing=1.8)
+    fig.subplots_adjust(left=0.195, right=0.985, top=0.77, bottom=0.215)
+
+    n_rows = len(MODELS)
+    cell_w = 0.86
+    cell_h = 0.74
+    for r_idx, spec in enumerate(MODELS):
+        y = n_rows - 1 - r_idx
+        m_key = spec["key"]
+        for c_idx, tgt in enumerate(targets):
+            t_key = tgt["target"]
+            row = by_tm[(t_key, m_key)]
+            st = row["status"]
+            x0 = c_idx - cell_w / 2.0
+            y0 = y - cell_h / 2.0
+            if st == "fit":
+                if spec["is_xla"]:
+                    ax.add_patch(Rectangle((x0, y0), cell_w, cell_h, facecolor="white", edgecolor=spec["color"], hatch="///", linewidth=1.8, zorder=2))
+                    label = f"FIT\n{float(row['xla_peak_in_use_gib']):.1f}*"
+                    ax.text(
+                        c_idx,
+                        y,
+                        label,
+                        ha="center",
+                        va="center",
+                        fontsize=9.6,
+                        fontweight="bold",
+                        color=spec["color"],
+                        bbox={"boxstyle": "round,pad=0.10", "facecolor": "white", "edgecolor": "none", "alpha": 0.94},
+                        zorder=4,
+                    )
+                else:
+                    ax.add_patch(Rectangle((x0, y0), cell_w, cell_h, facecolor=fs.tint(spec["color"], 0.22), edgecolor=spec["color"], linewidth=1.8, zorder=2))
+                    label = f"FIT\n{float(row['peak_allocated_gib']):.1f} GiB"
+                    ax.text(c_idx, y, label, ha="center", va="center", fontsize=10.0, fontweight="bold", color=fs.INK, zorder=4)
+            elif st == "oom":
+                ax.add_patch(Rectangle((x0, y0), cell_w, cell_h, facecolor=fs.PALETTE["red_1"], edgecolor=fs.PALETTE["red_strong"], linewidth=1.8, zorder=2))
+                if spec["is_xla"]:
+                    label = "OOM\nXLA pool"
+                else:
+                    label = f"OOM\n{float(row['peak_reserved_gib']):.1f} resv"
+                ax.text(c_idx, y, label, ha="center", va="center", fontsize=9.8, fontweight="bold", color=fs.PALETTE["red_strong"], zorder=4)
+            else:
+                ax.add_patch(Rectangle((x0, y0), cell_w, cell_h, facecolor="#F3F3F3", edgecolor=fs.PALETTE["neutral"], hatch="...", linewidth=1.1, zorder=2))
+                ax.text(c_idx, y, "Skip", ha="center", va="center", fontsize=10.0, color=fs.MUTED, zorder=4)
+
+        bracket = ceilings[m_key]["bracket"]
+        tok_fmt = bracket.replace("[3802, 8256)", "[3,802, 8,256)").replace("[2248, 3802)", "[2,248, 3,802)")
+        ax.text(len(targets) - 0.30, y, tok_fmt, ha="left", va="center", fontsize=11.0, fontweight="bold", color=spec["color"])
+
+    ax.axvline(2.5, color=fs.PALETTE["dark"], ls="--", lw=1.5, ymin=0.04, ymax=0.90, zorder=3)
+    ax.text(1.0, n_rows - 0.36, "Tested fits & OOM wall", ha="center", va="bottom", fontsize=11.2, fontweight="bold", color=fs.INK)
+    ax.text(5.5, n_rows - 0.36, "Skipped after OOM (12k to 32k)", ha="center", va="bottom", fontsize=11.2, color=fs.MUTED)
+    ax.text(len(targets) - 0.30, n_rows - 0.36, "Ceiling [fit, OOM)", ha="left", va="bottom", fontsize=11.2, fontweight="bold", color=fs.INK)
+
+    ax.set_xticks(np.arange(len(targets)))
+    ax.set_xticklabels([f"{t['target']}\n({t['tokens']:,})" for t in targets], fontsize=10.6)
+    ax.set_yticks([n_rows - 1 - i for i in range(n_rows)])
+    ax.set_yticklabels([spec["short"] for spec in MODELS], fontsize=11.2)
+    for tick_label, spec in zip(ax.get_yticklabels(), MODELS, strict=True):
+        tick_label.set_color(spec["color"])
+        tick_label.set_fontweight("bold")
+
+    ax.set_xlim(-0.55, len(targets) + 1.35)
+    ax.set_ylim(-0.55, n_rows - 0.05)
+    ax.spines["left"].set_visible(False)
+    ax.spines["bottom"].set_visible(False)
+    ax.tick_params(axis="both", length=0)
+    return fs.save(fig, out_dir, stem)
+
+
+def _draw_memory(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
+    stem = "fig-official-baselines-memory"
+    usable_vram = float(doc["provenance"]["hardware"]["usable_vram_gib"])
+
+    fig, ax = plt.subplots(figsize=(11.4, 7.0))
+    fs.header(fig, TITLES[stem], _subtitle(doc))
+    fs.footnote(
+        fig,
+        "*AF3 reports XLA peak_bytes_in_use (hatched); PyTorch reports allocated (solid) & reserved (cap).",
+        "Never ratio XLA to PyTorch. Reserved caps near 95 GiB reflect allocator fragmentation.",
+    )
+
+    model_handles = [Patch(facecolor=spec["color"], edgecolor="black", linewidth=1.3, label=spec["label"]) for spec in MODELS]
     enc_handles = [
-        Patch(facecolor=fs.PALETTE["neutral"], edgecolor="black", linewidth=1.3, label="PyTorch allocated (primary)"),
-        Patch(facecolor="white", edgecolor="black", linewidth=1.5, label="PyTorch reserved cap (secondary)"),
-        Patch(facecolor="white", edgecolor=fs.PALETTE["red_strong"], hatch="///", linewidth=1.6, label="AF3 XLA peak_bytes_in_use*"),
+        Patch(facecolor=fs.PALETTE["neutral"], edgecolor="black", linewidth=1.3, label="PyTorch alloc (primary)"),
+        Patch(facecolor="white", edgecolor="black", linewidth=1.5, label="PyTorch reserved cap"),
+        Patch(facecolor="white", edgecolor=fs.PALETTE["red_strong"], hatch="///", linewidth=1.6, label="AF3 XLA in-use*"),
         Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=10, label="GPU OOM"),
     ]
-    fig.legend(
-        handles=model_handles,
-        loc="upper center",
-        bbox_to_anchor=(0.50, 0.902),
-        ncol=5,
-        frameon=False,
-        fontsize=12.5,
-        columnspacing=1.2,
-        handlelength=1.5,
-    )
-    fig.legend(
-        handles=enc_handles,
-        loc="upper center",
-        bbox_to_anchor=(0.50, 0.868),
-        ncol=4,
-        frameon=False,
-        fontsize=11.8,
-        columnspacing=1.5,
-        handlelength=1.5,
-    )
+    fig.legend(handles=model_handles, loc="upper center", bbox_to_anchor=(0.52, 0.865), ncol=3, frameon=False, fontsize=11.4, columnspacing=1.2)
+    fig.legend(handles=enc_handles, loc="upper center", bbox_to_anchor=(0.52, 0.785), ncol=4, frameon=False, fontsize=11.0, columnspacing=1.2)
+    fig.subplots_adjust(left=0.09, right=0.985, top=0.71, bottom=0.22)
 
-    fig.subplots_adjust(left=0.065, right=0.985, top=0.79, bottom=0.125, wspace=0.22, hspace=0.38)
-
+    mem_targets = ("2k_30gd", "4k_10fd", "8k_8vb4")
+    x_mem = np.arange(len(mem_targets), dtype=float)
     bar_w = 0.145
     offsets = (np.arange(len(MODELS)) - 2.0) * (bar_w + 0.012)
 
-    # ---------------- Panel (a): Peak GPU memory & length ceiling ----------------
-    mem_targets = ("2k_30gd", "4k_10fd", "8k_8vb4")
-    x_mem = np.arange(len(mem_targets), dtype=float)
-    ax_mem.axhline(usable_vram, color=fs.PALETTE["dark"], ls="--", lw=1.6, zorder=1)
-    ax_mem.text(
-        x_mem[0] - 0.42,
-        usable_vram + 2.0,
-        f"Usable VRAM ({usable_vram:.1f} GiB)",
-        fontsize=11.0,
-        color=fs.PALETTE["dark"],
-        ha="left",
-        va="bottom",
-    )
+    ax.axhline(usable_vram, color=fs.PALETTE["dark"], ls="--", lw=1.6, zorder=1)
+    ax.text(-0.44, usable_vram + 2.0, f"Usable VRAM ({usable_vram:.1f} GiB)", fontsize=11.0, color=fs.PALETTE["dark"], ha="left", va="bottom")
 
     for t_idx, t_key in enumerate(mem_targets):
         for m_idx, spec in enumerate(MODELS):
@@ -195,168 +275,335 @@ def draw(doc: dict[str, Any], out_dir: Path) -> list[Path]:
             if spec["is_xla"]:
                 if st == "fit":
                     val = float(r["xla_peak_in_use_gib"])
-                    ax_mem.bar(
-                        xp,
-                        val,
-                        width=bar_w,
-                        facecolor="white",
-                        edgecolor=spec["color"],
-                        hatch="///",
-                        linewidth=1.8,
-                        zorder=3,
-                    )
-                    ax_mem.text(
-                        xp,
-                        val + 1.8,
-                        f"{val:.1f}*",
-                        ha="center",
-                        va="bottom",
-                        fontsize=10.5,
-                        fontweight="bold",
-                        color=spec["color"],
-                    )
+                    ax.bar(xp, val, width=bar_w, facecolor="white", edgecolor=spec["color"], hatch="///", linewidth=1.8, zorder=3)
+                    ax.text(xp, val + 1.8, f"{val:.1f}*", ha="center", va="bottom", fontsize=10.8, fontweight="bold", color=spec["color"])
                 elif st == "oom":
-                    ax_mem.scatter([xp], [usable_vram], marker="X", s=95, color=spec["color"], edgecolor="black", lw=0.8, zorder=5)
-                    ax_mem.text(xp, usable_vram + 2.5, "OOM", ha="center", va="bottom", fontsize=10.0, fontweight="bold", color=spec["color"])
+                    ax.scatter([xp], [usable_vram], marker="X", s=100, color=spec["color"], edgecolor="black", lw=0.8, zorder=5)
+                    ax.text(xp, usable_vram + 2.5, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=spec["color"])
             else:
                 if st == "fit":
                     alloc = float(r["peak_allocated_gib"])
                     resv = float(r["peak_reserved_gib"])
-                    ax_mem.bar(xp, resv, width=bar_w, facecolor="none", edgecolor=spec["color"], linewidth=1.6, zorder=2)
-                    ax_mem.bar(xp, alloc, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
-                    txt_y = 0.5 * (alloc + resv) if resv > 80.0 else resv + 1.8
-                    txt_va = "center" if resv > 80.0 else "bottom"
-                    ax_mem.text(
-                        xp,
-                        txt_y,
-                        f"{alloc:.1f}",
-                        ha="center",
-                        va=txt_va,
-                        fontsize=10.5,
-                        color=fs.INK,
-                    )
+                    ax.bar(xp, resv, width=bar_w, facecolor="none", edgecolor=spec["color"], linewidth=1.6, zorder=2)
+                    ax.bar(xp, alloc, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
+                    txt_y = 0.5 * (alloc + resv) if resv > 75.0 else resv + 1.8
+                    txt_va = "center" if resv > 75.0 else "bottom"
+                    ax.text(xp, txt_y, f"{alloc:.1f}", ha="center", va=txt_va, fontsize=10.8, color=fs.INK)
                 elif st == "oom":
                     resv = float(r["peak_reserved_gib"]) if r.get("peak_reserved_gib") is not None else usable_vram
-                    ax_mem.scatter([xp], [resv], marker="X", s=95, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
-                    ax_mem.text(xp, usable_vram + 2.5, "OOM", ha="center", va="bottom", fontsize=10.0, fontweight="bold", color=fs.PALETTE["red_strong"])
+                    ax.scatter([xp], [resv], marker="X", s=100, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
+                    ax.text(xp, usable_vram + 2.5, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=fs.PALETTE["red_strong"])
 
-    # Clean callout noting 12k-32k are all skipped_after_oom.
-    ax_mem.text(
-        0.985,
-        0.48,
-        "12k–32k (12,150–32,880):\nall 5 models OOM by 8k\nand skip larger inputs",
-        transform=ax_mem.transAxes,
-        ha="right",
-        va="top",
-        fontsize=10.6,
-        color=fs.MUTED,
-        bbox={"boxstyle": "round,pad=0.35", "facecolor": "white", "edgecolor": fs.PALETTE["neutral"], "lw": 1.0},
+    b2_alloc = float(by_tm[("2k_30gd", "boltz2")]["peak_allocated_gib"])
+    bb2_alloc = float(by_tm[("2k_30gd", "bioir_boltz2")]["peak_allocated_gib"])
+    bb2_resv = float(by_tm[("2k_30gd", "bioir_boltz2")]["peak_reserved_gib"])
+    of3_alloc = float(by_tm[("2k_30gd", "openfold3")]["peak_allocated_gib"])
+    bof3_alloc = float(by_tm[("2k_30gd", "bioir_openfold3")]["peak_allocated_gib"])
+    bof3_resv = float(by_tm[("2k_30gd", "bioir_openfold3")]["peak_reserved_gib"])
+
+    ax.annotate(
+        f"-{(1.0 - bb2_alloc / b2_alloc) * 100:.1f}%\nalloc",
+        xy=(x_mem[0] + offsets[2], bb2_resv + 10.0),
+        xytext=(x_mem[0] + offsets[2], 78.0),
+        ha="center",
+        va="bottom",
+        fontsize=10.2,
+        fontweight="bold",
+        color=fs.PALETTE["blue_secondary"],
+        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["blue_secondary"], "lw": 1.3},
     )
-    ax_mem.set_xticks(x_mem)
-    ax_mem.set_xticklabels(["2k_30gd\n(2,248)", "4k_10fd\n(3,802)", "8k_8vb4\n(8,256)"])
-    ax_mem.set_ylim(0.0, 120.0)
-    ax_mem.set_xlim(-0.52, len(mem_targets) - 0.48)
-    ax_mem.set_ylabel("Peak GPU memory (GiB)")
-    ax_mem.set_title("(a) Peak memory and length ceiling (all 5 OOM by 8k)", pad=10)
-    fs.light_grid(ax_mem, "y")
+    ax.annotate(
+        f"-{(1.0 - bof3_alloc / of3_alloc) * 100:.1f}%\nalloc",
+        xy=(x_mem[0] + offsets[4], bof3_resv + 10.0),
+        xytext=(x_mem[0] + offsets[4], 78.0),
+        ha="center",
+        va="bottom",
+        fontsize=10.2,
+        fontweight="bold",
+        color=fs.PALETTE["teal"],
+        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["teal"], "lw": 1.3},
+    )
 
-    # ---------------- Panel (b): Cold compute time ----------------
+    ax.set_xticks(x_mem)
+    ax.set_xticklabels(["2k_30gd\n(2,248 tokens)", "4k_10fd\n(3,802 tokens)", "8k_8vb4\n(8,256 tokens)"])
+    ax.set_ylim(0.0, 116.0)
+    ax.set_xlim(-0.50, len(mem_targets) - 0.50)
+    ax.set_ylabel("Peak GPU memory (GiB)")
+    fs.light_grid(ax, "y")
+    return fs.save(fig, out_dir, stem)
+
+
+def _draw_time(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
+    stem = "fig-official-baselines-time"
+    fig, ax = plt.subplots(figsize=(11.2, 6.8))
+    fs.header(fig, TITLES[stem], _subtitle(doc))
+    fs.footnote(
+        fig,
+        "All times are single-run cold durations (repeats=1, includes first-run compile).",
+        "From 2k to 4k (1.69x tokens), cold end-to-end time grows 3.08x to 3.18x across fitting models.",
+    )
+
+    handles = [Patch(facecolor=spec["color"], edgecolor="black", linewidth=1.3, label=spec["label"]) for spec in MODELS]
+    handles.append(Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=10, label="GPU OOM"))
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.52, 0.865), ncol=3, frameon=False, fontsize=11.4, columnspacing=1.2)
+    fig.subplots_adjust(left=0.095, right=0.985, top=0.755, bottom=0.22)
+
     two_targets = ("2k_30gd", "4k_10fd")
     x_two = np.arange(len(two_targets), dtype=float)
+    bar_w = 0.14
+    offsets = (np.arange(len(MODELS)) - 2.0) * (bar_w + 0.015)
 
     for t_idx, t_key in enumerate(two_targets):
         for m_idx, spec in enumerate(MODELS):
-            r = by_tm[(t_key, spec["key"])]
+            m_key = spec["key"]
+            r = by_tm[(t_key, m_key)]
             xp = x_two[t_idx] + offsets[m_idx]
             if r["status"] == "fit":
                 val = float(r["cold_s"])
-                ax_time.bar(xp, val, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
-                ax_time.text(xp, val + 15.0, f"{val:.1f}", ha="center", va="bottom", fontsize=10.5, color=fs.INK)
+                ax.bar(xp, val, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
+                if t_key == "4k_10fd":
+                    val_2k = float(by_tm[("2k_30gd", m_key)]["cold_s"])
+                    lbl = f"{val:.1f}\n({val / val_2k:.2f}× 2k)"
+                else:
+                    lbl = f"{val:.1f}"
+                ax.text(xp, val + 16.0, lbl, ha="center", va="bottom", fontsize=10.6, color=fs.INK)
             else:
-                ax_time.scatter([xp], [28.0], marker="X", s=90, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
-                ax_time.text(xp, 52.0, "OOM", ha="center", va="bottom", fontsize=10.0, fontweight="bold", color=fs.PALETTE["red_strong"])
+                ax.scatter([xp], [32.0], marker="X", s=100, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
+                ax.text(xp, 58.0, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=fs.PALETTE["red_strong"])
 
-    # BioIR paired speedup annotations at 2k_30gd.
     b2_2k = float(by_tm[("2k_30gd", "boltz2")]["cold_s"])
     bb2_2k = float(by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"])
     of3_2k = float(by_tm[("2k_30gd", "openfold3")]["cold_s"])
     bof3_2k = float(by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"])
-    ax_time.annotate(
+    ax.annotate(
         f"{b2_2k / bb2_2k:.2f}× vs B2",
-        xy=(x_two[0] + offsets[2], bb2_2k + 62.0),
-        xytext=(x_two[0] + offsets[2] - 0.05, 515.0),
+        xy=(x_two[0] + offsets[2], bb2_2k + 65.0),
+        xytext=(x_two[0] + offsets[2] - 0.04, 520.0),
         ha="center",
         va="bottom",
-        fontsize=10.8,
+        fontsize=11.0,
         fontweight="bold",
         color=fs.PALETTE["blue_secondary"],
         arrowprops={"arrowstyle": "->", "color": fs.PALETTE["blue_secondary"], "lw": 1.4},
     )
-    ax_time.annotate(
+    ax.annotate(
         f"{of3_2k / bof3_2k:.2f}× vs OF3\n(BF16 / FP32)",
-        xy=(x_two[0] + offsets[4], bof3_2k + 62.0),
-        xytext=(x_two[0] + offsets[4] + 0.02, 665.0),
+        xy=(x_two[0] + offsets[4], bof3_2k + 65.0),
+        xytext=(x_two[0] + offsets[4] + 0.02, 675.0),
         ha="center",
         va="bottom",
-        fontsize=10.5,
+        fontsize=10.8,
         fontweight="bold",
         color=fs.PALETTE["teal"],
         arrowprops={"arrowstyle": "->", "color": fs.PALETTE["teal"], "lw": 1.4},
     )
 
-    ax_time.set_xticks(x_two)
-    ax_time.set_xticklabels(["2k_30gd\n(2,248 tokens)", "4k_10fd\n(3,802 tokens)"])
-    ax_time.set_ylim(0.0, 960.0)
-    ax_time.set_xlim(-0.52, len(two_targets) - 0.48)
-    ax_time.set_ylabel("Cold end-to-end time (s)")
-    ax_time.set_title("(b) Cold compute time (includes compile on run 1)", pad=10)
-    fs.light_grid(ax_time, "y")
+    ax.set_xticks(x_two)
+    ax.set_xticklabels(["2k_30gd\n(2,248 tokens)", "4k_10fd\n(3,802 tokens)"])
+    ax.set_ylim(0.0, 990.0)
+    ax.set_xlim(-0.52, len(two_targets) - 0.48)
+    ax.set_ylabel("Cold end-to-end time (s)")
+    fs.light_grid(ax, "y")
+    return fs.save(fig, out_dir, stem)
 
-    # ---------------- Panel (c): TM-score ----------------
+
+def _draw_accuracy(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
+    stem = "fig-official-baselines-accuracy"
+    fig, (ax_tm, ax_lddt) = plt.subplots(1, 2, figsize=(14.0, 6.6))
+    fs.header(fig, TITLES[stem], _subtitle(doc))
+    fs.footnote(
+        fig,
+        "Top-ranked model out of 5 samples against experimental biological assembly mmCIF (--monlib unset; geometry unscored).",
+        "Official AF3 runs 10 trunk recycles, compared with 3 recycles on all four open-weight models.",
+    )
+
+    handles = [Patch(facecolor=spec["color"], edgecolor="black", linewidth=1.3, label=spec["label"]) for spec in MODELS]
+    handles.append(Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=10, label="GPU OOM"))
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.52, 0.872), ncol=3, frameon=False, fontsize=11.6, columnspacing=1.5)
+    fig.subplots_adjust(left=0.068, right=0.985, top=0.69, bottom=0.22, wspace=0.20)
+
+    two_targets = ("2k_30gd", "4k_10fd")
+    x_two = np.arange(len(two_targets), dtype=float)
+    bar_w = 0.145
+    offsets = (np.arange(len(MODELS)) - 2.0) * (bar_w + 0.012)
+
     for t_idx, t_key in enumerate(two_targets):
         for m_idx, spec in enumerate(MODELS):
             r = by_tm[(t_key, spec["key"])]
             xp = x_two[t_idx] + offsets[m_idx]
             if r["status"] == "fit":
-                val = float(r["tm_score"])
-                ax_tm.bar(xp, val, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
-                ax_tm.text(xp, val + 0.008, f"{val:.3f}", ha="center", va="bottom", fontsize=10.2, color=fs.INK)
-            else:
-                ax_tm.scatter([xp], [0.525], marker="X", s=90, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
-                ax_tm.text(xp, 0.545, "OOM", ha="center", va="bottom", fontsize=10.0, fontweight="bold", color=fs.PALETTE["red_strong"])
-
-    ax_tm.set_xticks(x_two)
-    ax_tm.set_xticklabels(["2k_30gd\n(2,248 tokens)", "4k_10fd\n(3,802 tokens)"])
-    ax_tm.set_ylim(0.50, 1.07)
-    ax_tm.set_xlim(-0.52, len(two_targets) - 0.48)
-    ax_tm.set_ylabel("USalign TM-score (top model)")
-    ax_tm.set_title("(c) Global fold accuracy (TM-score, higher is better)", pad=10)
-    fs.light_grid(ax_tm, "y")
-
-    # ---------------- Panel (d): CA lDDT ----------------
-    for t_idx, t_key in enumerate(two_targets):
-        for m_idx, spec in enumerate(MODELS):
-            r = by_tm[(t_key, spec["key"])]
-            xp = x_two[t_idx] + offsets[m_idx]
-            if r["status"] == "fit":
-                val = float(r["lddt"])
+                tm = float(r["tm_score"])
+                lddt = float(r["lddt"])
                 rmsd = float(r["rmsd"])
-                ax_lddt.bar(xp, val, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
-                ax_lddt.text(xp, val + 0.006, f"{val:.3f}", ha="center", va="bottom", fontsize=10.2, color=fs.INK)
-                ax_lddt.text(xp, val - 0.015, f"{rmsd:.1f}Å", ha="center", va="top", fontsize=9.2, fontweight="bold", color="white")
+                ax_tm.bar(xp, tm, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
+                ax_tm.text(xp, tm + 0.008, f"{tm:.3f}", ha="center", va="bottom", fontsize=10.5, color=fs.INK)
+
+                ax_lddt.bar(xp, lddt, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
+                ax_lddt.text(xp, lddt + 0.006, f"{lddt:.3f}", ha="center", va="bottom", fontsize=10.5, color=fs.INK)
+                ax_lddt.text(xp, lddt - 0.016, f"{rmsd:.1f}Å", ha="center", va="top", fontsize=9.4, fontweight="bold", color="white")
             else:
-                ax_lddt.scatter([xp], [0.672], marker="X", s=90, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
-                ax_lddt.text(xp, 0.688, "OOM", ha="center", va="bottom", fontsize=10.0, fontweight="bold", color=fs.PALETTE["red_strong"])
+                ax_tm.scatter([xp], [0.526], marker="X", s=95, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
+                ax_tm.text(xp, 0.548, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=fs.PALETTE["red_strong"])
 
-    ax_lddt.set_xticks(x_two)
-    ax_lddt.set_xticklabels(["2k_30gd\n(2,248 tokens)", "4k_10fd\n(3,802 tokens)"])
+                ax_lddt.scatter([xp], [0.672], marker="X", s=95, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
+                ax_lddt.text(xp, 0.688, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=fs.PALETTE["red_strong"])
+
+    for ax in (ax_tm, ax_lddt):
+        ax.set_xticks(x_two)
+        ax.set_xticklabels(["2k_30gd\n(2,248 tokens)", "4k_10fd\n(3,802 tokens)"])
+        ax.set_xlim(-0.52, len(two_targets) - 0.48)
+        fs.light_grid(ax, "y")
+
+    ax_tm.set_ylim(0.50, 1.07)
+    ax_tm.set_ylabel("USalign TM-score (top model)")
+    ax_tm.set_title("(a) Global fold accuracy (TM-score, higher is better)", pad=10)
+
     ax_lddt.set_ylim(0.65, 1.02)
-    ax_lddt.set_xlim(-0.52, len(two_targets) - 0.48)
     ax_lddt.set_ylabel("CA lDDT (bar text: CA RMSD in Å)")
-    ax_lddt.set_title("(d) Local accuracy (CA lDDT and RMSD)", pad=10)
-    fs.light_grid(ax_lddt, "y")
+    ax_lddt.set_title("(b) Local accuracy (CA lDDT and RMSD)", pad=10)
+    return fs.save(fig, out_dir, stem)
 
-    return fs.save(fig, out_dir, STEM)
+
+def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
+    stem = "fig-official-baselines-pareto"
+    fig, ax = plt.subplots(figsize=(11.4, 6.8))
+    fs.header(fig, TITLES[stem], _subtitle(doc))
+    fs.footnote(
+        fig,
+        "Filled circles mark 2k_30gd (2,248); hollow diamonds mark 4k_10fd (3,802). Native models OOM at 4k.",
+        "Dashed paths trace 2k to 4k; BioIR accelerates OF3 by 4.63x and Boltz-2 by 3.57x at matching TM-score.",
+    )
+
+    handles = [
+        Line2D([0], [0], marker="o", linestyle="None", markerfacecolor=spec["color"], markeredgecolor="black", markersize=9.5, label=spec["label"])
+        for spec in MODELS
+    ]
+    handles.extend([
+        Line2D([0], [0], marker="o", linestyle="None", markerfacecolor=fs.PALETTE["dark"], markeredgecolor="black", markersize=9.5, label="2k_30gd (2,248)"),
+        Line2D([0], [0], marker="D", linestyle="None", markerfacecolor="white", markeredgecolor=fs.PALETTE["dark"], markeredgewidth=2.0, markersize=8.5, label="4k_10fd (3,802)"),
+    ])
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.52, 0.862), ncol=3, frameon=False, fontsize=11.0, columnspacing=1.1)
+    fig.subplots_adjust(left=0.095, right=0.98, top=0.725, bottom=0.225)
+
+    ax.text(
+        0.02,
+        0.955,
+        "← Faster, higher TM-score ↑",
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        fontsize=11.0,
+        fontweight="bold",
+        color=fs.PALETTE["dark"],
+        bbox={"boxstyle": "round,pad=0.25", "facecolor": "#F7F7F7", "edgecolor": fs.PALETTE["neutral"], "lw": 1.0},
+    )
+
+    offsets_2k = {
+        "af3": (-14, -4, "right", "center"),
+        "boltz2": (12, 8, "left", "bottom"),
+        "bioir_boltz2": (0, 14, "center", "bottom"),
+        "openfold3": (12, 10, "left", "bottom"),
+        "bioir_openfold3": (-4, 14, "left", "bottom"),
+    }
+    offsets_4k = {
+        "af3": (0, 14, "center", "bottom"),
+        "bioir_boltz2": (12, -10, "left", "top"),
+        "bioir_openfold3": (10, -14, "left", "top"),
+    }
+    short_names = {
+        "af3": "Official AF3",
+        "boltz2": "Native Boltz-2",
+        "bioir_boltz2": "BioIR Boltz-2",
+        "openfold3": "Native OpenFold3",
+        "bioir_openfold3": "BioIR OpenFold3",
+    }
+
+    for spec in MODELS:
+        m_key = spec["key"]
+        color = spec["color"]
+        r2 = by_tm[("2k_30gd", m_key)]
+        r4 = by_tm[("4k_10fd", m_key)]
+        x2, y2 = float(r2["cold_s"]), float(r2["tm_score"])
+        ax.scatter([x2], [y2], marker="o", s=165, facecolor=color, edgecolor="black", linewidth=1.4, zorder=5)
+        dx, dy, ha, va = offsets_2k[m_key]
+        ax.annotate(
+            f"{short_names[m_key]} (2k)\n{x2:.1f} s, {y2:.3f}",
+            xy=(x2, y2),
+            xytext=(dx, dy),
+            textcoords="offset points",
+            ha=ha,
+            va=va,
+            fontsize=9.8,
+            fontweight="bold",
+            color=color,
+            zorder=6,
+        )
+        if r4["status"] == "fit":
+            x4, y4 = float(r4["cold_s"]), float(r4["tm_score"])
+            ax.scatter([x4], [y4], marker="D", s=145, facecolor="white", edgecolor=color, linewidth=2.3, zorder=5)
+            ax.annotate(
+                "",
+                xy=(x4, y4),
+                xytext=(x2, y2),
+                arrowprops={"arrowstyle": "->", "color": color, "lw": 1.6, "ls": "--", "shrinkA": 9, "shrinkB": 9},
+                zorder=3,
+            )
+            dx4, dy4, ha4, va4 = offsets_4k[m_key]
+            ax.annotate(
+                f"{short_names[m_key]} (4k)\n{x4:.1f} s, {y4:.3f}",
+                xy=(x4, y4),
+                xytext=(dx4, dy4),
+                textcoords="offset points",
+                ha=ha4,
+                va=va4,
+                fontsize=9.8,
+                color=color,
+                zorder=6,
+            )
+
+    b2_x, b2_y = float(by_tm[("2k_30gd", "boltz2")]["cold_s"]), float(by_tm[("2k_30gd", "boltz2")]["tm_score"])
+    bb2_x, bb2_y = float(by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"]), float(by_tm[("2k_30gd", "bioir_boltz2")]["tm_score"])
+    ax.annotate(
+        "",
+        xy=(bb2_x, bb2_y),
+        xytext=(b2_x, b2_y),
+        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["blue_secondary"], "lw": 1.8, "shrinkA": 10, "shrinkB": 10},
+        zorder=4,
+    )
+    ax.text(0.5 * (b2_x + bb2_x), 0.5 * (b2_y + bb2_y) + 0.008, "3.57×", ha="center", va="bottom", fontsize=10.6, fontweight="bold", color=fs.PALETTE["blue_secondary"])
+
+    of3_x, of3_y = float(by_tm[("2k_30gd", "openfold3")]["cold_s"]), float(by_tm[("2k_30gd", "openfold3")]["tm_score"])
+    bof3_x, bof3_y = float(by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"]), float(by_tm[("2k_30gd", "bioir_openfold3")]["tm_score"])
+    ax.annotate(
+        "",
+        xy=(bof3_x, bof3_y),
+        xytext=(of3_x, of3_y),
+        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["teal"], "lw": 1.8, "shrinkA": 10, "shrinkB": 10},
+        zorder=4,
+    )
+    ax.text(0.5 * (of3_x + bof3_x), 0.5 * (of3_y + bof3_y) + 0.008, "4.63×", ha="center", va="bottom", fontsize=10.6, fontweight="bold", color=fs.PALETTE["teal"])
+
+    ax.set_xlim(0.0, 910.0)
+    ax.set_ylim(0.57, 1.05)
+    ax.set_xlabel("Cold end-to-end time (s)")
+    ax.set_ylabel("USalign TM-score (top model)")
+    fs.light_grid(ax, "y")
+    ax.grid(axis="x", color=fs.PALETTE["neutral"], lw=0.7, alpha=0.55)
+    return fs.save(fig, out_dir, stem)
+
+
+def draw(doc: dict[str, Any], out_dir: Path) -> list[Path]:
+    """Render all five official baseline figures in ``figures4papers`` style."""
+    fs.apply()
+    by_tm = _index_rows(doc)
+    _print_audited_summary(doc, by_tm)
+    written: list[Path] = []
+    written.extend(_draw_ceilings(doc, by_tm, out_dir))
+    written.extend(_draw_memory(doc, by_tm, out_dir))
+    written.extend(_draw_time(doc, by_tm, out_dir))
+    written.extend(_draw_accuracy(doc, by_tm, out_dir))
+    written.extend(_draw_pareto(doc, by_tm, out_dir))
+    return written
 
 
 def main(argv: list[str] | None = None) -> int:

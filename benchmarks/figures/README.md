@@ -13,9 +13,14 @@ Every plotting script reads audited JSON inputs from `--data-root` (or explicit 
 ```bash
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_concept_evidence.py --data-root DATA_DIR --out-dir OUT_DIR
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_gate58_motivation.py --data-root DATA_DIR --out-dir OUT_DIR
+MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_motivation.py --data-root DATA_DIR --out-dir OUT_DIR
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_split_mantissa.py --data-root DATA_DIR --out-dir OUT_DIR
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_split_mantissa_section12.py --data-root DATA_DIR --out-dir OUT_DIR
+MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_empirical_study.py --data-root DATA_DIR --out-dir OUT_DIR
+MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_resfold_results.py --data-root DATA_DIR --out-dir OUT_DIR
 ```
+
+To render the 14 standalone motivation figures (`fig-mot-*`) use [plot_motivation.py](plot_motivation.py), to render the four standalone empirical-study figures (`fig-empirical-*`) use [plot_empirical_study.py](plot_empirical_study.py), and to render the 17 standalone ResFold evaluation figures (`fig-resfold-*`) use [plot_resfold_results.py](plot_resfold_results.py).
 
 To render multi-length benchmark speed, peak memory, and E2E accuracy figures from [resfold_benchmark.py](../run/resfold_benchmark.py) (with optional [official_baseline](../accuracy/README.md) overlay) using [plot_resfold_benchmark.py](plot_resfold_benchmark.py):
 
@@ -29,7 +34,7 @@ To render the four standalone Host-GPU communication figures (`fig-comm-trunk-{b
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_comm_profile.py --data COMM.json --out-dir OUT_DIR
 ```
 
-To render the audited five-model official baseline summary across the nine real assemblies on RTX PRO 6000 using [plot_official_baselines.py](plot_official_baselines.py):
+To render the five audited official baseline figures (`ceilings`, `memory`, `time`, `accuracy`, `pareto`) across the nine real assemblies on RTX PRO 6000 using [plot_official_baselines.py](plot_official_baselines.py):
 
 ```bash
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_official_baselines.py --data benchmarks/result-data/official_baselines_pro6000_9real.json --out-dir OUT_DIR
