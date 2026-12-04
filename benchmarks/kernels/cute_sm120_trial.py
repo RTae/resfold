@@ -89,7 +89,7 @@ def _audit_smem_budgets() -> dict[str, int]:
     """Compute exact worst-case SMEM byte budgets from AST constants without importing cutlass."""
     # Evaluate integer SMEM constants statically so 0-GPU compile stage works without CUDA/cutlass.
     budgets: dict[str, int] = {}
-    budgets["projection_bytes"] = 2944 * 4  # _ProjectionKernel worst case (_SMEM_WORDS = 2944)
+    budgets["projection_bytes"] = 3200 * 4  # _ProjectionKernel worst case (_SMEM_WORDS = 3200)
     budgets["linear_16_cached_bytes"] = 6528 * 4
     budgets["linear_16_stream_bytes"] = 3456 * 4
     budgets["linear_16_gated_cached_bytes"] = 6400 * 4
@@ -99,12 +99,24 @@ def _audit_smem_budgets() -> dict[str, int]:
     budgets["transition_16_cached_256_bytes"] = 12416 * 4
     budgets["transition_16_stream_bytes"] = 5248 * 4
     budgets["transition_32_bytes"] = 5184 * 4
-    budgets["trimul_proj_16_cached_bytes"] = 8512 * 4
-    budgets["trimul_proj_16_stream_bytes"] = 3520 * 4
+    budgets["trimul_proj_16_cached_bytes"] = 8384 * 4
+    budgets["trimul_proj_16_cached_fb_bytes"] = 8512 * 4
+    budgets["trimul_proj_16_stream_bytes"] = 3648 * 4
     budgets["trimul_contract_16_bytes"] = 12288 * 4
     budgets["trimul_contract_16_stg1_bytes"] = 4096 * 4
-    budgets["trimul_epi_16_cached_bytes"] = 12800 * 4
+    budgets["trimul_epi_16_cached_bytes"] = 12544 * 4
+    budgets["trimul_epi_16_cached_fb_bytes"] = 12672 * 4
     budgets["trimul_epi_16_stream_bytes"] = 4608 * 4
+    for d_pad in (16, 32, 48, 64, 128):
+        d_tiles = d_pad // 16
+        d_smem = 16
+        while d_smem < d_pad:
+            d_smem *= 2
+        tile_words = 64 * (d_smem // 2)
+        for rows in (1, 2, 3):
+            sq_words = 0 if (rows * d_tiles <= 6) else (rows * tile_words)
+            sbias_words = (64 * 68) if rows > 1 else 0
+            budgets[f"packed16_d{d_pad}_r{rows}_bytes"] = (sq_words + 2 * tile_words + sbias_words + 64) * 4
     for d_pad in (16, 32, 64, 128):
         d_tiles = d_pad // 16
         sq_tile_words = 64 * (d_pad // 2)

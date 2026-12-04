@@ -21,6 +21,10 @@ from src.kernels._cute_dsl_primitives import (
     abs_f32,
     bf16_u16_to_f32,
     clamp_f32,
+    cp_async_cg_16_pred,
+    cp_async_commit,
+    cp_async_wait_group_0,
+    cp_async_wait_group_1,
     div_rn_f32,
     exp2_f32,
     f16_u16_to_f32,
@@ -34,8 +38,9 @@ from src.kernels._cute_dsl_primitives import (
     ld_elem_f32,
     ld_global_b32,
     ld_global_u8,
-    ld_shared_b32,
     ld_shared_f32,
+    ldmatrix_m8n8_x4_b16,
+    ldmatrix_m8n8_x4_trans_b16,
     max_f32,
     min_f32,
     mma_m16n8k8_tf32_f32,
@@ -49,6 +54,7 @@ from src.kernels._cute_dsl_primitives import (
     shfl_idx_f32,
     smem_ptr_u32,
     st_elem_f32,
+    st_global_b32,
     st_global_u8,
     st_global_u16,
     st_shared_f32,
@@ -528,11 +534,197 @@ def _decode_sparse_res_pair_l2(
     return v0, v1
 
 
+@cute.jit
+def _load_base_group_l2(
+    bp0_ptr: cutlass.Int64,
+    bp1_ptr: cutlass.Int64,
+    i4_scale_ptr: cutlass.Int64,
+    slot_h: cutlass.Int64,
+    use_int4: cutlass.Int32,
+    q_row: cutlass.Int32,
+    grp64: cutlass.Int64,
+    sbs_h: cutlass.Int64,
+    sbs_q: cutlass.Int64,
+    si4s_h: cutlass.Int64,
+    si4s_q: cutlass.Int64,
+    base_mode: int,
+    bp0_dt: int,
+    bp1_dt: int,
+    i4s_dt: int,
+):
+    """Load per-32-key-group base bias parameters once for ``q_row`` in log2 units."""
+    log2_e = cutlass.Float32(constants.LOG2_E)
+    q64 = cutlass.Int64(q_row)
+    if cutlass.const_expr(base_mode == 1):
+        sb_bytes = cutlass.Int64(4 if bp0_dt == DTYPE_FP32 else 2)
+        sc = ld_elem_f32(bp0_ptr + (slot_h * sbs_h + q64 * sbs_q + grp64) * sb_bytes, bp0_dt) * log2_e
+        return sc, cutlass.Float32(0.0)
+    elif cutlass.const_expr(base_mode == 0):
+        bp0_bytes = cutlass.Int64(4 if bp0_dt == DTYPE_FP32 else 2)
+        bp1_bytes = cutlass.Int64(4 if bp1_dt == DTYPE_FP32 else 2)
+        hi = ld_elem_f32(bp0_ptr + (slot_h * sbs_h + q64 * sbs_q + grp64) * bp0_bytes, bp0_dt) * log2_e
+        st = ld_elem_f32(bp1_ptr + (slot_h * sbs_h + q64 * sbs_q + grp64) * bp1_bytes, bp1_dt) * log2_e
+        return hi, st
+    else:
+        p0 = cutlass.Float32(0.0)
+        p1 = cutlass.Float32(0.0)
+        if use_int4 != 0:
+            sb_bytes = cutlass.Int64(4 if i4s_dt == DTYPE_FP32 else 2)
+            p0 = ld_elem_f32(i4_scale_ptr + (slot_h * si4s_h + q64 * si4s_q + grp64) * sb_bytes, i4s_dt) * log2_e
+        else:
+            bp0_bytes = cutlass.Int64(4 if bp0_dt == DTYPE_FP32 else 2)
+            bp1_bytes = cutlass.Int64(4 if bp1_dt == DTYPE_FP32 else 2)
+            p0 = ld_elem_f32(bp0_ptr + (slot_h * sbs_h + q64 * sbs_q + grp64) * bp0_bytes, bp0_dt) * log2_e
+            p1 = ld_elem_f32(bp1_ptr + (slot_h * sbs_h + q64 * sbs_q + grp64) * bp1_bytes, bp1_dt) * log2_e
+        return p0, p1
+
+
+@cute.jit
+def _decode_base_codes_l2(
+    base_codes_ptr: cutlass.Int64,
+    i4_codes_ptr: cutlass.Int64,
+    slot_h: cutlass.Int64,
+    use_int4: cutlass.Int32,
+    q_row: cutlass.Int32,
+    k_c0: cutlass.Int32,
+    p0: cutlass.Float32,
+    p1: cutlass.Float32,
+    sbc_h: cutlass.Int64,
+    sbc_q: cutlass.Int64,
+    si4c_h: cutlass.Int64,
+    si4c_q: cutlass.Int64,
+    base_mode: int,
+):
+    """Decode aligned column pair ``(k_c0, k_c0 + 1)`` from preloaded group parameters."""
+    q64 = cutlass.Int64(q_row)
+    int4_bias = cutlass.Float32(float(constants.PACKED_BIAS_INT4_BIAS))
+    if cutlass.const_expr(base_mode == 1):
+        p_i4 = ld_global_u8(base_codes_ptr + slot_h * sbc_h + q64 * sbc_q + cutlass.Int64(k_c0 >> 1))
+        v0 = (s32_to_f32(p_i4 & 15) - int4_bias) * p0
+        v1 = (s32_to_f32((p_i4 >> 4) & 15) - int4_bias) * p0
+        return v0, v1
+    elif cutlass.const_expr(base_mode == 0):
+        p_u2 = ld_global_u8(base_codes_ptr + slot_h * sbc_h + q64 * sbc_q + cutlass.Int64(k_c0 >> 2))
+        sh0 = (k_c0 & 2) << 1
+        q0 = (p_u2 >> sh0) & 3
+        q1 = (p_u2 >> (sh0 + 2)) & 3
+        return p0 - s32_to_f32(q0) * p1, p0 - s32_to_f32(q1) * p1
+    else:
+        v0 = cutlass.Float32(0.0)
+        v1 = cutlass.Float32(0.0)
+        if use_int4 != 0:
+            p_i4 = ld_global_u8(i4_codes_ptr + slot_h * si4c_h + q64 * si4c_q + cutlass.Int64(k_c0 >> 1))
+            v0 = (s32_to_f32(p_i4 & 15) - int4_bias) * p0
+            v1 = (s32_to_f32((p_i4 >> 4) & 15) - int4_bias) * p0
+        else:
+            p_u2 = ld_global_u8(base_codes_ptr + slot_h * sbc_h + q64 * sbc_q + cutlass.Int64(k_c0 >> 2))
+            sh0 = (k_c0 & 2) << 1
+            q0 = (p_u2 >> sh0) & 3
+            q1 = (p_u2 >> (sh0 + 2)) & 3
+            v0 = p0 - s32_to_f32(q0) * p1
+            v1 = p0 - s32_to_f32(q1) * p1
+        return v0, v1
+
+
+@cute.jit
+def _decode_sparse_res_codes_l2(
+    res_codes_ptr: cutlass.Int64,
+    res_h: cutlass.Int64,
+    slot: cutlass.Int32,
+    q_row: cutlass.Int32,
+    k_c0: cutlass.Int32,
+    srs_s: cutlass.Int64,
+    srs_h: cutlass.Int64,
+    rsc: cutlass.Float32,
+):
+    """Decode sparse ``16x16`` INT4 residual codes from hoisted tile ``slot`` and row scale ``rsc``."""
+    slot64 = cutlass.Int64(slot)
+    rq64 = cutlass.Int64(q_row & 15)
+    rk_byte = cutlass.Int64((k_c0 & 15) >> 1)
+    int4_bias = cutlass.Float32(float(constants.PACKED_BIAS_INT4_BIAS))
+    rp = ld_global_u8(res_codes_ptr + slot64 * srs_s + res_h * srs_h + rq64 * cutlass.Int64(8) + rk_byte)
+    v0 = (s32_to_f32(rp & 15) - int4_bias) * rsc
+    v1 = (s32_to_f32((rp >> 4) & 15) - int4_bias) * rsc
+    return v0, v1
+
+
+@cute.jit
+def _pb_swz(row: cutlass.Int32, chk: cutlass.Int32, d_chunks: int):
+    if cutlass.const_expr(d_chunks == 2):
+        return chk ^ ((row >> 2) & 1)
+    elif cutlass.const_expr(d_chunks == 4):
+        return chk ^ ((row >> 1) & 3)
+    else:
+        return chk ^ (row & 7)
+
+
+@cute.jit
+def _pb_load_mat_async(
+    base_ptr: cutlass.Int64,
+    tile_u32: cutlass.Int32,
+    row0: cutlass.Int32,
+    max_row: cutlass.Int32,
+    max_col: cutlass.Int32,
+    s_row: cutlass.Int64,
+    tidx: cutlass.Int32,
+    rows_tile: int,
+    d_chunks: int,
+):
+    iters = (rows_tile * d_chunks) // _THREADS
+    for it in cutlass.range_constexpr(iters):
+        chunk_idx = tidx + it * _THREADS
+        r_loc = chunk_idx // d_chunks
+        c_chk = chunk_idx % d_chunks
+        swz_c = _pb_swz(r_loc, c_chk, d_chunks)
+        smem_addr = tile_u32 + (r_loc * d_chunks + swz_c) * 16
+        g_row = row0 + r_loc
+        g_col = c_chk * 8
+        ok = (g_row < max_row) and (g_col < max_col)
+        sr = cutlass.Int64(g_row) if ok else cutlass.Int64(0)
+        sc = cutlass.Int64(g_col) if ok else cutlass.Int64(0)
+        valid_i32 = cutlass.Int32(1) if ok else cutlass.Int32(0)
+        cp_async_cg_16_pred(smem_addr, base_ptr + (sr * s_row + sc) * cutlass.Int64(2), valid_i32)
+
+
+@cute.jit
+def _pb_load_mat_scalar(
+    base_ptr: cutlass.Int64,
+    tile_u32: cutlass.Int32,
+    row0: cutlass.Int32,
+    max_row: cutlass.Int32,
+    max_col: cutlass.Int32,
+    s_row: cutlass.Int64,
+    s_col: cutlass.Int64,
+    tidx: cutlass.Int32,
+    rows_tile: int,
+    d_smem: int,
+    d_chunks: int,
+    in_dt: int,
+):
+    total_elems = rows_tile * d_smem
+    iters = (total_elems + _THREADS - 1) // _THREADS
+    for it in cutlass.range_constexpr(iters):
+        flat = tidx + it * _THREADS
+        if flat < total_elems:
+            r_loc = flat // d_smem
+            c_loc = flat % d_smem
+            g_row = row0 + r_loc
+            val = cutlass.Float32(0.0)
+            if g_row < max_row and c_loc < max_col:
+                val = ld_elem_f32(
+                    base_ptr + (cutlass.Int64(g_row) * s_row + cutlass.Int64(c_loc) * s_col) * cutlass.Int64(2),
+                    in_dt,
+                )
+            chk = c_loc >> 3
+            swz_c = _pb_swz(r_loc, chk, d_chunks)
+            st_shared_half_from_f32(tile_u32 + (r_loc * d_chunks + swz_c) * 16 + (c_loc & 7) * 2, val, in_dt)
+
+
 # ------------------------------------------------------------------ 16-bit & FP32 Packed-Bias FlashAttention
 
 
 class _PackedBiasFwd16Kernel:
-    """16-bit FlashAttention with on-the-fly packed base + sparse INT4 residual decoding."""
+    """16-bit FlashAttention with swizzled SMEM, cp.async, ldmatrix, and hoisted packed-bias decoding."""
 
     def __init__(
         self,
@@ -548,6 +740,9 @@ class _PackedBiasFwd16Kernel:
         has_res: bool,
         has_head_res_map: bool,
         has_mask: bool,
+        vec_q: bool = False,
+        vec_kv: bool = False,
+        vec_out: bool = False,
     ):
         self.in_dt = int(in_dt)
         self.out_dt = int(out_dt)
@@ -557,22 +752,28 @@ class _PackedBiasFwd16Kernel:
         self.rsc_dt = int(rsc_dt)
         self.d_tiles = int(d_tiles)
         self.d_pad = self.d_tiles * 16
+        d_smem = 16
+        while d_smem < self.d_pad:
+            d_smem *= 2
+        self.d_smem = d_smem
+        self.d_chunks = self.d_smem // 8
         self.rows = int(rows)
         self.base_mode = int(base_mode)
         self.has_res = bool(has_res)
         self.has_head_res_map = bool(has_head_res_map)
         self.has_mask = bool(has_mask)
+        self.vec_q = bool(vec_q)
+        self.vec_kv = bool(vec_kv)
+        self.vec_out = bool(vec_out)
+        self.q_in_reg = (self.rows * self.d_tiles) <= 6
 
-        self.d_stride_u32 = (self.d_pad + 8) // 2
-        self.v_stride_u32 = (_BK + 8) // 2  # 36
         self.bias_stride_f32 = _BK + 4  # 68
-
-        sq_words = self.rows * _BQ * self.d_stride_u32
-        sk_words = _BK * self.d_stride_u32
-        sv_words = self.d_pad * self.v_stride_u32
-        skv_words = sk_words if sk_words >= sv_words else sv_words
+        tile_words = _BQ * (self.d_smem // 2)
+        sq_words = 0 if self.q_in_reg else (self.rows * tile_words)
+        sk_words = tile_words
+        sv_words = tile_words
         sbias_words = (_BQ * self.bias_stride_f32) if self.rows > 1 else 0
-        self.words = sq_words + skv_words + sbias_words + 64
+        self.words = sq_words + sk_words + sv_words + sbias_words + 64
         self.storage = None
 
     @cute.jit
@@ -723,6 +924,10 @@ class _PackedBiasFwd16Kernel:
         lane = tidx & 31
         gid = lane >> 2
         tid = lane & 3
+        lane_sub16 = lane & 15
+        lane_hi = lane >> 4
+        lane_mid = (lane >> 3) & 1
+        lane_trans_k = (lane_hi << 3) | (lane & 7)
 
         if cutlass.const_expr(self.base_mode == 2):
             tier_h = ld_global_b32(ht_ptr + h64 * cutlass.Int64(4))
@@ -754,37 +959,58 @@ class _PackedBiasFwd16Kernel:
 
         storage = utils.SmemAllocator().allocate(self.storage)
         smem_u32 = smem_ptr_u32(storage.buf.data_ptr())
-        sq_stride_words = _BQ * self.d_stride_u32
+        tile_words = _BQ * (self.d_smem // 2)
+        sq_words = 0 if self.q_in_reg else (self.rows * tile_words)
         sq_base_u32 = smem_u32
-        skv_u32 = smem_u32 + (self.rows * sq_stride_words) * 4
-        sk_words = _BK * self.d_stride_u32
-        sv_words = self.d_pad * self.v_stride_u32
-        skv_words = sk_words if sk_words >= sv_words else sv_words
-        sbias_u32 = skv_u32 + skv_words * 4
+        sk_u32 = smem_u32 + sq_words * 4
+        sv_u32 = sk_u32 + tile_words * 4
+        sbias_u32 = sv_u32 + tile_words * 4
         sbias_words = (_BQ * self.bias_stride_f32) if self.rows > 1 else 0
         smask_u32 = sbias_u32 + sbias_words * 4
 
-        q_elems = _BQ * self.d_pad
-        q_iters = (q_elems + _THREADS - 1) // _THREADS
-        for p_r in cutlass.range_constexpr(self.rows):
-            p_br = b_base + cutlass.Int32(cutlass.select_(p_r < count, cutlass.Int32(p_r), count - 1))
-            p_qb = q_ptr + (cutlass.Int64(p_br) * sq0 + h64 * sq1) * cutlass.Int64(2)
-            sq_r = sq_base_u32 + (p_r * sq_stride_words) * 4
-            for p_it in cutlass.range_constexpr(q_iters):
-                p_flat = tidx + p_it * _THREADS
-                if p_flat < q_elems:
-                    p_qr = p_flat // self.d_pad
-                    p_qd = p_flat % self.d_pad
-                    p_qg = q0 + p_qr
-                    p_vq = cutlass.Float32(0.0)
-                    if p_qg < N and p_qd < D:
-                        p_vq = ld_elem_f32(
-                            p_qb + (cutlass.Int64(p_qg) * sq2 + cutlass.Int64(p_qd) * sq3) * cutlass.Int64(2),
-                            self.in_dt,
-                        )
-                    st_shared_half_from_f32(sq_r + (p_qr * (self.d_stride_u32 * 2) + p_qd) * 2, p_vq, self.in_dt)
-
-        cute.arch.sync_threads()
+        if cutlass.const_expr(self.q_in_reg):
+            q_reg = cute.make_rmem_tensor((self.rows * self.d_tiles * 4,), cutlass.Int32)
+            for p_r in cutlass.range_constexpr(self.rows):
+                p_br = b_base + cutlass.Int32(cutlass.select_(p_r < count, cutlass.Int32(p_r), count - 1))
+                p_qb = q_ptr + (cutlass.Int64(p_br) * sq0 + h64 * sq1) * cutlass.Int64(2)
+                if cutlass.const_expr(self.vec_q):
+                    _pb_load_mat_async(p_qb, sk_u32, q0, N, D, sq2, tidx, _BQ, self.d_chunks)
+                    cp_async_commit()
+                    cp_async_wait_group_0()
+                else:
+                    _pb_load_mat_scalar(
+                        p_qb, sk_u32, q0, N, D, sq2, sq3, tidx, _BQ, self.d_smem, self.d_chunks, self.in_dt
+                    )
+                cute.arch.sync_threads()
+                qr_loc = warp * 16 + lane_sub16
+                for qd_t in cutlass.range_constexpr(self.d_tiles):
+                    qk_chk = qd_t * 2 + lane_hi
+                    qa0, qa1, qa2, qa3 = ldmatrix_m8n8_x4_b16(
+                        sk_u32 + (qr_loc * self.d_chunks + _pb_swz(qr_loc, qk_chk, self.d_chunks)) * 16
+                    )
+                    qb_idx = (p_r * self.d_tiles + qd_t) * 4
+                    q_reg[qb_idx + 0] = qa0
+                    q_reg[qb_idx + 1] = qa1
+                    q_reg[qb_idx + 2] = qa2
+                    q_reg[qb_idx + 3] = qa3
+                cute.arch.sync_threads()
+        else:
+            q_reg = cute.make_rmem_tensor((4,), cutlass.Int32)
+            q_reg.fill(0)
+            for p_r in cutlass.range_constexpr(self.rows):
+                p_br = b_base + cutlass.Int32(cutlass.select_(p_r < count, cutlass.Int32(p_r), count - 1))
+                p_qb = q_ptr + (cutlass.Int64(p_br) * sq0 + h64 * sq1) * cutlass.Int64(2)
+                sq_r = sq_base_u32 + (p_r * tile_words) * 4
+                if cutlass.const_expr(self.vec_q):
+                    _pb_load_mat_async(p_qb, sq_r, q0, N, D, sq2, tidx, _BQ, self.d_chunks)
+                else:
+                    _pb_load_mat_scalar(
+                        p_qb, sq_r, q0, N, D, sq2, sq3, tidx, _BQ, self.d_smem, self.d_chunks, self.in_dt
+                    )
+            if cutlass.const_expr(self.vec_q):
+                cp_async_commit()
+                cp_async_wait_group_0()
+            cute.arch.sync_threads()
 
         d_n8 = self.d_tiles * 2
         acc_stride = d_n8 * 4
@@ -795,9 +1021,6 @@ class _PackedBiasFwd16Kernel:
         for ri in cutlass.range_constexpr(self.rows * 2):
             m_reg[ri] = neg_inf
         l_reg.fill(0.0)
-
-        kv_elems = _BK * self.d_pad
-        kv_iters = (kv_elems + _THREADS - 1) // _THREADS
 
         for k_blk_idx in cutlass.range(NK_BLKS, unroll=1):
             start = k_blk_idx * _BK
@@ -840,19 +1063,18 @@ class _PackedBiasFwd16Kernel:
                 vb = v_ptr + (br64 * sv0 + h64 * sv1) * cutlass.Int64(2)
                 mb = mask_ptr + br64 * sm0
 
-                for it_k in cutlass.range_constexpr(kv_iters):
-                    flat_k = tidx + it_k * _THREADS
-                    if flat_k < kv_elems:
-                        kr_k = flat_k // self.d_pad
-                        kd_k = flat_k % self.d_pad
-                        kg_k = start + kr_k
-                        vk = cutlass.Float32(0.0)
-                        if kg_k < N and kd_k < D:
-                            vk = ld_elem_f32(
-                                kb + (cutlass.Int64(kg_k) * sk2 + cutlass.Int64(kd_k) * sk3) * cutlass.Int64(2),
-                                self.in_dt,
-                            )
-                        st_shared_half_from_f32(skv_u32 + (kr_k * (self.d_stride_u32 * 2) + kd_k) * 2, vk, self.in_dt)
+                if cutlass.const_expr(self.vec_kv):
+                    _pb_load_mat_async(kb, sk_u32, start, N, D, sk2, tidx, _BK, self.d_chunks)
+                    cp_async_commit()
+                    _pb_load_mat_async(vb, sv_u32, start, N, D, sv2, tidx, _BK, self.d_chunks)
+                    cp_async_commit()
+                else:
+                    _pb_load_mat_scalar(
+                        kb, sk_u32, start, N, D, sk2, sk3, tidx, _BK, self.d_smem, self.d_chunks, self.in_dt
+                    )
+                    _pb_load_mat_scalar(
+                        vb, sv_u32, start, N, D, sv2, sv3, tidx, _BK, self.d_smem, self.d_chunks, self.in_dt
+                    )
 
                 if cutlass.const_expr(self.has_mask):
                     if tidx < _BK:
@@ -863,43 +1085,41 @@ class _PackedBiasFwd16Kernel:
                                 keep_i = cutlass.Int32(1)
                         st_shared_f32(smask_u32 + tidx * 4, i32_as_f32(keep_i))
 
+                if cutlass.const_expr(self.vec_kv):
+                    cp_async_wait_group_1()
                 cute.arch.sync_threads()
 
                 scores = cute.make_rmem_tensor((32,), cutlass.Float32)
                 scores.fill(0.0)
-                sq_w = sq_base_u32 + (r_idx * sq_stride_words + warp * 16 * self.d_stride_u32) * 4
+                sq_r_u32 = sq_base_u32 + (r_idx * tile_words) * 4
+                qr_loc = warp * 16 + lane_sub16
                 for d_tile in cutlass.range_constexpr(self.d_tiles):
-                    d_u32 = d_tile * 8
-                    a0 = ld_shared_b32(sq_w + (gid * self.d_stride_u32 + d_u32 + tid) * 4)
-                    a1 = ld_shared_b32(sq_w + ((gid + 8) * self.d_stride_u32 + d_u32 + tid) * 4)
-                    a2 = ld_shared_b32(sq_w + (gid * self.d_stride_u32 + d_u32 + tid + 4) * 4)
-                    a3 = ld_shared_b32(sq_w + ((gid + 8) * self.d_stride_u32 + d_u32 + tid + 4) * 4)
-                    for kj in cutlass.range_constexpr(8):
-                        sk_row = kj * 8 + gid
-                        b0 = ld_shared_b32(skv_u32 + (sk_row * self.d_stride_u32 + d_u32 + tid) * 4)
-                        b1 = ld_shared_b32(skv_u32 + (sk_row * self.d_stride_u32 + d_u32 + tid + 4) * 4)
-                        base = kj * 4
-                        s0, s1, s2, s3 = mma_m16n8k16_f32(
-                            self.in_dt, a0, a1, a2, a3, b0, b1,
-                            scores[base + 0], scores[base + 1], scores[base + 2], scores[base + 3],
+                    if cutlass.const_expr(self.q_in_reg):
+                        qb_r = (r_idx * self.d_tiles + d_tile) * 4
+                        a0, a1, a2, a3 = q_reg[qb_r + 0], q_reg[qb_r + 1], q_reg[qb_r + 2], q_reg[qb_r + 3]
+                    else:
+                        qk_chk = d_tile * 2 + lane_hi
+                        a0, a1, a2, a3 = ldmatrix_m8n8_x4_b16(
+                            sq_r_u32 + (qr_loc * self.d_chunks + _pb_swz(qr_loc, qk_chk, self.d_chunks)) * 16
                         )
-                        scores[base + 0], scores[base + 1], scores[base + 2], scores[base + 3] = s0, s1, s2, s3
-
-                cute.arch.sync_threads()
-
-                for it_v in cutlass.range_constexpr(kv_iters):
-                    flat_v = tidx + it_v * _THREADS
-                    if flat_v < kv_elems:
-                        kr_v = flat_v // self.d_pad
-                        kd_v = flat_v % self.d_pad
-                        kg_v = start + kr_v
-                        vv = cutlass.Float32(0.0)
-                        if kg_v < N and kd_v < D:
-                            vv = ld_elem_f32(
-                                vb + (cutlass.Int64(kg_v) * sv2 + cutlass.Int64(kd_v) * sv3) * cutlass.Int64(2),
-                                self.in_dt,
-                            )
-                        st_shared_half_from_f32(skv_u32 + (kd_v * (self.v_stride_u32 * 2) + kr_v) * 2, vv, self.in_dt)
+                    kd_chk = d_tile * 2 + lane_mid
+                    for kj_pair in cutlass.range_constexpr(4):
+                        kr_loc = kj_pair * 16 + lane_trans_k
+                        k00, k01, k10, k11 = ldmatrix_m8n8_x4_b16(
+                            sk_u32 + (kr_loc * self.d_chunks + _pb_swz(kr_loc, kd_chk, self.d_chunks)) * 16
+                        )
+                        b0 = (kj_pair * 2) * 4
+                        b1 = b0 + 4
+                        s0, s1, s2, s3 = mma_m16n8k16_f32(
+                            self.in_dt, a0, a1, a2, a3, k00, k01,
+                            scores[b0 + 0], scores[b0 + 1], scores[b0 + 2], scores[b0 + 3],
+                        )
+                        scores[b0 + 0], scores[b0 + 1], scores[b0 + 2], scores[b0 + 3] = s0, s1, s2, s3
+                        t0, t1, t2, t3 = mma_m16n8k16_f32(
+                            self.in_dt, a0, a1, a2, a3, k10, k11,
+                            scores[b1 + 0], scores[b1 + 1], scores[b1 + 2], scores[b1 + 3],
+                        )
+                        scores[b1 + 0], scores[b1 + 1], scores[b1 + 2], scores[b1 + 3] = t0, t1, t2, t3
 
                 row_lo_loc = warp * 16 + gid
                 row_hi_loc = row_lo_loc + 8
@@ -907,81 +1127,152 @@ class _PackedBiasFwd16Kernel:
                 qg_hi = q0 + row_hi_loc
                 rmax0 = neg_inf
                 rmax1 = neg_inf
-                for kj in cutlass.range_constexpr(8):
-                    base = kj * 4
-                    k_loc0 = kj * 8 + 2 * tid
-                    k_loc1 = k_loc0 + 1
-                    kg0 = start + k_loc0
-                    kg1 = start + k_loc1
+                if cutlass.const_expr(self.rows > 1):
+                    for kj in cutlass.range_constexpr(8):
+                        base = kj * 4
+                        k_loc0 = kj * 8 + 2 * tid
+                        k_loc1 = k_loc0 + 1
+                        kg0 = start + k_loc0
+                        kg1 = start + k_loc1
 
-                    sv00 = scores[base + 0] * qk_scale
-                    sv01 = scores[base + 1] * qk_scale
-                    sv10 = scores[base + 2] * qk_scale
-                    sv11 = scores[base + 3] * qk_scale
+                        sv00 = scores[base + 0] * qk_scale + ld_shared_f32(sbias_u32 + (row_lo_loc * self.bias_stride_f32 + k_loc0) * 4)
+                        sv01 = scores[base + 1] * qk_scale + ld_shared_f32(sbias_u32 + (row_lo_loc * self.bias_stride_f32 + k_loc1) * 4)
+                        sv10 = scores[base + 2] * qk_scale + ld_shared_f32(sbias_u32 + (row_hi_loc * self.bias_stride_f32 + k_loc0) * 4)
+                        sv11 = scores[base + 3] * qk_scale + ld_shared_f32(sbias_u32 + (row_hi_loc * self.bias_stride_f32 + k_loc1) * 4)
 
-                    if cutlass.const_expr(self.rows > 1):
-                        sv00 = sv00 + ld_shared_f32(sbias_u32 + (row_lo_loc * self.bias_stride_f32 + k_loc0) * 4)
-                        sv01 = sv01 + ld_shared_f32(sbias_u32 + (row_lo_loc * self.bias_stride_f32 + k_loc1) * 4)
-                        sv10 = sv10 + ld_shared_f32(sbias_u32 + (row_hi_loc * self.bias_stride_f32 + k_loc0) * 4)
-                        sv11 = sv11 + ld_shared_f32(sbias_u32 + (row_hi_loc * self.bias_stride_f32 + k_loc1) * 4)
-                    else:
-                        if kg0 < N:
+                        if cutlass.const_expr(self.has_mask):
+                            kp0 = f32_as_i32(ld_shared_f32(smask_u32 + k_loc0 * 4))
+                            kp1 = f32_as_i32(ld_shared_f32(smask_u32 + k_loc1 * 4))
+                            if kp0 == 0:
+                                sv00 = sv00 - add_mask
+                                sv10 = sv10 - add_mask
+                            if kp1 == 0:
+                                sv01 = sv01 - add_mask
+                                sv11 = sv11 - add_mask
+
+                        if kg0 >= N:
+                            sv00 = neg_inf
+                            sv10 = neg_inf
+                        if kg1 >= N:
+                            sv01 = neg_inf
+                            sv11 = neg_inf
+
+                        scores[base + 0] = sv00
+                        scores[base + 1] = sv01
+                        scores[base + 2] = sv10
+                        scores[base + 3] = sv11
+                        rmax0 = max_f32(rmax0, max_f32(sv00, sv01))
+                        rmax1 = max_f32(rmax1, max_f32(sv10, sv11))
+                else:
+                    tq64 = cutlass.Int64((q0 >> 4) + warp)
+                    rsc_bytes = cutlass.Int64(4 if self.rsc_dt == DTYPE_FP32 else 2)
+                    for g in cutlass.range_constexpr(2):
+                        k_g = start + g * 32
+                        grp64 = cutlass.Int64(k_g >> 5)
+                        plo0 = cutlass.Float32(0.0)
+                        plo1 = cutlass.Float32(0.0)
+                        phi0 = cutlass.Float32(0.0)
+                        phi1 = cutlass.Float32(0.0)
+                        if k_g < N:
                             if qg_lo < N:
-                                bv00, bv01 = _decode_base_pair_l2(
-                                    bc_ptr, bp0_ptr, bp1_ptr, i4c_ptr, i4s_ptr, slot_h, use_int4, qg_lo, kg0,
-                                    sbc_h, sbc_q, sbs_h, sbs_q, si4c_h, si4c_q, si4s_h, si4s_q,
+                                plo0, plo1 = _load_base_group_l2(
+                                    bp0_ptr, bp1_ptr, i4s_ptr, slot_h, use_int4, qg_lo, grp64,
+                                    sbs_h, sbs_q, si4s_h, si4s_q,
                                     self.base_mode, self.bp0_dt, self.bp1_dt, self.i4s_dt,
                                 )
-                                sv00 = sv00 + bv00
-                                sv01 = sv01 + bv01
-                                if cutlass.const_expr(self.has_res):
-                                    if blk_has_res_flag != 0:
-                                        rv00, rv01 = _decode_sparse_res_pair_l2(
-                                            rc_ptr, rs_ptr, sm_ptr, res_h, qg_lo, kg0, NT,
-                                            srs_s, srs_h, srsc_s, srsc_h, self.rsc_dt,
-                                        )
-                                        sv00 = sv00 + rv00
-                                        sv01 = sv01 + rv01
                             if qg_hi < N:
-                                bv10, bv11 = _decode_base_pair_l2(
-                                    bc_ptr, bp0_ptr, bp1_ptr, i4c_ptr, i4s_ptr, slot_h, use_int4, qg_hi, kg0,
-                                    sbc_h, sbc_q, sbs_h, sbs_q, si4c_h, si4c_q, si4s_h, si4s_q,
+                                phi0, phi1 = _load_base_group_l2(
+                                    bp0_ptr, bp1_ptr, i4s_ptr, slot_h, use_int4, qg_hi, grp64,
+                                    sbs_h, sbs_q, si4s_h, si4s_q,
                                     self.base_mode, self.bp0_dt, self.bp1_dt, self.i4s_dt,
                                 )
-                                sv10 = sv10 + bv10
-                                sv11 = sv11 + bv11
-                                if cutlass.const_expr(self.has_res):
-                                    if blk_has_res_flag != 0:
-                                        rv10, rv11 = _decode_sparse_res_pair_l2(
-                                            rc_ptr, rs_ptr, sm_ptr, res_h, qg_hi, kg0, NT,
-                                            srs_s, srs_h, srsc_s, srsc_h, self.rsc_dt,
+                        for sub_t in cutlass.range_constexpr(2):
+                            t_idx = g * 2 + sub_t
+                            k_t = start + t_idx * 16
+                            res_slot = cutlass.Int32(-1)
+                            rsc_lo = cutlass.Float32(0.0)
+                            rsc_hi = cutlass.Float32(0.0)
+                            if cutlass.const_expr(self.has_res):
+                                if blk_has_res_flag != 0 and k_t < N and qg_lo < N:
+                                    tk64 = cutlass.Int64(k_t >> 4)
+                                    res_slot = ld_global_b32(sm_ptr + (tq64 * cutlass.Int64(NT) + tk64) * cutlass.Int64(4))
+                                    if res_slot >= 0:
+                                        res_slot64 = cutlass.Int64(res_slot)
+                                        rsc_lo = ld_elem_f32(
+                                            rs_ptr + (res_slot64 * srsc_s + res_h * srsc_h + cutlass.Int64(qg_lo & 15)) * rsc_bytes,
+                                            self.rsc_dt,
+                                        ) * log2_e
+                                        if qg_hi < N:
+                                            rsc_hi = ld_elem_f32(
+                                                rs_ptr + (res_slot64 * srsc_s + res_h * srsc_h + cutlass.Int64(qg_hi & 15)) * rsc_bytes,
+                                                self.rsc_dt,
+                                            ) * log2_e
+                            for sub_k in cutlass.range_constexpr(2):
+                                kj = t_idx * 2 + sub_k
+                                base = kj * 4
+                                k_loc0 = kj * 8 + 2 * tid
+                                k_loc1 = k_loc0 + 1
+                                kg0 = start + k_loc0
+                                kg1 = start + k_loc1
+
+                                sv00 = scores[base + 0] * qk_scale
+                                sv01 = scores[base + 1] * qk_scale
+                                sv10 = scores[base + 2] * qk_scale
+                                sv11 = scores[base + 3] * qk_scale
+
+                                if kg0 < N:
+                                    if qg_lo < N:
+                                        bv00, bv01 = _decode_base_codes_l2(
+                                            bc_ptr, i4c_ptr, slot_h, use_int4, qg_lo, kg0, plo0, plo1,
+                                            sbc_h, sbc_q, si4c_h, si4c_q, self.base_mode,
                                         )
-                                        sv10 = sv10 + rv10
-                                        sv11 = sv11 + rv11
+                                        sv00 = sv00 + bv00
+                                        sv01 = sv01 + bv01
+                                        if cutlass.const_expr(self.has_res):
+                                            if res_slot >= 0:
+                                                rv00, rv01 = _decode_sparse_res_codes_l2(
+                                                    rc_ptr, res_h, res_slot, qg_lo, kg0, srs_s, srs_h, rsc_lo,
+                                                )
+                                                sv00 = sv00 + rv00
+                                                sv01 = sv01 + rv01
+                                    if qg_hi < N:
+                                        bv10, bv11 = _decode_base_codes_l2(
+                                            bc_ptr, i4c_ptr, slot_h, use_int4, qg_hi, kg0, phi0, phi1,
+                                            sbc_h, sbc_q, si4c_h, si4c_q, self.base_mode,
+                                        )
+                                        sv10 = sv10 + bv10
+                                        sv11 = sv11 + bv11
+                                        if cutlass.const_expr(self.has_res):
+                                            if res_slot >= 0:
+                                                rv10, rv11 = _decode_sparse_res_codes_l2(
+                                                    rc_ptr, res_h, res_slot, qg_hi, kg0, srs_s, srs_h, rsc_hi,
+                                                )
+                                                sv10 = sv10 + rv10
+                                                sv11 = sv11 + rv11
 
-                    if cutlass.const_expr(self.has_mask):
-                        kp0 = f32_as_i32(ld_shared_f32(smask_u32 + k_loc0 * 4))
-                        kp1 = f32_as_i32(ld_shared_f32(smask_u32 + k_loc1 * 4))
-                        if kp0 == 0:
-                            sv00 = sv00 - add_mask
-                            sv10 = sv10 - add_mask
-                        if kp1 == 0:
-                            sv01 = sv01 - add_mask
-                            sv11 = sv11 - add_mask
+                                if cutlass.const_expr(self.has_mask):
+                                    kp0 = f32_as_i32(ld_shared_f32(smask_u32 + k_loc0 * 4))
+                                    kp1 = f32_as_i32(ld_shared_f32(smask_u32 + k_loc1 * 4))
+                                    if kp0 == 0:
+                                        sv00 = sv00 - add_mask
+                                        sv10 = sv10 - add_mask
+                                    if kp1 == 0:
+                                        sv01 = sv01 - add_mask
+                                        sv11 = sv11 - add_mask
 
-                    if kg0 >= N:
-                        sv00 = neg_inf
-                        sv10 = neg_inf
-                    if kg1 >= N:
-                        sv01 = neg_inf
-                        sv11 = neg_inf
+                                if kg0 >= N:
+                                    sv00 = neg_inf
+                                    sv10 = neg_inf
+                                if kg1 >= N:
+                                    sv01 = neg_inf
+                                    sv11 = neg_inf
 
-                    scores[base + 0] = sv00
-                    scores[base + 1] = sv01
-                    scores[base + 2] = sv10
-                    scores[base + 3] = sv11
-                    rmax0 = max_f32(rmax0, max_f32(sv00, sv01))
-                    rmax1 = max_f32(rmax1, max_f32(sv10, sv11))
+                                scores[base + 0] = sv00
+                                scores[base + 1] = sv01
+                                scores[base + 2] = sv10
+                                scores[base + 3] = sv11
+                                rmax0 = max_f32(rmax0, max_f32(sv00, sv01))
+                                rmax1 = max_f32(rmax1, max_f32(sv10, sv11))
 
                 rmax0 = quad_max_f32(rmax0)
                 rmax1 = quad_max_f32(rmax1)
@@ -1025,7 +1316,9 @@ class _PackedBiasFwd16Kernel:
                     acc_o[db + 2] = acc_o[db + 2] * alpha1
                     acc_o[db + 3] = acc_o[db + 3] * alpha1
 
-                cute.arch.sync_threads()
+                if cutlass.const_expr(self.vec_kv):
+                    cp_async_wait_group_0()
+                    cute.arch.sync_threads()
 
                 for ks in cutlass.range_constexpr(4):
                     b_lo = (ks * 2) * 4
@@ -1034,26 +1327,34 @@ class _PackedBiasFwd16Kernel:
                     pa1 = pack_halfx2_f32(scores[b_lo + 2], scores[b_lo + 3], self.in_dt)
                     pa2 = pack_halfx2_f32(scores[b_hi + 0], scores[b_hi + 1], self.in_dt)
                     pa3 = pack_halfx2_f32(scores[b_hi + 2], scores[b_hi + 3], self.in_dt)
-                    k_u32 = ks * 8
-                    for dj in cutlass.range_constexpr(d_n8):
-                        sn = dj * 8 + gid
-                        vb0 = ld_shared_b32(skv_u32 + (sn * self.v_stride_u32 + k_u32 + tid) * 4)
-                        vb1 = ld_shared_b32(skv_u32 + (sn * self.v_stride_u32 + k_u32 + tid + 4) * 4)
-                        db = acc_base + dj * 4
-                        do0, do1, do2, do3 = mma_m16n8k16_f32(
-                            self.in_dt, pa0, pa1, pa2, pa3, vb0, vb1,
-                            acc_o[db + 0], acc_o[db + 1], acc_o[db + 2], acc_o[db + 3],
+                    vk_row = ks * 16 + lane_sub16
+                    for dj_pair in cutlass.range_constexpr(self.d_tiles):
+                        vd_chk = dj_pair * 2 + lane_hi
+                        v00, v01, v10, v11 = ldmatrix_m8n8_x4_trans_b16(
+                            sv_u32 + (vk_row * self.d_chunks + _pb_swz(vk_row, vd_chk, self.d_chunks)) * 16
                         )
-                        acc_o[db + 0], acc_o[db + 1], acc_o[db + 2], acc_o[db + 3] = do0, do1, do2, do3
+                        db0 = acc_base + (dj_pair * 2) * 4
+                        db1 = db0 + 4
+                        do0, do1, do2, do3 = mma_m16n8k16_f32(
+                            self.in_dt, pa0, pa1, pa2, pa3, v00, v01,
+                            acc_o[db0 + 0], acc_o[db0 + 1], acc_o[db0 + 2], acc_o[db0 + 3],
+                        )
+                        acc_o[db0 + 0], acc_o[db0 + 1], acc_o[db0 + 2], acc_o[db0 + 3] = do0, do1, do2, do3
+                        eo0, eo1, eo2, eo3 = mma_m16n8k16_f32(
+                            self.in_dt, pa0, pa1, pa2, pa3, v10, v11,
+                            acc_o[db1 + 0], acc_o[db1 + 1], acc_o[db1 + 2], acc_o[db1 + 3],
+                        )
+                        acc_o[db1 + 0], acc_o[db1 + 1], acc_o[db1 + 2], acc_o[db1 + 3] = eo0, eo1, eo2, eo3
 
                 cute.arch.sync_threads()
 
         q_row_lo = q0 + warp * 16 + gid
         q_row_hi = q_row_lo + 8
+        out_bytes = 4 if self.out_dt == DTYPE_FP32 else 2
         for ep_r in cutlass.range_constexpr(self.rows):
             if ep_r < count:
                 ep_br64 = cutlass.Int64(b_base + ep_r)
-                ob = out_ptr + (ep_br64 * so0 + h64 * so1) * cutlass.Int64(2)
+                ob = out_ptr + (ep_br64 * so0 + h64 * so1) * cutlass.Int64(out_bytes)
                 lv0 = l_reg[ep_r * 2 + 0]
                 lv1 = l_reg[ep_r * 2 + 1]
                 inv_l0 = cutlass.Float32(cutlass.select_(lv0 > cutlass.Float32(0.0), div_rn_f32(cutlass.Float32(1.0), lv0), 0.0))
@@ -1063,18 +1364,33 @@ class _PackedBiasFwd16Kernel:
                     d0 = ep_dj * 8 + 2 * tid
                     d1 = d0 + 1
                     ep_db = ep_acc_base + ep_dj * 4
-                    if q_row_lo < N:
-                        rptr_lo = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(2)
+                    if cutlass.const_expr(self.vec_out):
                         if d0 < D:
-                            st_elem_f32(rptr_lo + cutlass.Int64(d0) * so3 * cutlass.Int64(2), acc_o[ep_db + 0] * inv_l0, self.out_dt)
-                        if d1 < D:
-                            st_elem_f32(rptr_lo + cutlass.Int64(d1) * so3 * cutlass.Int64(2), acc_o[ep_db + 1] * inv_l0, self.out_dt)
-                    if q_row_hi < N:
-                        rptr_hi = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(2)
-                        if d0 < D:
-                            st_elem_f32(rptr_hi + cutlass.Int64(d0) * so3 * cutlass.Int64(2), acc_o[ep_db + 2] * inv_l1, self.out_dt)
-                        if d1 < D:
-                            st_elem_f32(rptr_hi + cutlass.Int64(d1) * so3 * cutlass.Int64(2), acc_o[ep_db + 3] * inv_l1, self.out_dt)
+                            if q_row_lo < N:
+                                rptr_lo = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(2)
+                                st_global_b32(
+                                    rptr_lo + cutlass.Int64(d0) * cutlass.Int64(2),
+                                    pack_halfx2_f32(acc_o[ep_db + 0] * inv_l0, acc_o[ep_db + 1] * inv_l0, self.out_dt),
+                                )
+                            if q_row_hi < N:
+                                rptr_hi = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(2)
+                                st_global_b32(
+                                    rptr_hi + cutlass.Int64(d0) * cutlass.Int64(2),
+                                    pack_halfx2_f32(acc_o[ep_db + 2] * inv_l1, acc_o[ep_db + 3] * inv_l1, self.out_dt),
+                                )
+                    else:
+                        if q_row_lo < N:
+                            rptr_lo = ob + cutlass.Int64(q_row_lo) * so2 * cutlass.Int64(out_bytes)
+                            if d0 < D:
+                                st_elem_f32(rptr_lo + cutlass.Int64(d0) * so3 * cutlass.Int64(out_bytes), acc_o[ep_db + 0] * inv_l0, self.out_dt)
+                            if d1 < D:
+                                st_elem_f32(rptr_lo + cutlass.Int64(d1) * so3 * cutlass.Int64(out_bytes), acc_o[ep_db + 1] * inv_l0, self.out_dt)
+                        if q_row_hi < N:
+                            rptr_hi = ob + cutlass.Int64(q_row_hi) * so2 * cutlass.Int64(out_bytes)
+                            if d0 < D:
+                                st_elem_f32(rptr_hi + cutlass.Int64(d0) * so3 * cutlass.Int64(out_bytes), acc_o[ep_db + 2] * inv_l1, self.out_dt)
+                            if d1 < D:
+                                st_elem_f32(rptr_hi + cutlass.Int64(d1) * so3 * cutlass.Int64(out_bytes), acc_o[ep_db + 3] * inv_l1, self.out_dt)
 
 
 class _PackedBiasFwd32Kernel:
@@ -2070,16 +2386,50 @@ def launch_attention(
         compiled(*common_args)
         return out
 
+    vec_q = (
+        (in_dt != DTYPE_FP32)
+        and (q.stride(3) == 1)
+        and ((q.data_ptr() % 16) == 0)
+        and ((q.stride(0) * 2) % 16 == 0)
+        and ((q.stride(1) * 2) % 16 == 0)
+        and ((q.stride(2) * 2) % 16 == 0)
+        and ((d % 8) == 0)
+    )
+    vec_kv = (
+        (in_dt != DTYPE_FP32)
+        and (k.stride(3) == 1)
+        and ((k.data_ptr() % 16) == 0)
+        and ((k.stride(0) * 2) % 16 == 0)
+        and ((k.stride(1) * 2) % 16 == 0)
+        and ((k.stride(2) * 2) % 16 == 0)
+        and (v.stride(3) == 1)
+        and ((v.data_ptr() % 16) == 0)
+        and ((v.stride(0) * 2) % 16 == 0)
+        and ((v.stride(1) * 2) % 16 == 0)
+        and ((v.stride(2) * 2) % 16 == 0)
+        and ((d % 8) == 0)
+    )
+    vec_out = (
+        (in_dt != DTYPE_FP32)
+        and (out_dt != DTYPE_FP32)
+        and (out.stride(3) == 1)
+        and ((out.data_ptr() % 4) == 0)
+        and ((out.stride(0) * 2) % 4 == 0)
+        and ((out.stride(1) * 2) % 4 == 0)
+        and ((out.stride(2) * 2) % 4 == 0)
+        and ((d % 2) == 0)
+    )
+
     key = (
         "pb16", in_dt, out_dt, bp0_dt, bp1_dt, i4s_dt, rsc_dt, d_tiles, int(rows), base_mode,
-        has_res, has_head_res_map, has_mask,
+        has_res, has_head_res_map, has_mask, vec_q, vec_kv, vec_out,
     )
     compiled = get_compiled(
         _COMPILED_PB,
         key,
         lambda: _PackedBiasFwd16Kernel(
             in_dt, out_dt, bp0_dt, bp1_dt, i4s_dt, rsc_dt, d_tiles, int(rows), base_mode,
-            has_res, has_head_res_map, has_mask,
+            has_res, has_head_res_map, has_mask, vec_q, vec_kv, vec_out,
         ),
         *common_args,
     )
