@@ -1615,3 +1615,65 @@ def test_score_baseline_all_five_models_and_markdown(tmp_path: Path) -> None:
     assert "BioIR Boltz-2" in md_text
 
 
+def test_short_tmp_dir_respects_max_len_and_falls_back(tmp_path: Path) -> None:
+    short_cache = tmp_path / "c"
+    short_expected = short_cache / "tmp"
+    res_short = _common.short_tmp_dir(short_cache, max_len=len(str(short_expected)))
+    assert res_short == short_expected
+    assert res_short.is_dir()
+
+    long_cache = tmp_path / ("very_long_segment_" * 4) / "cache"
+    res_long = _common.short_tmp_dir(long_cache, max_len=48)
+    assert res_long != long_cache / "tmp"
+    assert len(str(res_long)) <= 48
+    assert res_long.is_dir()
+
+
+def test_boltz2_command_args_disables_forked_workers(tmp_path: Path) -> None:
+    args = boltz2.parse_args(
+        [
+            "--input-yaml",
+            str(tmp_path / "in.yaml"),
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--target",
+            "T1",
+        ]
+    )
+    argv = boltz2._command_args(args, tmp_path / "raw")
+    idx = argv.index("--num_workers")
+    assert argv[idx + 1] == "0"
+
+
+def test_af3_parse_absl_flags_without_cli_args(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    seen: list[list[str]] = []
+
+    class _StubFlags:
+        def __init__(self) -> None:
+            self._parsed = False
+
+        def is_parsed(self) -> bool:
+            return self._parsed
+
+        def __call__(self, argv: list[str]) -> list[str]:
+            seen.append(list(argv))
+            self._parsed = True
+            return argv
+
+    stub_flags = _StubFlags()
+    fake_flags_mod = types.SimpleNamespace(FLAGS=stub_flags)
+    fake_absl_mod = types.SimpleNamespace(flags=fake_flags_mod)
+    monkeypatch.setitem(sys.modules, "absl", fake_absl_mod)
+    monkeypatch.setitem(sys.modules, "absl.flags", fake_flags_mod)
+    monkeypatch.setattr(sys, "argv", ["af3.py", "--fold-input", "/should/be/ignored.json"])
+
+    af3._parse_absl_flags_without_cli_args("af3.py")
+    assert seen == [["af3.py"]]
+
+    af3._parse_absl_flags_without_cli_args("af3.py")
+    assert seen == [["af3.py"]]
+
+
+

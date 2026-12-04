@@ -218,6 +218,18 @@ def refuse_existing_dir(path: str | Path) -> Path:
     return target
 
 
+def short_tmp_dir(cache_root: Path, max_len: int = 48) -> Path:
+    """Return a temp directory short enough for Linux AF_UNIX sockets (<= 107 bytes total)."""
+    candidate = cache_root / "tmp"
+    if len(str(candidate)) <= max_len:
+        candidate.mkdir(parents=True, exist_ok=True)
+        return candidate
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    fallback = Path("/tmp") / f"rf-ob-{uid}"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
 def snapshot_tensors(value: Any, devices: dict[tuple[Any, ...], Any], torch_mod: Any, key: tuple[Any, ...] = ()) -> Any:
     """Copy nested GPU tensors to CPU while remembering their source devices."""
     if torch_mod.is_tensor(value):

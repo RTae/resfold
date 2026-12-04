@@ -34,6 +34,7 @@ from tools.official_baseline._common import (  # noqa: E402
     refuse_existing_dir,
     resolve_source_dir,
     restore_tensors,
+    short_tmp_dir,
     snapshot_tensors,
     timing_summary,
     unified_memory_block,
@@ -82,8 +83,8 @@ def _configure_allocator_and_caches(args: argparse.Namespace, cache_root: Path) 
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     of3_cache = cache_root / "openfold3"
     cuda_cache = cache_root / "cuda"
-    tmp_dir = cache_root / "tmp"
-    for folder in (of3_cache, cuda_cache, tmp_dir):
+    tmp_dir = short_tmp_dir(cache_root)
+    for folder in (of3_cache, cuda_cache):
         folder.mkdir(parents=True, exist_ok=True)
     os.environ["OPENFOLD_CACHE"] = str(of3_cache)
     os.environ["CUDA_CACHE_PATH"] = str(cuda_cache)

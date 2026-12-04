@@ -10,6 +10,7 @@ import math
 import os
 import random
 import sys
+import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -34,6 +35,7 @@ from tools.official_baseline._common import (  # noqa: E402
     refuse_existing_dir,
     resolve_source_dir,
     restore_tensors,
+    short_tmp_dir,
     snapshot_tensors,
     timing_summary,
     unified_memory_block,
@@ -80,13 +82,14 @@ def _configure_allocator_and_caches(args: argparse.Namespace, cache_root: Path) 
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     triton_cache = cache_root / "triton"
     cuda_cache = cache_root / "cuda"
-    tmp_dir = cache_root / "tmp"
-    for folder in (triton_cache, cuda_cache, tmp_dir):
+    tmp_dir = short_tmp_dir(cache_root)
+    for folder in (triton_cache, cuda_cache):
         folder.mkdir(parents=True, exist_ok=True)
     os.environ["TRITON_CACHE_DIR"] = str(triton_cache)
     os.environ["CUDA_CACHE_PATH"] = str(cuda_cache)
     os.environ["TMPDIR"] = str(tmp_dir)
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    tempfile.tempdir = str(tmp_dir)
 
 
 def _command_args(args: argparse.Namespace, raw_out: Path) -> list[str]:
@@ -109,6 +112,8 @@ def _command_args(args: argparse.Namespace, raw_out: Path) -> list[str]:
         str(args.seed),
         "--output_format",
         "mmcif",
+        "--num_workers",
+        "0",
     ]
 
 

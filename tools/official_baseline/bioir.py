@@ -36,6 +36,7 @@ from tools.official_baseline._common import (  # noqa: E402
     refuse_existing_dir,
     resolve_source_dir,
     restore_tensors,
+    short_tmp_dir,
     snapshot_tensors,
     timing_summary,
     unified_memory_block,
@@ -165,8 +166,8 @@ def _configure_allocator_and_caches(args: argparse.Namespace, cache_root: Path) 
     cuda_cache = cache_root / "cuda"
     triton_cache = cache_root / "triton"
     xdg_cache = cache_root / "xdg"
-    tmp_dir = cache_root / "tmp"
-    for folder in (cuda_cache, triton_cache, xdg_cache, tmp_dir):
+    tmp_dir = short_tmp_dir(cache_root)
+    for folder in (cuda_cache, triton_cache, xdg_cache):
         folder.mkdir(parents=True, exist_ok=True)
     os.environ["CUDA_CACHE_PATH"] = str(cuda_cache)
     os.environ["TRITON_CACHE_DIR"] = str(triton_cache)

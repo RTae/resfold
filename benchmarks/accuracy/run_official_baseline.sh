@@ -720,7 +720,12 @@ run_fold_stage() {
     export JAX_COMPILATION_CACHE_DIR="$OUT/cache/jax"
     export TORCH_HOME="$OUT/cache/torch"
     export OPENFOLD_CACHE="$OUT/cache/openfold3"
-    export TMPDIR="$OUT/cache/tmp"
+    if (( ${#OUT} + 10 <= 48 )); then
+      export TMPDIR="$OUT/cache/tmp"
+    else
+      export TMPDIR="/tmp/rf-ob-$(id -u)"
+      mkdir -p "$TMPDIR"
+    fi
     export HF_HUB_OFFLINE=1
     export PYTHONDONTWRITEBYTECODE=1
   fi
