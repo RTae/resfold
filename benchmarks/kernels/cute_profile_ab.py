@@ -326,9 +326,16 @@ def _measure_cute_wrapper_overhead_us(device: torch.device, n_iters: int = 1000)
         import cuda.bindings.driver as cuda_driver
         import cutlass.cute as cute
 
-        @cute.jit
-        def _noop_probe(a: cutlass.Int64, b: cutlass.Int32, c: cutlass.Float32, s: cuda_driver.CUstream):
+        def _noop_probe(a, b, c, s):
             _ = (a, b, c, s)
+
+        _noop_probe.__annotations__ = {
+            "a": cutlass.Int64,
+            "b": cutlass.Int32,
+            "c": cutlass.Float32,
+            "s": cuda_driver.CUstream,
+        }
+        _noop_probe = cute.jit(_noop_probe)
 
         probe_stream = current_cu_stream(device)
         boxed_args = (cutlass.Int64(1), cutlass.Int32(2), cutlass.Float32(1.0), probe_stream)
@@ -899,8 +906,9 @@ def _unpack_pairformer_single(res: Any) -> torch.Tensor:
 
 
 def _extract_pair_cpu(pair_obj: Any) -> torch.Tensor:
-    """Materialize a dense CPU pair tensor from a Tensor, HostGrid, or ResidualPairStream."""
+    """Materialize a dense CPU pair tensor from a Tensor, HostGrid, PairStream, or ResidualPairStream."""
     from src.runtime.host_grid import HostGrid
+    from src.runtime.pair_stream import PairStream
     from src.runtime.residual_pair_stream import ResidualPairStream
 
     if isinstance(pair_obj, ResidualPairStream):
@@ -909,6 +917,8 @@ def _extract_pair_cpu(pair_obj: Any) -> torch.Tensor:
             return hg.to_dense().detach().cpu()
         finally:
             hg.close()
+    if isinstance(pair_obj, PairStream):
+        pair_obj = pair_obj.grid
     return (pair_obj.to_dense() if isinstance(pair_obj, HostGrid) else pair_obj).detach().cpu()
 
 
@@ -947,17 +957,28 @@ def run_parity_stage(
     from src.kernels._cute_common import cute_dsl_version
     from src.models.af3 import OfficialAF3Config, load_official_params
     from src.models.af3 import PrecisionPolicy as AF3PrecisionPolicy
+    from src.models.af3.evoformer import (
+        PAIRFORMER_SUBSCOPE,
+        embed_pair_to_host,
+        embed_process_msa,
+        embed_single,
+        embed_template_pair,
+    )
     from src.models.af3.fast_trunk import AF3_TRUNK_CONVENTIONS, pairformer_block
-    from src.models.af3.features import batch_from_arrays
+    from src.models.af3.features import MSA, batch_from_arrays
     from src.models.af3.model import Model as AF3Model
+    from src.models.af3.model import msa_pass_permutations
     from src.models.af3.stream_trunk import stream_pairformer_iteration
+    from src.models.af3.templates import template_channels
     from src.models.af3.trunk import TRUNK_PAIRFORMER_SCOPE
     from src.models.af3.weights import ParamScope
     from src.ops import attention as attention_ops
     from src.ops import transition as transition_ops
     from src.ops import triangle as tri_ops
     from src.runtime import pair_stream as stream_ops
-    from src.runtime.memory import close_pair
+    from src.runtime.host_grid import HostGrid, HostSlabs
+    from src.runtime.memory import close_pair, release_cached_blocks
+    from src.runtime.pair_stream import PairStream
     from src.runtime.policy import FastPolicy
     from src.runtime.resfold import ResFoldConfig
     from src.runtime.residual_pair_stream import ResidualPairStream
@@ -1083,6 +1104,12 @@ def run_parity_stage(
         if has_padded_pairs:
             res["padded"] = _tensor_err_stats(c_t[~pair_valid_cpu], t_t[~pair_valid_cpu])
         return res
+
+    def _single_cmp(c_t: torch.Tensor, t_t: torch.Tensor) -> dict[str, Any]:
+        return {
+            "all": _tensor_err_stats(c_t, t_t),
+            "valid": _tensor_err_stats(c_t[seq_valid_cpu], t_t[seq_valid_cpu]),
+        }
 
     blk_out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     for bk in ("triton", "cute"):
@@ -1449,6 +1476,121 @@ def run_parity_stage(
     mdl_cute, skw_cute = _make_model("cute")
     gathers_t = mdl_tri.atom_gathers(batch)
 
+    # (c0) Pre-Pairformer trunk stage bisection on real batch (embedder -> template -> MSA -> block 0)
+    print(f"[parity] running pre-Pairformer trunk stage bisection at N={n_tokens} ...", flush=True)
+
+    def _run_c0(m_tri: AF3Model, m_cute: AF3Model, gathers_ref: Any) -> dict[str, Any]:
+        tf_tri = m_tri.create_target_feat(batch, gathers_ref)
+        tf_cute = m_cute.create_target_feat(batch, gathers_ref)
+        stage_out: dict[str, Any] = {
+            "input_embedder": _single_cmp(tf_cute.detach().cpu(), tf_tri.detach().cpu()),
+        }
+        del tf_cute
+        target_feat = tf_tri
+        perm = msa_pass_permutations(batch["msa_mask"], 1, generator=torch.Generator(device=device).manual_seed(seed))[0]
+        msa_obj = MSA.from_batch(batch)
+        pm_bool = batch["seq_mask"].to(torch.bool)
+        pm_evo = (pm_bool[:, None] & pm_bool[None, :]).to(target_feat.dtype)
+        sm_evo = batch["seq_mask"].to(target_feat.dtype)
+
+        snapshots: dict[str, dict[str, torch.Tensor]] = {}
+        for bk_name, mdl_ref in (("triton", m_tri), ("cute", m_cute)):
+            ops = mdl_ref.trunk_ops
+            if not ops.offload_whole_trunk:
+                raise RuntimeError("trunk_stage_bisection expects offload_whole_trunk=True")
+            p_evo = mdl_ref.evoformer_scope
+            residual_stream = grid = template_grid = sum_grid = slabs = None
+            snap: dict[str, torch.Tensor] = {}
+            try:
+                if ops.trimul_tiles:
+                    slabs = HostSlabs(n_tokens, config.pair_channel, target_feat.dtype, pin=True)
+                if ops.residual_pair_format is not None:
+                    residual_stream = ResidualPairStream(
+                        n_tokens,
+                        device,
+                        ops.band_rows,
+                        fmt=ops.residual_pair_format,
+                        backend=ops.residual_pair_backend,
+                        prefetch_depth=ops.copy.depth("trunk"),
+                        read_only_hi_bypass=ops.residual_read_only_hi_bypass,
+                        hi_placement=ops.residual_pair_hi_placement,
+                        slabs=slabs,
+                    )
+                    stream: Any = residual_stream
+                else:
+                    grid = HostGrid(n_tokens, config.pair_channel, target_feat.dtype, pin=True)
+                    stream = PairStream(
+                        grid, device, ops.band_rows, prefetch_depth=ops.copy.depth("trunk"), slabs=slabs
+                    )
+                template_grid = HostGrid(
+                    n_tokens, template_channels(p_evo.child("template_embedding")), target_feat.dtype, pin=True
+                )
+                if ops.template_sum_in_host:
+                    sum_grid = HostGrid(n_tokens, template_grid.channels, target_feat.dtype, pin=True)
+
+                embed_pair_to_host(
+                    p_evo,
+                    batch,
+                    target_feat,
+                    stream,
+                    recycled=False,
+                    max_relative_idx=config.max_relative_idx,
+                    max_relative_chain=config.max_relative_chain,
+                )
+                snap["post_embed"] = _extract_pair_cpu(stream)
+
+                stream = embed_template_pair(
+                    p_evo, batch, stream, pm_evo, ops=ops, template_grid=template_grid, template_sum_grid=sum_grid
+                )
+                snap["post_template"] = _extract_pair_cpu(stream)
+
+                stream = embed_process_msa(p_evo, msa_obj, stream, pm_evo, target_feat, permutation=perm, num_msa=config.num_msa, ops=ops)
+                snap["post_msa"] = _extract_pair_cpu(stream)
+
+                prev_single = torch.zeros(n_tokens, config.seq_channel, dtype=torch.float32, device=device)
+                single0 = embed_single(p_evo, target_feat, prev_single)
+                del prev_single
+                snap["post_single_embed"] = single0.detach().cpu()
+
+                pair1, single1 = ops.pairformer_stack(
+                    p_evo.params,
+                    stream,
+                    single0,
+                    pm_evo,
+                    sm_evo,
+                    scope=p_evo.full_scope(PAIRFORMER_SUBSCOPE),
+                    num_layers=1,
+                )
+                snap["post_block0_real_pair"] = _extract_pair_cpu(pair1)
+                snap["post_block0_real_single"] = single1.detach().cpu()
+                del single0, single1, pair1
+            finally:
+                if slabs is not None:
+                    slabs.close()
+                if sum_grid is not None:
+                    sum_grid.close()
+                if template_grid is not None:
+                    template_grid.close()
+                if residual_stream is not None:
+                    residual_stream.close()
+                    release_cached_blocks(device)
+                if grid is not None:
+                    grid.close()
+            snapshots[bk_name] = snap
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        for key_p in ("post_embed", "post_template", "post_msa", "post_block0_real_pair"):
+            stage_out[key_p] = _pair_cmp(snapshots["cute"][key_p], snapshots["triton"][key_p])
+        for key_s in ("post_single_embed", "post_block0_real_single"):
+            stage_out[key_s] = _single_cmp(snapshots["cute"][key_s], snapshots["triton"][key_s])
+        return stage_out
+
+    trunk_stage_bisection = _run_c0(mdl_tri, mdl_cute, gathers_t)
+    print(f"[parity] trunk_stage_bisection: {json.dumps(trunk_stage_bisection, sort_keys=True)}", flush=True)
+    gc.collect()
+    torch.cuda.empty_cache()
+
     emb_t = mdl_tri.run_trunk(batch, num_recycles=recycles, generator=torch.Generator(device=device).manual_seed(seed), gathers=gathers_t)
     tri_s_cpu = emb_t["single"].detach().cpu()
     tri_p_cpu = _extract_pair_cpu(emb_t["pair"])
@@ -1517,6 +1659,7 @@ def run_parity_stage(
         "trunk_block0_real_weights": block0_parity,
         "block0_sublayer_bisection": sublayer_bisection,
         "block0_vs_torch_n256": vs_torch_n256,
+        "trunk_stage_bisection": trunk_stage_bisection,
         "full_trunk_48_blocks": {
             "single": _tensor_err_stats(cute_s_cpu, tri_s_cpu),
             "pair": _tensor_err_stats(cute_p_cpu, tri_p_cpu),
