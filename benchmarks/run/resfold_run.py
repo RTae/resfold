@@ -27,7 +27,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -621,7 +620,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="af3", choices=e2e_driver.MODELS, help="Model family")
     p.add_argument(
         "--arm",
-        default="resfold_mxfp8_tiered",
+        default="resfold_mxfp8_head_mixed",
         choices=sorted(e2e_driver.ARM_SPECS),
         help="Precision/residency arm",
     )
@@ -940,11 +939,9 @@ def main(argv: list[str] | None = None) -> int:
             batch_path = existing_batches[int(seed)]
             batch, n_tok, _ = e2e_driver._load_batch_from_path(args.model, batch_path, device)
 
-        t0 = time.perf_counter()
-        out, telemetry, tracker, plan_dict = bench_driver._execute_one_forward(
+        out, telemetry, tracker, plan_dict, wall_s, _comm = bench_driver._execute_one_forward(
             args.model, params, config, batch, arm, run_args, device
         )
-        wall_s = tracker.wall_seconds() if device.type == "cuda" else round(time.perf_counter() - t0, 6)
         coords = e2e_driver._extract_coords(args.model, out)
         checks, passed = bench_driver._verify_cell_arm(arm, args.steps, coords, telemetry)
         if not checks["coords_finite"] or not passed:

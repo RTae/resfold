@@ -25,7 +25,7 @@ def _load_driver():
 
 def test_resfold_e2e_cli_help_and_validation():
     mod = _load_driver()
-    assert mod.parse_arms("control_bf16,resfold_mxfp8_tiered")[1].packed_cache == "u2max-3d-tiered"
+    assert mod.parse_arms("control_bf16,resfold_mxfp8_head_mixed")[1].packed_cache == "u2max-3d-tiered"
     with pytest.raises(ValueError, match="unknown arm"):
         mod.parse_arms("control_bf16,nonexistent_arm")
 
@@ -56,7 +56,7 @@ def test_resfold_e2e_driver_multi_length_boltz2_and_openfold3(tmp_path):
             "--model", model,
             "--synthetic",
             "--tokens", "16,24",
-            "--arms", "control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered",
+            "--arms", "control_bf16,resfold_mxfp8_u2_pruned,resfold_mxfp8_head_mixed",
             "--recycles", "0",
             "--steps", "3",
             "--samples", "1",
@@ -78,14 +78,14 @@ def test_resfold_e2e_driver_multi_length_boltz2_and_openfold3(tmp_path):
             length_entry = payload["lengths"][key]
             assert length_entry["tokens"] == int(key)
             assert length_entry["all_passed"] is True
-            for arm in ("control_bf16", "resfold_mxfp8_res", "resfold_mxfp8_tiered"):
+            for arm in ("control_bf16", "resfold_mxfp8_u2_pruned", "resfold_mxfp8_head_mixed"):
                 entry = length_entry["arms"][arm]
                 assert entry["coords_finite"] is True
                 assert entry["passed"] is True
                 assert entry["wall_s"] >= 0.0
-            assert length_entry["arms"]["resfold_mxfp8_tiered"]["drift_vs_control_bf16"] is not None
-            assert length_entry["arms"]["resfold_mxfp8_tiered"]["diffusion_telemetry"]["fmt"] == "u2max-3d-tiered"
-            assert length_entry["arms"]["resfold_mxfp8_res"]["diffusion_telemetry"]["fmt"] == "u2max-3d-res"
+            assert length_entry["arms"]["resfold_mxfp8_head_mixed"]["drift_vs_control_bf16"] is not None
+            assert length_entry["arms"]["resfold_mxfp8_head_mixed"]["diffusion_telemetry"]["fmt"] == "u2max-3d-tiered"
+            assert length_entry["arms"]["resfold_mxfp8_u2_pruned"]["diffusion_telemetry"]["fmt"] == "u2max-3d-res"
 
 
 def test_resfold_e2e_driver_explicit_inputs_openfold3(tmp_path, monkeypatch):
@@ -114,7 +114,7 @@ def test_resfold_e2e_driver_explicit_inputs_openfold3(tmp_path, monkeypatch):
     rc = mod.main([
         "--model", "openfold3",
         "--inputs", ",".join(str(p) for p in paths),
-        "--arms", "control_bf16,resfold_mxfp8_tiered",
+        "--arms", "control_bf16,resfold_mxfp8_head_mixed",
         "--recycles", "0",
         "--steps", "3",
         "--samples", "1",
@@ -131,5 +131,5 @@ def test_resfold_e2e_driver_explicit_inputs_openfold3(tmp_path, monkeypatch):
     assert set(payload["lengths"]) == {"16", "24"}
     assert payload["lengths"]["16"]["input"] == str(paths[0])
     assert payload["lengths"]["24"]["input"] == str(paths[1])
-    assert payload["lengths"]["16"]["arms"]["resfold_mxfp8_tiered"]["passed"] is True
-    assert payload["lengths"]["24"]["arms"]["resfold_mxfp8_tiered"]["passed"] is True
+    assert payload["lengths"]["16"]["arms"]["resfold_mxfp8_head_mixed"]["passed"] is True
+    assert payload["lengths"]["24"]["arms"]["resfold_mxfp8_head_mixed"]["passed"] is True

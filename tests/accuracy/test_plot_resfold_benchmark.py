@@ -66,14 +66,14 @@ def _synthetic_bench_summary() -> dict:
             "comm_overlap_pct": 62.0 if fit else None,
             "comm_traffic_reduction_vs_control": None,
         })
-    # resfold_mxfp8_res fits up to 24k, OOMs at 28k
+    # resfold_mxfp8_u2_pruned fits up to 24k, OOMs at 28k
     for name, tok in cases[:8]:
         fit = tok <= 24000
         ctrl_t = (tok / 1000.0) * 15.0
         arm_t = (tok / 1000.0) * 11.5
         rows.append({
             "model": "af3",
-            "arm": "resfold_mxfp8_res",
+            "arm": "resfold_mxfp8_u2_pruned",
             "case": name,
             "tokens": tok,
             "seed": 1,
@@ -112,13 +112,13 @@ def _synthetic_bench_summary() -> dict:
             "comm_overlap_pct": 81.0 if fit else None,
             "comm_traffic_reduction_vs_control": round(0.020 / 0.006, 2) if (fit and tok <= 12000) else None,
         })
-    # resfold_mxfp8_tiered fits all the way through 32k
+    # resfold_mxfp8_head_mixed fits all the way through 32k
     for name, tok in cases:
         ctrl_t = (tok / 1000.0) * 15.0
         arm_t = (tok / 1000.0) * 9.8
         rows.append({
             "model": "af3",
-            "arm": "resfold_mxfp8_tiered",
+            "arm": "resfold_mxfp8_head_mixed",
             "case": name,
             "tokens": tok,
             "seed": 1,
@@ -229,7 +229,7 @@ def test_plot_resfold_benchmark_with_official_overlay_and_no_header_in_pdf(tmp_p
     ])
     assert rc == 0
     stdout = capsys.readouterr().out
-    assert "resfold_mxfp8_tiered" in stdout
+    assert "resfold_mxfp8_head_mixed" in stdout
     assert "official-af3" in stdout
 
     stems = (
@@ -263,7 +263,7 @@ def test_plot_resfold_benchmark_multi_model_and_errors(tmp_path):
     # Add one boltz2 row to verify multi-model suffixed filenames.
     doc["rows"].append({
         "model": "boltz2",
-        "arm": "resfold_mxfp8_tiered",
+        "arm": "resfold_mxfp8_head_mixed",
         "case": "2k_30gd",
         "tokens": 2248,
         "seed": 1,

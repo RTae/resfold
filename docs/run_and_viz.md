@@ -24,7 +24,7 @@ export STREAMFOLD_OF3_WEIGHTS=/mnt/fuse4_data/tae/weights/bench_v2/openfold3/of3
 Run a fast end-to-end synthetic check plus visualization on CPU (`backend=torch`) without checkpoints:
 
 ```bash
-MPLCONFIGDIR=/tmp/mpl-cache uv run resfold run --synthetic --tokens 32 --model af3 --arm resfold_mxfp8_tiered --recycles 0 --steps 2 --samples 1 --band-rows 16 --trimul-band 16 --device cpu --backend torch --viz --out /tmp/resfold_smoke_run
+MPLCONFIGDIR=/tmp/mpl-cache uv run resfold run --synthetic --tokens 32 --model af3 --arm resfold_mxfp8_head_mixed --recycles 0 --steps 2 --samples 1 --band-rows 16 --trimul-band 16 --device cpu --backend torch --viz --out /tmp/resfold_smoke_run
 ```
 
 ## Folding real inputs (`resfold run`)
@@ -46,7 +46,7 @@ MPLCONFIGDIR=/tmp/mpl-cache uv run resfold run --synthetic --tokens 32 --model a
   ```
 - **Pre-featurized batch or prepared folder (`--reference` enables reference alignment in plots):**
   ```bash
-  uv run resfold run --input /home/tae/protein-sequence-input-data/2k_30gd --model af3 --arm resfold_mxfp8_tiered --viz --out runs/2k_30gd
+  uv run resfold run --input /home/tae/protein-sequence-input-data/2k_30gd --model af3 --arm resfold_mxfp8_head_mixed --viz --out runs/2k_30gd
   ```
 
 Options and input rules:

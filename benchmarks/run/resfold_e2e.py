@@ -91,13 +91,13 @@ class ArmSpec(NamedTuple):
 ARM_SPECS: dict[str, ArmSpec] = {
     "control_bf16": ArmSpec("control_bf16", None, None),
     "resfold_mxfp8_int4": ArmSpec("resfold_mxfp8_int4", "mxfp8_i4lo", "int4"),
-    "resfold_mxfp8_u2max3d": ArmSpec("resfold_mxfp8_u2max3d", "mxfp8_i4lo", "u2max-3d"),
-    "resfold_mxfp8_res": ArmSpec("resfold_mxfp8_res", "mxfp8_i4lo", "u2max-3d-res"),
-    "resfold_mxfp8_tiered": ArmSpec("resfold_mxfp8_tiered", "mxfp8_i4lo", "u2max-3d-tiered"),
-    "resfold_int4_tiered": ArmSpec("resfold_int4_tiered", "int4_i8lo", "u2max-3d-tiered"),
+    "resfold_mxfp8_u2_3d": ArmSpec("resfold_mxfp8_u2_3d", "mxfp8_i4lo", "u2max-3d"),
+    "resfold_mxfp8_u2_pruned": ArmSpec("resfold_mxfp8_u2_pruned", "mxfp8_i4lo", "u2max-3d-res"),
+    "resfold_mxfp8_head_mixed": ArmSpec("resfold_mxfp8_head_mixed", "mxfp8_i4lo", "u2max-3d-tiered"),
+    "resfold_int4_head_mixed": ArmSpec("resfold_int4_head_mixed", "int4_i8lo", "u2max-3d-tiered"),
 }
 
-DEFAULT_ARMS = ("control_bf16", "resfold_mxfp8_res", "resfold_mxfp8_tiered")
+DEFAULT_ARMS = ("control_bf16", "resfold_mxfp8_u2_pruned", "resfold_mxfp8_head_mixed")
 
 _BOLTZ2_READ_KEYS = frozenset({
     "asym_id", "atom_pad_mask", "atom_to_token", "atom_to_token_idx", "contact_conditioning", "contact_pair_index",

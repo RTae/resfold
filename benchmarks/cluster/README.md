@@ -71,7 +71,7 @@ Fuse also holds featurised batches of real complexes. Each path below is the see
 
 The token counts of 5k and above come from `benchmarks/figures/data/streamfold/long_input_accuracy_h100.csv`. The 3k and 4k counts come from the manifest of `bench_v2/tier1_inputs_20261002`.
 
-For an input of 5k tokens or more, run ResFold split-precision arms (`resfold_mxfp8_res` or `resfold_mxfp8_tiered`) and set `--time` above the 1-hour quick verification window described in the [benchmark README](../README.md#how-to-run).
+For an input of 5k tokens or more, run ResFold split-precision arms (`resfold_mxfp8_u2_pruned` or `resfold_mxfp8_head_mixed`) and set `--time` above the 1-hour quick verification window described in the [benchmark README](../README.md#how-to-run).
 
 ## Data folders on fuse
 

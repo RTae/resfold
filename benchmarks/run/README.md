@@ -23,7 +23,7 @@ Inside a Slurm job on `fuse`, [../cluster/gpu_env.sh](../cluster/gpu_env.sh) set
 1. Run a local CPU smoke fold with visualization:
 
    ```bash
-   MPLCONFIGDIR=/tmp/mpl-cache uv run resfold run --synthetic --tokens 32 --model af3 --arm resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --recycles 0 --steps 2 --samples 1 --device cpu --backend torch --viz --out runs/smoke_run
+   MPLCONFIGDIR=/tmp/mpl-cache uv run resfold run --synthetic --tokens 32 --model af3 --arm resfold_mxfp8_head_mixed --band-rows 16 --trimul-band 16 --recycles 0 --steps 2 --samples 1 --device cpu --backend torch --viz --out runs/smoke_run
    ```
 
 2. Fold a real prepared complex on `fuse3` (RTX PRO 6000) via [../cluster/resfold_run_job.sh](../cluster/resfold_run_job.sh) after owner approval:
@@ -37,13 +37,13 @@ Inside a Slurm job on `fuse`, [../cluster/gpu_env.sh](../cluster/gpu_env.sh) set
 1. Run a local CPU smoke verification across small synthetic batches:
 
    ```bash
-   uv run resfold e2e --model af3 --synthetic --tokens 16,24 --arms control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --device cpu --backend torch --out runs/smoke_af3.json
+   uv run resfold e2e --model af3 --synthetic --tokens 16,24 --arms control_bf16,resfold_mxfp8_u2_pruned,resfold_mxfp8_head_mixed --band-rows 16 --trimul-band 16 --device cpu --backend torch --out runs/smoke_af3.json
    ```
 
 2. Run real multi-length AF3 verification inside an approved GPU Slurm job using `--input-template`:
 
    ```bash
-   uv run resfold e2e --model af3 --arms control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered --input-template /mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n{tokens}_c0f97eda2f1f.pkl.zst --tokens 2048,4096,8192 --recycles 0 --steps 3 --samples 1 --device cuda --backend triton --out /mnt/fuse4_data/tae/measure/runs/af3_e2e.json
+   uv run resfold e2e --model af3 --arms control_bf16,resfold_mxfp8_u2_pruned,resfold_mxfp8_head_mixed --input-template /mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n{tokens}_c0f97eda2f1f.pkl.zst --tokens 2048,4096,8192 --recycles 0 --steps 3 --samples 1 --device cuda --backend triton --out /mnt/fuse4_data/tae/measure/runs/af3_e2e.json
    ```
 
 3. Submit the full-family (`af3`, `boltz2`, `openfold3`) verification job [../cluster/resfold_e2e_job.sh](../cluster/resfold_e2e_job.sh) on `fuse3` (`pro6000`) or `fuse1` (`h100`) after checking queues with `squeue -a` and receiving owner approval.
@@ -55,7 +55,7 @@ Inside a Slurm job on `fuse`, [../cluster/gpu_env.sh](../cluster/gpu_env.sh) set
 1. Run an offline CPU smoke benchmark:
 
    ```bash
-   uv run resfold bench --synthetic --tokens 16,24,32 --models af3 --arms control_bf16,resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --recycles 0 --steps 2 --samples 1 --device cpu --backend torch --out runs/smoke_bench_af3
+   uv run resfold bench --synthetic --tokens 16,24,32 --models af3 --arms control_bf16,resfold_mxfp8_head_mixed --band-rows 16 --trimul-band 16 --recycles 0 --steps 2 --samples 1 --device cpu --backend torch --out runs/smoke_bench_af3
    ```
 
 2. Submit the RTX PRO 6000 (`fuse3`) GPU benchmark + score + figure job [../cluster/resfold_benchmark_job.sh](../cluster/resfold_benchmark_job.sh) after owner approval (pass `BENCH_CASES` before `sbatch` to select a subset such as `2k_30gd,4k_10fd,8k_8vb4,12k_9r9h`, or omit it to run all prepared cases):
@@ -64,7 +64,7 @@ Inside a Slurm job on `fuse`, [../cluster/gpu_env.sh](../cluster/gpu_env.sh) set
    ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd,8k_8vb4,12k_9r9h sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G -t 08:00:00 -J resfold-bench -o /mnt/fuse4_data/tae/measure/logs/resfold-bench-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-bench-af3-pro6000 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
    ```
 
-Supported arms are `control_bf16`, `resfold_mxfp8_int4`, `resfold_mxfp8_u2max3d`, `resfold_mxfp8_res`, `resfold_mxfp8_tiered`, and `resfold_int4_tiered`. Every `resfold_*` arm runs through `ResFoldConfig` and each model's `resfold_fold` entrypoint, while `control_bf16` is isolated inside `resfold_e2e.py` / `resfold_benchmark.py` as the legacy BF16 comparison baseline.
+Supported arms are `control_bf16`, `resfold_mxfp8_int4`, `resfold_mxfp8_u2_3d`, `resfold_mxfp8_u2_pruned`, `resfold_mxfp8_head_mixed`, and `resfold_int4_head_mixed`. Every `resfold_*` arm runs through `ResFoldConfig` and each model's `resfold_fold` entrypoint, while `control_bf16` is isolated inside `resfold_e2e.py` / `resfold_benchmark.py` as the legacy BF16 comparison baseline.
 
 ## Test
 

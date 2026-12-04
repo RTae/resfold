@@ -36,7 +36,7 @@ if [[ -z "$RUN_INPUT" && -z "$RUN_SEQUENCE" && -z "$RUN_PDB_ID" ]]; then
 fi
 
 RUN_MODEL="${RUN_MODEL:-af3}"
-RUN_ARM="${RUN_ARM:-resfold_mxfp8_tiered}"
+RUN_ARM="${RUN_ARM:-resfold_mxfp8_head_mixed}"
 RUN_SEEDS="${RUN_SEEDS:-1}"
 RUN_MSA_MODE="${RUN_MSA_MODE:-query-only}"
 RUN_BACKEND="${RUN_BACKEND:-triton}"

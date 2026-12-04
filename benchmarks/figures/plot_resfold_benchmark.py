@@ -38,31 +38,31 @@ MODEL_LABELS = {
 }
 
 SERIES_STYLE: dict[str, dict[str, Any]] = {
-    "resfold_mxfp8_tiered": {
-        "label": "ResFold MXFP8 + u2+3D tiered",
+    "resfold_mxfp8_head_mixed": {
+        "label": "ResFold MXFP8 + head-mixed",
         "color": fs.PALETTE["blue_main"],
         "marker": "o",
         "ls": "-",
         "hollow": False,
         "zorder": 5,
     },
-    "resfold_mxfp8_res": {
-        "label": "ResFold MXFP8 + u2+3D res",
+    "resfold_mxfp8_u2_pruned": {
+        "label": "ResFold MXFP8 + u2 pruned",
         "color": fs.PALETTE["blue_secondary"],
         "marker": "^",
         "ls": "--",
         "hollow": False,
         "zorder": 4,
     },
-    "resfold_int4_tiered": {
-        "label": "ResFold INT4 + u2+3D tiered",
+    "resfold_int4_head_mixed": {
+        "label": "ResFold INT4 + head-mixed",
         "color": fs.PALETTE["teal"],
         "marker": "D",
         "ls": "-.",
         "hollow": False,
         "zorder": 4,
     },
-    "resfold_mxfp8_u2max3d": {
+    "resfold_mxfp8_u2_3d": {
         "label": "ResFold MXFP8 + u2+3D",
         "color": fs.PALETTE["green_3"],
         "marker": "h",
@@ -113,10 +113,10 @@ SERIES_STYLE: dict[str, dict[str, Any]] = {
 }
 
 SERIES_ORDER = (
-    "resfold_mxfp8_tiered",
-    "resfold_mxfp8_res",
-    "resfold_int4_tiered",
-    "resfold_mxfp8_u2max3d",
+    "resfold_mxfp8_head_mixed",
+    "resfold_mxfp8_u2_pruned",
+    "resfold_int4_head_mixed",
+    "resfold_mxfp8_u2_3d",
     "resfold_mxfp8_int4",
     "control_bf16",
     "official-af3",
@@ -666,10 +666,10 @@ def plot_model_suite(
     _plot_line_series(ax_l, rows, series_keys, "time_s", show_oom=False)
     # Annotate best ResFold speedup vs control_bf16 at largest fitted shared point below the lowest curve.
     shared_ctrl = {r["tokens"]: r for r in rows if r["series"] == "control_bf16" and r["status"] == "fit" and r["time_s"]}
-    if shared_ctrl and "resfold_mxfp8_tiered" in series_keys:
+    if shared_ctrl and "resfold_mxfp8_head_mixed" in series_keys:
         best_pts = [
             r for r in rows
-            if r["series"] == "resfold_mxfp8_tiered" and r["status"] == "fit" and r["tokens"] in shared_ctrl and r["time_s"]
+            if r["series"] == "resfold_mxfp8_head_mixed" and r["status"] == "fit" and r["tokens"] in shared_ctrl and r["time_s"]
         ]
         if best_pts:
             pt = best_pts[-1]
@@ -684,7 +684,7 @@ def plot_model_suite(
                 ha="right" if at_right else "left",
                 va="top",
                 fontsize=11,
-                color=_style_for("resfold_mxfp8_tiered")["color"],
+                color=_style_for("resfold_mxfp8_head_mixed")["color"],
                 fontweight="bold",
             )
     fs.light_grid(ax_l, "y")
@@ -818,11 +818,11 @@ def plot_model_suite(
             for r in rows
             if r["series"] == "control_bf16" and r["status"] == "fit" and r.get("comm_total_gib")
         }
-        if ctrl_comm and "resfold_mxfp8_tiered" in comm_series:
+        if ctrl_comm and "resfold_mxfp8_head_mixed" in comm_series:
             pts = [
                 r
                 for r in rows
-                if r["series"] == "resfold_mxfp8_tiered"
+                if r["series"] == "resfold_mxfp8_head_mixed"
                 and r["status"] == "fit"
                 and r["tokens"] in ctrl_comm
                 and r.get("comm_total_gib")
@@ -840,7 +840,7 @@ def plot_model_suite(
                     ha="right",
                     va="bottom",
                     fontsize=10.5,
-                    color=_style_for("resfold_mxfp8_tiered")["color"],
+                    color=_style_for("resfold_mxfp8_head_mixed")["color"],
                     fontweight="bold",
                 )
         fs.light_grid(ax_tr, "y")
@@ -861,11 +861,11 @@ def plot_model_suite(
         _set_token_xticks(ax_bw, rows)
 
         has_wt = _plot_line_series(ax_wt, rows, comm_series, "comm_wait_pct")
-        if has_wt and "resfold_mxfp8_tiered" in comm_series:
+        if has_wt and "resfold_mxfp8_head_mixed" in comm_series:
             wt_pts = [
                 r
                 for r in rows
-                if r["series"] == "resfold_mxfp8_tiered"
+                if r["series"] == "resfold_mxfp8_head_mixed"
                 and r["status"] == "fit"
                 and r.get("comm_wait_pct") is not None
             ]
@@ -879,7 +879,7 @@ def plot_model_suite(
                     ha="right",
                     va="bottom",
                     fontsize=10.5,
-                    color=_style_for("resfold_mxfp8_tiered")["color"],
+                    color=_style_for("resfold_mxfp8_head_mixed")["color"],
                     fontweight="bold",
                 )
         fs.light_grid(ax_wt, "y")

@@ -52,7 +52,7 @@ echo "=== [3/3] Real AF3 E2E (Triton vs CuTe) + Block-0 CUPTI Trace ==="
 "$PY" benchmarks/kernels/cute_profile_ab.py \
   --stage e2e \
   --input "$INPUT_BATCH" \
-  --arm "${CUTE_PROFILE_ARM:-resfold_mxfp8_res}" \
+  --arm "${CUTE_PROFILE_ARM:-resfold_mxfp8_u2_pruned}" \
   --recycles "${CUTE_PROFILE_RECYCLES:-0}" \
   --steps "${CUTE_PROFILE_STEPS:-3}" \
   --samples "${CUTE_PROFILE_SAMPLES:-1}" \

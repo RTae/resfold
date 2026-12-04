@@ -138,7 +138,7 @@ def test_discover_cases_from_prepared_dir_and_dry_run(tmp_path, capsys):
         "bench",
         "--prepared-dir", str(root),
         "--models", "af3",
-        "--arms", "control_bf16,resfold_mxfp8_tiered",
+        "--arms", "control_bf16,resfold_mxfp8_head_mixed",
         "--out", str(out_dir),
         "--dry-run",
     ])
@@ -224,7 +224,7 @@ def test_resfold_bench_end_to_end_isolated_subprocess_and_resume(tmp_path):
         "--synthetic",
         "--tokens", "16,24,32",
         "--models", "af3",
-        "--arms", "control_bf16,resfold_mxfp8_tiered",
+        "--arms", "control_bf16,resfold_mxfp8_head_mixed",
         "--stage", "all",
         "--recycles", "0",
         "--steps", "2",
@@ -247,13 +247,13 @@ def test_resfold_bench_end_to_end_isolated_subprocess_and_resume(tmp_path):
     doc = json.loads(summary_json.read_text(encoding="utf-8"))
     assert len(doc["rows"]) == 6
     assert doc["ceilings"]["af3:control_bf16:seed-7"]["bracket_status"] == "open_upper"
-    assert doc["ceilings"]["af3:resfold_mxfp8_tiered:seed-7"]["largest_fit_tokens"] == 32
-    tiered_rows = [r for r in doc["rows"] if r["arm"] == "resfold_mxfp8_tiered"]
+    assert doc["ceilings"]["af3:resfold_mxfp8_head_mixed:seed-7"]["largest_fit_tokens"] == 32
+    tiered_rows = [r for r in doc["rows"] if r["arm"] == "resfold_mxfp8_head_mixed"]
     assert all(r["status"] == "fit" for r in tiered_rows)
     assert all(r["warm_median_s"] is not None and r["cold_s"] is not None for r in tiered_rows)
     assert all(r["speedup_vs_control"] is not None and r["coord_rmsd_vs_control"] is not None for r in tiered_rows)
 
-    sample_cell = out_dir / "af3" / "resfold_mxfp8_tiered" / "n16" / "seed-7"
+    sample_cell = out_dir / "af3" / "resfold_mxfp8_head_mixed" / "n16" / "seed-7"
     rec = json.loads((sample_cell / "record.json").read_text(encoding="utf-8"))
     assert rec["memory_plan"]["pair_hi_on_host"] is False
     assert (sample_cell / "structures" / "n16" / "n16_ranking_scores.csv").is_file()
@@ -264,7 +264,7 @@ def test_resfold_bench_end_to_end_isolated_subprocess_and_resume(tmp_path):
         "--synthetic",
         "--tokens", "16,24,32",
         "--models", "af3",
-        "--arms", "control_bf16,resfold_mxfp8_tiered",
+        "--arms", "control_bf16,resfold_mxfp8_head_mixed",
         "--stage", "all",
         "--recycles", "0",
         "--steps", "2",
@@ -287,7 +287,7 @@ def test_resfold_bench_end_to_end_isolated_subprocess_and_resume(tmp_path):
             "--synthetic",
             "--tokens", "16,24,32",
             "--models", "af3",
-            "--arms", "resfold_mxfp8_tiered",
+            "--arms", "resfold_mxfp8_head_mixed",
             "--stage", "fold",
             "--recycles", "0",
             "--steps", "3",
@@ -311,7 +311,7 @@ def test_resfold_bench_multi_model_smoke_boltz2_and_openfold3(tmp_path):
         "--synthetic",
         "--tokens", "16",
         "--models", "boltz2,openfold3",
-        "--arms", "resfold_mxfp8_tiered",
+        "--arms", "resfold_mxfp8_head_mixed",
         "--stage", "all",
         "--recycles", "0",
         "--steps", "2",
@@ -414,7 +414,7 @@ def test_summarize_communication_and_paired_summary(tmp_path):
     case = _ladder()[0]
     for arm_name, h2d, d2h, tot, rate, wait_s, ov in (
         ("control_bf16", 6.0, 4.0, 10.0, 20.0, 1.0, 60.0),
-        ("resfold_mxfp8_tiered", 1.5, 0.5, 2.0, 25.0, 0.1, 90.0),
+        ("resfold_mxfp8_head_mixed", 1.5, 0.5, 2.0, 25.0, 0.1, 90.0),
     ):
         cell_dir = tmp_path / "af3" / arm_name / case.name / "seed-1"
         cell_dir.mkdir(parents=True)
@@ -455,14 +455,14 @@ def test_summarize_communication_and_paired_summary(tmp_path):
     summary = bench._score_and_aggregate(
         out_dir=tmp_path,
         models=["af3"],
-        arms=["control_bf16", "resfold_mxfp8_tiered"],
+        arms=["control_bf16", "resfold_mxfp8_head_mixed"],
         cases=[case],
         seeds=[1],
         usalign_bin="",
         monlib_dir=None,
     )
     rows = {r["arm"]: r for r in summary["rows"]}
-    assert rows["resfold_mxfp8_tiered"]["comm_traffic_reduction_vs_control"] == pytest.approx(5.0)
+    assert rows["resfold_mxfp8_head_mixed"]["comm_traffic_reduction_vs_control"] == pytest.approx(5.0)
     md_text = (tmp_path / "summary" / "benchmark_summary.md").read_text(encoding="utf-8")
     assert "Per-Case Communication (PCIe Traffic, Fetch Rate, Wait-for-Data)" in md_text
     assert "5.00x" in md_text

@@ -61,7 +61,7 @@ Follow [docs/run_and_viz.md](docs/run_and_viz.md) to fold FASTA, inline sequence
 1. Run an offline CPU smoke fold with visualization using a deterministic synthetic input:
 
    ```bash
-   MPLCONFIGDIR=/tmp/mpl-cache uv run resfold run --synthetic --tokens 32 --model af3 --arm resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --recycles 0 --steps 2 --samples 1 --device cpu --backend torch --viz --out runs/smoke_run
+   MPLCONFIGDIR=/tmp/mpl-cache uv run resfold run --synthetic --tokens 32 --model af3 --arm resfold_mxfp8_head_mixed --band-rows 16 --trimul-band 16 --recycles 0 --steps 2 --samples 1 --device cpu --backend torch --viz --out runs/smoke_run
    ```
 
 2. Regenerate plots and interactive 3D HTML from an existing run folder:
@@ -85,7 +85,7 @@ See [benchmarks/README.md](benchmarks/README.md) and [benchmarks/run/README.md](
 1. Run a local CPU multi-length functional check across ResFold arms (`resfold e2e`):
 
    ```bash
-   uv run resfold e2e --model af3 --synthetic --tokens 16,24 --arms control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered --band-rows 16 --trimul-band 16 --device cpu --backend torch --out runs/smoke_af3.json
+   uv run resfold e2e --model af3 --synthetic --tokens 16,24 --arms control_bf16,resfold_mxfp8_u2_pruned,resfold_mxfp8_head_mixed --band-rows 16 --trimul-band 16 --device cpu --backend torch --out runs/smoke_af3.json
    ```
 
 2. Run the multi-length ResFold peak-memory, compute-time, and accuracy sweep (`resfold bench`) on `fuse3` RTX PRO 6000 over `/home/tae/protein-sequence-input-data` (omit `BENCH_CASES` to sweep all 9 assemblies):

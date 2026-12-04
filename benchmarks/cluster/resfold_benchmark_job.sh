@@ -52,7 +52,7 @@ OUT_DIR="${BENCH_OUT_DIR:-$SF_DATA/measure/runs/resfold-bench-$RUN_TAG}"
 mkdir -p "$OUT_DIR"
 
 BENCH_MODELS="${BENCH_MODELS:-af3,boltz2,openfold3}"
-BENCH_ARMS="${BENCH_ARMS:-control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered}"
+BENCH_ARMS="${BENCH_ARMS:-control_bf16,resfold_mxfp8_u2_pruned,resfold_mxfp8_head_mixed}"
 BENCH_DATA_DIR="${BENCH_DATA_DIR:-/home/tae/protein-sequence-input-data}"
 BENCH_SEEDS="${BENCH_SEEDS:-1}"
 BENCH_WARMUP="${BENCH_WARMUP:-0}"

@@ -120,7 +120,7 @@ def test_viz_run_dir_multichain_pae_pdf_strip_and_html(tmp_path: Path):
         json.dumps({
             "target": "helix_dimer",
             "model": "af3",
-            "arm": "resfold_mxfp8_tiered",
+            "arm": "resfold_mxfp8_head_mixed",
             "gpu_name": "NVIDIA RTX PRO 6000",
             "workload": {"samples": 2, "recycles": 3, "steps": 200},
             "confidence": {"mean_plddt": float(plddt.mean()), "ptm": 0.891, "iptm": 0.812},

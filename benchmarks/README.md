@@ -16,18 +16,18 @@ Inside a Slurm job on `fuse`, [cluster/gpu_env.sh](cluster/gpu_env.sh) sets thes
 
 ## How to run
 
-Verify `control_bf16` alongside ResFold CPU-GPU split-precision arms (`resfold_mxfp8_int4`, `resfold_mxfp8_u2max3d`, `resfold_mxfp8_res`, `resfold_mxfp8_tiered`, `resfold_int4_tiered`) at sequence lengths `2048,4096,8192` using `resfold e2e`:
+Verify `control_bf16` alongside ResFold CPU-GPU split-precision arms (`resfold_mxfp8_int4`, `resfold_mxfp8_u2_3d`, `resfold_mxfp8_u2_pruned`, `resfold_mxfp8_head_mixed`, `resfold_int4_head_mixed`) at sequence lengths `2048,4096,8192` using `resfold e2e`:
 
 1. Run a local CPU smoke check on small deterministic synthetic batches:
 
    ```bash
-   uv run resfold e2e --model af3 --arms control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered --synthetic --tokens 16,24 --band-rows 16 --trimul-band 16 --device cpu --backend torch --out runs/smoke_af3.json
+   uv run resfold e2e --model af3 --arms control_bf16,resfold_mxfp8_u2_pruned,resfold_mxfp8_head_mixed --synthetic --tokens 16,24 --band-rows 16 --trimul-band 16 --device cpu --backend torch --out runs/smoke_af3.json
    ```
 
 2. Run real multi-length AF3 verification inside an approved Slurm GPU job:
 
    ```bash
-   uv run resfold e2e --model af3 --arms control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered --input-template /mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n{tokens}_c0f97eda2f1f.pkl.zst --tokens 2048,4096,8192 --recycles 0 --steps 3 --samples 1 --band-rows 64 --device cuda --backend triton --out /mnt/fuse4_data/tae/measure/runs/af3_e2e.json
+   uv run resfold e2e --model af3 --arms control_bf16,resfold_mxfp8_u2_pruned,resfold_mxfp8_head_mixed --input-template /mnt/fuse4_data/tae/bench_v2/tier1_inputs_20261002/query_only_official_n{tokens}_c0f97eda2f1f.pkl.zst --tokens 2048,4096,8192 --recycles 0 --steps 3 --samples 1 --band-rows 64 --device cuda --backend triton --out /mnt/fuse4_data/tae/measure/runs/af3_e2e.json
    ```
 
 3. Submit the full-family (`af3`, `boltz2`, `openfold3`) Slurm job [cluster/resfold_e2e_job.sh](cluster/resfold_e2e_job.sh) on `fuse3` (`pro6000`) or `fuse1` (`h100`): generate the `sbatch` prefix locally (`node_cards.py` must not run on login node `fuse0`), check queues for all users with `squeue -a`, keep total running plus pending jobs per cluster at most 10, and submit after owner approval:

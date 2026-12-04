@@ -10,7 +10,7 @@
 # Optional environment overrides:
 #   RESFOLD_MODEL=af3|boltz2|openfold3|all   (default: all)
 #   RESFOLD_BACKEND=triton|cute|torch        (default: triton)
-#   RESFOLD_ARMS=control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered
+#   RESFOLD_ARMS=control_bf16,resfold_mxfp8_u2_pruned,resfold_mxfp8_head_mixed
 #   RESFOLD_SYNTHETIC=0|1                   (default: 0; uses real prepared batches when present)
 #   RESFOLD_DATA_DIR=...                    (default: /home/tae/protein-sequence-input-data)
 #   RESFOLD_CASES=2k_30gd:4k_10fd:8k_8vb4   (colon-separated real whole-PDB case dirs under RESFOLD_DATA_DIR)
@@ -39,7 +39,7 @@ OUT_DIR="${RESFOLD_OUT_DIR:-$SF_DATA/measure/runs/resfold-e2e-$RUN_TAG}"
 mkdir -p "$OUT_DIR"
 
 RESFOLD_MODEL="${RESFOLD_MODEL:-all}"
-RESFOLD_ARMS="${RESFOLD_ARMS:-control_bf16,resfold_mxfp8_res,resfold_mxfp8_tiered}"
+RESFOLD_ARMS="${RESFOLD_ARMS:-control_bf16,resfold_mxfp8_u2_pruned,resfold_mxfp8_head_mixed}"
 RESFOLD_DATA_DIR="${RESFOLD_DATA_DIR:-/home/tae/protein-sequence-input-data}"
 RESFOLD_CASES="${RESFOLD_CASES:-2k_30gd:4k_10fd:8k_8vb4}"
 RESFOLD_INPUT_TEMPLATE="${RESFOLD_INPUT_TEMPLATE:-}"

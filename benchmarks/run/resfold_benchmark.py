@@ -68,7 +68,7 @@ SCHEMA_VERSION = 1
 GIB = float(2**30)
 DEFAULT_USALIGN = "/mnt/fuse4_data/tae/tools/USalign/USalign"
 DEFAULT_PREPARED_DIR = Path("/home/tae/protein-sequence-input-data")
-DEFAULT_ARMS = ("control_bf16", "resfold_mxfp8_res", "resfold_mxfp8_tiered")
+DEFAULT_ARMS = ("control_bf16", "resfold_mxfp8_u2_pruned", "resfold_mxfp8_head_mixed")
 DEFAULT_TOKENS = "2048,4096,8192,12288,16384,20480,24576,28672,32768"
 
 WORKLOAD_DEFAULTS: dict[str, dict[str, int]] = {

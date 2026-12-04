@@ -659,7 +659,7 @@ def run_e2e_stage(
             finally:
                 close_pair(embeddings)
         else:
-            packed_cache = "u2max-3d-tiered" if arm == "resfold_mxfp8_tiered" else "u2max-3d-res"
+            packed_cache = "u2max-3d-tiered" if arm == "resfold_mxfp8_head_mixed" else "u2max-3d-res"
             cfg = ResFoldConfig(
                 residual_pair_format="mxfp8_i4lo",
                 packed_cache=packed_cache,
@@ -794,7 +794,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prof-iters", type=int, default=5)
     p.add_argument("--input", type=Path, default=None)
     p.add_argument("--weights", type=Path, default=None)
-    p.add_argument("--arm", default="resfold_mxfp8_res", choices=("resfold_mxfp8_res", "control_bf16", "resfold_mxfp8_tiered"))
+    p.add_argument("--arm", default="resfold_mxfp8_u2_pruned", choices=("resfold_mxfp8_u2_pruned", "control_bf16", "resfold_mxfp8_head_mixed"))
     p.add_argument("--recycles", type=int, default=0)
     p.add_argument("--steps", type=int, default=3)
     p.add_argument("--samples", type=int, default=1)
