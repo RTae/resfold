@@ -127,6 +127,10 @@ def _audit_smem_budgets() -> dict[str, int]:
             words_16b = two_stage_words if two_stage_words <= 25000 else (sq_words + kv_stage_words + 2048)
             words_fp32bias = sq_words + kv_stage_words + 64 * 68
             budgets[f"flash16_d{d_pad}_r{rows}_bytes"] = max(words_16b, words_fp32bias) * 4
+    for rows in (1, 2):
+        bq128_kv = 2 * (64 * (32 // 2)) + 64
+        bq128_two_stage = 2 * (bq128_kv + (128 * 64) // 2)
+        budgets[f"flash16_bq128_d32_r{rows}_bytes"] = bq128_two_stage * 4
         d_s32 = d_pad + 4
         skv32 = max(32 * d_s32, d_pad * 36)
         for rows in (1, 2, 3):

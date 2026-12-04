@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import ast
 import importlib
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -190,3 +191,159 @@ def test_cute_device_guard_and_mocked_sm90_sm120_dispatch(monkeypatch):
             assert preset is not None
         policy = cfg.fast_policy(device="cuda:0")
         assert policy.backend == "cute"
+
+
+def test_cute_aot_resolve_cache_dir_precedence(monkeypatch, tmp_path):
+    for var in (
+        "RESFOLD_CUTE_DISK_CACHE",
+        "RESFOLD_CUTE_CACHE_DIR",
+        "CUTE_DSL_CACHE_DIR",
+        "SF_DATA",
+        "TRITON_CACHE_DIR",
+        "XDG_CACHE_HOME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    fallback = _cute_common._resolve_cute_cache_dir()
+    assert fallback is not None
+    assert not str(fallback).startswith("/home/")
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert _cute_common._resolve_cute_cache_dir() == tmp_path / "xdg" / "resfold" / "cute-aot"
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton_cache" / "inner"))
+    assert _cute_common._resolve_cute_cache_dir() == tmp_path / "triton_cache" / "cute-resfold"
+
+    monkeypatch.setenv("SF_DATA", str(tmp_path / "sf"))
+    assert _cute_common._resolve_cute_cache_dir() == tmp_path / "sf" / "cache" / "cute-resfold"
+
+    monkeypatch.setenv("CUTE_DSL_CACHE_DIR", str(tmp_path / "dsl"))
+    assert _cute_common._resolve_cute_cache_dir() == tmp_path / "dsl" / "resfold_aot_o"
+
+    monkeypatch.setenv("RESFOLD_CUTE_CACHE_DIR", str(tmp_path / "explicit"))
+    assert _cute_common._resolve_cute_cache_dir() == tmp_path / "explicit"
+
+    for disabled in ("0", "false", "OFF", "no"):
+        monkeypatch.setenv("RESFOLD_CUTE_DISK_CACHE", disabled)
+        assert _cute_common._resolve_cute_cache_dir() is None
+
+
+def test_cute_aot_disk_cache_roundtrip_invalidation_and_fallback(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "aot_cache"
+    monkeypatch.setenv("RESFOLD_CUTE_DISK_CACHE", "1")
+    monkeypatch.setenv("RESFOLD_CUTE_CACHE_DIR", str(cache_dir))
+    monkeypatch.setattr(_cute_common, "_LOADED_BINARY_MODULES", [])
+    monkeypatch.setattr(_cute_common, "_FILE_HASH_CACHE", {})
+
+    cap_state = {"cap": (12, 0)}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx=None: cap_state["cap"])
+
+    compile_calls: list[tuple[object, tuple[object, ...]]] = []
+    load_calls: list[str] = []
+    corrupt_paths: set[str] = set()
+
+    class _FakeCompiled:
+        def __init__(self, payload: bytes, tag: str) -> None:
+            self.payload = payload
+            self.tag = tag
+
+        def dump_to_object(self, prefix: str) -> bytes:
+            return f"{prefix}:{self.tag}:".encode("utf-8") + self.payload
+
+    def _fake_compile(kern, *args):
+        compile_calls.append((kern, args))
+        return _FakeCompiled(b"ELF_OBJ", f"jit#{len(compile_calls)}")
+
+    class _FakeLoadedModule:
+        def __init__(self, obj_path: str) -> None:
+            self._data = Path(obj_path).read_bytes()
+
+        def __getattr__(self, prefix: str):
+            head = f"{prefix}:".encode("utf-8")
+            assert self._data.startswith(head)
+            return SimpleNamespace(loaded_from=prefix, raw=self._data)
+
+    def _fake_load_module(file_path: str, enable_tvm_ffi: bool = True):
+        assert enable_tvm_ffi is False
+        load_calls.append(file_path)
+        if file_path in corrupt_paths:
+            raise RuntimeError("corrupt binary")
+        return _FakeLoadedModule(file_path)
+
+    fake_cute = ModuleType("cutlass.cute")
+    fake_cute.compile = _fake_compile  # type: ignore[attr-defined]
+    fake_cute.runtime = SimpleNamespace(load_module=_fake_load_module)  # type: ignore[attr-defined]
+    fake_cutlass = ModuleType("cutlass")
+    fake_cutlass.cute = fake_cute  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cutlass", fake_cutlass)
+    monkeypatch.setitem(sys.modules, "cutlass.cute", fake_cute)
+
+    src_mod = tmp_path / "toy_kernel.py"
+    src_mod.write_text("def make_builder(tag):\n    return lambda: ('k', tag)\n")
+
+    def _load_builder(tag: str):
+        ns: dict = {}
+        exec(compile(src_mod.read_text(), str(src_mod), "exec"), ns)
+        return ns["make_builder"](tag)
+
+    cache: dict = {}
+    builder = _load_builder("v1")
+    res1 = _cute_common.get_compiled(cache, ("flash16", 1), builder, 10, 20)
+    assert isinstance(res1, _FakeCompiled)
+    assert len(compile_calls) == 1
+    assert len(load_calls) == 0
+    obj_files = list(cache_dir.glob("*.o"))
+    assert len(obj_files) == 1
+
+    # Clear in-memory cache -> loads cleanly from disk AOT .o without calling cute.compile
+    cache.clear()
+    res2 = _cute_common.get_compiled(cache, ("flash16", 1), builder, 10, 20)
+    assert len(compile_calls) == 1
+    assert len(load_calls) == 1
+    assert res2.raw.endswith(b"jit#1:ELF_OBJ")
+
+    # Different capability -> fresh compile + new .o file (no cross-arch collision)
+    cache.clear()
+    cap_state["cap"] = (9, 0)
+    _cute_common.get_compiled(cache, ("flash16", 1), builder, 10, 20)
+    assert len(compile_calls) == 2
+    assert len(list(cache_dir.glob("*.o"))) == 2
+
+    # Different key -> fresh compile
+    cache.clear()
+    cap_state["cap"] = (12, 0)
+    _cute_common.get_compiled(cache, ("flash16", 2), builder, 10, 20)
+    assert len(compile_calls) == 3
+    assert len(list(cache_dir.glob("*.o"))) == 3
+
+    # Changed source file -> fresh compile (new SHA256)
+    cache.clear()
+    src_mod.write_text("# modified kernel source\ndef make_builder(tag):\n    return lambda: ('k', tag, 2)\n")
+    builder_v2 = _load_builder("v2")
+    _cute_common.get_compiled(cache, ("flash16", 1), builder_v2, 10, 20)
+    assert len(compile_calls) == 4
+    assert len(list(cache_dir.glob("*.o"))) == 4
+
+    # Corrupt .o file -> fallback cleanly to cute.compile and overwrite with valid .o
+    cache.clear()
+    _cute_common.get_compiled(cache, ("flash16", 1), builder_v2, 10, 20)
+    obj_v2 = Path(load_calls[-1])
+    obj_v2.write_bytes(b"CORRUPT")
+    corrupt_paths.add(str(obj_v2))
+    cache.clear()
+    res_rec = _cute_common.get_compiled(cache, ("flash16", 1), builder_v2, 10, 20)
+    assert isinstance(res_rec, _FakeCompiled)
+    assert len(compile_calls) == 5
+    corrupt_paths.clear()
+    cache.clear()
+    res_after = _cute_common.get_compiled(cache, ("flash16", 1), builder_v2, 10, 20)
+    assert b"jit#5:ELF_OBJ" in res_after.raw
+
+    # Opt-out bypasses disk read and write
+    cache.clear()
+    monkeypatch.setenv("RESFOLD_CUTE_DISK_CACHE", "0")
+    loads_before = len(load_calls)
+    _cute_common.get_compiled(cache, ("flash16", 1), builder_v2, 10, 20)
+    assert len(load_calls) == loads_before
+    assert len(compile_calls) == 6
