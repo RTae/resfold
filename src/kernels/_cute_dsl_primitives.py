@@ -12,10 +12,10 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 LOG2_E_F32 = 1.4426950408889634
 
 
-@dsl_user_op
-def smem_ptr_u32(ptr, *, loc=None, ip=None) -> cutlass.Int32:
+@cute.jit
+def smem_ptr_u32(ptr):
     """Return 32-bit shared-memory byte address from a CuTe SMEM pointer."""
-    return cutlass.Int32(ptr.toint(loc=loc, ip=ip))
+    return cutlass.Int32(ptr.toint())
 
 
 # ------------------------------------------------------------------ Global memory loads & stores (64-bit addr)

@@ -257,14 +257,17 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
     for fmt in rp_mod.RESIDUAL_PAIR_FORMATS:
         n = 64
         hi_bytes, lo_bytes = rp_mod.RESIDUAL_PAIR_FORMATS[fmt]
-        band = torch.randn(16, n, 128, generator=g).to(device=device, dtype=torch.bfloat16)
+        full = torch.randn(n, n, 128, generator=g).to(device=device, dtype=torch.bfloat16)
+        band = full[:16].contiguous()
         delta_row = (torch.randn(16, n, 128, generator=g) * 0.1).to(device=device, dtype=torch.bfloat16)
         hi_t = torch.empty((n, n, hi_bytes), dtype=torch.uint8, device=device)
         lo_t = torch.empty((n, n, lo_bytes), dtype=torch.uint8, device=device)
         hi_c = torch.empty((n, n, hi_bytes), dtype=torch.uint8, device=device)
         lo_c = torch.empty((n, n, lo_bytes), dtype=torch.uint8, device=device)
-        rp_mod.pack_residual_pair_band(band, hi_t[:16], lo_t[:16], fmt=fmt, backend="triton")
-        rp_mod.pack_residual_pair_band(band, hi_c[:16], lo_c[:16], fmt=fmt, backend="cute")
+        rp_mod.pack_residual_pair_band(full, hi_t, lo_t, fmt=fmt, backend="triton")
+        rp_mod.pack_residual_pair_band(full, hi_c, lo_c, fmt=fmt, backend="cute")
+        assert torch.equal(hi_t, hi_c), f"residual_pair pack hi byte mismatch on {fmt}"
+        assert torch.equal(lo_t, lo_c), f"residual_pair pack lo byte mismatch on {fmt}"
         out_t = torch.empty_like(band)
         out_c = torch.empty_like(band)
         rp_mod.unpack_residual_pair_band(hi_t[:16], lo_t[:16], out=out_t, fmt=fmt, backend="triton")
@@ -272,6 +275,8 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
         assert torch.equal(out_t, out_c), f"residual_pair pack/unpack bit mismatch on {fmt}"
         rp_mod.pack_residual_pair_add_band(band, delta_row, hi_t[:16], lo_t[:16], fmt=fmt, backend="triton")
         rp_mod.pack_residual_pair_add_band(band, delta_row, hi_c[:16], lo_c[:16], fmt=fmt, backend="cute")
+        assert torch.equal(hi_t[:16], hi_c[:16]), f"residual_pair add_band hi byte mismatch on {fmt}"
+        assert torch.equal(lo_t[:16], lo_c[:16]), f"residual_pair add_band lo byte mismatch on {fmt}"
         out_col_t = torch.empty(n, 16, 128, device=device, dtype=torch.bfloat16)
         out_col_c = torch.empty_like(out_col_t)
         rp_mod.unpack_residual_pair_hi_band(hi_t[:, :16], out=out_col_t, fmt=fmt, backend="triton")
@@ -291,6 +296,7 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
         warmup=warmup, repeats=repeats,
     )
     report["checks"]["residual_pair"] = rp_res
+    print("[trial] 1/8 residual_pair OK", file=sys.stderr, flush=True)
 
     # 2. Fixed-tile Projection
     px = torch.randn(208, 208, 128, generator=g).to(device=device, dtype=torch.bfloat16)
@@ -303,18 +309,28 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
     ref_p = proj_mod.fixed_tile_projection(px, pw, backend="torch", allow_tf32=False)
     p_stats = _err_stats(whole_c, ref_p)
     assert p_stats["max_abs"] <= 2e-2, f"projection BF16 error too large: {p_stats}"
+    ref_tf32 = proj_mod.fixed_tile_projection(px, pw, backend="triton", allow_tf32=True)
+    got_tf32 = proj_mod.fixed_tile_projection(px, pw, backend="cute", allow_tf32=True)
+    tf32_stats = _err_stats(got_tf32, ref_tf32)
+    assert tf32_stats["max_abs"] <= 3e-2, f"projection BF16/TF32 error too large: {tf32_stats}"
     px_f = torch.randn(128, 128, 128, device=device, dtype=torch.float32)
     ref_pf = proj_mod.fixed_tile_projection(px_f, pw, backend="triton", allow_tf32=False)
     got_pf = proj_mod.fixed_tile_projection(px_f, pw, backend="cute", allow_tf32=False)
     pf_stats = _err_stats(got_pf, ref_pf)
     assert pf_stats["max_abs"] <= 1e-4, f"projection FP32 IEEE error too large: {pf_stats}"
-    report["checks"]["projection"] = {"bf16_vs_torch": p_stats, "fp32_ieee_vs_triton": pf_stats, "band_128_bit_exact": True}
+    report["checks"]["projection"] = {
+        "bf16_vs_torch": p_stats,
+        "bf16_tf32_vs_triton": tf32_stats,
+        "fp32_ieee_vs_triton": pf_stats,
+        "band_128_bit_exact": True,
+    }
     o_p = torch.empty((208, 208, 64), device=device, dtype=torch.bfloat16)
     report["timings"]["fixed_projection_208x208"] = _paired_ab_bench(
         lambda: proj_mod.fixed_tile_projection(px, pw, out=o_p, backend="triton", allow_tf32=True),
         lambda: proj_mod.fixed_tile_projection(px, pw, out=o_p, backend="cute", allow_tf32=True),
         warmup=warmup, repeats=repeats,
     )
+    print("[trial] 2/8 projection OK", file=sys.stderr, flush=True)
 
     # 3. Fused Linear (ln_linear & gated_projection in-place band)
     lx = torch.randn(4, 192, 128, generator=g).to(device=device, dtype=torch.bfloat16)
@@ -330,8 +346,8 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
     g_act = torch.randn(64, 64, 128, device=device, dtype=torch.bfloat16)
     g_band_c = g_act.clone()
     g_band_t = g_act.clone()
-    go = torch.randn(64 * 16, 64, device=device, dtype=torch.bfloat16)
-    gg = torch.randn(64 * 16, 64, device=device, dtype=torch.bfloat16)
+    go = torch.randn(64, 16, 64, device=device, dtype=torch.bfloat16)
+    gg = torch.randn(64, 16, 64, device=device, dtype=torch.bfloat16)
     gw = torch.randn(64, 128, device=device, dtype=torch.bfloat16) * 0.1
     fl_mod.gated_projection(go, gg, gw, residual=g_band_t[:, 8:24], out=g_band_t[:, 8:24], backend="triton")
     fl_mod.gated_projection(go, gg, gw, residual=g_band_c[:, 8:24], out=g_band_c[:, 8:24], backend="cute")
@@ -344,6 +360,7 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
         lambda: fl_mod.layer_norm_linear(lx, lsc, lof, lw, bias=lb, out=lo_buf, fast_variance=True, backend="cute"),
         warmup=warmup, repeats=repeats,
     )
+    print("[trial] 3/8 fused_linear OK", file=sys.stderr, flush=True)
 
     # 4. Fused Transition (swish + sigmoid, C=128 & C=384, residual in-place)
     tx = torch.randn(512, 128, generator=g).to(device=device, dtype=torch.bfloat16)
@@ -372,6 +389,7 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
         lambda: ft_mod.fused_transition(tx, lsc, lof, tw1, tw2, activation="swish", fast_variance=True, backend="cute"),
         warmup=warmup, repeats=repeats,
     )
+    print("[trial] 4/8 fused_transition OK", file=sys.stderr, flush=True)
 
     # 5. Triangle Multiplication
     tm_act = torch.randn(128, 128, 128, generator=g).to(device=device, dtype=torch.bfloat16)
@@ -402,6 +420,7 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
         lambda: tm_mod.triangle_multiplication(tm_act, tm_mask, tm_w, outgoing=True, fast_variance=True, backend="cute"),
         warmup=warmup, repeats=repeats,
     )
+    print("[trial] 5/8 triangle_multiplication OK", file=sys.stderr, flush=True)
 
     # 6. FlashAttention & stage_bias_fp16
     fa_res: dict[str, Any] = {}
@@ -447,6 +466,7 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
         lambda: fa_mod.flash_attention(q_tri, k_tri, v_tri, bias=b_tri, mask_mode="where", backend="cute", rows=3, batch_group=4, out=o_tri),
         warmup=warmup, repeats=repeats,
     )
+    print("[trial] 6/8 flash_attention OK", file=sys.stderr, flush=True)
 
     # 7. Packed-Bias Packers & Attention (INT4 + u2_max + sparse 16x16 residuals)
     pb_n = 256
@@ -485,16 +505,28 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
         k_active=int(active_idx.numel()),
         nt=nt,
     )
-    o_pbt = pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, u2_c, sparse_res=sp_res, key_mask=None, mask_mode="additive", backend="triton", rows=2)
-    o_pbc = pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, u2_c, sparse_res=sp_res, key_mask=None, mask_mode="additive", backend="cute", rows=2)
+    o_i4_t = pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, i4_c, key_mask=None, mask_mode="additive", backend="triton", rows=2)
+    o_i4_c = pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, i4_c, key_mask=None, mask_mode="additive", backend="cute", rows=2)
+    i4_st = _err_stats(o_i4_c, o_i4_t)
+    assert i4_st["max_abs"] <= 4e-2, f"packed_bias_attention INT4 error too large: {i4_st}"
+
+    pb_block = pb_mod.PackedBlockBias(base=u2_c, sparse_res=sp_res)
+    o_pbt = pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, pb_block, key_mask=None, mask_mode="additive", backend="triton", rows=2)
+    o_pbc = pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, pb_block, key_mask=None, mask_mode="additive", backend="cute", rows=2)
     pb_st = _err_stats(o_pbc, o_pbt)
     assert pb_st["max_abs"] <= 4e-2, f"packed_bias_attention error too large: {pb_st}"
-    report["checks"]["packed_bias"] = {"pack_int4_bit_exact": True, "pack_u2_res_bit_exact": True, "u2max_res_r2_vs_triton": pb_st}
+    report["checks"]["packed_bias"] = {
+        "pack_int4_bit_exact": True,
+        "pack_u2_res_bit_exact": True,
+        "int4_r2_vs_triton": i4_st,
+        "u2max_res_r2_vs_triton": pb_st,
+    }
     report["timings"]["packed_bias_attn_2x8x256x64"] = _paired_ab_bench(
-        lambda: pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, u2_c, sparse_res=sp_res, mask_mode="additive", backend="triton", rows=2),
-        lambda: pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, u2_c, sparse_res=sp_res, mask_mode="additive", backend="cute", rows=2),
+        lambda: pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, pb_block, mask_mode="additive", backend="triton", rows=2),
+        lambda: pb_mod.packed_bias_attention(pb_q, pb_k, pb_v, pb_block, mask_mode="additive", backend="cute", rows=2),
         warmup=warmup, repeats=repeats,
     )
+    print("[trial] 7/8 packed_bias OK", file=sys.stderr, flush=True)
 
     # 8. Synthetic Pairformer block profile (N=256, C=128)
     pf_act = torch.randn(256, 256, 128, device=device, dtype=torch.bfloat16)
@@ -508,6 +540,7 @@ def run_trial_stage(*, warmup: int = 5, repeats: int = 25) -> dict[str, Any]:
         lambda: _run_pf("cute"),
         warmup=3, repeats=15,
     )
+    print("[trial] 8/8 synthetic_pairformer OK", file=sys.stderr, flush=True)
     return report
 
 

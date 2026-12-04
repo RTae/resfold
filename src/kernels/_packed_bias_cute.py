@@ -745,7 +745,8 @@ class _PackedBiasFwd16Kernel:
         m_reg = cute.make_rmem_tensor((self.rows * 2,), cutlass.Float32)
         l_reg = cute.make_rmem_tensor((self.rows * 2,), cutlass.Float32)
         acc_o.fill(0.0)
-        m_reg.fill(neg_inf)
+        for ri in cutlass.range_constexpr(self.rows * 2):
+            m_reg[ri] = neg_inf
         l_reg.fill(0.0)
 
         kv_elems = _BK * self.d_pad
@@ -1295,7 +1296,8 @@ class _PackedBiasFwd32Kernel:
         m_reg = cute.make_rmem_tensor((self.rows * 2,), cutlass.Float32)
         l_reg = cute.make_rmem_tensor((self.rows * 2,), cutlass.Float32)
         acc_o.fill(0.0)
-        m_reg.fill(neg_inf)
+        for ri in cutlass.range_constexpr(self.rows * 2):
+            m_reg[ri] = neg_inf
         l_reg.fill(0.0)
 
         kv_elems = _BK_32 * self.d_pad

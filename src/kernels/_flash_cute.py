@@ -296,7 +296,8 @@ class _FlashFwd16Kernel:
         m_reg = cute.make_rmem_tensor((self.rows * 2,), cutlass.Float32)
         l_reg = cute.make_rmem_tensor((self.rows * 2,), cutlass.Float32)
         acc_o.fill(0.0)
-        m_reg.fill(neg_inf)
+        for ri in cutlass.range_constexpr(self.rows * 2):
+            m_reg[ri] = neg_inf
         l_reg.fill(0.0)
 
         k_tiles = (TK + _BK_16 - 1) // _BK_16
