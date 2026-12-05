@@ -35,6 +35,7 @@ from src.models.boltz2.compact import token_bonds_rows
 from src.models.boltz2.config import Boltz2Config
 from src.models.boltz2.weights import ParamScope
 from src.ops.bands import rowwise_slices
+from src.ops.msa import resolve_seq_chunk
 
 __all__ = [
     "CONTACT_CUTOFF_MAX", "CONTACT_CUTOFF_MIN", "PairInit", "bfactor", "contact_conditioning", "distogram",
@@ -209,16 +210,54 @@ def recycle(params, s_init, z_init, s, z, *, band_rows: int | None = None):
 
 
 @torch.no_grad()
-def msa_embedding(p: ParamScope, s_inputs, feats, msa_indices=None):
+def msa_embedding(p: ParamScope, s_inputs, feats, msa_indices=None, *, dtype: torch.dtype | None = None,
+                  seq_chunk: int | None = None):
     """The MSA embedding of ``MSAModule.forward`` (``trunkv2.py:615-638``): ``msa_proj`` of the one-hot rows,
-    the deletion features and the paired flag, plus ``s_proj(s_inputs)``. ``msa_indices`` are the rows that
-    ``torch.randperm(S)[:1024]`` picks natively, injected. Returns ``(m, msa_mask)`` of the kept rows."""
-    def rows(x):  # the kept rows before the one-hot, which selects the same values as native's order
-        return x if msa_indices is None else x[:, msa_indices.to(x.device)]
+    the deletion features and the paired flag, plus ``s_proj(s_inputs)``. ``msa_indices`` selects kept MSA rows,
+    or ``None`` keeps all rows in native order. Chunked along the sequence axis so full ``S = 8,192`` MSAs
+    never materialize an int64 one-hot tensor or float32 copy at long lengths. Returns ``(m, msa_mask)``."""
+    def _take(x, sel):
+        if sel is None:
+            return x
+        if isinstance(sel, slice):
+            return x[:, sel]
+        return x[:, sel.to(x.device)]
 
-    m = torch.cat([F.one_hot(rows(feats["msa"]).long(), num_classes=NUM_TOKENS), rows(feats["has_deletion"]).unsqueeze(-1),
-                   rows(feats["deletion_value"]).unsqueeze(-1), rows(feats["msa_paired"]).unsqueeze(-1)], dim=-1)
-    return _linear(p, "msa_proj", m.float()) + _linear(p, "s_proj", s_inputs).unsqueeze(1), rows(feats["msa_mask"])
+    s_proj = _linear(p, "s_proj", s_inputs)
+    dev = s_proj.device
+    out_dtype = s_proj.dtype if dtype is None else dtype
+    msa = feats["msa"]
+    b, total_seq, n = msa.shape
+    num_seq = total_seq if msa_indices is None else int(msa_indices.shape[0])
+    chunk = resolve_seq_chunk(num_seq, n, seq_chunk)
+    if chunk >= num_seq and dtype is None:
+        m = torch.cat([
+            F.one_hot(_take(msa, msa_indices).to(device=dev, dtype=torch.long), num_classes=NUM_TOKENS),
+            _take(feats["has_deletion"], msa_indices).to(dev).unsqueeze(-1),
+            _take(feats["deletion_value"], msa_indices).to(dev).unsqueeze(-1),
+            _take(feats["msa_paired"], msa_indices).to(dev).unsqueeze(-1),
+        ], dim=-1)
+        return _linear(p, "msa_proj", m.float()) + s_proj.unsqueeze(1), _take(feats["msa_mask"], msa_indices).to(dev)
+
+    out = torch.empty((b, num_seq, n, s_proj.shape[-1]), dtype=out_dtype, device=dev)
+    if num_seq > 0:
+        buf = torch.zeros((b, min(chunk, num_seq), n, NUM_TOKENS + 3), dtype=torch.float32, device=dev)
+        for s0 in range(0, num_seq, chunk):
+            s1 = min(s0 + chunk, num_seq)
+            work = buf[:, :s1 - s0]
+            work.zero_()
+            sel = slice(s0, s1) if msa_indices is None else msa_indices[s0:s1]
+            msa_tok = _take(msa, sel).to(device=dev, dtype=torch.long)
+            work[..., :NUM_TOKENS].scatter_(-1, msa_tok.unsqueeze(-1), 1.0)
+            del msa_tok
+            work[..., NUM_TOKENS] = _take(feats["has_deletion"], sel).to(device=dev, dtype=torch.float32)
+            work[..., NUM_TOKENS + 1] = _take(feats["deletion_value"], sel).to(device=dev, dtype=torch.float32)
+            work[..., NUM_TOKENS + 2] = _take(feats["msa_paired"], sel).to(device=dev, dtype=torch.float32)
+            proj = _linear(p, "msa_proj", work) + s_proj.unsqueeze(1)
+            out[:, s0:s1] = proj.to(out_dtype)
+            del proj
+        del buf
+    return out, _take(feats["msa_mask"], msa_indices).to(dev)
 
 
 def has_template(feats) -> bool:

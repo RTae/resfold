@@ -1256,11 +1256,11 @@ def _execute_one_forward(
                     "native", backend=args.backend, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
                 )
                 offload = parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode="recompute")
-                msa_idx = boltz2_model.msa_indices_for_passes(batch, args.recycles + 1, torch.Generator().manual_seed(args.seed))
+                # Keep all MSA rows (msa_indices=None) to match native boltz predict and bioir-boltz2.
                 draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
                 out = boltz2_model.fold(
                     params, batch, recycling_steps=args.recycles, sampling_steps=args.steps, samples=args.samples,
-                    msa_indices=msa_idx, draws=draws, mode="recompute", precision=precision, config=config,
+                    msa_indices=None, draws=draws, mode="recompute", precision=precision, config=config,
                     offload=offload, phase_hook=mark_phase,
                 )
             else:
@@ -1286,11 +1286,11 @@ def _execute_one_forward(
                     steps=args.steps, generator=gen, on_phase=mark_phase, packed_telemetry_out=telemetry,
                 )
             elif model_name == "boltz2":
-                msa_idx = boltz2_model.msa_indices_for_passes(batch, args.recycles + 1, torch.Generator().manual_seed(args.seed))
+                # Keep all MSA rows (msa_indices=None) to match native boltz predict and bioir-boltz2.
                 draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
                 out = boltz2_model.resfold_fold(
                     params, batch, cfg, config=config, recycling_steps=args.recycles, sampling_steps=args.steps,
-                    samples=args.samples, msa_indices=msa_idx, draws=draws, phase_hook=mark_phase,
+                    samples=args.samples, msa_indices=None, draws=draws, phase_hook=mark_phase,
                     packed_telemetry_out=telemetry,
                 )
             else:

@@ -513,12 +513,12 @@ def pair_bias_attention(
 
 
 def outer_product_mean(msa_act, msa_mask, stream: PairStream, w: OuterProductMeanWeights, *, band_rows: int,
-                       fast_variance: bool, normalization: str, after_band=None):
+                       fast_variance: bool, normalization: str, after_band=None, seq_chunk: int | None = None):
     """``pair_act += OuterProductMean(msa_act)`` (``ops.msa.outer_product_mean``) on a grid in host memory: the
     in-place bands of ``band_rows`` rows, one update pass. ``after_band`` is that of
     :func:`triangle_multiplication`."""
     opm = msa_ops.OuterProductMeanBands(msa_act, msa_mask, w, dtype=stream.dtype, fast_variance=fast_variance,
-                                        normalization=normalization)
+                                        normalization=normalization, seq_chunk=seq_chunk)
     for start, stop, band in stream.update("rows", band_rows):
         opm.add(band, start)
         if after_band is not None:
@@ -528,14 +528,15 @@ def outer_product_mean(msa_act, msa_mask, stream: PairStream, w: OuterProductMea
 
 def msa_attention(msa_act, msa_mask, stream: PairStream, w: MSAAttentionWeights, *, backend: str,
                   fast_variance: bool, mask_mode: str, pair_logits_built=None, pair_mask=None,
-                  stream_logits: bool = False):
+                  stream_logits: bool = False, seq_chunk: int | None = None, inplace: bool = False):
     """The update of ``ops.msa.msa_attention`` with the pair in host memory: the pair logits come from one
     read-only pass (:func:`pair_logits`), or are ``pair_logits_built`` already by an earlier pass
     (:class:`PairLogits`), and the rest runs on the MSA as in place. When ``stream_logits=True`` and
-    ``pair_logits_built is None``, projects and consumes logits one row band at a time."""
+    ``pair_logits_built is None``, projects and consumes logits one row band at a time. With ``inplace=True``,
+    adds the update into ``msa_act`` in place and returns ``msa_act``."""
     if stream_logits and pair_logits_built is None:
         attn = msa_ops.MSAAttentionBands(
-            msa_act, msa_mask, pair_mask, w, fast_variance=fast_variance, mask_mode=mask_mode
+            msa_act, msa_mask, pair_mask, w, fast_variance=fast_variance, mask_mode=mask_mode, seq_chunk=seq_chunk
         )
         for start, stop, band in stream.read():
             band_in = band if band.dtype == msa_act.dtype else band.to(msa_act.dtype)
@@ -544,12 +545,18 @@ def msa_attention(msa_act, msa_mask, stream: PairStream, w: MSAAttentionWeights,
             )
             attn.add(start, stop, logits_band)
             del logits_band
-        return attn.finish()
+        out = attn.finish()
+        if inplace:
+            msa_act.add_(out)
+            del out
+            return msa_act
+        return out
     logits = pair_logits_built
     if logits is None:
         logits = pair_logits(stream, w.pair_logits, backend=backend, fast_variance=fast_variance, dtype=msa_act.dtype)
     return msa_ops.msa_attention(msa_act, msa_mask, None, w, backend=backend, fast_variance=fast_variance,
-                                 mask_mode=mask_mode, pair_logits=logits, pair_mask=pair_mask)
+                                 mask_mode=mask_mode, pair_logits=logits, pair_mask=pair_mask,
+                                 seq_chunk=seq_chunk, inplace=inplace)
 
 
 # ------------------------------------------------------------------ chained round trips (step 5)

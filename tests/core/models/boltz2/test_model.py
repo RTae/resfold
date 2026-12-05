@@ -73,6 +73,45 @@ def test_the_diffusion_probe_marks_its_stages_in_order(small, mode, extra):
     assert phases == ["embedding", "trunk", "diffusion", "confidence"]
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_indices", [False, True])
+def test_msa_embedding_chunked_matches_unchunked(small, dtype, use_indices):
+    feats = tiny_batch()
+    s_inputs = embedders.input_embedding(small, feats, SMALL_CONFIG)
+    p = small.scope("msa_module")
+    indices = torch.tensor([3, 1, 0]) if use_indices else None
+    want_m, want_mask = embedders.msa_embedding(p, s_inputs, feats, indices)
+    got_m, got_mask = embedders.msa_embedding(p, s_inputs, feats, indices, dtype=dtype, seq_chunk=2)
+    assert got_m.dtype == dtype
+    assert torch.equal(got_mask, want_mask)
+    torch.testing.assert_close(got_m, want_m.to(dtype), atol=1e-5 if dtype == torch.float32 else 0.0, rtol=1e-5)
+
+
+def test_default_fold_keeps_all_msa_rows_without_subsampling(small, monkeypatch):
+    feats = tiny_batch()
+    seen_rows = []
+    real_embed = embedders.msa_embedding
+
+    def spy(p, s_inputs, f, msa_indices=None, **kwargs):
+        m, mask = real_embed(p, s_inputs, f, msa_indices, **kwargs)
+        seen_rows.append((msa_indices, int(m.shape[1])))
+        return m, mask
+
+    monkeypatch.setattr(embedders, "msa_embedding", spy)
+    total_rows = int(feats["msa"].shape[1])
+    out_default = model.fold(
+        small, feats, recycling_steps=1, sampling_steps=2, samples=1,
+        draws=dm.SamplerDraws(generator=torch.Generator().manual_seed(0)), config=SMALL_CONFIG,
+    )
+    assert seen_rows == [(None, total_rows), (None, total_rows)]
+    explicit = [torch.arange(total_rows), torch.arange(total_rows)]
+    out_explicit = model.fold(
+        small, feats, recycling_steps=1, sampling_steps=2, samples=1, msa_indices=explicit,
+        draws=dm.SamplerDraws(generator=torch.Generator().manual_seed(0)), config=SMALL_CONFIG,
+    )
+    assert torch.equal(out_default["sample_atom_coords"], out_explicit["sample_atom_coords"])
+
+
 @pytest.mark.cuda
 def test_the_diffusion_offload_keeps_every_bit(small):
     if not torch.cuda.is_available():

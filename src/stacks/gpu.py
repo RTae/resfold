@@ -46,12 +46,14 @@ __all__ = ["add_extra_logit_bias", "check_extra_logit_bias", "check_msa_block_or
            "triangle_multiplication"]
 
 
-def transition(w: TransitionWeights, act, policy: FastPolicy, conventions: TrunkConventions, *, update_mask=None):
+def transition(w: TransitionWeights, act, policy: FastPolicy, conventions: TrunkConventions, *, update_mask=None,
+               band_rows: int | None = None):
     """``act += Transition(act)`` through the fused kernel, in bands of ``policy.transition_band_rows`` rows.
     ``update_mask`` is that of ``ops.transition``."""
+    rows = policy.transition_band_rows if band_rows is None else band_rows
     return transition_ops.transition(act, w, backend=policy.backend,
                                      fast_variance=conventions.transition_fast_variance, update_mask=update_mask,
-                                     band_rows=policy.transition_band_rows)
+                                     band_rows=rows)
 
 
 def triangle_attention(w: TriangleAttentionWeights, act, pair_mask, *, transpose: bool, policy: FastPolicy,
@@ -88,7 +90,7 @@ def outer_product_mean(w: OuterProductMeanWeights, msa_act, msa_mask, pair_act, 
 
 
 def msa_attention(w: MSAAttentionWeights, msa_act, msa_mask, pair_act, pair_mask, policy: FastPolicy,
-                  conventions: TrunkConventions):
+                  conventions: TrunkConventions, *, inplace: bool = False):
     """The update of the MSA attention, the pair logits from the fused LayerNorm projection."""
     pair_mask_arg = conventions.msa_pair_mask(pair_mask)
     if policy.stream_pair_logits:
@@ -111,10 +113,15 @@ def msa_attention(w: MSAAttentionWeights, msa_act, msa_mask, pair_act, pair_mask
             )
             attn.add(start, stop, logits_band)
             del logits_band
-        return attn.finish()
+        out = attn.finish()
+        if inplace:
+            msa_act.add_(out)
+            del out
+            return msa_act
+        return out
     return msa_ops.msa_attention(msa_act, msa_mask, pair_act, w, backend=policy.backend,
                                  fast_variance=conventions.msa_attention_fast_variance,
-                                 mask_mode=conventions.msa_mask_mode, pair_mask=pair_mask_arg)
+                                 mask_mode=conventions.msa_mask_mode, pair_mask=pair_mask_arg, inplace=inplace)
 
 
 def pair_updates(w: PairUpdateWeights, act, pair_mask, policy: FastPolicy, conventions: TrunkConventions) -> None:
@@ -246,6 +253,15 @@ def msa_holder(msa) -> list:
     return msa
 
 
+def _msa_transition_band_rows(msa_act, policy: FastPolicy, conventions: TrunkConventions) -> int | None:
+    """Chunk unmasked MSA transition along S when S * N exceeds the MSA chunk budget."""
+    if conventions.msa_transition_masked or policy.transition_band_rows is not None:
+        return None
+    s, n = msa_act.shape[:2]
+    chunk = msa_ops.resolve_seq_chunk(s, n)
+    return chunk if chunk < s else None
+
+
 def _msa_iteration(w: MSABlockWeights, held: list, pair_act, msa_mask, pair_mask, policy: FastPolicy,
                    conventions: TrunkConventions, skip_msa_update: bool):
     """:func:`msa_iteration` on the working pair, which it updates in place. It takes the MSA out of ``held``, so no
@@ -253,14 +269,21 @@ def _msa_iteration(w: MSABlockWeights, held: list, pair_act, msa_mask, pair_mask
     new MSA."""
     check_msa_block_order(conventions, skip_msa_update)
     opm_first = conventions.msa_block_order == "opm_first"
-    msa_act = held.pop().to(policy.dtype)
+    msa_act = working_copy(held.pop(), policy.dtype, inplace=True)
     if opm_first:
         outer_product_mean(w.outer_product_mean, msa_act, msa_mask, pair_act, policy, conventions)
     if not skip_msa_update:
-        msa_act = (msa_act + msa_attention(w.msa_attention, msa_act, msa_mask, pair_act, pair_mask, policy,
-                                           conventions)).contiguous()
+        chunk = msa_ops.resolve_seq_chunk(msa_act.shape[0], msa_act.shape[1])
+        if chunk < msa_act.shape[0]:
+            msa_act = msa_attention(w.msa_attention, msa_act, msa_mask, pair_act, pair_mask, policy, conventions,
+                                    inplace=True)
+        else:
+            update = msa_attention(w.msa_attention, msa_act, msa_mask, pair_act, pair_mask, policy, conventions)
+            msa_act = (msa_act + update).contiguous()
+            del update
         transition(w.msa_transition, msa_act, policy, conventions,
-                   update_mask=msa_mask if conventions.msa_transition_masked else None)
+                   update_mask=msa_mask if conventions.msa_transition_masked else None,
+                   band_rows=_msa_transition_band_rows(msa_act, policy, conventions))
     if not opm_first:
         outer_product_mean(w.outer_product_mean, msa_act, msa_mask, pair_act, policy, conventions)
     pair_updates(w.pair, pair_act, pair_mask, policy, conventions)
@@ -278,6 +301,7 @@ def msa_iteration(w: MSABlockWeights, msa_act, pair_act, msa_mask, pair_mask, *,
     MSA transition, and the MSA comes back unchanged. ``conventions.msa_block_order`` places the outer product mean.
     """
     pair_act = working_copy(pair_act, policy.dtype, inplace=inplace)
+    msa_act = working_copy(msa_act, policy.dtype, inplace=False)
     msa_act = _msa_iteration(w, [msa_act], pair_act, msa_mask, pair_mask, policy, conventions, skip_msa_update)
     return msa_act, pair_act
 
@@ -311,7 +335,10 @@ def msa_stack(blocks: Sequence[MSABlockWeights], msa, pair, msa_mask, pair_mask,
     :func:`msa_holder`. Each block takes its input out of the list, so only the new MSA lives during its pair updates.
     """
     pair = working_copy(pair, policy.dtype, inplace=inplace)
+    owned = isinstance(msa, list)
     held = msa_holder(msa)
+    if not owned:
+        held = [working_copy(held.pop(), policy.dtype, inplace=False)]
     for k, w in enumerate(blocks):
         skip = conventions.skip_last_msa_update and k == len(blocks) - 1
         held.append(_msa_iteration(w, held, pair, msa_mask, pair_mask, policy, conventions, skip))

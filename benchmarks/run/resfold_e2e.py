@@ -567,7 +567,7 @@ def _run_boltz2_legacy_control(
         "native", backend=backend, band_rows=band_rows, trimul_band_rows=trimul_band
     )
     offload = parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode="recompute")
-    msa_indices = boltz2_model.msa_indices_for_passes(feats, recycles + 1, torch.Generator().manual_seed(seed))
+    # Keep all MSA rows (msa_indices=None) to match native boltz predict and bioir-boltz2.
     draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(seed + 1))
     tracker = _PhaseTracker(device)
     tracker.start_run()
@@ -577,7 +577,7 @@ def _run_boltz2_legacy_control(
         recycling_steps=recycles,
         sampling_steps=steps,
         samples=samples,
-        msa_indices=msa_indices,
+        msa_indices=None,
         draws=draws,
         mode="recompute",
         precision=precision,
@@ -688,7 +688,7 @@ def _run_resfold_arm(
             packed_telemetry_out=telemetry,
         )
     elif model_name == "boltz2":
-        msa_indices = boltz2_model.msa_indices_for_passes(batch, recycles + 1, torch.Generator().manual_seed(seed))
+        # Keep all MSA rows (msa_indices=None) to match native boltz predict and bioir-boltz2.
         draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(seed + 1))
         out = boltz2_model.resfold_fold(
             params,
@@ -698,7 +698,7 @@ def _run_resfold_arm(
             recycling_steps=recycles,
             sampling_steps=steps,
             samples=samples,
-            msa_indices=msa_indices,
+            msa_indices=None,
             draws=draws,
             phase_hook=tracker.mark,
             packed_telemetry_out=telemetry,

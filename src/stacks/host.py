@@ -307,7 +307,7 @@ def _msa_iteration(w: MSABlockWeights, held: list, stream: BandStream, msa_mask,
     if chained and not opm_first:
         raise NotImplementedError("the chained round trips of an MSA block need msa_block_order='opm_first', got "
                                   f"{conventions.msa_block_order!r}: run that MSA stack with chained=False")
-    msa_act = held.pop().to(policy.dtype)
+    msa_act = working_copy(held.pop(), policy.dtype, inplace=True)
     fast_variance = conventions.msa_attention_fast_variance
     opm = dict(band_rows=policy.band_rows, fast_variance=conventions.outer_product_mean_fast_variance,
                normalization=conventions.outer_product_mean_normalization)
@@ -320,19 +320,27 @@ def _msa_iteration(w: MSABlockWeights, held: list, stream: BandStream, msa_mask,
                                       after_band=stream_ops.feed(logits), **opm)
     if not skip_msa_update:
         pair_mask_arg = conventions.msa_pair_mask(pair_mask)
+        chunk = msa_ops.resolve_seq_chunk(msa_act.shape[0], msa_act.shape[1])
+        chunked = chunk < msa_act.shape[0]
         if logits is not None:
-            update = msa_ops.msa_attention(msa_act, msa_mask, None, w.msa_attention, backend=policy.backend,
-                                           fast_variance=fast_variance, mask_mode=conventions.msa_mask_mode,
-                                           pair_logits=logits.finish(), pair_mask=pair_mask_arg)
+            res = msa_ops.msa_attention(msa_act, msa_mask, None, w.msa_attention, backend=policy.backend,
+                                        fast_variance=fast_variance, mask_mode=conventions.msa_mask_mode,
+                                        pair_logits=logits.finish(), pair_mask=pair_mask_arg, inplace=chunked)
         else:
-            update = stream_ops.msa_attention(msa_act, msa_mask, stream, w.msa_attention, backend=policy.backend,
-                                              fast_variance=fast_variance, mask_mode=conventions.msa_mask_mode,
-                                              pair_mask=pair_mask_arg, stream_logits=policy.stream_pair_logits)
+            res = stream_ops.msa_attention(msa_act, msa_mask, stream, w.msa_attention, backend=policy.backend,
+                                           fast_variance=fast_variance, mask_mode=conventions.msa_mask_mode,
+                                           pair_mask=pair_mask_arg, stream_logits=policy.stream_pair_logits,
+                                           inplace=chunked)
         del logits
-        msa_act = (msa_act + update).contiguous()
-        del update
+        if chunked:
+            msa_act = res
+        else:
+            msa_act = (msa_act + res).contiguous()
+        del res
+        msa_band = chunk if (chunked and not conventions.msa_transition_masked and policy.transition_band_rows is None) else None
         gpu.transition(w.msa_transition, msa_act, policy, conventions,
-                       update_mask=msa_mask if conventions.msa_transition_masked else None)
+                       update_mask=msa_mask if conventions.msa_transition_masked else None,
+                       band_rows=msa_band)
     if not opm_first:
         stream_ops.outer_product_mean(msa_act, msa_mask, stream, w.outer_product_mean, **opm)
     if host is not None:   # the block's last MSA read is done, and the pair updates read no MSA
@@ -361,6 +369,7 @@ def msa_iteration(w: MSABlockWeights, msa_act, stream: BandStream, msa_mask, pai
     ``skip_msa_update`` is that of ``gpu.msa_iteration``. ``conventions.msa_block_order`` places the outer product
     mean, as there. Boltz-2's order, ``"opm_after_msa"``, runs without ``chained`` only."""
     _check(stream, policy, chained)
+    msa_act = working_copy(msa_act, policy.dtype, inplace=False)
     return _msa_iteration(w, [msa_act], stream, msa_mask, pair_mask, policy, conventions, chained, skip_msa_update)
 
 
@@ -378,7 +387,10 @@ def msa_stack(blocks: Sequence[MSABlockWeights], msa, stream: BandStream, msa_ma
     if msa_placement not in MSA_PLACEMENTS:
         raise NotImplementedError(f"the MSA lives on the device or in pinned host memory during the pair updates "
                                   f"(one of {', '.join(MSA_PLACEMENTS)}), not {msa_placement!r}")
+    owned = isinstance(msa, list)
     held = gpu.msa_holder(msa)
+    if not owned:
+        held = [working_copy(held.pop(), policy.dtype, inplace=False)]
     # No name of this frame holds the MSA: held[0] only gives the host tensor its shape.
     host = HostWhole(held[0].shape, policy.dtype) if msa_placement == "pinned" else None
     try:

@@ -232,7 +232,7 @@ def _first_call_marked(fn, mark):
 
 @torch.no_grad()
 def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, samples: int = 1,
-         msa_indices: list[torch.Tensor] | None = None, draws: dm.SamplerDraws | None = None,
+         msa_indices: Sequence[torch.Tensor | None] | None = None, draws: dm.SamplerDraws | None = None,
          mode: str = "store", precision: Boltz2Precision = Boltz2Precision(), config: Boltz2Config = Boltz2Config(),
          offload: Offload = Offload(), phase_hook=None, confidence_probe=None, diffusion_probe=None,
          copy_plan: CopyPlan = CopyPlan(), residual_pair_format: str | None = None,
@@ -247,8 +247,10 @@ def fold(params, feats, *, recycling_steps: int = 3, sampling_steps: int = 200, 
          packed_telemetry_out: dict | None = None) -> dict:
     """One forward on ``feats``, a native batch with a batch axis of 1. Returns native's output names.
 
-    ``msa_indices`` holds the MSA rows of each of the ``recycling_steps + 1`` passes, and ``draws`` the sampler's
-    normal draws. Both default to fresh draws. ``mode`` is the diffusion conditioning's ``"store"`` or
+    ``msa_indices`` holds the MSA rows of each of the ``recycling_steps + 1`` passes, or ``None`` to keep all
+    MSA rows in native order (matching ``boltz predict``'s Click ``--subsample_msa`` default ``False`` and
+    BioIR Boltz-2); pass :func:`msa_indices_for_passes` for opt-in random subsampling. ``draws`` holds the
+    sampler's normal draws (defaults to fresh draws). ``mode`` is the diffusion conditioning's ``"store"`` or
     ``"recompute"``. ``offload`` is the offload list (:func:`residency_from_offload`). ``pair:diffusion`` keeps the
     trunk pair in host memory while the sampler runs and brings it back for the confidence module
     (``src/runtime/memory.py``); the copies keep every byte. The other pair items keep the pair in page-locked host
@@ -325,7 +327,7 @@ def _fold_body(
     recycling_steps: int,
     sampling_steps: int,
     samples: int,
-    msa_indices: list[torch.Tensor] | None,
+    msa_indices: Sequence[torch.Tensor | None] | None,
     draws: dm.SamplerDraws | None,
     mode: str,
     policy: FastPolicy,
@@ -358,7 +360,8 @@ def _fold_body(
     hook = phase_hook or (lambda name: None)
     passes = recycling_steps + 1
     if msa_indices is None:
-        msa_indices = msa_indices_for_passes(feats, passes)
+        # Both ``boltz predict`` (Click --subsample_msa is_flag=True -> False) and BioIR Boltz-2 keep all MSA rows.
+        msa_indices = [None] * passes
     if len(msa_indices) != passes:
         raise ValueError(f"{passes} passes need {passes} MSA subsamples, got {len(msa_indices)}")
 
@@ -476,7 +479,7 @@ def resfold_fold(
     recycling_steps: int = 0,
     sampling_steps: int = 20,
     samples: int = 1,
-    msa_indices: list[torch.Tensor] | None = None,
+    msa_indices: Sequence[torch.Tensor | None] | None = None,
     draws: dm.SamplerDraws | None = None,
     phase_hook=None,
     packed_telemetry_out: dict | None = None,

@@ -121,3 +121,101 @@ def test_msa_attention_bands_matches_whole(mask_mode):
     torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
 
 
+def test_resolve_seq_chunk_bounds_and_validation():
+    assert msa_ops.resolve_seq_chunk(0, 128) == 1
+    assert msa_ops.resolve_seq_chunk(1024, 2048) == 1024  # small MSA stays single-chunk
+    chunk_4k = msa_ops.resolve_seq_chunk(8192, 3802)
+    chunk_32k = msa_ops.resolve_seq_chunk(8192, 32880)
+    assert 1 <= chunk_32k < chunk_4k < 8192
+    assert chunk_4k * 3802 <= msa_ops.MSA_SEQ_CHUNK_ELEMENTS
+    assert chunk_32k * 32880 <= msa_ops.MSA_SEQ_CHUNK_ELEMENTS
+    for bad in (0, -4, True, 1.5):
+        with pytest.raises(ValueError, match="seq_chunk"):
+            msa_ops.resolve_seq_chunk(16, 16, bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("normalization", ["bias_then_divide", "divide_then_bias"])
+@pytest.mark.parametrize("seq_chunk", [1, 2, 3])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_outer_product_mean_seq_chunk_matches_unchunked(normalization, seq_chunk, dtype):
+    msa, pair, msa_mask, _, _ = _averaging_case(seed=41, s=5, n=9)
+    w = _opm_weights(42)
+    want = pair.to(dtype).clone()
+    msa_ops.outer_product_mean(
+        msa.to(dtype), msa_mask, want, w, band_rows=4, fast_variance=False, normalization=normalization
+    )
+    got = pair.to(dtype).clone()
+    msa_ops.outer_product_mean(
+        msa.to(dtype), msa_mask, got, w, band_rows=4, fast_variance=False, normalization=normalization,
+        seq_chunk=seq_chunk,
+    )
+    tol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(got, want, atol=tol, rtol=tol)
+
+
+def _attn_weights(seed):
+    g = torch.Generator().manual_seed(seed)
+    hd = _HEADS * _HIDDEN
+    return MSAAttentionWeights(
+        norm_scale=torch.ones(_CM),
+        norm_offset=torch.zeros(_CM),
+        pair_logits=PairLogitsWeights(
+            norm_scale=torch.ones(_CZ),
+            norm_offset=torch.zeros(_CZ),
+            projection=torch.randn(_CZ, _HEADS, generator=g) * 0.2,
+        ),
+        v=torch.randn(_CM, _HEADS, _HIDDEN, generator=g) * 0.2,
+        gate=torch.randn(_CM, hd, generator=g) * 0.2,
+        output=torch.randn(hd, _CM, generator=g) * 0.2,
+    )
+
+
+@pytest.mark.parametrize("mask_mode", ["max_additive", "pair_additive"])
+@pytest.mark.parametrize("seq_chunk", [1, 2, 3])
+def test_msa_attention_seq_chunk_and_inplace_match_unchunked(mask_mode, seq_chunk):
+    msa, pair, msa_mask, pair_mask, _ = _averaging_case(seed=51, s=5, n=9)
+    w = _attn_weights(52)
+    pm = None if mask_mode == "max_additive" else pair_mask
+    msa_orig = msa.clone()
+    want = msa_ops.msa_attention(
+        msa, msa_mask, pair, w, backend="torch", fast_variance=True, mask_mode=mask_mode, pair_mask=pm
+    )
+    got = msa_ops.msa_attention(
+        msa, msa_mask, pair, w, backend="torch", fast_variance=True, mask_mode=mask_mode, pair_mask=pm,
+        seq_chunk=seq_chunk,
+    )
+    assert torch.equal(msa, msa_orig)
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+    msa_in = msa.clone()
+    got_in = msa_ops.msa_attention(
+        msa_in, msa_mask, pair, w, backend="torch", fast_variance=True, mask_mode=mask_mode, pair_mask=pm,
+        seq_chunk=seq_chunk, inplace=True,
+    )
+    assert got_in is msa_in
+    torch.testing.assert_close(got_in, msa_orig + want, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("mask_mode", ["max_additive", "pair_additive"])
+@pytest.mark.parametrize("seq_chunk", [1, 2, 3])
+def test_msa_attention_bands_seq_chunk_matches_whole(mask_mode, seq_chunk):
+    msa, pair, msa_mask, pair_mask, _ = _averaging_case(seed=61, s=5, n=9)
+    w = _attn_weights(62)
+    pm = None if mask_mode == "max_additive" else pair_mask
+    want = msa_ops.msa_attention(
+        msa, msa_mask, pair, w, backend="torch", fast_variance=True, mask_mode=mask_mode, pair_mask=pm
+    )
+    bands = msa_ops.MSAAttentionBands(
+        msa, msa_mask, pm, w, fast_variance=True, mask_mode=mask_mode, seq_chunk=seq_chunk
+    )
+    n = pair.shape[0]
+    for start in range(0, n, 4):
+        stop = min(start + 4, n)
+        logits_band = attention_ops.project_pair_logits(
+            pair[start:stop], w.pair_logits, backend="torch", fast_variance=True
+        )
+        bands.add(start, stop, logits_band)
+    got = bands.finish()
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+

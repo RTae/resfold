@@ -35,7 +35,7 @@ from src.kernels.residual_pair import RESIDUAL_PAIR_FORMATS
 from src.models.boltz2 import bind, embedders
 from src.models.boltz2.config import Boltz2Config
 from src.models.boltz2.weights import ParamScope
-from src.runtime.constants import DEFAULT_PREFETCH_DEPTH
+from src.runtime.constants import DEFAULT_PREFETCH_DEPTH, GIB
 from src.runtime.host_grid import HostGrid, HostSlabs, lockstep
 from src.runtime.memory import release_cached_blocks
 from src.runtime.pair_stream import PairStream
@@ -71,6 +71,9 @@ PARITY_POLICY = FastPolicy(backend="torch", dtype=torch.float32)
 PAIRFORMER = "pairformer_module"
 MSA_MODULE = "msa_module"
 TEMPLATE_MODULE = "template_module"
+# Offload MSA activations to pinned host memory during the 4 MSA blocks' pair updates once they exceed 4 GiB
+# (keeps N <= 4k full-MSA on GPU with zero PCIe copy while preventing VRAM spikes at N = 8k-32k).
+_PINNED_MSA_THRESHOLD_BYTES = 4 * GIB
 
 
 def pair_update_weights(p: ParamScope) -> PairUpdateWeights:
@@ -155,31 +158,32 @@ def msa_subsample(num_rows: int, generator: torch.Generator | None = None, keep:
 
 
 @torch.no_grad()
-def msa_module(params, z, s_inputs, feats, msa_indices, *, num_blocks: int = 4, policy: FastPolicy = PARITY_POLICY,
+def msa_module(params, z, s_inputs, feats, msa_indices=None, *, num_blocks: int = 4, policy: FastPolicy = PARITY_POLICY,
                msa_placement: str = "device"):
     """``MSAModule.forward`` (``trunkv2.py:567-669``): returns the updated pair ``z + Σδ`` ``[1, N, N, Cz]``, which the
     caller adds to ``z`` again. ``z`` may be a :class:`~src.runtime.pair_stream.PairStream` of the pair's working copy
     in the policy's dtype instead, which the blocks update in host memory and which is returned."""
-    m, msa_mask = embedders.msa_embedding(params.scope(MSA_MODULE), s_inputs, feats, msa_indices)
+    m, msa_mask = embedders.msa_embedding(params.scope(MSA_MODULE), s_inputs, feats, msa_indices, dtype=policy.dtype)
     token = feats["token_pad_mask"].float()
     pair_mask = token[:, :, None] * token[:, None, :]
     blocks = [msa_block(params.scope(f"{MSA_MODULE}.layers.{i}")) for i in range(num_blocks)]
+    held_m = [m[0]]
+    del m
     if isinstance(z, BandStream):
         # The MSA stack keeps one round trip per operation: Boltz-2's block order does not chain (src/stacks/host.py).
         placed = {} if msa_placement == "device" else {"msa_placement": msa_placement}
-        held_m = [m[0]]
-        del m
         _, stream = host.msa_stack(blocks, held_m, z, msa_mask[0].float(), pair_mask[0], policy=policy,
                                    conventions=BOLTZ2_TRUNK_CONVENTIONS, **placed)
         del held_m
         return stream
-    _, pair = gpu.msa_stack(blocks, m[0], z[0], msa_mask[0].float(), pair_mask[0], policy=policy,
+    _, pair = gpu.msa_stack(blocks, held_m, z[0], msa_mask[0].float(), pair_mask[0], policy=policy,
                             conventions=BOLTZ2_TRUNK_CONVENTIONS)
+    del held_m
     return pair[None]
 
 
 @torch.no_grad()
-def trunk(params, feats, s_inputs, s_init, z_init, msa_indices: Sequence[torch.Tensor], *,
+def trunk(params, feats, s_inputs, s_init, z_init, msa_indices: Sequence[torch.Tensor | None], *,
           policy: FastPolicy = PARITY_POLICY, config: Boltz2Config = Boltz2Config()):
     """The passes of ``Boltz2.forward`` (``boltz2.py:432-484``), one per entry of ``msa_indices``. Returns ``(s, z)``
     in float32."""
@@ -200,7 +204,8 @@ def trunk(params, feats, s_inputs, s_init, z_init, msa_indices: Sequence[torch.T
 
 
 @torch.no_grad()
-def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_indices: Sequence[torch.Tensor], *,
+def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit,
+                         msa_indices: Sequence[torch.Tensor | None], *,
                          policy: FastPolicy = PARITY_POLICY, config: Boltz2Config = Boltz2Config(),
                          chained: bool = False, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
                          residual_pair_format: str | None = None,
@@ -249,7 +254,12 @@ def trunk_in_host_memory(params, feats, s_inputs, init: embedders.PairInit, msa_
     stream = None
     before = None
     slabs = None
-    msa_placement = "pinned" if (trimul_tiles and pin) else "device"
+    max_msa_rows = max(
+        (int(feats["msa"].shape[1]) if idx is None else int(idx.shape[0]) for idx in msa_indices),
+        default=0,
+    )
+    msa_bytes = max_msa_rows * n * config.msa_s * torch.empty(0, dtype=policy.dtype).element_size()
+    msa_placement = "pinned" if (pin and (trimul_tiles or msa_bytes > _PINNED_MSA_THRESHOLD_BYTES)) else "device"
     try:
         if trimul_tiles and policy.backend in ("triton", "cute"):
             slabs = HostSlabs(n, config.token_z, policy.dtype, pin=pin)
