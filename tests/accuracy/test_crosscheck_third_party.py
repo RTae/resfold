@@ -60,20 +60,26 @@ def _write_fake_usalign(path: Path) -> Path:
     return path
 
 
-def _write_fake_dockq(path: Path, *, fail: bool = False) -> Path:
+def _write_fake_dockq(path: Path, *, fail: bool = False, expect_n_cpu: int | None = None) -> Path:
     if fail:
         body = "#!" + sys.executable + "\nimport sys\nsys.stderr.write('dockq synthetic error\\n')\nsys.exit(2)\n"
     else:
+        n_cpu_check = (
+            f"assert '--n_cpu' in sys.argv and sys.argv[sys.argv.index('--n_cpu') + 1] == {str(expect_n_cpu)!r}\n"
+            if expect_n_cpu is not None
+            else ""
+        )
         body = (
             "#!" + sys.executable + "\n"
             "import json, pathlib, sys\n"
             "pred_text = pathlib.Path(sys.argv[1]).read_text()\n"
             "assert '_atom_site.occupancy' in pred_text\n"
-            "out_idx = sys.argv.index('--json') + 1\n"
+            + n_cpu_check
+            + "out_idx = sys.argv.index('--json') + 1\n"
             "sample0 = 'sample-0' in sys.argv[1]\n"
             "dq = 0.72 if sample0 else 0.84\n"
             "payload = {'GlobalDockQ': dq, 'best_mapping': {'A': 'A', 'B': 'B'}, "
-            "'best_results': {'AB': {'DockQ': dq, 'fnat': 0.8, 'iRMSD': 1.2, 'LRMSD': 2.1}, "
+            "'best_result': {'AB': {'DockQ': dq, 'fnat': 0.8, 'iRMSD': 1.2, 'LRMSD': 2.1}, "
             "'AC': {'DockQ': 0.15, 'fnat': 0.1, 'iRMSD': 6.0, 'LRMSD': 12.0}}}\n"
             "pathlib.Path(sys.argv[out_idx]).write_text(json.dumps(payload))\n"
         )
@@ -134,21 +140,38 @@ def test_parse_entry_spec_validation(tmp_path: Path) -> None:
 def test_parse_dockq_and_ost_json() -> None:
     dq = ct.parse_dockq_json(
         {
-            "GlobalDockQ": 0.51,
+            "GlobalDockQ": 0.255,
             "best_mapping": {"A": "A", "B": "B"},
+            "best_result": {
+                "AB": {"DockQ": 0.51, "fnat": 0.5, "iRMSD": 2.0, "LRMSD": 4.0},
+                "AC": {"DockQ": 0.0, "fnat": 0.0, "iRMSD": 0.0, "LRMSD": 0.0},
+            },
+        }
+    )
+    assert dq["dockq_status"] == "ok"
+    assert dq["dockq_global"] == pytest.approx(0.255)
+    assert dq["dockq_mean"] == pytest.approx(0.255)
+    assert dq["dockq_min"] == pytest.approx(0.0)
+    assert dq["fnat_mean"] == pytest.approx(0.25)
+    assert dq["irmsd_mean"] == pytest.approx(1.0)
+    assert dq["lrmsd_mean"] == pytest.approx(2.0)
+    assert dq["interfaces_total"] == 2
+    assert dq["interfaces_pass"] == 1
+    assert dq["dockq_pass_rate"] == pytest.approx(0.5)
+
+    dq_legacy = ct.parse_dockq_json(
+        {
+            "GlobalDockQ": 0.51,
             "best_results": {
                 "AB": {"DockQ": 0.23, "fnat": 0.5, "iRMSD": 2.0, "LRMSD": 4.0},
                 "AC": {"DockQ": 0.2299, "fnat": 0.2, "iRMSD": 5.0, "LRMSD": 10.0},
             },
         }
     )
-    assert dq["dockq_status"] == "ok"
-    assert dq["dockq_global"] == pytest.approx(0.51)
-    assert dq["interfaces_total"] == 2
-    assert dq["interfaces_pass"] == 1
-    assert dq["dockq_pass_rate"] == pytest.approx(0.5)
+    assert dq_legacy["interfaces_total"] == 2
+    assert dq_legacy["interfaces_pass"] == 1
 
-    dq_empty = ct.parse_dockq_json({"GlobalDockQ": None, "best_results": {}})
+    dq_empty = ct.parse_dockq_json({"GlobalDockQ": None, "best_result": {}})
     assert dq_empty["dockq_status"] == "no_interface"
 
     ost_nested = ct.parse_ost_json(
@@ -249,6 +272,8 @@ def test_fail_loud_on_missing_or_failing_clis(tmp_path: Path) -> None:
         ct.main(["--entry", f"m:{sroot}:{ref}", "--usalign", str(usa), "--dockq-bin", str(bad_dq), "--out-dir", str(tmp_path / "o2")])
     with pytest.raises(RuntimeError, match="ost compare-structures failed"):
         ct.main(["--entry", f"m:{sroot}:{ref}", "--usalign", str(usa), "--ost-cmd", str(bad_ost), "--out-dir", str(tmp_path / "o3")])
+    with pytest.raises(ValueError, match="--dockq-n-cpu must be >= 1"):
+        ct.main(["--entry", f"m:{sroot}:{ref}", "--usalign", str(usa), "--dockq-n-cpu", "0", "--out-dir", str(tmp_path / "o4")])
 
 
 def test_end_to_end_main_with_mocked_clis_and_monlib_verify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -256,7 +281,7 @@ def test_end_to_end_main_with_mocked_clis_and_monlib_verify(tmp_path: Path, monk
     _make_struct_root(sroot, "toy", seed=1)
     ref = _build_two_chain_cif(tmp_path / "ref.cif", with_occupancy=True)
     usa = _write_fake_usalign(tmp_path / "USalign")
-    dq = _write_fake_dockq(tmp_path / "DockQ")
+    dq = _write_fake_dockq(tmp_path / "DockQ", expect_n_cpu=4)
     ost = _write_fake_ost(tmp_path / "ost")
     monlib = tmp_path / "monlib"
     monlib.mkdir()
@@ -285,6 +310,8 @@ def test_end_to_end_main_with_mocked_clis_and_monlib_verify(tmp_path: Path, monk
             str(usa),
             "--dockq-bin",
             str(dq),
+            "--dockq-n-cpu",
+            "4",
             "--monlib",
             str(monlib),
             "--ost-cmd",
@@ -295,10 +322,12 @@ def test_end_to_end_main_with_mocked_clis_and_monlib_verify(tmp_path: Path, monk
     )
     assert rc == 0
     summary = json.loads((out_dir / "crosscheck_summary.json").read_text(encoding="utf-8"))
+    assert summary["tools"]["dockq_n_cpu"] == 4
     assert len(summary["summaries"]) == 1
     entry = summary["summaries"][0]
     assert entry["top_sample"] == 1
     assert entry["metrics"]["dockq_global"] == {"top": 0.84, "median": 0.78, "min": 0.72, "max": 0.84, "n": 2}
+    assert entry["metrics"]["dockq_pass_rate"] == {"top": 0.5, "median": 0.5, "min": 0.5, "max": 0.5, "n": 2}
     assert entry["metrics"]["ost_lddt"]["top"] == pytest.approx(0.88)
     assert entry["metrics"]["ost_qs_global"]["top"] == pytest.approx(0.82)
     assert entry["clashes_top"] == 1 and entry["angle_outliers_max"] == 4

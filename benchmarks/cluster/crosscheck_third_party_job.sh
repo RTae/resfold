@@ -10,7 +10,11 @@ set -euo pipefail
 
 REPO="${SF_REPO:-/home/tae/resfold}"
 SCRATCH="${SF_DATA:-/mnt/fuse4_data/tae}"
-PY="${SCORE_PY:-$SCRATCH/venvs/boltz-cp-scoring/bin/python}"
+DEFAULT_PY="$SCRATCH/venvs/boltz-cp-scoring/bin/python"
+if [[ -x "$SCRATCH/venvs/bench_v2/bioir-0.2.2/bin/python" ]]; then
+  DEFAULT_PY="$SCRATCH/venvs/bench_v2/bioir-0.2.2/bin/python"
+fi
+PY="${SCORE_PY:-$DEFAULT_PY}"
 USALIGN_BIN="${USALIGN:-$SCRATCH/tools/USalign/USalign}"
 DOCKQ_BIN="${DOCKQ_BIN:-$SCRATCH/venvs/boltz-cp-scoring/bin/DockQ}"
 MONLIB_DIR="${MONLIB_DIR:-$SCRATCH/data/ccp4_monlib}"
@@ -41,7 +45,7 @@ echo "Out: $OUT_DIR"
 
 echo "--- Toolchain pre-check ---"
 "$USALIGN_BIN" -h 2>&1 | grep -m1 Version || echo "USalign present at $USALIGN_BIN (no Version line)"
-"$DOCKQ_BIN" --version || true
+"$(dirname "$DOCKQ_BIN")/python" -c "import importlib.metadata as m; print('DockQ', m.version('DockQ'))" 2>/dev/null || echo "DockQ present at $DOCKQ_BIN"
 "$PY" -c "import gemmi; print('gemmi', gemmi.__version__)"
 
 OST_CMD="${CROSSCHECK_OST_CMD:-}"
@@ -60,7 +64,7 @@ if [[ "${CROSSCHECK_CHECK_OST:-0}" == "1" ]]; then
     if docker image inspect "$OST_IMAGE" >/dev/null 2>&1; then
       echo "OpenStructure container available: $OST_IMAGE"
       if [[ -z "$OST_CMD" && "${CROSSCHECK_USE_OST:-0}" == "1" ]]; then
-        OST_CMD="docker run --rm -v /mnt/fuse4_data:/mnt/fuse4_data:ro -v /home/tae:/home/tae:ro -v $TMPDIR:$TMPDIR $OST_IMAGE"
+        OST_CMD="docker run --rm -u $(id -u):$(id -g) -v /mnt/fuse4_data:/mnt/fuse4_data:ro -v /home/tae:/home/tae:ro -v $TMPDIR:$TMPDIR --entrypoint ost $OST_IMAGE"
       fi
     else
       echo "OpenStructure image not cached locally: $OST_IMAGE"
@@ -72,9 +76,15 @@ fi
 
 ARGS=(
   --usalign "$USALIGN_BIN"
-  --dockq-bin "$DOCKQ_BIN"
   --out-dir "$OUT_DIR"
 )
+if [[ "${CROSSCHECK_SKIP_DOCKQ:-0}" != "1" ]]; then
+  CROSSCHECK_DOCKQ_N_CPU="${CROSSCHECK_DOCKQ_N_CPU:-${SLURM_CPUS_PER_TASK:-1}}"
+  ARGS+=(--dockq-bin "$DOCKQ_BIN")
+  if (( CROSSCHECK_DOCKQ_N_CPU > 1 )); then
+    ARGS+=(--dockq-n-cpu "$CROSSCHECK_DOCKQ_N_CPU")
+  fi
+fi
 [[ "${CROSSCHECK_TOP_ONLY:-0}" != "1" ]] || ARGS+=(--top-only)
 [[ "${CROSSCHECK_OVERWRITE:-0}" != "1" ]] || ARGS+=(--overwrite)
 

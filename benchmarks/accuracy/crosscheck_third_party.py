@@ -97,6 +97,13 @@ def _maybe_float(value: Any) -> float | None:
     return None
 
 
+def _first_present(row: Mapping[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        if key in row and row[key] is not None:
+            return _maybe_float(row[key])
+    return None
+
+
 def _fmt(value: Any, digits: int = 4) -> str:
     if value is None or value == "":
         return ""
@@ -154,7 +161,7 @@ def load_manifest(path: Path, *, default_seed: int = 1) -> list[EntrySpec]:
 def parse_dockq_json(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Extract global and per-interface metrics from DockQ v2 ``--json`` output."""
     dockq_global = _maybe_float(payload.get("GlobalDockQ"))
-    best_results = payload.get("best_results")
+    best_results = payload.get("best_result") if payload.get("best_result") is not None else payload.get("best_results")
     if isinstance(best_results, Mapping):
         ifaces = [v for v in best_results.values() if isinstance(v, Mapping)]
     elif isinstance(best_results, list):
@@ -162,10 +169,10 @@ def parse_dockq_json(payload: Mapping[str, Any]) -> dict[str, Any]:
     else:
         ifaces = []
 
-    dockqs = [v for row in ifaces if (v := _maybe_float(row.get("DockQ") or row.get("dockq"))) is not None]
-    fnats = [v for row in ifaces if (v := _maybe_float(row.get("fnat"))) is not None]
-    irmsds = [v for row in ifaces if (v := _maybe_float(row.get("iRMSD") or row.get("irmsd"))) is not None]
-    lrmsds = [v for row in ifaces if (v := _maybe_float(row.get("LRMSD") or row.get("lrmsd"))) is not None]
+    dockqs = [v for row in ifaces if (v := _first_present(row, "DockQ", "dockq")) is not None]
+    fnats = [v for row in ifaces if (v := _first_present(row, "fnat")) is not None]
+    irmsds = [v for row in ifaces if (v := _first_present(row, "iRMSD", "irmsd")) is not None]
+    lrmsds = [v for row in ifaces if (v := _first_present(row, "LRMSD", "lrmsd")) is not None]
     total = len(dockqs)
     passed = sum(1 for v in dockqs if v >= DOCKQ_PASS_THRESHOLD)
     return {
@@ -225,8 +232,11 @@ def run_dockq_cli(
     model_cif: Path,
     reference_cif: Path,
     work_dir: Path,
+    n_cpu: int | None = None,
 ) -> dict[str, Any]:
     """Run external ``DockQ`` v2 CLI on an occupancy-normalized temporary mmCIF copy."""
+    if n_cpu is not None and n_cpu < 1:
+        raise ValueError(f"--dockq-n-cpu must be >= 1, got {n_cpu}")
     exe = _resolve_exec(dockq_bin, label="DockQ")
     if model_cif.suffix == ".zst" or reference_cif.suffix == ".zst":
         raise ValueError(f"DockQ CLI does not accept .zst files: {model_cif}, {reference_cif}")
@@ -234,8 +244,11 @@ def run_dockq_cli(
     tmp_cif = work_dir / f"{model_cif.stem}.dockq.cif"
     tmp_json = work_dir / f"{model_cif.stem}.dockq.json"
     tmp_cif.write_text(pred_text, encoding="utf-8")
+    cmd = [exe, str(tmp_cif), str(reference_cif), "--json", str(tmp_json)]
+    if n_cpu is not None and n_cpu > 1:
+        cmd.extend(["--n_cpu", str(n_cpu)])
     proc = subprocess.run(
-        [exe, str(tmp_cif), str(reference_cif), "--json", str(tmp_json)],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
@@ -383,6 +396,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--top-only", dest="all_samples", action="store_false")
     parser.add_argument("--usalign", default=score_baseline.DEFAULT_USALIGN)
     parser.add_argument("--dockq-bin", default=None, help="Path or command name of DockQ v2 CLI binary")
+    parser.add_argument("--dockq-n-cpu", type=int, default=None, help="Worker count passed to DockQ --n_cpu (when > 1)")
     parser.add_argument("--monlib", type=Path, default=None, help="Verified CCP4 monomer library directory")
     parser.add_argument("--ost-cmd", default=None, help="Optional OpenStructure CLI prefix (e.g. 'ost' or docker wrapper)")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for JSON/CSV/MD reports")
@@ -392,6 +406,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.dockq_n_cpu is not None and args.dockq_n_cpu < 1:
+        raise ValueError(f"--dockq-n-cpu must be >= 1, got {args.dockq_n_cpu}")
     entries: list[EntrySpec] = []
     if args.manifest is not None:
         entries.extend(load_manifest(args.manifest, default_seed=args.seed))
@@ -442,7 +458,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sub_dir = tmp_dir / f"{entry.label}_s{entry.seed}_k{sample_entry['sample']}"
                 sub_dir.mkdir(parents=True, exist_ok=True)
                 dockq_metrics: dict[str, Any] = (
-                    run_dockq_cli(args.dockq_bin, cif_path, entry.reference_cif, sub_dir)
+                    run_dockq_cli(args.dockq_bin, cif_path, entry.reference_cif, sub_dir, n_cpu=args.dockq_n_cpu)
                     if args.dockq_bin is not None
                     else {
                         "dockq_status": "not_requested",
@@ -502,6 +518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tool_meta = {
         "usalign": usalign_exe,
         "dockq_bin": args.dockq_bin,
+        "dockq_n_cpu": args.dockq_n_cpu,
         "monlib": str(args.monlib) if args.monlib is not None else None,
         "ost_cmd": args.ost_cmd,
         "all_samples": bool(args.all_samples),
