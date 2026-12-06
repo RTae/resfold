@@ -79,7 +79,7 @@ Report `max_memory_allocated` alongside `max_memory_reserved` per stage, synchro
 
 | # | Setting | Trunk (`GPU + Host`) | Diffusion GPU bits | Diffusion host 3D | What it proves |
 | ---: | --- | --- | --- | --- | --- |
-| 1 | `control_bf16` | `16b BF16` (`openfold3` currently `torch.float32` in `run/resfold_benchmark.py:1268`) | `16.00 b` | none | Secondary offload-only ablation |
+| 1 | `control_bf16` | `16b BF16` (`openfold3` currently `torch.float32` in `run/resfold_benchmark.py:1270`) | `16.00 b` | none | Secondary offload-only ablation |
 | 2 | `resfold_mxfp8_head_mixed` | `8b MXFP8 + 4b` | `3.225 b` (`15%/15%`) | `15%` heads | Primary `8`-bit trunk line |
 | 3 | `resfold_mxfp8_int4` | `8b MXFP8 + 4b` | `4.50 b` (`100%` INT4) | `0%` (`0` PCIe) | Isolates `8`-bit and `4`-bit trunks under identical diffusion |
 | 4 | `resfold_int4_int4` | `4b INT4 + 8b` | `4.50 b` (`100%` INT4) | `0%` (`0` PCIe) | Pure `4`-bit end-to-end |
@@ -113,14 +113,19 @@ Set `BENCH_TIER_INT4_FRAC` and `BENCH_TIER_U2_3D_FRAC` above if the Stage-A winn
 
 ### Benchmark TODO and consistency checklist
 
-| Item | Scope | Status | Inconsistency or dependency to resolve |
-| --- | --- | --- | --- |
-| Official baseline geometry and 5-sample scoring | `2k_30gd`, `4k_10fd` across all `5` official baselines (`0` GPU-h CPU) | `[ ]` todo | [result-data/official_baselines_pro6000_9real.json](result-data/official_baselines_pro6000_9real.json) has `geometry_status=not_requested` and top-1 only |
-| OpenFold3 control precision alignment | `run/resfold_benchmark.py:1268` (`control_bf16`) | `[ ]` todo | `control_bf16` runs `torch.float32` (`32-true`); rename to `control_fp32` or add a BF16 control |
-| Boltz-2 `4k_10fd` full-MSA check (`327f5c6`) | `boltz2` `resfold_mxfp8_head_mixed` `4k_10fd` (job `29738`, CuTe) + 5-sample CPU score | `[~]` queued | Replaces stale `S=1,024` runs (`29710` on `ffde922`); re-run `2k_30gd` (`29629`) on `327f5c6` or later too |
-| Stage A `af3` cliff (`#2` to `#8`) | `af3` on `2k_30gd`, `4k_10fd` (`BENCH_BACKEND=cute`, 5-sample + geometry) | `[ ]` todo | `29629` (`2k`) and `29636` (`4k`) ran on older `26a6971`; `29714` covered `2k` `#2` only (`ffde922`) |
-| Stage A `boltz2` and `openfold3` survivors | Top Stage-A arms on `2k_30gd`, `4k_10fd` (`BENCH_BACKEND=cute`) | `[ ]` todo | Wait for `29738` and `af3` Stage-A survivors; `29629` `2k` rows are stale (`26a6971` and `S=1,024`) |
-| Stage B full ladder (`2k_30gd` to `32k_9e7z`) | `af3`, `boltz2`, `openfold3` (`resfold_mxfp8_head_mixed`, Stage-A/Step-4 low-bit winner, secondary `control_bf16`) | `[ ]` after Step 4 | Pin one final commit across all `9` targets so no mixed-commit rows enter final tables |
+Work strictly in priority order: close all **P1 (correctness and accuracy)** items and freeze one clean commit before running **P2 (final benchmarks)** or **P3 (further improvements)**.
+
+| Priority | Item | Scope | Status | Inconsistency or dependency to resolve |
+| --- | --- | --- | --- | --- |
+| P1 | Cross-GPU RNG invariance and SM120 parity check | `run/resfold_benchmark.py:1238`, `run/resfold_benchmark.py:1285` (`af3`, `boltz2`, `openfold3`) | `[ ]` todo | `torch.Generator(device=device)` produces GPU-dependent Philox streams across H100 and RTX PRO 6000; switch to CPU-seeded draws and run one paired `cute` vs `triton` check on `fuse3` (`af3` `2k_30gd`) to rule out any SM120 trunk discrepancy |
+| P1 | Boltz-2 trunk bond-outlier audit | `boltz2` `resfold_mxfp8_*` vs `control_bf16` on `2k_30gd` (`8046f72`, `29785`/`29911`) | `[ ]` todo | All three `mxfp8_i4lo` diffusion arms (`int4`, `u2_pruned`, `head_mixed`) carry elevated CCP4 monlib bond outliers relative to `control_bf16`; isolate trunk `mxfp8_i4lo` vs diffusion contribution before freezing the final commit |
+| P1 | Official baseline 4-tool and 5-sample scoring | `2k_30gd`, `4k_10fd` across all `5` official baselines (`0` GPU-h CPU) | `[~]` partial | [result-data/official_baselines_pro6000_9real.json](result-data/official_baselines_pro6000_9real.json) has `geometry_status=not_requested` and top-1 only; `official-af3` `4k_10fd` is scored (`29844`), remaining `2k_30gd` and `4k_10fd` baselines need [cluster/crosscheck_third_party_job.sh](cluster/crosscheck_third_party_job.sh) |
+| P1 | OpenFold3 control precision alignment | `run/resfold_benchmark.py:1270` (`control_bf16`) | `[ ]` todo | `control_bf16` runs `torch.float32` (`32-true`); rename to `control_fp32` or add a `bfloat16` control before final tables |
+| P1 | Post-fix `LocalBandResidual` and SM90 4-tool accuracy (`2k`, `4k`) | `af3`, `boltz2`, `openfold3` on `2k_30gd`, `4k_10fd` (`8046f72`/`b506a2f`, CuTe) | `[~]` running | `af3` `2k`/`4k` (`29785`/`29911`, `29813`/`29842`, `29843`/`29844`) and `boltz2` `2k` (`29785`/`29911`) done; `boltz2`+`openfold3` `2k`/`4k` (`29913`→`29917`) and `af3` Stage-A cliff `#3,#4,#5,#8` (`29914`→`29918`) queued; add multi-seed (`seed=1,2,3`) checks after the CPU-RNG fix |
+| P1 | Stage-A tighter diffusion fractions (`#6`, `#7`) and `boltz2`/`openfold3` cliff survivors | `2k_30gd`, `4k_10fd` (`BENCH_BACKEND=cute`, 4-tool scoring) | `[ ]` todo | Wait for `29913`–`29918` and P1 correctness fixes; run `#6` (`5%/10%`) and `#7` (`0%/10%`) only if `#5`/`#8` leave the minimum-bit cliff open |
+| P2 | Exploratory `8k`–`16k` scaling check (`b506a2f`) | `af3` `resfold_mxfp8_head_mixed` on `8k_8vb4`, `12k_9r9h`, `16k_8wht` (`29919`, `fuse3`) | `[~]` running | Tracks active-tile scaling and peak VRAM past the `8k` official OOM wall; non-final until re-run on the frozen commit |
+| P2 | Stage-B full `9`-target ladder and isolated-node paired timing | `af3`, `boltz2`, `openfold3` across `2k_30gd` to `32k_9e7z` (`BENCH_BACKEND=cute`) | `[ ]` after P1 freeze | Freeze one final commit after all P1 checks pass; run clean unshared-node timing pairs vs `1.00x` official baselines with zero mixed-commit rows |
+| P3 | Further kernel and offload improvements | Triton/CuTe kernels and runtime after P1+P2 baseline freeze | `[ ]` after P2 | Hold new optimizations until P1 correctness and P2 reproducible baselines are locked |
 
 ## Test
 
