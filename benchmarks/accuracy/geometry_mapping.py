@@ -10,7 +10,10 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
-import gemmi
+try:
+    import gemmi
+except ImportError:
+    gemmi = None
 import numpy as np
 from numpy.typing import NDArray
 
@@ -66,26 +69,47 @@ class FrozenMapping:
         return sites.xyz
 
 
+_REQUIRED_ATOM_SITE_FIELDS = [
+    "auth_asym_id",
+    "auth_seq_id",
+    "label_atom_id",
+    "label_comp_id",
+    "type_symbol",
+    "Cartn_x",
+    "Cartn_y",
+    "Cartn_z",
+]
+
+
+def _validate_mmcif_atom_site(block, cif_mod, path: str | Path) -> None:
+    rows = block.find("_atom_site.", [*_REQUIRED_ATOM_SITE_FIELDS, "occupancy"])
+    has_occupancy = bool(rows)
+    if not has_occupancy:
+        # Upstream OpenFold3 (Biotite) mmCIFs omit _atom_site.occupancy; Gemmi defaults omitted occupancy to 1.0.
+        if block.find_values("_atom_site.occupancy"):
+            raise ValueError(f"{path}: missing required atom_site columns")
+        rows = block.find("_atom_site.", _REQUIRED_ATOM_SITE_FIELDS)
+    if not rows:
+        raise ValueError(f"{path}: missing required atom_site columns")
+    for row in rows:
+        if any(cif_mod.is_null(value) for value in row):
+            raise ValueError(f"{path}: missing atom_site identity, coordinate, element, or occupancy")
+        if has_occupancy and cif_mod.as_number(row[8]) != 1.0:
+            raise ValueError(f"{path}: non-unit atom_site occupancy")
+        if not all(math.isfinite(cif_mod.as_number(row[i])) for i in (5, 6, 7)):
+            raise ValueError(f"{path}: nonfinite atom_site coordinates")
+
+
 def _read(path: str | Path) -> gemmi.Structure:
+    if gemmi is None:
+        raise ImportError(f"geometry mapping requires Gemmi {GEMMI_VERSION}")
     if gemmi.__version__ != GEMMI_VERSION:
         raise ValueError(f"geometry mapping requires Gemmi {GEMMI_VERSION}, got {gemmi.__version__}")
     document = gemmi.cif.Document()
     structure = gemmi.read_structure(str(path), merge_chain_parts=False, save_doc=document)
     if structure.input_format == gemmi.CoorFormat.Mmcif:
         # Check required source tokens before relying on Gemmi's normalized fields.
-        block = document.sole_block()
-        fields = ["auth_asym_id", "auth_seq_id", "label_atom_id", "label_comp_id", "type_symbol",
-                  "Cartn_x", "Cartn_y", "Cartn_z", "occupancy"]
-        rows = block.find("_atom_site.", fields)
-        if not rows:
-            raise ValueError(f"{path}: missing required atom_site columns")
-        for row in rows:
-            if any(gemmi.cif.is_null(value) for value in row):
-                raise ValueError(f"{path}: missing atom_site identity, coordinate, element, or occupancy")
-            if gemmi.cif.as_number(row[8]) != 1.0:
-                raise ValueError(f"{path}: non-unit atom_site occupancy")
-            if not all(math.isfinite(gemmi.cif.as_number(row[i])) for i in (5, 6, 7)):
-                raise ValueError(f"{path}: nonfinite atom_site coordinates")
+        _validate_mmcif_atom_site(document.sole_block(), gemmi.cif, path)
     if len(structure) != 1:
         raise ValueError(f"{path}: expected exactly one model")
     return structure
