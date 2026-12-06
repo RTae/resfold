@@ -57,6 +57,11 @@ def guard_buses(row):
     return [bus for bus in row["guard_buses"].split(" ") if bus]
 
 
+def candidate_buses(row):
+    """The candidate buses that ROW selects from, in priority order. Spaces separate them."""
+    return [bus for bus in row["bus"].split(" ") if bus]
+
+
 def _table_path(table):
     return Path(table if table is not None else os.environ.get("SF_NODE_CARDS") or TABLE)
 
@@ -82,14 +87,16 @@ def read_row(node, card, table=None):
     if "" in fields:
         raise TableError(f"{where} has an empty field.")
     row = dict(zip(COLUMNS, fields))
-    if bus_key(row["bus"]) is None:
+    candidates = candidate_buses(row)
+    candidate_keys = [bus_key(bus) for bus in candidates]
+    if not candidates or None in candidate_keys:
         raise TableError(f"{where} has the bus {row['bus']!r}, not a PCI bus such as 27:00.0")
     if not re.fullmatch("[0-9]+", row["guard_tries"]) or int(row["guard_tries"]) < 1:
         raise TableError(f"{where} has guard_tries {row['guard_tries']!r}, not a whole number of 1 or more")
     keys = [bus_key(bus) for bus in guard_buses(row)]
     if None in keys:
         raise TableError(f"{where} has guard_buses {row['guard_buses']!r}, which holds a word that is not a PCI bus")
-    if bus_key(row["bus"]) not in keys:
+    if any(key not in keys for key in candidate_keys):
         raise TableError(f"{where} has the bus {row['bus']}, which is not among its guard_buses "
                          f"{row['guard_buses']!r}")
     if not kib(row["max_mem"]):
@@ -98,13 +105,13 @@ def read_row(node, card, table=None):
 
 
 def rows_of_bus(node, bus, table=None):
-    """The rows of NODE in TABLE whose bus ends BUS, as dicts of their columns. BUS may be nvidia-smi's long form,
+    """The rows of NODE in TABLE whose bus list matches BUS, as dicts of their columns. BUS may be nvidia-smi's long form,
     such as 00000000:27:00.0, so a row matches when its short bus ends BUS in any case. A line that stops before the
     column roles counts as no row."""
     table = _table_path(table)
     lines = _table_lines(table)
     return [dict(zip(COLUMNS, fields)) for fields in lines[1:] if len(fields) > COLUMNS.index("roles")
-            and fields[0] == node and bus.upper().endswith(fields[2].upper())]
+            and fields[0] == node and any(bus.upper().endswith(b.upper()) for b in fields[2].split(" ") if b)]
 
 
 def head(node, card, mem, table=None):

@@ -166,9 +166,10 @@ The log records no code revision, process affinity or final Slurm exit code.
 ### Runtime table
 
 This single fenced TSV block is also machine-readable configuration. Preserve tabs between fields.
-`bus` selects the card. `guard_buses` lists every bus allowed in its allocation.
+`bus` selects one PCI bus or a space-separated priority list of candidate buses. `guard_buses` lists every bus allowed in its allocation.
 `guard_tries` limits attempts, `numa` selects the NUMA node, and `max_mem` caps the requested host memory.
 `gres` is the exact Slurm resource request. `roles` records the permitted uses.
+On `fuse3`, one-GPU runs should use `pro6000-any` (or `pro6000-16` / `pro6000-one`) so the second Slurm PRO 6000 stays free for other users (`16:00.0` measured full Gen5 x16 at `52.45` / `53.13` GiB/s in the 1 GiB probe `comm_profile_pro6000_29620.json`), keeping two-card `pro6000` only as an optional exclusive fallback.
 
 ```tsv
 node	card	bus	gres	guard_buses	guard_tries	numa	roles	max_mem
@@ -180,6 +181,8 @@ fuse1	rtx4090	98:00.0	gpu:4090:1	98:00.0	12	2	budget-memory,bits	1000G
 octave	a100	61:00.0	gpu:a100:1	61:00.0	12	0	time,host-copies	480G
 fuse3	pro6000	38:00.0	gpu:PRO6000:2	38:00.0 16:00.0 49:00.0 5A:00.0	1	0	time,host-copies,kernel-trials	480G
 fuse3	pro6000-one	38:00.0	gpu:PRO6000:1	38:00.0 49:00.0 5A:00.0	20	0	time,kernel-trials	480G
+fuse3	pro6000-16	16:00.0	gpu:PRO6000:1	16:00.0 49:00.0 5A:00.0	20	0	time,host-copies,kernel-trials	480G
+fuse3	pro6000-any	38:00.0 16:00.0	gpu:PRO6000:1	38:00.0 16:00.0 49:00.0 5A:00.0	1	0	time,host-copies,kernel-trials	480G
 fuse2	5090	A8:00.0	gpu:5090:2	A8:00.0 D8:00.0	1	2	kernel-trials	250G
 ```
 
@@ -198,7 +201,7 @@ Use either `SF_NODE` with `SF_CARD`, or `SF_REQUIRE_PCI_BUS` with optional `SF_R
 `SF_REQUIRE_PCI_BUS_DELAY` controls the delay between retries.
 In explicit-bus mode the defaults are 12 total attempts and a 10-minute delay. A delay of 0 leaves Slurm's own wait.
 Row mode takes its attempts from `guard_tries`. The guard checks every visible allocated bus, including any explicitly
-allowed unmanaged cards. Source it so the job shell can finish its requeue update despite Slurm's termination signal.
+allowed unmanaged cards. When `bus` names a space-separated priority list (`pro6000-any`), it picks the first visible candidate in order while keeping the second card free on `fuse3`. Source it so the job shell can finish its requeue update despite Slurm's termination signal.
 The row mode exports `CUDA_DEVICE_ORDER`, `CUDA_VISIBLE_DEVICES` and `SF_CARD_BUS` for the selected card.
 
 | Exit code | Meaning |

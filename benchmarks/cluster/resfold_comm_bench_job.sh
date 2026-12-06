@@ -3,7 +3,7 @@
 #
 # Submit only after owner approval:
 #   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse \
-#     'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=400G -t 01:00:00 -J resfold-comm -o /mnt/fuse4_data/tae/measure/logs/resfold-comm-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000 /home/tae/resfold/benchmarks/cluster/resfold_comm_bench_job.sh'
+#     'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=400G -t 01:00:00 -J resfold-comm -o /mnt/fuse4_data/tae/measure/logs/resfold-comm-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any /home/tae/resfold/benchmarks/cluster/resfold_comm_bench_job.sh'
 #
 # Optional: set COMM_NSYS=1 to capture a short Nsight Systems timeline on N=4096 after the main timing run.
 

@@ -129,7 +129,8 @@ EOF
 # export the three variables to the job. So with SF_NODE or SF_CARD set, a guard run as its own script ($0 names
 # card_guard.sh) stops with exit 2 before any check. Else the job would go on, and CUDA would see every GPU of the job.
 # The Slurm request of a row can give a job a second card (table columns gres and guard_buses). The
-# guard then allows every bus of guard_buses, and it selects the bus of the row.
+# guard then allows every bus of guard_buses, and selects the first visible candidate from bus (either
+# one PCI bus or a space-separated priority list).
 #
 # Exit codes of the node cards, beside those above:
 #   1   nvidia-smi failed, or gave no single whole index for the card, so the guard cannot select it.
@@ -210,8 +211,20 @@ sf_node_card() {
   _sfnc_bus=${_sfnc_rest%%|*} _sfnc_rest=${_sfnc_rest#*|}
   _sfnc_tries=${_sfnc_rest%%|*} _sfnc_buses=${_sfnc_rest#*|}
   _sfnc_where="the row of $_sfnc_names in $_sfnc_table"
-  _sfnc_want=$(_sfcg_key "$_sfnc_bus") || {
-    _sfcg_stop 2 "FAIL: card guard: $_sfnc_where has the bus '$_sfnc_bus', not a PCI bus such as 27:00.0"; return; }
+  _sfnc_want_list=
+  while IFS= read -r _sfnc_b; do
+    [ -n "$_sfnc_b" ] || continue
+    _sfnc_k=$(_sfcg_key "$_sfnc_b") || {
+      _sfcg_stop 2 "FAIL: card guard: $_sfnc_where has the bus '$_sfnc_bus', not a PCI bus such as 27:00.0"
+      return; }
+    _sfnc_want_list="${_sfnc_want_list:+$_sfnc_want_list }$_sfnc_k"
+  done <<EOF
+$(printf '%s\n' "$_sfnc_bus" | tr ' ' '\n')
+EOF
+  if [ -z "$_sfnc_want_list" ]; then
+    _sfcg_stop 2 "FAIL: card guard: $_sfnc_where has the bus '$_sfnc_bus', not a PCI bus such as 27:00.0"
+    return
+  fi
   case $_sfnc_tries in ''|*[!0-9]*) _sfnc_ok= ;; *) _sfnc_ok=1 ;; esac
   if [ -z "$_sfnc_ok" ] || [ "$_sfnc_tries" -lt 1 ]; then
     _sfcg_stop 2 "FAIL: card guard: $_sfnc_where has guard_tries '$_sfnc_tries', not a whole number of 1 or more"
@@ -227,11 +240,13 @@ sf_node_card() {
   done <<EOF
 $(printf '%s\n' "$_sfnc_buses" | tr ' ' '\n')
 EOF
-  case "$_sfnc_keys " in
-    *" $_sfnc_want "*) ;;
-    *) _sfcg_stop 2 "FAIL: card guard: $_sfnc_where has the bus $_sfnc_bus, which is not among its guard_buses '$_sfnc_buses'"
-       return ;;
-  esac
+  for _sfnc_w in $_sfnc_want_list; do
+    case "$_sfnc_keys " in
+      *" $_sfnc_w "*) ;;
+      *) _sfcg_stop 2 "FAIL: card guard: $_sfnc_where has the bus $_sfnc_bus, which is not among its guard_buses '$_sfnc_buses'"
+         return ;;
+    esac
+  done
 
   # The check of the card, with the row's buses and tries. A wrong card ends the job's shell in sf_card_guard.
   _sfnc_had_bus=${SF_REQUIRE_PCI_BUS+set} _sfnc_had_tries=${SF_REQUIRE_PCI_BUS_TRIES+set}
@@ -242,7 +257,7 @@ EOF
   if [ -n "$_sfnc_had_tries" ]; then SF_REQUIRE_PCI_BUS_TRIES=; else unset SF_REQUIRE_PCI_BUS_TRIES; fi
   [ "$_sfnc_rc" -eq 0 ] || return "$_sfnc_rc"
 
-  # The selection: nvidia-smi's index of the GPU on the row's bus
+  # The selection: nvidia-smi's index of the first visible candidate GPU in priority order
   _sfnc_rc=0
   _sfnc_gpus=$(nvidia-smi --query-gpu=index,pci.bus_id --format=csv,noheader) || _sfnc_rc=$?
   _sfnc_list=$(printf '%s' "$_sfnc_gpus" | tr '\n' ' ')
@@ -251,30 +266,37 @@ EOF
     return
   fi
   _sfnc_index= _sfnc_found= _sfnc_n=0
-  while IFS= read -r _sfnc_line; do
-    [ -n "$_sfnc_line" ] || continue
-    _sfnc_k=$(_sfcg_key "${_sfnc_line#*,}") || continue
-    [ "$_sfnc_k" = "$_sfnc_want" ] || continue
-    _sfnc_index=$(printf '%s' "${_sfnc_line%%,*}" | tr -d ' \t')
-    _sfnc_found=$(printf '%s' "${_sfnc_line#*,}" | tr -d ' \t')
-    _sfnc_n=$((_sfnc_n + 1))
-  done <<EOF
+  for _sfnc_w in $_sfnc_want_list; do
+    _sfnc_c_index= _sfnc_c_found= _sfnc_c_n=0
+    while IFS= read -r _sfnc_line; do
+      [ -n "$_sfnc_line" ] || continue
+      _sfnc_k=$(_sfcg_key "${_sfnc_line#*,}") || continue
+      [ "$_sfnc_k" = "$_sfnc_w" ] || continue
+      _sfnc_c_index=$(printf '%s' "${_sfnc_line%%,*}" | tr -d ' \t')
+      _sfnc_c_found=$(printf '%s' "${_sfnc_line#*,}" | tr -d ' \t')
+      _sfnc_c_n=$((_sfnc_c_n + 1))
+    done <<EOF
 $_sfnc_gpus
 EOF
+    if [ "$_sfnc_c_n" -gt 1 ]; then
+      _sfcg_stop 1 "FAIL: card guard: nvidia-smi gave $_sfnc_c_n GPUs on bus $_sfnc_w ($_sfnc_list), so the guard cannot select one"
+      return
+    fi
+    if [ "$_sfnc_c_n" -eq 1 ]; then
+      _sfnc_index=$_sfnc_c_index _sfnc_found=$_sfnc_c_found _sfnc_n=1
+      break
+    fi
+  done
   if [ "$_sfnc_n" -eq 0 ]; then
     _sfcg_stop 69 "FAIL: card guard: no GPU of the job is on bus $_sfnc_bus, so the guard cannot select the card of $_sfnc_names (nvidia-smi: $_sfnc_list). The job does not go back to the queue."
     return
   fi
-  if [ "$_sfnc_n" -gt 1 ]; then
-    _sfcg_stop 1 "FAIL: card guard: nvidia-smi gave $_sfnc_n GPUs on bus $_sfnc_bus ($_sfnc_list), so the guard cannot select one"
-    return
-  fi
   case $_sfnc_index in ''|*[!0-9]*)
-    _sfcg_stop 1 "FAIL: card guard: '$_sfnc_index' is not a GPU index, in nvidia-smi's line for bus $_sfnc_bus ($_sfnc_list)"
+    _sfcg_stop 1 "FAIL: card guard: '$_sfnc_index' is not a GPU index, in nvidia-smi's line for bus $_sfnc_found ($_sfnc_list)"
     return ;;
   esac
   export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$_sfnc_index" SF_CARD_BUS="$_sfnc_found"
-  printf '%s\n' "== card guard: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$_sfnc_index, the GPU at bus $_sfnc_bus, the card of $_sfnc_names in $_sfnc_table. SF_CARD_BUS=$_sfnc_found"
+  printf '%s\n' "== card guard: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$_sfnc_index, the GPU at bus $_sfnc_found, the card of $_sfnc_names in $_sfnc_table. SF_CARD_BUS=$_sfnc_found"
   return 0
 }
 

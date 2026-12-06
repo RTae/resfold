@@ -53,8 +53,8 @@ Verify `control_bf16` beside ResFold split-precision arms (`resfold_mxfp8_int4`,
 3. Generate the `sbatch` prefix locally (`node_cards.py` must not run on login node `fuse0`), check all users with `squeue -a` to keep running plus pending jobs at most `10`, and submit [cluster/resfold_e2e_job.sh](cluster/resfold_e2e_job.sh) after owner approval.
 
    ```bash
-   uv run python benchmarks/cluster/node_cards.py head --node fuse3 --card pro6000 --mem 240G
-   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --mem=240G --open-mode=append --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000 -J resfold-e2e -t 01:00:00 -o /mnt/fuse4_data/tae/measure/logs/resfold-e2e-%j.log /home/tae/resfold/benchmarks/cluster/resfold_e2e_job.sh'
+   uv run python benchmarks/cluster/node_cards.py head --node fuse3 --card pro6000-any --mem 240G
+   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --mem=240G --open-mode=append --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any -J resfold-e2e -t 01:00:00 -o /mnt/fuse4_data/tae/measure/logs/resfold-e2e-%j.log /home/tae/resfold/benchmarks/cluster/resfold_e2e_job.sh'
    ```
 
 ## Benchmark
@@ -93,13 +93,13 @@ Submit settings `#1`, `#2`, `#3`, `#4`, `#5`, and `#8` together, and run `#6` an
 
 ```bash
 # Stage A batch 1 (settings #1-#5 and #8 on 2k_30gd and 4k_10fd, CuTe backend)
-ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=control_bf16,resfold_mxfp8_head_mixed,resfold_mxfp8_int4,resfold_int4_int4,resfold_int4_head_mixed,resfold_int4_u2_only sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-cliff-a -o /mnt/fuse4_data/tae/measure/logs/resfold-cliff-a-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-cliff-a-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=control_bf16,resfold_mxfp8_head_mixed,resfold_mxfp8_int4,resfold_int4_int4,resfold_int4_head_mixed,resfold_int4_u2_only sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-cliff-a -o /mnt/fuse4_data/tae/measure/logs/resfold-cliff-a-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-cliff-a-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
 
 # Stage A setting #6 (4-bit trunk + 5%/10% mixed diffusion, 3.075 b GPU)
-ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-cliff-5-10 -o /mnt/fuse4_data/tae/measure/logs/resfold-cliff-5-10-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_TIER_INT4_FRAC=0.05,BENCH_TIER_U2_3D_FRAC=0.10,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-cliff-5-10-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-cliff-5-10 -o /mnt/fuse4_data/tae/measure/logs/resfold-cliff-5-10-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_TIER_INT4_FRAC=0.05,BENCH_TIER_U2_3D_FRAC=0.10,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-cliff-5-10-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
 
 # Stage A setting #7 (4-bit trunk + 0%/10% pure 2-bit GPU base + 10% 3D healing, 3.00 b GPU)
-ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-cliff-0-10 -o /mnt/fuse4_data/tae/measure/logs/resfold-cliff-0-10-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_TIER_INT4_FRAC=0.0,BENCH_TIER_U2_3D_FRAC=0.10,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-cliff-0-10-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=2k_30gd,4k_10fd BENCH_ARMS=resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-cliff-0-10 -o /mnt/fuse4_data/tae/measure/logs/resfold-cliff-0-10-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_TIER_INT4_FRAC=0.0,BENCH_TIER_U2_3D_FRAC=0.10,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-cliff-0-10-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
 ```
 
 **Stage A2 (`8k_8vb4` post-OOM finalist check, `BENCH_BACKEND=cute`).**
@@ -108,7 +108,7 @@ Promote surviving Stage-A1 finalists (`16`-bit `control_bf16` plus top `8`-bit a
 
 ```bash
 # Stage A2 finalists on 8k_8vb4 (adjust BENCH_ARMS to surviving finalists on the frozen commit)
-ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=8k_8vb4 BENCH_ARMS=control_bf16,resfold_mxfp8_head_mixed,resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-stagea2-af3 -o /mnt/fuse4_data/tae/measure/logs/resfold-stagea2-af3-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-stageb-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_CASES=8k_8vb4 BENCH_ARMS=control_bf16,resfold_mxfp8_head_mixed,resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-stagea2-af3 -o /mnt/fuse4_data/tae/measure/logs/resfold-stagea2-af3-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-stageb-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
 ```
 
 **Stage B (3-tier `16b`, `8b`, and `4b` `9`-target ladder, `2k_30gd` to `32k_9e7z`, `BENCH_BACKEND=cute`, `BENCH_STOP_AFTER_OOM=1`).**
@@ -116,7 +116,7 @@ ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 f
 Carry the `3` locked tier winners (`16`-bit `control_bf16`, `8`-bit winning `mxfp8_i4lo` arm, `4`-bit winning `int4_i8lo` arm) across `2k_30gd` to `32k_9e7z` on one pinned final commit after P1 closes. Use the same `BENCH_OUT_DIR` as `Stage A1` and `Stage A2` on that frozen commit so `--resume` reuses verified `2k`, `4k`, and `8k` cells and reports peak VRAM, PCIe traffic, wall time, and max length (`[largest fit, smallest GPU OOM)`).
 
 ```bash
-ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_ARMS=control_bf16,resfold_mxfp8_head_mixed,resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-stageb-af3 -o /mnt/fuse4_data/tae/measure/logs/resfold-stageb-af3-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_STOP_AFTER_OOM=1,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-stageb-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse 'BENCH_ARMS=control_bf16,resfold_mxfp8_head_mixed,resfold_int4_head_mixed sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=320G --open-mode=append -t 08:00:00 -J resfold-stageb-af3 -o /mnt/fuse4_data/tae/measure/logs/resfold-stageb-af3-%j.log --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any,BENCH_STAGE=all,BENCH_BACKEND=cute,BENCH_MODELS=af3,BENCH_STOP_AFTER_OOM=1,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-stageb-af3 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
 ```
 
 Set `BENCH_TIER_INT4_FRAC` and `BENCH_TIER_U2_3D_FRAC` above if the Stage-A1/A2 winner uses tighter fractions (`#6` or `#7`), or swap `resfold_int4_head_mixed` for `resfold_int4_u2_only` if `#8` wins.

@@ -2,10 +2,10 @@
 # Ready-to-submit Slurm E2E verification job for ResFold (2k, 4k, 8k) on fuse3 RTX PRO 6000 (or fuse1 H100).
 #
 # Generate sbatch prefix locally (never run python on login node fuse0):
-#   uv run python benchmarks/cluster/node_cards.py head --node fuse3 --card pro6000 --mem 240G
+#   uv run python benchmarks/cluster/node_cards.py head --node fuse3 --card pro6000-any --mem 240G
 # Submit after owner approval with:
 #   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse \
-#     'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:2 --mem=240G --open-mode=append --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000 -J resfold-e2e -t 01:00:00 -o /mnt/fuse4_data/tae/measure/logs/resfold-e2e-%j.log /home/tae/resfold/benchmarks/cluster/resfold_e2e_job.sh'
+#     'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --mem=240G --open-mode=append --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any -J resfold-e2e -t 01:00:00 -o /mnt/fuse4_data/tae/measure/logs/resfold-e2e-%j.log /home/tae/resfold/benchmarks/cluster/resfold_e2e_job.sh'
 #
 # Optional environment overrides:
 #   RESFOLD_MODEL=af3|boltz2|openfold3|all   (default: all)
