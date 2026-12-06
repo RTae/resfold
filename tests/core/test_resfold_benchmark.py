@@ -218,6 +218,49 @@ def test_write_predicted_structures_and_self_lddt(tmp_path):
     assert lstats["matched"] == 6
 
 
+def test_write_predicted_structures_openfold3_element_offset(tmp_path):
+    # OpenFold3 one-hot encodes atomic numbers 0-based (index = Z - 1); verify MET N/CA/C/O/SD + all-zero fallback.
+    atoms = (("N", 6), ("CA", 5), ("C", 5), ("O", 7), ("SD", 15), ("CG", None))
+    n_atom = len(atoms)
+    chars = torch.zeros((n_atom, 4, 64), dtype=torch.float32)
+    elem = torch.zeros((n_atom, 119), dtype=torch.float32)
+    for a_i, (aname, elem_idx) in enumerate(atoms):
+        for k, ch in enumerate(aname):
+            chars[a_i, k, ord(ch) - 32] = 1.0
+        if elem_idx is not None:
+            elem[a_i, elem_idx] = 1.0
+    restype = torch.zeros((1, 32), dtype=torch.float32)
+    restype[0, bench.STD_AA3_LIST.index("MET")] = 1.0
+    batch = {
+        "atom_mask": torch.ones(n_atom, dtype=torch.bool),
+        "atom_to_token_index": torch.zeros(n_atom, dtype=torch.int64),
+        "ref_atom_name_chars": chars,
+        "ref_element": elem,
+        "asym_id": torch.tensor([1], dtype=torch.int64),
+        "entity_id": torch.tensor([1], dtype=torch.int64),
+        "residue_index": torch.tensor([1], dtype=torch.int64),
+        "restype": restype,
+        "token_mask": torch.tensor([True], dtype=torch.bool),
+    }
+    xyz = torch.arange(n_atom * 3, dtype=torch.float32).reshape(1, n_atom, 3)
+    out = {"atom_positions_predicted": xyz}
+    info = bench.write_predicted_structures(
+        model_name="openfold3",
+        case_name="of3_elem",
+        seed=1,
+        batch=batch,
+        out=out,
+        structures_dir=tmp_path / "structures",
+    )
+    cols, rows = score_structures.atom_site(score_structures.read_text(Path(info["sample_cifs"][0])))
+    sym_idx = cols.index("type_symbol")
+    atom_idx = cols.index("label_atom_id")
+    comp_idx = cols.index("label_comp_id")
+    assert [r[atom_idx] for r in rows] == ["N", "CA", "C", "O", "SD", "CG"]
+    assert [r[sym_idx] for r in rows] == ["N", "C", "C", "O", "S", "C"]
+    assert all(r[comp_idx] == "MET" for r in rows)
+
+
 def test_resfold_bench_end_to_end_isolated_subprocess_and_resume(tmp_path):
     out_dir = tmp_path / "bench_af3"
     rc = bench.main([

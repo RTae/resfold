@@ -661,7 +661,9 @@ def _extract_model_structure_payload(
         ranking_metric = "mean_plddt_proxy"
         chars_codes = batch["ref_atom_name_chars"].detach().cpu().numpy().argmax(-1)[mask]
         atom_names = _decode_atom_names(chars_codes)
-        elem_z = batch["ref_element"].detach().cpu().numpy().argmax(-1)[mask].astype(np.int64)
+        # OpenFold3 one-hot encodes atomic numbers 0-based (index = Z - 1, width 119); map active slots to Z.
+        raw_elem = batch["ref_element"].detach().cpu().numpy()[mask]
+        elem_z = np.where(raw_elem.max(-1) > 0, raw_elem.argmax(-1).astype(np.int64) + 1, 0)
         asym_tok = batch["asym_id"].detach().cpu().numpy().astype(np.int64)
         ent_tok = batch["entity_id"].detach().cpu().numpy().astype(np.int64)
         res_tok = batch["residue_index"].detach().cpu().numpy().astype(np.int64)
