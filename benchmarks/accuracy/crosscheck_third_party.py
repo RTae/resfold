@@ -20,6 +20,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -113,6 +114,10 @@ def _fmt(value: Any, digits: int = 4) -> str:
     if isinstance(value, float):
         return "nan" if math.isnan(value) else f"{value:.{digits}f}"
     return str(value)
+
+
+def _log_progress(msg: str) -> None:
+    print(f"[crosscheck] {msg}", flush=True)
 
 
 def parse_entry_spec(text: str, *, default_seed: int = 1) -> EntrySpec:
@@ -450,6 +455,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         for entry in entries:
+            scope = "all" if args.all_samples else "top-1"
+            _log_progress(f"start {entry.label} seed={entry.seed} ({scope}): usalign+ca_lddt")
+            t0 = time.monotonic()
             top_m, per_sample = score_baseline._score_tm_lddt(
                 entry.struct_root,
                 entry.seed,
@@ -460,18 +468,38 @@ def main(argv: Sequence[str] | None = None) -> int:
                 0.05,
                 all_samples=args.all_samples,
             )
+            dt = time.monotonic() - t0
+            _log_progress(
+                f"done {entry.label} usalign+ca_lddt ({len(per_sample)} samples, "
+                f"top={top_m['sample']}, tm={float(top_m['tm_score']):.4f}) in {dt:.1f}s"
+            )
+            if args.monlib is not None:
+                _log_progress(f"start {entry.label} geometry")
+            t0 = time.monotonic()
             geom = score_baseline._score_geometry_for_seed(
                 entry.struct_root, entry.seed, int(top_m["sample"]), args.monlib
             )
+            if args.monlib is not None:
+                dt = time.monotonic() - t0
+                _log_progress(f"done {entry.label} geometry ({geom.get('geometry_status')}) in {dt:.1f}s")
             entry_rows: list[dict[str, Any]] = []
             for sample_entry in per_sample:
                 cif_path = Path(sample_entry["model_cif"])
                 sub_dir = tmp_dir / f"{entry.label}_s{entry.seed}_k{sample_entry['sample']}"
                 sub_dir.mkdir(parents=True, exist_ok=True)
-                dockq_metrics: dict[str, Any] = (
-                    run_dockq_cli(args.dockq_bin, cif_path, entry.reference_cif, sub_dir, n_cpu=args.dockq_n_cpu)
-                    if args.dockq_bin is not None
-                    else {
+                if args.dockq_bin is not None:
+                    _log_progress(f"start {entry.label} sample={sample_entry['sample']} dockq")
+                    t0 = time.monotonic()
+                    dockq_metrics: dict[str, Any] = run_dockq_cli(
+                        args.dockq_bin, cif_path, entry.reference_cif, sub_dir, n_cpu=args.dockq_n_cpu
+                    )
+                    dt = time.monotonic() - t0
+                    _log_progress(
+                        f"done {entry.label} sample={sample_entry['sample']} dockq "
+                        f"({dockq_metrics.get('dockq_status')}) in {dt:.1f}s"
+                    )
+                else:
+                    dockq_metrics = {
                         "dockq_status": "not_requested",
                         "dockq_global": None,
                         "dockq_mean": None,
@@ -483,7 +511,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "interfaces_pass": None,
                         "dockq_pass_rate": None,
                     }
-                )
                 ost_metrics: dict[str, Any] = {
                     "ost_status": "not_requested",
                     "ost_lddt": None,
@@ -524,13 +551,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             entry_rows_by_entry.append(entry_rows)
 
         if ost_parts is not None and ost_tasks:
+            def _run_ost_logged(
+                target_row: Mapping[str, Any], cif_path: Path, ref_cif: Path, sub_dir: Path
+            ) -> dict[str, Any]:
+                _log_progress(f"start {target_row['label']} sample={target_row['sample']} ost")
+                t0 = time.monotonic()
+                ost_metrics = run_ost_cli(ost_parts, cif_path, ref_cif, sub_dir)
+                dt = time.monotonic() - t0
+                _log_progress(
+                    f"done {target_row['label']} sample={target_row['sample']} ost "
+                    f"({ost_metrics.get('ost_status')}) in {dt:.1f}s"
+                )
+                return ost_metrics
+
             if args.ost_workers == 1:
-                results = [run_ost_cli(ost_parts, cif_path, ref_cif, sub_dir) for _, cif_path, ref_cif, sub_dir in ost_tasks]
+                results = [_run_ost_logged(target_row, cif_path, ref_cif, sub_dir) for target_row, cif_path, ref_cif, sub_dir in ost_tasks]
             else:
                 with ThreadPoolExecutor(max_workers=args.ost_workers) as pool:
                     futs = [
-                        pool.submit(run_ost_cli, ost_parts, cif_path, ref_cif, sub_dir)
-                        for _, cif_path, ref_cif, sub_dir in ost_tasks
+                        pool.submit(_run_ost_logged, target_row, cif_path, ref_cif, sub_dir)
+                        for target_row, cif_path, ref_cif, sub_dir in ost_tasks
                     ]
                     results = [fut.result() for fut in futs]
             for (target_row, _, _, _), ost_metrics in zip(ost_tasks, results, strict=True):

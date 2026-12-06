@@ -279,7 +279,9 @@ def test_fail_loud_on_missing_or_failing_clis(tmp_path: Path) -> None:
         ct.main(["--entry", f"m:{sroot}:{ref}", "--usalign", str(usa), "--ost-workers", "0", "--out-dir", str(tmp_path / "o5")])
 
 
-def test_end_to_end_main_with_mocked_clis_and_monlib_verify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_end_to_end_main_with_mocked_clis_and_monlib_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     sroot = tmp_path / "structs"
     _make_struct_root(sroot, "toy", seed=1)
     ref = _build_two_chain_cif(tmp_path / "ref.cif", with_occupancy=True)
@@ -343,6 +345,10 @@ def test_end_to_end_main_with_mocked_clis_and_monlib_verify(tmp_path: Path, monk
         rows = list(csv.DictReader(handle))
     assert len(rows) == 2
     assert "Third-Party Structural Cross-Check" in (out_dir / "crosscheck_report.md").read_text(encoding="utf-8")
+    out = capsys.readouterr().out
+    for stage in ("usalign+ca_lddt", "geometry", "dockq", "ost"):
+        assert any(line.startswith("[crosscheck] start ") and stage in line for line in out.splitlines())
+        assert any(line.startswith("[crosscheck] done ") and stage in line for line in out.splitlines())
 
     with pytest.raises(FileExistsError, match="overwrite"):
         ct.main(["--entry", f"resfold-b2:{sroot}:{ref}", "--usalign", str(usa), "--out-dir", str(out_dir)])
