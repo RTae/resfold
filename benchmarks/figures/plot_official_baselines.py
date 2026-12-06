@@ -94,6 +94,14 @@ def _index_rows(doc: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
     return {(str(r["target"]), str(r["model"])): r for r in doc["rows"]}
 
 
+def _fmt_bracket(ceil_entry: dict[str, Any]) -> str:
+    fit = ceil_entry.get("largest_fit_tokens")
+    oom = ceil_entry.get("smallest_oom_tokens")
+    if fit is not None and oom is not None:
+        return f"[{int(fit):,}, {int(oom):,})"
+    return str(ceil_entry["bracket"])
+
+
 def _subtitle(doc: dict[str, Any]) -> str:
     prov = doc["provenance"]
     hw = prov["hardware"]
@@ -211,8 +219,7 @@ def _draw_ceilings(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, A
                 ax.add_patch(Rectangle((x0, y0), cell_w, cell_h, facecolor="#F3F3F3", edgecolor=fs.PALETTE["neutral"], hatch="...", linewidth=1.1, zorder=2))
                 ax.text(c_idx, y, "Skip", ha="center", va="center", fontsize=10.0, color=fs.MUTED, zorder=4)
 
-        bracket = ceilings[m_key]["bracket"]
-        tok_fmt = bracket.replace("[3802, 8256)", "[3,802, 8,256)").replace("[2248, 3802)", "[2,248, 3,802)")
+        tok_fmt = _fmt_bracket(ceilings[m_key])
         ax.text(len(targets) - 0.30, y, tok_fmt, ha="left", va="center", fontsize=11.0, fontweight="bold", color=spec["color"])
 
     ax.axvline(2.5, color=fs.PALETTE["dark"], ls="--", lw=1.5, ymin=0.04, ymax=0.90, zorder=3)
@@ -337,10 +344,16 @@ def _draw_time(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]]
     stem = "fig-official-baselines-time"
     fig, ax = plt.subplots(figsize=(11.2, 6.8))
     fs.header(fig, TITLES[stem], _subtitle(doc))
+    tok_ratio = int(by_tm[("4k_10fd", "af3")]["tokens"]) / int(by_tm[("2k_30gd", "af3")]["tokens"])
+    growths = [
+        float(by_tm[("4k_10fd", spec["key"])]["cold_s"]) / float(by_tm[("2k_30gd", spec["key"])]["cold_s"])
+        for spec in MODELS
+        if by_tm[("4k_10fd", spec["key"])]["status"] == "fit" and by_tm[("2k_30gd", spec["key"])]["status"] == "fit"
+    ]
     fs.footnote(
         fig,
         "All times are single-run cold durations (repeats=1, includes first-run compile).",
-        "From 2k to 4k (1.69x tokens), cold end-to-end time grows 3.08x to 3.18x across fitting models.",
+        f"From 2k to 4k ({tok_ratio:.2f}x tokens), cold end-to-end time grows {min(growths):.2f}x to {max(growths):.2f}x across fitting models.",
     )
 
     handles = [Patch(facecolor=spec["color"], edgecolor="black", linewidth=1.3, label=spec["label"]) for spec in MODELS]
@@ -466,12 +479,19 @@ def _draw_accuracy(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, A
 
 def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
     stem = "fig-official-baselines-pareto"
+    b2_x, b2_y = float(by_tm[("2k_30gd", "boltz2")]["cold_s"]), float(by_tm[("2k_30gd", "boltz2")]["tm_score"])
+    bb2_x, bb2_y = float(by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"]), float(by_tm[("2k_30gd", "bioir_boltz2")]["tm_score"])
+    of3_x, of3_y = float(by_tm[("2k_30gd", "openfold3")]["cold_s"]), float(by_tm[("2k_30gd", "openfold3")]["tm_score"])
+    bof3_x, bof3_y = float(by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"]), float(by_tm[("2k_30gd", "bioir_openfold3")]["tm_score"])
+    b2_ratio = b2_x / bb2_x
+    of3_ratio = of3_x / bof3_x
+
     fig, ax = plt.subplots(figsize=(11.4, 6.8))
     fs.header(fig, TITLES[stem], _subtitle(doc))
     fs.footnote(
         fig,
         "Filled circles mark 2k_30gd (2,248); hollow diamonds mark 4k_10fd (3,802). Native models OOM at 4k.",
-        "Dashed paths trace 2k to 4k; BioIR accelerates OF3 by 4.63x and Boltz-2 by 3.57x at matching TM-score.",
+        f"Dashed paths trace 2k to 4k; BioIR accelerates OF3 by {of3_ratio:.2f}x (BF16 vs. 32-true) and Boltz-2 by {b2_ratio:.2f}x at matching TM-score.",
     )
 
     handles = [
@@ -561,8 +581,6 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
                 zorder=6,
             )
 
-    b2_x, b2_y = float(by_tm[("2k_30gd", "boltz2")]["cold_s"]), float(by_tm[("2k_30gd", "boltz2")]["tm_score"])
-    bb2_x, bb2_y = float(by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"]), float(by_tm[("2k_30gd", "bioir_boltz2")]["tm_score"])
     ax.annotate(
         "",
         xy=(bb2_x, bb2_y),
@@ -570,10 +588,8 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
         arrowprops={"arrowstyle": "->", "color": fs.PALETTE["blue_secondary"], "lw": 1.8, "shrinkA": 10, "shrinkB": 10},
         zorder=4,
     )
-    ax.text(0.5 * (b2_x + bb2_x), 0.5 * (b2_y + bb2_y) + 0.008, "3.57×", ha="center", va="bottom", fontsize=10.6, fontweight="bold", color=fs.PALETTE["blue_secondary"])
+    ax.text(0.5 * (b2_x + bb2_x), 0.5 * (b2_y + bb2_y) + 0.008, f"{b2_ratio:.2f}×", ha="center", va="bottom", fontsize=10.6, fontweight="bold", color=fs.PALETTE["blue_secondary"])
 
-    of3_x, of3_y = float(by_tm[("2k_30gd", "openfold3")]["cold_s"]), float(by_tm[("2k_30gd", "openfold3")]["tm_score"])
-    bof3_x, bof3_y = float(by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"]), float(by_tm[("2k_30gd", "bioir_openfold3")]["tm_score"])
     ax.annotate(
         "",
         xy=(bof3_x, bof3_y),
@@ -581,7 +597,7 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
         arrowprops={"arrowstyle": "->", "color": fs.PALETTE["teal"], "lw": 1.8, "shrinkA": 10, "shrinkB": 10},
         zorder=4,
     )
-    ax.text(0.5 * (of3_x + bof3_x), 0.5 * (of3_y + bof3_y) + 0.008, "4.63×", ha="center", va="bottom", fontsize=10.6, fontweight="bold", color=fs.PALETTE["teal"])
+    ax.text(0.5 * (of3_x + bof3_x), 0.5 * (of3_y + bof3_y) + 0.008, f"{of3_ratio:.2f}× (BF16/FP32)", ha="center", va="bottom", fontsize=10.6, fontweight="bold", color=fs.PALETTE["teal"])
 
     ax.set_xlim(0.0, 910.0)
     ax.set_ylim(0.57, 1.05)

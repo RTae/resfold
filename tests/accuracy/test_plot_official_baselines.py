@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -62,3 +64,59 @@ def test_plot_official_baselines_writes_five_png_and_header_free_pdf(tmp_path, c
             assert pb.TITLES[stem] not in txt, f"header leaked into {pdf}"
             assert "95.0 GiB usable" not in txt, f"subtitle leaked into {pdf}"
             assert "Never ratio XLA" not in txt, f"footnote leaked into {pdf}"
+
+
+def test_plot_official_baselines_computes_ratios_and_brackets_from_data(tmp_path, capsys, monkeypatch):
+    doc = copy.deepcopy(pb.load_data(AUDITED_JSON))
+    for key, fit_tok, oom_tok in (("af3", 2500, 4500), ("bioir_boltz2", 2600, 4600), ("bioir_openfold3", 2700, 4700)):
+        doc["ceilings"][key]["largest_fit_tokens"] = fit_tok
+        doc["ceilings"][key]["smallest_oom_tokens"] = oom_tok
+        doc["ceilings"][key]["bracket"] = f"[{fit_tok}, {oom_tok})"
+
+    by = {(r["target"], r["model"]): r for r in doc["rows"]}
+    by[("2k_30gd", "boltz2")]["cold_s"] = 490.34
+    by[("2k_30gd", "bioir_boltz2")]["cold_s"] = 100.0
+    by[("2k_30gd", "openfold3")]["cold_s"] = 550.0
+    by[("2k_30gd", "bioir_openfold3")]["cold_s"] = 100.0
+    by[("4k_10fd", "bioir_boltz2")]["cold_s"] = 400.0
+
+    perturbed_json = tmp_path / "perturbed.json"
+    perturbed_json.write_text(json.dumps(doc), encoding="utf-8")
+
+    captured_texts: dict[str, list[str]] = {}
+    orig_save = pb.fs.save
+
+    def _spy_save(fig, out_dir, stem):
+        texts = [t.get_text() for t in fig.texts]
+        for ax in fig.axes:
+            texts.extend(t.get_text() for t in ax.texts)
+        captured_texts[stem] = texts
+        return orig_save(fig, out_dir, stem)
+
+    monkeypatch.setattr(pb.fs, "save", _spy_save)
+
+    out_dir = tmp_path / "figs"
+    rc = pb.main(["--data", str(perturbed_json), "--out-dir", str(out_dir)])
+    assert rc == 0
+
+    stdout = capsys.readouterr().out
+    assert "4.90x" in stdout
+    assert "5.50x" in stdout
+
+    ceiling_texts = "\n".join(captured_texts["fig-official-baselines-ceilings"])
+    assert "[2,500, 4,500)" in ceiling_texts
+    assert "[2,600, 4,600)" in ceiling_texts
+    assert "[2,700, 4,700)" in ceiling_texts
+    assert "[3,802, 8,256)" not in ceiling_texts
+
+    time_texts = "\n".join(captured_texts["fig-official-baselines-time"])
+    assert "2.08x to 4.00x across fitting models" in time_texts
+
+    pareto_texts = "\n".join(captured_texts["fig-official-baselines-pareto"])
+    assert "4.90×" in pareto_texts
+    assert "5.50× (BF16/FP32)" in pareto_texts
+    assert "5.50x (BF16 vs. 32-true)" in pareto_texts
+    assert "4.90x" in pareto_texts
+    assert "3.57×" not in pareto_texts
+    assert "4.63×" not in pareto_texts
+

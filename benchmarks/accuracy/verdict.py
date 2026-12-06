@@ -649,9 +649,9 @@ def main(argv=None):
         print(f"  {r['group']:58s} n {r['n']:3d}  {text}  {r['note']}")
     if args.rule3:
         rule3_rows = as_roles(csv.DictReader(open(args.rule3, newline="")))
+        if args.pair:
+            rule3_rows = [r for r in rule3_rows if r.get("pair") == args.pair]
         if args.extend_set:   # the fold rows' joins, as the pairing reads them
-            if args.pair:
-                rule3_rows = [r for r in rule3_rows if r.get("pair") == args.pair]
             rule3_rows = extend(rule3_rows, args.extend_set, joins, problems)
         runs = runs_of(rows, Problems())
         r3_results, r3_targets = rule3_verdict(rule3_rows, paired, runs, meta, args.draws, args.seed,

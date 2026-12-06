@@ -1740,5 +1740,78 @@ def test_render_markdown_deduplicates_commits_and_uses_device_kind(tmp_path: Pat
     assert md.count("a6a44929b669") == 1
 
 
+def test_score_baseline_with_interfaces_requires_ccd(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        score_baseline.parse_args(
+            [
+                "--baseline-root",
+                str(tmp_path),
+                "--out-dir",
+                str(tmp_path / "out"),
+                "--with-interfaces",
+            ]
+        )
+
+
+def test_score_interfaces_stages_layout_and_forwards_optional_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_dir = tmp_path / "af3" / "2k_30gd" / "seed-1"
+    cif_text = _build_protein_cif([("A", "ALA", 3)])
+    _write_structure_tree(seed_dir, "2k_30gd", 1, cif_text)
+    struct_root = score_baseline._find_structure_root(seed_dir)
+    assert struct_root is not None
+
+    fold_input = tmp_path / "fold_input.json"
+    fold_input.write_text("{}", encoding="utf-8")
+    ref_cif = tmp_path / "ref.cif"
+    ref_cif.write_text(cif_text, encoding="utf-8")
+    ccd_path = tmp_path / "ccd.json"
+    ccd_path.write_text("{}", encoding="utf-8")
+    bench_targets = tmp_path / "bench_targets.csv"
+    bench_targets.write_text("pdb_id,category\n2k_30gd,protein-complex\n", encoding="utf-8")
+    chain_maps = tmp_path / "chain_maps.json"
+    chain_maps.write_text('{"2k_30gd": {}}', encoding="utf-8")
+    out_csv = tmp_path / "interfaces.csv"
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = list(cmd)
+        staged_root = Path(cmd[cmd.index("--root") + 1])
+        program_dir = staged_root / "official" / "2k_30gd"
+        found_csv = score_structures.ranking_csv(program_dir)
+        captured["ranking_csv"] = found_csv
+        assert found_csv is not None and found_csv.is_file()
+        name = found_csv.name.removesuffix("_ranking_scores.csv")
+        model_path = score_structures.model_cif(found_csv.parent, name, 1, 1)
+        captured["model_cif_exists"] = model_path.is_file()
+        targets_file = Path(cmd[cmd.index("--targets") + 1])
+        captured["targets_text"] = targets_file.read_text(encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(score_baseline.subprocess, "run", _fake_run)
+
+    status = score_baseline._score_interfaces(
+        struct_root,
+        ("2k_30gd", fold_input, ref_cif),
+        ccd_path,
+        out_csv,
+        bench_targets=bench_targets,
+        chain_maps=chain_maps,
+        all_samples=True,
+    )
+    assert status == "ok"
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list)
+    assert cmd[cmd.index("--programs") + 1] == "official"
+    assert cmd[cmd.index("--bench-targets") + 1] == str(bench_targets)
+    assert cmd[cmd.index("--chain-maps") + 1] == str(chain_maps)
+    assert "--all-samples" in cmd
+    assert captured["model_cif_exists"] is True
+    assert captured["targets_text"] == f"2k_30gd\t{fold_input}\t{ref_cif}\n"
+
+
+
 
 

@@ -86,6 +86,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--monlib", type=Path, default=None, help="Optional verified CCP4 monomer library directory")
     parser.add_argument("--with-interfaces", action="store_true", help="Also run score_interfaces_ligands.py")
     parser.add_argument("--ccd", type=Path, default=None, help="CCD extract required when --with-interfaces is set")
+    parser.add_argument("--bench-targets", type=Path, default=None, help="Optional target metadata CSV for score_interfaces_ligands.py")
+    parser.add_argument("--chain-maps", type=Path, default=None, help="Optional chain maps JSON for score_interfaces_ligands.py")
     parser.add_argument("--residue-match", choices=("align", "number"), default="align")
     parser.add_argument("--reference-numbering", choices=("label", "auth"), default="label")
     parser.add_argument("--max-mismatch", type=float, default=0.05)
@@ -106,6 +108,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         return args
     if args.baseline_root is None or args.out_dir is None:
         parser.error("--baseline-root and --out-dir are required unless --crop-reference is given")
+    if args.with_interfaces and args.ccd is None:
+        parser.error("--with-interfaces requires --ccd")
     return args
 
 
@@ -730,21 +734,32 @@ def _score_geometry_for_seed(
 
 
 def _score_interfaces(
-    model_dir: Path,
+    struct_root: Path,
     target_tsv_row: tuple[str, Path, Path],
     ccd_path: Path,
     out_csv: Path,
+    *,
+    bench_targets: Path | None = None,
+    chain_maps: Path | None = None,
+    all_samples: bool = False,
 ) -> str:
     target, fold_input, ref = target_tsv_row
-    with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False) as tf:
-        tf.write(f"{target}\t{fold_input}\t{ref}\n")
-        tmp_tsv = Path(tf.name)
-    try:
+    with tempfile.TemporaryDirectory(prefix="rf_iface_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        tmp_tsv = tmp_dir / "targets.tsv"
+        tmp_tsv.write_text(f"{target}\t{fold_input}\t{ref}\n", encoding="utf-8")
+        staged_root = tmp_dir / "root"
+        target_dir = staged_root / "official" / target
+        target_dir.mkdir(parents=True, exist_ok=True)
+        # score_interfaces_ligands.py resolves <root>/<folder>/<target>/*/*_ranking_scores.csv via score_structures.ranking_csv.
+        (target_dir / struct_root.name).symlink_to(struct_root.resolve())
         cmd = [
             sys.executable,
             str(REPO / "benchmarks/accuracy/score_interfaces_ligands.py"),
             "--root",
-            str(model_dir),
+            str(staged_root),
+            "--programs",
+            "official",
             "--targets",
             str(tmp_tsv),
             "--ccd",
@@ -752,12 +767,16 @@ def _score_interfaces(
             "--csv",
             str(out_csv),
         ]
+        if bench_targets is not None:
+            cmd.extend(["--bench-targets", str(bench_targets)])
+        if chain_maps is not None:
+            cmd.extend(["--chain-maps", str(chain_maps)])
+        if all_samples:
+            cmd.append("--all-samples")
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             return f"error: {first_line_of(proc.stderr or proc.stdout)}"
         return "ok"
-    finally:
-        tmp_tsv.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -971,7 +990,13 @@ def main(argv: list[str] | None = None) -> int:
                 if args.with_interfaces and spec.get("fold_input") is not None:
                     iface_csv = args.out_dir / f"interfaces_{model_name}_{target}_seed-{seed}.csv"
                     row["interfaces_status"] = _score_interfaces(
-                        struct_root.parent, (target, Path(spec["fold_input"]), reference), args.ccd, iface_csv
+                        struct_root,
+                        (target, Path(spec["fold_input"]), reference),
+                        args.ccd,
+                        iface_csv,
+                        bench_targets=args.bench_targets,
+                        chain_maps=args.chain_maps,
+                        all_samples=args.all_samples,
                     )
                 summary_rows.append(row)
 
