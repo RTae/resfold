@@ -23,6 +23,20 @@ from tests.ports.models.openfold3.synthetic import fold_batch as of3_fold_batch
 from tests.ports.models.openfold3.synthetic import reduced_params as of3_reduced_params
 
 
+def _assert_e2e_packed_telemetry(telemetry: dict, packed_cache: str) -> None:
+    assert telemetry["fmt"] == packed_cache
+    assert telemetry["steps_total"] == 5
+    if packed_cache == "u2max-3d-tiered":
+        # Tiny smoke batches have NT=1, so |tq - tk| <= 1 stays GPU-resident with zero sparse H2D streaming.
+        assert telemetry["local_band_tiles"] == 1
+        assert telemetry["local_band_nbytes"] > 0
+        assert telemetry["tier_counts"] is not None and telemetry["tier_counts"]["total"] > 0
+        assert telemetry["steps_with_res"] == 0
+        assert telemetry["pcie_h2d_bytes"] == 0
+    elif packed_cache in DYNAMIC_3D_FORMATS:
+        assert telemetry["steps_with_res"] >= 1
+
+
 @pytest.mark.parametrize("packed_cache", PACKED_LOGIT_FORMATS)
 def test_af3_resfold_e2e_cpu(random_af3_params, packed_cache):
     batch, _ = synthetic_model_batch(seed=10)
@@ -54,9 +68,20 @@ def test_af3_resfold_e2e_cpu(random_af3_params, packed_cache):
     )
     assert out["diffusion_samples"]["atom_positions"].isfinite().all()
     assert out["predicted_lddt"].isfinite().all()
+    _assert_e2e_packed_telemetry(telemetry, packed_cache)
+
+
+def _assert_e2e_packed_telemetry(telemetry: dict, packed_cache: str) -> None:
     assert telemetry["fmt"] == packed_cache
     assert telemetry["steps_total"] == 5
-    if packed_cache in DYNAMIC_3D_FORMATS:
+    if packed_cache == "u2max-3d-tiered":
+        # Tiny smoke batches have NT=1, so |tq - tk| <= 1 stays GPU-resident with zero sparse H2D streaming.
+        assert telemetry["local_band_tiles"] == 1
+        assert telemetry["local_band_nbytes"] > 0
+        assert telemetry["tier_counts"] is not None and telemetry["tier_counts"]["total"] > 0
+        assert telemetry["steps_with_res"] == 0
+        assert telemetry["pcie_h2d_bytes"] == 0
+    elif packed_cache in DYNAMIC_3D_FORMATS:
         assert telemetry["steps_with_res"] >= 1
 
 
@@ -84,9 +109,20 @@ def test_boltz2_resfold_e2e_cpu(packed_cache):
     )
     for t in (out["sample_atom_coords"], out["pdistogram"], out["confidence_score"]):
         assert t.isfinite().all()
+    _assert_e2e_packed_telemetry(telemetry, packed_cache)
+
+
+def _assert_e2e_packed_telemetry(telemetry: dict, packed_cache: str) -> None:
     assert telemetry["fmt"] == packed_cache
     assert telemetry["steps_total"] == 5
-    if packed_cache in DYNAMIC_3D_FORMATS:
+    if packed_cache == "u2max-3d-tiered":
+        # Tiny smoke batches have NT=1, so |tq - tk| <= 1 stays GPU-resident with zero sparse H2D streaming.
+        assert telemetry["local_band_tiles"] == 1
+        assert telemetry["local_band_nbytes"] > 0
+        assert telemetry["tier_counts"] is not None and telemetry["tier_counts"]["total"] > 0
+        assert telemetry["steps_with_res"] == 0
+        assert telemetry["pcie_h2d_bytes"] == 0
+    elif packed_cache in DYNAMIC_3D_FORMATS:
         assert telemetry["steps_with_res"] >= 1
 
 
@@ -112,10 +148,36 @@ def test_openfold3_resfold_e2e_cpu(packed_cache):
     )
     for t in (out["atom_positions_predicted"], out["distogram_logits"], out["plddt_logits"]):
         assert t.isfinite().all()
-    assert telemetry["fmt"] == packed_cache
-    assert telemetry["steps_total"] == 5
-    if packed_cache in DYNAMIC_3D_FORMATS:
-        assert telemetry["steps_with_res"] >= 1
+    _assert_e2e_packed_telemetry(telemetry, packed_cache)
+
+
+def test_boltz2_resfold_tiered_streams_off_band_residuals_cpu():
+    params = boltz2_small_params()
+    feats = boltz2_tiny_batch(tokens=36, atoms_per_token=3, msa_rows=2)
+    precision = boltz2_model.Boltz2Precision("native", "torch", band_rows=16)
+    msa_indices = boltz2_model.msa_indices_for_passes(feats, 1, torch.Generator().manual_seed(0))
+    telemetry: dict = {}
+    out = boltz2_model.fold(
+        params,
+        feats,
+        recycling_steps=0,
+        sampling_steps=5,
+        samples=1,
+        msa_indices=msa_indices,
+        draws=boltz2_dm.SamplerDraws(generator=torch.Generator().manual_seed(3)),
+        precision=precision,
+        config=BOLTZ2_SMALL_CONFIG,
+        residual_pair_format="mxfp8_i4lo",
+        packed_cache="u2max-3d-tiered",
+        packed_r_cut=1e6,
+        packed_telemetry_out=telemetry,
+    )
+    assert out["sample_atom_coords"].isfinite().all()
+    assert telemetry["fmt"] == "u2max-3d-tiered"
+    assert telemetry["local_band_tiles"] == 1
+    assert telemetry["local_band_nbytes"] > 0
+    assert telemetry["steps_with_res"] >= 1
+    assert telemetry["pcie_h2d_bytes"] > 0
 
 
 def test_boltz2_and_openfold3_packed_cache_refusals():

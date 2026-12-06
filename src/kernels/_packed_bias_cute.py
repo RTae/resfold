@@ -649,6 +649,70 @@ def _decode_sparse_res_codes_l2(
 
 
 @cute.jit
+def _decode_local_res_pair_l2(
+    loc_codes_ptr: cutlass.Int64,
+    loc_scales_ptr: cutlass.Int64,
+    slot_h: cutlass.Int64,
+    q_row: cutlass.Int32,
+    k_c0: cutlass.Int32,
+    local_band: int,
+    slc_h: cutlass.Int64,
+    slc_t: cutlass.Int64,
+    slc_d: cutlass.Int64,
+    sls_h: cutlass.Int64,
+    sls_t: cutlass.Int64,
+    sls_d: cutlass.Int64,
+):
+    """Add sequence-band ``16x16`` INT4 residual log2 logits for ``(q_row, k_c0..k_c0+1)``."""
+    tq = cutlass.Int64(q_row >> 4)
+    tk = k_c0 >> 4
+    diff = tk - (q_row >> 4) + local_band
+    v0 = cutlass.Float32(0.0)
+    v1 = cutlass.Float32(0.0)
+    if diff >= 0 and diff < (2 * local_band + 1):
+        diff64 = cutlass.Int64(diff)
+        rq64 = cutlass.Int64(q_row & 15)
+        rk_byte = cutlass.Int64((k_c0 & 15) >> 1)
+        log2_e = cutlass.Float32(constants.LOG2_E)
+        int4_bias = cutlass.Float32(float(constants.PACKED_BIAS_INT4_BIAS))
+        rp = ld_global_u8(
+            loc_codes_ptr + slot_h * slc_h + tq * slc_t + diff64 * slc_d + rq64 * cutlass.Int64(8) + rk_byte
+        )
+        lsc = ld_elem_f32(
+            loc_scales_ptr + (slot_h * sls_h + tq * sls_t + diff64 * sls_d + rq64) * cutlass.Int64(2),
+            DTYPE_FP16,
+        ) * log2_e
+        v0 = (s32_to_f32(rp & 15) - int4_bias) * lsc
+        v1 = (s32_to_f32((rp >> 4) & 15) - int4_bias) * lsc
+    return v0, v1
+
+
+@cute.jit
+def _decode_local_res_codes_l2(
+    loc_codes_ptr: cutlass.Int64,
+    slot_h: cutlass.Int64,
+    tq64: cutlass.Int64,
+    diff64: cutlass.Int64,
+    q_row: cutlass.Int32,
+    k_c0: cutlass.Int32,
+    slc_h: cutlass.Int64,
+    slc_t: cutlass.Int64,
+    slc_d: cutlass.Int64,
+    lsc: cutlass.Float32,
+):
+    """Decode sequence-band ``16x16`` INT4 residual codes from hoisted ``tq64``, ``diff64``, and scale ``lsc``."""
+    rq64 = cutlass.Int64(q_row & 15)
+    rk_byte = cutlass.Int64((k_c0 & 15) >> 1)
+    int4_bias = cutlass.Float32(float(constants.PACKED_BIAS_INT4_BIAS))
+    rp = ld_global_u8(
+        loc_codes_ptr + slot_h * slc_h + tq64 * slc_t + diff64 * slc_d + rq64 * cutlass.Int64(8) + rk_byte
+    )
+    v0 = (s32_to_f32(rp & 15) - int4_bias) * lsc
+    v1 = (s32_to_f32((rp >> 4) & 15) - int4_bias) * lsc
+    return v0, v1
+
+
+@cute.jit
 def _pb_swz(row: cutlass.Int32, chk: cutlass.Int32, d_chunks: int):
     if cutlass.const_expr(d_chunks == 2):
         return chk ^ ((row >> 2) & 1)
@@ -737,6 +801,7 @@ class _PackedBiasFwd16Kernel:
         d_tiles: int,
         rows: int,
         base_mode: int,
+        local_band: int,
         has_res: bool,
         has_head_res_map: bool,
         has_mask: bool,
@@ -759,6 +824,7 @@ class _PackedBiasFwd16Kernel:
         self.d_chunks = self.d_smem // 8
         self.rows = int(rows)
         self.base_mode = int(base_mode)
+        self.local_band = int(local_band)
         self.has_res = bool(has_res)
         self.has_head_res_map = bool(has_head_res_map)
         self.has_mask = bool(has_mask)
@@ -791,6 +857,8 @@ class _PackedBiasFwd16Kernel:
         i4s_ptr: cutlass.Int64,
         ht_ptr: cutlass.Int64,
         hs_ptr: cutlass.Int64,
+        lc_ptr: cutlass.Int64,
+        ls_ptr: cutlass.Int64,
         rc_ptr: cutlass.Int64,
         rs_ptr: cutlass.Int64,
         sm_ptr: cutlass.Int64,
@@ -822,6 +890,12 @@ class _PackedBiasFwd16Kernel:
         si4c_q: cutlass.Int64,
         si4s_h: cutlass.Int64,
         si4s_q: cutlass.Int64,
+        slc_h: cutlass.Int64,
+        slc_t: cutlass.Int64,
+        slc_d: cutlass.Int64,
+        sls_h: cutlass.Int64,
+        sls_t: cutlass.Int64,
+        sls_d: cutlass.Int64,
         srs_s: cutlass.Int64,
         srs_h: cutlass.Int64,
         srsc_s: cutlass.Int64,
@@ -843,9 +917,12 @@ class _PackedBiasFwd16Kernel:
         self.kernel(
             q_ptr, k_ptr, v_ptr, mask_ptr, out_ptr,
             bc_ptr, bp0_ptr, bp1_ptr, i4c_ptr, i4s_ptr, ht_ptr, hs_ptr,
+            lc_ptr, ls_ptr,
             rc_ptr, rs_ptr, sm_ptr, bh_ptr, hrs_ptr,
             sq0, sq1, sq2, sq3, sk0, sk1, sk2, sk3, sv0, sv1, sv2, sv3, sm0, sm1, so0, so1, so2, so3,
-            sbc_h, sbc_q, sbs_h, sbs_q, si4c_h, si4c_q, si4s_h, si4s_q, srs_s, srs_h, srsc_s, srsc_h,
+            sbc_h, sbc_q, sbs_h, sbs_q, si4c_h, si4c_q, si4s_h, si4s_q,
+            slc_h, slc_t, slc_d, sls_h, sls_t, sls_d,
+            srs_s, srs_h, srsc_s, srsc_h,
             B, N, D, NT, NQ_BLKS, NK_BLKS, RBLKS, scale, mask_value,
         ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream)
 
@@ -864,6 +941,8 @@ class _PackedBiasFwd16Kernel:
         i4s_ptr: cutlass.Int64,
         ht_ptr: cutlass.Int64,
         hs_ptr: cutlass.Int64,
+        lc_ptr: cutlass.Int64,
+        ls_ptr: cutlass.Int64,
         rc_ptr: cutlass.Int64,
         rs_ptr: cutlass.Int64,
         sm_ptr: cutlass.Int64,
@@ -895,6 +974,12 @@ class _PackedBiasFwd16Kernel:
         si4c_q: cutlass.Int64,
         si4s_h: cutlass.Int64,
         si4s_q: cutlass.Int64,
+        slc_h: cutlass.Int64,
+        slc_t: cutlass.Int64,
+        slc_d: cutlass.Int64,
+        sls_h: cutlass.Int64,
+        sls_t: cutlass.Int64,
+        sls_d: cutlass.Int64,
         srs_s: cutlass.Int64,
         srs_h: cutlass.Int64,
         srsc_s: cutlass.Int64,
@@ -1024,6 +1109,13 @@ class _PackedBiasFwd16Kernel:
 
         for k_blk_idx in cutlass.range(NK_BLKS, unroll=1):
             start = k_blk_idx * _BK
+            blk_has_local = cutlass.Int32(0)
+            if cutlass.const_expr(self.local_band > 0):
+                if use_int4 == 0:
+                    max_blk_dist = (self.local_band + 3) // 4
+                    blk_dist = pid_q - k_blk_idx
+                    if blk_dist >= -max_blk_dist and blk_dist <= max_blk_dist:
+                        blk_has_local = cutlass.Int32(1)
             blk_has_res_flag = cutlass.Int32(0)
             if cutlass.const_expr(self.has_res):
                 if head_has_res:
@@ -1045,8 +1137,20 @@ class _PackedBiasFwd16Kernel:
                             sbc_h, sbc_q, sbs_h, sbs_q, si4c_h, si4c_q, si4s_h, si4s_q,
                             self.base_mode, self.bp0_dt, self.bp1_dt, self.i4s_dt,
                         )
+                        added_local = cutlass.Int32(0)
+                        if cutlass.const_expr(self.local_band > 0):
+                            if blk_has_local != 0:
+                                diff_p = (kg >> 4) - (qg >> 4) + self.local_band
+                                if diff_p >= 0 and diff_p < (2 * self.local_band + 1):
+                                    loc_v0, loc_v1 = _decode_local_res_pair_l2(
+                                        lc_ptr, ls_ptr, slot_h, qg, kg, self.local_band,
+                                        slc_h, slc_t, slc_d, sls_h, sls_t, sls_d,
+                                    )
+                                    bv0 = bv0 + loc_v0
+                                    bv1 = bv1 + loc_v1
+                                    added_local = cutlass.Int32(1)
                         if cutlass.const_expr(self.has_res):
-                            if blk_has_res_flag != 0:
+                            if blk_has_res_flag != 0 and added_local == 0:
                                 rv0, rv1 = _decode_sparse_res_pair_l2(
                                     rc_ptr, rs_ptr, sm_ptr, res_h, qg, kg, NT,
                                     srs_s, srs_h, srsc_s, srsc_h, self.rsc_dt,
@@ -1192,8 +1296,27 @@ class _PackedBiasFwd16Kernel:
                             res_slot = cutlass.Int32(-1)
                             rsc_lo = cutlass.Float32(0.0)
                             rsc_hi = cutlass.Float32(0.0)
+                            in_local = cutlass.Int32(0)
+                            diff_loc64 = cutlass.Int64(0)
+                            lsc_lo = cutlass.Float32(0.0)
+                            lsc_hi = cutlass.Float32(0.0)
+                            if cutlass.const_expr(self.local_band > 0):
+                                if blk_has_local != 0 and k_t < N and qg_lo < N:
+                                    diff_loc = cutlass.Int32(k_t >> 4) - cutlass.Int32(tq64) + self.local_band
+                                    if diff_loc >= 0 and diff_loc < (2 * self.local_band + 1):
+                                        in_local = cutlass.Int32(1)
+                                        diff_loc64 = cutlass.Int64(diff_loc)
+                                        lsc_lo = ld_elem_f32(
+                                            ls_ptr + (slot_h * sls_h + tq64 * sls_t + diff_loc64 * sls_d + cutlass.Int64(qg_lo & 15)) * cutlass.Int64(2),
+                                            DTYPE_FP16,
+                                        ) * log2_e
+                                        if qg_hi < N:
+                                            lsc_hi = ld_elem_f32(
+                                                ls_ptr + (slot_h * sls_h + tq64 * sls_t + diff_loc64 * sls_d + cutlass.Int64(qg_hi & 15)) * cutlass.Int64(2),
+                                                DTYPE_FP16,
+                                            ) * log2_e
                             if cutlass.const_expr(self.has_res):
-                                if blk_has_res_flag != 0 and k_t < N and qg_lo < N:
+                                if blk_has_res_flag != 0 and in_local == 0 and k_t < N and qg_lo < N:
                                     tk64 = cutlass.Int64(k_t >> 4)
                                     res_slot = ld_global_b32(sm_ptr + (tq64 * cutlass.Int64(NT) + tk64) * cutlass.Int64(4))
                                     if res_slot >= 0:
@@ -1228,6 +1351,14 @@ class _PackedBiasFwd16Kernel:
                                         )
                                         sv00 = sv00 + bv00
                                         sv01 = sv01 + bv01
+                                        if cutlass.const_expr(self.local_band > 0):
+                                            if in_local != 0:
+                                                lv00, lv01 = _decode_local_res_codes_l2(
+                                                    lc_ptr, slot_h, tq64, diff_loc64, qg_lo, kg0,
+                                                    slc_h, slc_t, slc_d, lsc_lo,
+                                                )
+                                                sv00 = sv00 + lv00
+                                                sv01 = sv01 + lv01
                                         if cutlass.const_expr(self.has_res):
                                             if res_slot >= 0:
                                                 rv00, rv01 = _decode_sparse_res_codes_l2(
@@ -1242,6 +1373,14 @@ class _PackedBiasFwd16Kernel:
                                         )
                                         sv10 = sv10 + bv10
                                         sv11 = sv11 + bv11
+                                        if cutlass.const_expr(self.local_band > 0):
+                                            if in_local != 0:
+                                                lv10, lv11 = _decode_local_res_codes_l2(
+                                                    lc_ptr, slot_h, tq64, diff_loc64, qg_hi, kg0,
+                                                    slc_h, slc_t, slc_d, lsc_hi,
+                                                )
+                                                sv10 = sv10 + lv10
+                                                sv11 = sv11 + lv11
                                         if cutlass.const_expr(self.has_res):
                                             if res_slot >= 0:
                                                 rv10, rv11 = _decode_sparse_res_codes_l2(
@@ -1405,6 +1544,7 @@ class _PackedBiasFwd32Kernel:
         d_tiles: int,
         rows: int,
         base_mode: int,
+        local_band: int,
         allow_tf32: bool,
         has_mask: bool,
     ):
@@ -1416,6 +1556,7 @@ class _PackedBiasFwd32Kernel:
         self.d_pad = self.d_tiles * 16
         self.rows = int(rows)
         self.base_mode = int(base_mode)
+        self.local_band = int(local_band)
         self.allow_tf32 = bool(allow_tf32)
         self.has_mask = bool(has_mask)
 
@@ -1450,6 +1591,8 @@ class _PackedBiasFwd32Kernel:
         i4s_ptr: cutlass.Int64,
         ht_ptr: cutlass.Int64,
         hs_ptr: cutlass.Int64,
+        lc_ptr: cutlass.Int64,
+        ls_ptr: cutlass.Int64,
         rc_ptr: cutlass.Int64,
         rs_ptr: cutlass.Int64,
         sm_ptr: cutlass.Int64,
@@ -1481,6 +1624,12 @@ class _PackedBiasFwd32Kernel:
         si4c_q: cutlass.Int64,
         si4s_h: cutlass.Int64,
         si4s_q: cutlass.Int64,
+        slc_h: cutlass.Int64,
+        slc_t: cutlass.Int64,
+        slc_d: cutlass.Int64,
+        sls_h: cutlass.Int64,
+        sls_t: cutlass.Int64,
+        sls_d: cutlass.Int64,
         srs_s: cutlass.Int64,
         srs_h: cutlass.Int64,
         srsc_s: cutlass.Int64,
@@ -1503,9 +1652,12 @@ class _PackedBiasFwd32Kernel:
         self.kernel(
             q_ptr, k_ptr, v_ptr, mask_ptr, out_ptr,
             bc_ptr, bp0_ptr, bp1_ptr, i4c_ptr, i4s_ptr, ht_ptr, hs_ptr,
+            lc_ptr, ls_ptr,
             rc_ptr, rs_ptr, sm_ptr, bh_ptr, hrs_ptr,
             sq0, sq1, sq2, sq3, sk0, sk1, sk2, sk3, sv0, sv1, sv2, sv3, sm0, sm1, so0, so1, so2, so3,
-            sbc_h, sbc_q, sbs_h, sbs_q, si4c_h, si4c_q, si4s_h, si4s_q, srs_s, srs_h, srsc_s, srsc_h,
+            sbc_h, sbc_q, sbs_h, sbs_q, si4c_h, si4c_q, si4s_h, si4s_q,
+            slc_h, slc_t, slc_d, sls_h, sls_t, sls_d,
+            srs_s, srs_h, srsc_s, srsc_h,
             B, N, D, NT, NQ_BLKS, NK_BLKS, RBLKS, scale, mask_value, res_mode_i32,
         ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream)
 
@@ -1524,6 +1676,8 @@ class _PackedBiasFwd32Kernel:
         i4s_ptr: cutlass.Int64,
         ht_ptr: cutlass.Int64,
         hs_ptr: cutlass.Int64,
+        lc_ptr: cutlass.Int64,
+        ls_ptr: cutlass.Int64,
         rc_ptr: cutlass.Int64,
         rs_ptr: cutlass.Int64,
         sm_ptr: cutlass.Int64,
@@ -1555,6 +1709,12 @@ class _PackedBiasFwd32Kernel:
         si4c_q: cutlass.Int64,
         si4s_h: cutlass.Int64,
         si4s_q: cutlass.Int64,
+        slc_h: cutlass.Int64,
+        slc_t: cutlass.Int64,
+        slc_d: cutlass.Int64,
+        sls_h: cutlass.Int64,
+        sls_t: cutlass.Int64,
+        sls_d: cutlass.Int64,
         srs_s: cutlass.Int64,
         srs_h: cutlass.Int64,
         srsc_s: cutlass.Int64,
@@ -1662,6 +1822,13 @@ class _PackedBiasFwd32Kernel:
         kv_iters = (kv_elems + _THREADS - 1) // _THREADS
 
         for k_blk_idx in cutlass.range(NK_BLKS, unroll=1):
+            blk_has_local = cutlass.Int32(0)
+            if cutlass.const_expr(self.local_band > 0):
+                if use_int4 == 0:
+                    max_blk_dist = (self.local_band + 3) // 4
+                    blk_dist = pid_q - k_blk_idx
+                    if blk_dist >= -max_blk_dist and blk_dist <= max_blk_dist:
+                        blk_has_local = cutlass.Int32(1)
             blk_has_res_flag = cutlass.Int32(0)
             if head_has_res != 0:
                 blk_has_res_flag = ld_global_u8(bh_ptr + cutlass.Int64(pid_q) * cutlass.Int64(NK_BLKS) + cutlass.Int64(k_blk_idx))
@@ -1684,7 +1851,19 @@ class _PackedBiasFwd32Kernel:
                                     sbc_h, sbc_q, sbs_h, sbs_q, si4c_h, si4c_q, si4s_h, si4s_q,
                                     self.base_mode, self.bp0_dt, self.bp1_dt, self.i4s_dt,
                                 )
-                                if blk_has_res_flag != 0:
+                                added_local = cutlass.Int32(0)
+                                if cutlass.const_expr(self.local_band > 0):
+                                    if blk_has_local != 0:
+                                        diff_p = (kg >> 4) - (qg >> 4) + self.local_band
+                                        if diff_p >= 0 and diff_p < (2 * self.local_band + 1):
+                                            loc_v0, loc_v1 = _decode_local_res_pair_l2(
+                                                lc_ptr, ls_ptr, slot_h, qg, kg, self.local_band,
+                                                slc_h, slc_t, slc_d, sls_h, sls_t, sls_d,
+                                            )
+                                            bv0 = bv0 + loc_v0
+                                            bv1 = bv1 + loc_v1
+                                            added_local = cutlass.Int32(1)
+                                if blk_has_res_flag != 0 and added_local == 0:
                                     rv0, rv1 = _decode_sparse_res_pair_l2(
                                         rc_ptr, rs_ptr, sm_ptr, res_h, qg, kg, NT,
                                         srs_s, srs_h, srsc_s, srsc_h, self.rsc_dt,
@@ -1828,7 +2007,19 @@ class _PackedBiasFwd32Kernel:
                                         )
                                         sv00 = sv00 + bv00
                                         sv01 = sv01 + bv01
-                                        if blk_has_res_flag != 0:
+                                        added_lo = cutlass.Int32(0)
+                                        if cutlass.const_expr(self.local_band > 0):
+                                            if blk_has_local != 0:
+                                                diff_lo = (kg0 >> 4) - (qg_lo >> 4) + self.local_band
+                                                if diff_lo >= 0 and diff_lo < (2 * self.local_band + 1):
+                                                    lv00, lv01 = _decode_local_res_pair_l2(
+                                                        lc_ptr, ls_ptr, slot_h, qg_lo, kg0, self.local_band,
+                                                        slc_h, slc_t, slc_d, sls_h, sls_t, sls_d,
+                                                    )
+                                                    sv00 = sv00 + lv00
+                                                    sv01 = sv01 + lv01
+                                                    added_lo = cutlass.Int32(1)
+                                        if blk_has_res_flag != 0 and added_lo == 0:
                                             rv00, rv01 = _decode_sparse_res_pair_l2(
                                                 rc_ptr, rs_ptr, sm_ptr, res_h, qg_lo, kg0, NT,
                                                 srs_s, srs_h, srsc_s, srsc_h, self.rsc_dt,
@@ -1843,7 +2034,19 @@ class _PackedBiasFwd32Kernel:
                                         )
                                         sv10 = sv10 + bv10
                                         sv11 = sv11 + bv11
-                                        if blk_has_res_flag != 0:
+                                        added_hi = cutlass.Int32(0)
+                                        if cutlass.const_expr(self.local_band > 0):
+                                            if blk_has_local != 0:
+                                                diff_hi = (kg0 >> 4) - (qg_hi >> 4) + self.local_band
+                                                if diff_hi >= 0 and diff_hi < (2 * self.local_band + 1):
+                                                    lv10, lv11 = _decode_local_res_pair_l2(
+                                                        lc_ptr, ls_ptr, slot_h, qg_hi, kg0, self.local_band,
+                                                        slc_h, slc_t, slc_d, sls_h, sls_t, sls_d,
+                                                    )
+                                                    sv10 = sv10 + lv10
+                                                    sv11 = sv11 + lv11
+                                                    added_hi = cutlass.Int32(1)
+                                        if blk_has_res_flag != 0 and added_hi == 0:
                                             rv10, rv11 = _decode_sparse_res_pair_l2(
                                                 rc_ptr, rs_ptr, sm_ptr, res_h, qg_hi, kg0, NT,
                                                 srs_s, srs_h, srsc_s, srsc_h, self.rsc_dt,
@@ -2236,6 +2439,24 @@ def launch_attention(
     sbc_h, sbc_q = int(base_codes.stride(0)), int(base_codes.stride(1))
     sbs_h, sbs_q = int(bp0.stride(0)), int(bp0.stride(1))
 
+    local_res = (
+        base.u2_base.local_res
+        if (is_tiered and base.u2_base is not None)
+        else (base.local_res if is_u2max else None)
+    )
+    has_local_res = local_res is not None
+    local_band = int(local_res.band_tiles) if has_local_res else 0
+    if has_local_res:
+        loc_codes = local_res.codes.contiguous()
+        loc_scales = local_res.scales.contiguous()
+        slc_h, slc_t, slc_d = int(loc_codes.stride(0)), int(loc_codes.stride(1)), int(loc_codes.stride(2))
+        sls_h, sls_t, sls_d = int(loc_scales.stride(0)), int(loc_scales.stride(1)), int(loc_scales.stride(2))
+    else:
+        loc_codes = base_codes
+        loc_scales = bp0
+        slc_h = slc_t = slc_d = sls_h = sls_t = sls_d = 0
+
+    nt = ceil_div(n, constants.PACKED_BIAS_TILE)
     if has_res:
         r_codes = sparse_res.codes.contiguous()
         r_scales = sparse_res.scales.contiguous()
@@ -2255,7 +2476,6 @@ def launch_attention(
         r_scales = bp0
         slot_map = head_tier
         blk_has = base_codes
-        nt = 1
         srs_s = srs_h = srsc_s = srsc_h = 0
         has_head_res_map = False
         head_res_slot = slot_map
@@ -2296,6 +2516,8 @@ def launch_attention(
         i4_scale.data_ptr(),
         head_tier.data_ptr(),
         head_slot.data_ptr(),
+        loc_codes.data_ptr(),
+        loc_scales.data_ptr(),
         r_codes.data_ptr(),
         r_scales.data_ptr(),
         slot_map.data_ptr(),
@@ -2327,6 +2549,12 @@ def launch_attention(
         si4c_q,
         si4s_h,
         si4s_q,
+        slc_h,
+        slc_t,
+        slc_d,
+        sls_h,
+        sls_t,
+        sls_d,
         srs_s,
         srs_h,
         srsc_s,
@@ -2350,17 +2578,17 @@ def launch_attention(
         res_mode_i32 = 0 if not has_res else (2 if has_head_res_map else 1)
         pb32_args = (*common_args[:-2], res_mode_i32, common_args[-2], common_args[-1])
         key = (
-            "pb32", bp0_dt, bp1_dt, i4s_dt, pb32_rsc_dt, d_tiles, int(rows), base_mode,
+            "pb32", bp0_dt, bp1_dt, i4s_dt, pb32_rsc_dt, d_tiles, int(rows), base_mode, local_band,
             bool(allow_tf32), has_mask,
         )
         launch_compiled(
             _COMPILED_PB,
             key,
             lambda: _PackedBiasFwd32Kernel(
-                bp0_dt, bp1_dt, i4s_dt, pb32_rsc_dt, d_tiles, int(rows), base_mode,
+                bp0_dt, bp1_dt, i4s_dt, pb32_rsc_dt, d_tiles, int(rows), base_mode, local_band,
                 bool(allow_tf32), has_mask,
             ),
-            "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqiiiiiiiiffiiQ",
+            "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqiiiiiiiiffiiQ",
             *pb32_args,
             device=out.device,
         )
@@ -2401,17 +2629,17 @@ def launch_attention(
     )
 
     key = (
-        "pb16", in_dt, out_dt, bp0_dt, bp1_dt, i4s_dt, rsc_dt, d_tiles, int(rows), base_mode,
+        "pb16", in_dt, out_dt, bp0_dt, bp1_dt, i4s_dt, rsc_dt, d_tiles, int(rows), base_mode, local_band,
         has_res, has_head_res_map, has_mask, vec_q, vec_kv, vec_out,
     )
     launch_compiled(
         _COMPILED_PB,
         key,
         lambda: _PackedBiasFwd16Kernel(
-            in_dt, out_dt, bp0_dt, bp1_dt, i4s_dt, rsc_dt, d_tiles, int(rows), base_mode,
+            in_dt, out_dt, bp0_dt, bp1_dt, i4s_dt, rsc_dt, d_tiles, int(rows), base_mode, local_band,
             has_res, has_head_res_map, has_mask, vec_q, vec_kv, vec_out,
         ),
-        "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqiiiiiiiiffiQ",
+        "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqiiiiiiiiffiQ",
         *common_args,
         device=out.device,
     )

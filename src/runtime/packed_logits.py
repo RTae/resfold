@@ -29,6 +29,7 @@ from src.kernels.packed_bias_attention import (
     BIAS_TIER_INT4,
     BIAS_TIER_U2_3D,
     BIAS_TIER_U2_ONLY,
+    LocalBandResidual,
     PackedBlockBias,
     PackedInt4Bias,
     PackedTieredBias,
@@ -43,6 +44,8 @@ from src.runtime.offload_events import band_position, get_recorder
 
 __all__ = [
     "DEFAULT_CONTACT_RADIUS",
+    "DEFAULT_LOCAL_BAND_TILES",
+    "DEFAULT_RANK_TOP_K",
     "DEFAULT_RES_KEEP_FRAC",
     "DEFAULT_SIGMA_CUT",
     "DEFAULT_TIER_INT4_FRAC",
@@ -56,6 +59,7 @@ __all__ = [
     "compute_3d_contact_tiles",
     "prune_active_tiles_by_residual",
     "rank_head_tiers",
+    "score_head_residuals",
 ]
 
 DYNAMIC_3D_FORMATS = ("u2max-3d", "u2max-3d-res", "u2max-3d-tiered")
@@ -65,6 +69,8 @@ DEFAULT_SIGMA_CUT = 16.0
 DEFAULT_RES_KEEP_FRAC = 0.35
 DEFAULT_TIER_INT4_FRAC = 0.15
 DEFAULT_TIER_U2_3D_FRAC = 0.15
+DEFAULT_LOCAL_BAND_TILES = 1
+DEFAULT_RANK_TOP_K = 16
 _CDIST_ROW_STRIP = 1024  # multiple of PACKED_BIAS_TILE; bounds pairwise distance peak at <= 48 MiB at N=12288
 
 
@@ -227,6 +233,77 @@ def rank_head_tiers(
     return tier_grid, counts
 
 
+def score_head_residuals(
+    host_res_scales: Sequence[torch.Tensor],
+    *,
+    nt: int,
+    local_band_tiles: int = 0,
+    top_k: int = DEFAULT_RANK_TOP_K,
+) -> list[list[float]]:
+    """Compute scale-invariant per-(block, head) residual energy from top-``k`` tiles per row tile.
+
+    When ``local_band_tiles > 0`` and off-band tiles exist (``min_off > 0``), restricts scoring to
+    ``|tk - tq| > local_band_tiles`` so purely local diagonal heads do not displace 3D-contact heads.
+    """
+    if nt <= 0 or local_band_tiles < 0 or top_k <= 0:
+        raise ValueError(
+            f"nt and top_k must be positive and local_band_tiles >= 0, got {(nt, top_k, local_band_tiles)}"
+        )
+    if len(host_res_scales) < 1:
+        raise ValueError("host_res_scales must have at least 1 block")
+
+    t_idx = torch.arange(nt)
+    off_mask = (t_idx[:, None] - t_idx[None, :]).abs() > local_band_tiles
+    min_off = int(off_mask.sum(dim=1).min().item())
+    use_off = local_band_tiles > 0 and min_off > 0
+    m = min(int(top_k), min_off if use_off else nt)
+    off_3d = off_mask.unsqueeze(-1)
+
+    scores: list[list[float]] = []
+    for b_idx, sc in enumerate(host_res_scales):
+        if sc.ndim != 3 or sc.shape[0] != nt * nt or sc.shape[1] < 1:
+            raise ValueError(f"block {b_idx} host_res_scales shape {tuple(sc.shape)} incompatible with nt={nt}")
+        tile_e = sc.float().pow(2).mean(dim=-1).reshape(nt, nt, sc.shape[1])
+        if use_off:
+            tile_e = tile_e.masked_fill(~off_3d, -1.0)
+        head_scores = tile_e.topk(m, dim=1).values.mean(dim=(0, 1))
+        scores.append([float(v) for v in head_scores.tolist()])
+    return scores
+
+
+def _extract_local_band_residual(
+    hres_c: torch.Tensor,
+    hres_s: torch.Tensor,
+    head_indices: Sequence[int],
+    *,
+    nt: int,
+    band_tiles: int,
+    device: torch.device,
+) -> LocalBandResidual:
+    """Gather ``|tk - tq| <= band_tiles`` ``16x16`` residual tiles for ``head_indices`` onto ``device``."""
+    h_u2 = len(head_indices)
+    bw = 2 * band_tiles + 1
+    zero_code = PACKED_BIAS_INT4_BIAS | (PACKED_BIAS_INT4_BIAS << 4)
+    codes = torch.full((h_u2, nt, bw, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2), zero_code, dtype=torch.uint8)
+    scales = torch.zeros((h_u2, nt, bw, PACKED_BIAS_TILE), dtype=torch.float16)
+    idx_cpu = torch.tensor(list(head_indices), dtype=torch.long)
+    tq_all = torch.arange(nt, dtype=torch.long)
+    for d_idx in range(bw):
+        tk_all = tq_all + (d_idx - band_tiles)
+        valid = (tk_all >= 0) & (tk_all < nt)
+        if bool(valid.any()):
+            tq_v = tq_all[valid]
+            tile_ids = tq_v * nt + tk_all[valid]
+            codes[:, tq_v, d_idx] = hres_c.index_select(0, tile_ids).index_select(1, idx_cpu).permute(1, 0, 2, 3)
+            scales[:, tq_v, d_idx] = hres_s.index_select(0, tile_ids).index_select(1, idx_cpu).permute(1, 0, 2)
+    return LocalBandResidual(
+        codes=codes.to(device).contiguous(),
+        scales=scales.to(device).contiguous(),
+        nt=nt,
+        band_tiles=band_tiles,
+    )
+
+
 def prune_active_tiles_by_residual(
     active_ids: torch.Tensor,
     tile_res_max: torch.Tensor,
@@ -347,6 +424,19 @@ class PackedLogitCache:
     def host_nbytes(self) -> int:
         return self.host_base_nbytes + self.host_res_nbytes
 
+    @property
+    def local_band_nbytes(self) -> int:
+        total = 0
+        for base in self.bases:
+            u2_b = (
+                base.u2_base
+                if isinstance(base, PackedTieredBias)
+                else (base if isinstance(base, PackedU2MaxBias) else None)
+            )
+            if u2_b is not None and u2_b.local_res is not None:
+                total += int(u2_b.local_res.nbytes)
+        return total
+
     def close(self) -> None:
         """Wait for any owned streams, unlock any owned pinned buffers, and release all references."""
         if self._closed:
@@ -395,6 +485,7 @@ class PackedLogitWriter:
         tier_int4_frac: float = DEFAULT_TIER_INT4_FRAC,
         tier_u2_3d_frac: float = DEFAULT_TIER_U2_3D_FRAC,
         tier_scores: Sequence[Sequence[float]] | torch.Tensor | None = None,
+        local_band_tiles: int | None = None,
     ) -> None:
         if fmt not in PACKED_LOGIT_FORMATS:
             raise ValueError(f"fmt must be one of {PACKED_LOGIT_FORMATS}, got {fmt!r}")
@@ -413,6 +504,15 @@ class PackedLogitWriter:
                 f"tier fractions must satisfy 0 <= int4_frac ({tier_int4_frac}), "
                 f"u2_3d_frac ({tier_u2_3d_frac}) and sum <= 1.0"
             )
+        eff_local_band = (
+            DEFAULT_LOCAL_BAND_TILES if fmt == "u2max-3d-tiered" else 0
+        ) if local_band_tiles is None else int(local_band_tiles)
+        if isinstance(local_band_tiles, bool) or (
+            local_band_tiles is not None and not isinstance(local_band_tiles, int)
+        ) or eff_local_band < 0:
+            raise ValueError(f"local_band_tiles must be a non-negative integer, got {local_band_tiles!r}")
+        if fmt == "int4" and eff_local_band > 0:
+            raise ValueError(f"int4 PackedLogitWriter does not support local_band_tiles > 0, got {eff_local_band}")
         scores_list = (
             tier_scores.detach().cpu().tolist()
             if isinstance(tier_scores, torch.Tensor)
@@ -435,6 +535,7 @@ class PackedLogitWriter:
         self.band_rows = int(band_rows)
         self.tier_int4_frac = float(tier_int4_frac)
         self.tier_u2_3d_frac = float(tier_u2_3d_frac)
+        self.local_band_tiles = eff_local_band
         self.tier_scores = None if scores_list is None else [[float(x) for x in row] for row in scores_list]
         self.n_pad = padded_size(self.n, PACKED_BIAS_GROUP)
         self.nt = math.ceil(self.n / PACKED_BIAS_TILE)
@@ -966,9 +1067,34 @@ class PackedLogitWriter:
             elif self.fmt in ("u2max-3d", "u2max-3d-res"):
                 assert self._hi is not None and self._step is not None
                 assert self._host_res_codes is not None and self._host_res_scales is not None
+                all_heads = list(range(self.num_heads))
                 bases = [
-                    PackedU2MaxBias(codes=c, hi=h, step=st, n=self.n)
-                    for c, h, st in zip(self._codes, self._hi, self._step, strict=True)
+                    PackedU2MaxBias(
+                        codes=c,
+                        hi=h,
+                        step=st,
+                        n=self.n,
+                        local_res=(
+                            _extract_local_band_residual(
+                                hrc,
+                                hrs,
+                                all_heads,
+                                nt=self.nt,
+                                band_tiles=self.local_band_tiles,
+                                device=self.base_device,
+                            )
+                            if self.local_band_tiles > 0
+                            else None
+                        ),
+                    )
+                    for c, h, st, hrc, hrs in zip(
+                        self._codes,
+                        self._hi,
+                        self._step,
+                        self._host_res_codes,
+                        self._host_res_scales,
+                        strict=True,
+                    )
                 ]
                 tile_res_max: list[torch.Tensor | None] = [
                     sc.amax(dim=(1, 2)).contiguous() for sc in self._host_res_scales
@@ -991,10 +1117,11 @@ class PackedLogitWriter:
                 if self.tier_scores is not None:
                     scores = self.tier_scores
                 else:
-                    scores = [
-                        [float(sc[:, h, :].float().pow(2).mean().item()) for h in range(self.num_heads)]
-                        for sc in self._host_res_scales
-                    ]
+                    scores = score_head_residuals(
+                        self._host_res_scales,
+                        nt=self.nt,
+                        local_band_tiles=self.local_band_tiles,
+                    )
                 tier_grid, tier_counts = rank_head_tiers(
                     scores, int4_frac=self.tier_int4_frac, u2_3d_frac=self.tier_u2_3d_frac
                 )
@@ -1031,11 +1158,24 @@ class PackedLogitWriter:
                     )
                     if u2_heads:
                         u2_idx = torch.tensor(u2_heads, dtype=torch.long, device=self.base_device)
+                        u2_loc = (
+                            _extract_local_band_residual(
+                                hres_c,
+                                hres_s,
+                                u2_heads,
+                                nt=self.nt,
+                                band_tiles=self.local_band_tiles,
+                                device=self.base_device,
+                            )
+                            if self.local_band_tiles > 0
+                            else None
+                        )
                         u2_base: PackedU2MaxBias | None = PackedU2MaxBias(
                             codes=u2_codes_b.index_select(0, u2_idx).contiguous(),
                             hi=u2_hi_b.index_select(0, u2_idx).contiguous(),
                             step=u2_step_b.index_select(0, u2_idx).contiguous(),
                             n=self.n,
+                            local_res=u2_loc,
                         )
                     else:
                         u2_base = None
@@ -1161,6 +1301,18 @@ class PackedLogitSession:
         self.res_keep_frac = eff_keep
         self.overlap = bool(overlap)
         self.tile = int(tile)
+        loc_bands: set[int] = set()
+        for base in cache.bases:
+            u2_b = (
+                base.u2_base
+                if isinstance(base, PackedTieredBias)
+                else (base if isinstance(base, PackedU2MaxBias) else None)
+            )
+            if u2_b is not None:
+                loc_bands.add(0 if u2_b.local_res is None else int(u2_b.local_res.band_tiles))
+        if len(loc_bands) > 1:
+            raise ValueError(f"cache blocks have mismatched local_res band_tiles: {sorted(loc_bands)}")
+        self._local_band_tiles = next(iter(loc_bands)) if loc_bands else 0
         self._closed = False
         self._prev_centroids: dict[int, torch.Tensor] = {}
         self._valid_mask: torch.Tensor | None = None
@@ -1202,6 +1354,10 @@ class PackedLogitSession:
         self._base_gpu_u2_codes: list[torch.Tensor] = []
         self._base_gpu_u2_hi: list[torch.Tensor] = []
         self._base_gpu_u2_step: list[torch.Tensor] = []
+        self._base_pin_loc_codes: list[HostTensor] = []
+        self._base_pin_loc_scales: list[HostTensor] = []
+        self._base_gpu_loc_codes: list[torch.Tensor] = []
+        self._base_gpu_loc_scales: list[torch.Tensor] = []
         self._base_gpu_tier: list[torch.Tensor | None] = []
         self._base_gpu_hslot: list[torch.Tensor | None] = []
         self._base_pin_free: list[torch.cuda.Event | None] = [None, None]
@@ -1227,6 +1383,8 @@ class PackedLogitSession:
             "gpu_base_nbytes": int(self.cache.gpu_nbytes),
             "host_base_nbytes": int(self.cache.host_base_nbytes),
             "host_res_nbytes": int(self.cache.host_res_nbytes),
+            "local_band_tiles": int(self._local_band_tiles),
+            "local_band_nbytes": int(self.cache.local_band_nbytes),
             "tier_counts": None if self.cache.tier_counts is None else dict(self.cache.tier_counts),
         }
 
@@ -1355,6 +1513,8 @@ class PackedLogitSession:
         dev = self.cache.device
         max_i4 = 0
         max_u2 = 0
+        max_loc_u2 = 0
+        loc_bw = 0
         has_tiered = False
         n_pad = self.cache.bases[0].n_pad
         for base in self.cache.bases:
@@ -1362,12 +1522,18 @@ class PackedLogitSession:
                 max_i4 = max(max_i4, base.num_heads)
             elif isinstance(base, PackedU2MaxBias):
                 max_u2 = max(max_u2, base.num_heads)
+                if base.local_res is not None:
+                    max_loc_u2 = max(max_loc_u2, base.local_res.num_heads)
+                    loc_bw = max(loc_bw, base.local_res.band_width)
             elif isinstance(base, PackedTieredBias):
                 has_tiered = True
                 if base.int4_base is not None:
                     max_i4 = max(max_i4, base.int4_base.num_heads)
                 if base.u2_base is not None:
                     max_u2 = max(max_u2, base.u2_base.num_heads)
+                    if base.u2_base.local_res is not None:
+                        max_loc_u2 = max(max_loc_u2, base.u2_base.local_res.num_heads)
+                        loc_bw = max(loc_bw, base.u2_base.local_res.band_width)
         ng = n_pad // PACKED_BIAS_GROUP
         new_pins: list[HostTensor] = []
         try:
@@ -1413,6 +1579,25 @@ class PackedLogitSession:
                     self._base_gpu_u2_codes.append(g_c)
                     self._base_gpu_u2_hi.append(g_hi)
                     self._base_gpu_u2_step.append(g_st)
+            if max_loc_u2 > 0:
+                nt = self.cache.nt
+                lc_elems = max_loc_u2 * nt * loc_bw * PACKED_BIAS_TILE * (PACKED_BIAS_TILE // 2)
+                ls_elems = max_loc_u2 * nt * loc_bw * PACKED_BIAS_TILE
+                for _ in range(2):
+                    p_lc = HostTensor(lc_elems, torch.uint8, pin=True)
+                    new_pins.append(p_lc)
+                    p_ls = HostTensor(ls_elems, torch.float16, pin=True)
+                    new_pins.append(p_ls)
+                    if self._load_stream is None:
+                        self._load_stream = p_lc.stream("load", dev)
+                    g_lc = torch.empty(lc_elems, dtype=torch.uint8, device=dev)
+                    g_ls = torch.empty(ls_elems, dtype=torch.float16, device=dev)
+                    g_lc.record_stream(self._load_stream)
+                    g_ls.record_stream(self._load_stream)
+                    self._base_pin_loc_codes.append(p_lc)
+                    self._base_pin_loc_scales.append(p_ls)
+                    self._base_gpu_loc_codes.append(g_lc)
+                    self._base_gpu_loc_scales.append(g_ls)
             if has_tiered:
                 for base in self.cache.bases:
                     if isinstance(base, PackedTieredBias):
@@ -1434,6 +1619,10 @@ class PackedLogitSession:
             self._base_gpu_u2_codes.clear()
             self._base_gpu_u2_hi.clear()
             self._base_gpu_u2_step.clear()
+            self._base_pin_loc_codes.clear()
+            self._base_pin_loc_scales.clear()
+            self._base_gpu_loc_codes.clear()
+            self._base_gpu_loc_scales.clear()
             self._base_gpu_tier.clear()
             self._base_gpu_hslot.clear()
             raise
@@ -1466,6 +1655,28 @@ class PackedLogitSession:
         t_cpu = time.perf_counter() if recorder is not None else 0.0
 
         # Copy CPU pageable tensors into pinned staging BEFORE queuing non_blocking H2D on load_stream.
+        def _pin_u2(u2: PackedU2MaxBias):
+            hu2 = u2.num_heads
+            cn = hu2 * n_pad * (n_pad // 4)
+            sn = hu2 * n_pad * ng
+            pc = self._base_pin_u2_codes[buf_slot].data[:cn].view_as(u2.codes)
+            ph = self._base_pin_u2_hi[buf_slot].data[:sn].view_as(u2.hi)
+            pst = self._base_pin_u2_step[buf_slot].data[:sn].view_as(u2.step)
+            pc.copy_(u2.codes)
+            ph.copy_(u2.hi)
+            pst.copy_(u2.step)
+            pin_loc = None
+            if u2.local_res is not None:
+                lr = u2.local_res
+                lcn = lr.codes.numel()
+                lsn = lr.scales.numel()
+                plc = self._base_pin_loc_codes[buf_slot].data[:lcn].view_as(lr.codes)
+                pls = self._base_pin_loc_scales[buf_slot].data[:lsn].view_as(lr.scales)
+                plc.copy_(lr.codes)
+                pls.copy_(lr.scales)
+                pin_loc = (plc, pls, lcn, lsn, lr.nt, lr.band_tiles)
+            return pc, ph, pst, cn, sn, pin_loc
+
         pin_i4 = None
         if isinstance(base, PackedInt4Bias):
             hi4 = base.num_heads
@@ -1477,30 +1688,11 @@ class PackedLogitSession:
             ps.copy_(base.scale)
             pin_i4 = (pc, ps, cn, sn)
         elif isinstance(base, PackedU2MaxBias):
-            hu2 = base.num_heads
-            cn = hu2 * n_pad * (n_pad // 4)
-            sn = hu2 * n_pad * ng
-            pc = self._base_pin_u2_codes[buf_slot].data[:cn].view_as(base.codes)
-            ph = self._base_pin_u2_hi[buf_slot].data[:sn].view_as(base.hi)
-            pst = self._base_pin_u2_step[buf_slot].data[:sn].view_as(base.step)
-            pc.copy_(base.codes)
-            ph.copy_(base.hi)
-            pst.copy_(base.step)
-            pin_u2 = (pc, ph, pst, cn, sn)
+            pin_u2 = _pin_u2(base)
         else:
             pin_u2 = None
             if base.u2_base is not None:
-                u2 = base.u2_base
-                hu2 = u2.num_heads
-                cn = hu2 * n_pad * (n_pad // 4)
-                sn = hu2 * n_pad * ng
-                pc = self._base_pin_u2_codes[buf_slot].data[:cn].view_as(u2.codes)
-                ph = self._base_pin_u2_hi[buf_slot].data[:sn].view_as(u2.hi)
-                pst = self._base_pin_u2_step[buf_slot].data[:sn].view_as(u2.step)
-                pc.copy_(u2.codes)
-                ph.copy_(u2.hi)
-                pst.copy_(u2.step)
-                pin_u2 = (pc, ph, pst, cn, sn)
+                pin_u2 = _pin_u2(base.u2_base)
             if base.int4_base is not None:
                 i4 = base.int4_base
                 hi4 = i4.num_heads
@@ -1524,14 +1716,23 @@ class PackedLogitSession:
             return PackedInt4Bias(codes=gc, scale=gs, n=n)
 
         def _copy_u2(u2: PackedU2MaxBias, staged_u2) -> PackedU2MaxBias:
-            pc, ph, pst, cn, sn = staged_u2
+            pc, ph, pst, cn, sn, pin_loc = staged_u2
             gc = self._base_gpu_u2_codes[buf_slot][:cn].view_as(u2.codes)
             gh = self._base_gpu_u2_hi[buf_slot][:sn].view_as(u2.hi)
             gst = self._base_gpu_u2_step[buf_slot][:sn].view_as(u2.step)
             gc.copy_(pc, non_blocking=True)
             gh.copy_(ph, non_blocking=True)
             gst.copy_(pst, non_blocking=True)
-            return PackedU2MaxBias(codes=gc, hi=gh, step=gst, n=n)
+            gpu_loc = None
+            if pin_loc is not None:
+                plc, pls, lcn, lsn, lnt, lband = pin_loc
+                assert u2.local_res is not None
+                glc = self._base_gpu_loc_codes[buf_slot][:lcn].view_as(u2.local_res.codes)
+                gls = self._base_gpu_loc_scales[buf_slot][:lsn].view_as(u2.local_res.scales)
+                glc.copy_(plc, non_blocking=True)
+                gls.copy_(pls, non_blocking=True)
+                gpu_loc = LocalBandResidual(codes=glc, scales=gls, nt=lnt, band_tiles=lband)
+            return PackedU2MaxBias(codes=gc, hi=gh, step=gst, n=n, local_res=gpu_loc)
 
         self._pcie_h2d_bytes += int(base.nbytes)
         with torch.cuda.device(dev), torch.cuda.stream(load_stream):
@@ -1645,6 +1846,13 @@ class PackedLogitSession:
             return
 
         active_3d, base_slot_cpu, base_blk_cpu = tables
+        nt = self.cache.nt
+        if self._local_band_tiles > 0 and int(active_3d.numel()) > 0:
+            tq = active_3d // nt
+            tk = active_3d % nt
+            active_3d = active_3d[(tq - tk).abs() > self._local_band_tiles]
+            if int(active_3d.numel()) > 0:
+                base_slot_cpu, base_blk_cpu = build_sparse_tile_tables(active_3d, nt=nt, tile=self.tile)
         k_3d = int(active_3d.numel())
         if k_3d == 0:
             if not self.cache.bases_on_host:
@@ -1660,7 +1868,6 @@ class PackedLogitSession:
         host_res_max = self.cache.host_tile_res_max
         head_maps = self.cache.head_to_res_slot
         num_blocks = len(self.cache.bases)
-        nt = self.cache.nt
 
         t_prune0 = time.perf_counter() if recorder is not None else 0.0
         blk_active_ids: list[torch.Tensor | None] = [None] * num_blocks
@@ -1919,6 +2126,8 @@ class PackedLogitSession:
             *self._base_pin_u2_codes,
             *self._base_pin_u2_hi,
             *self._base_pin_u2_step,
+            *self._base_pin_loc_codes,
+            *self._base_pin_loc_scales,
         ):
             buf.close()
         self._pin_codes.clear()
@@ -1939,6 +2148,10 @@ class PackedLogitSession:
         self._base_gpu_u2_codes.clear()
         self._base_gpu_u2_hi.clear()
         self._base_gpu_u2_step.clear()
+        self._base_pin_loc_codes.clear()
+        self._base_pin_loc_scales.clear()
+        self._base_gpu_loc_codes.clear()
+        self._base_gpu_loc_scales.clear()
         self._base_gpu_tier.clear()
         self._base_gpu_hslot.clear()
         self._base_pin_free = [None, None]
