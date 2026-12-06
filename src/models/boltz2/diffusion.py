@@ -485,7 +485,7 @@ class SamplerDraws:
     """The normal draws of one sampling run, in native's call order: the start positions ``[M, A, 3]``, then per
     step the quaternions ``[M, 4]``, the translation ``[M, 1, 3]`` and the noise ``[M, A, 3]``
     (``diffusionv2.py:344-345,351-353,376-377``). ``recorded`` replays a native dump. Without it, ``generator``
-    draws them, as ``torch.randn`` on the sampler's device."""
+    draws them on its own device (allowing a CPU generator to drive a GPU run) and moves them to ``device``."""
 
     def __init__(self, recorded: Sequence[torch.Tensor] | None = None, generator: torch.Generator | None = None):
         self.recorded = None if recorded is None else list(recorded)
@@ -494,7 +494,8 @@ class SamplerDraws:
 
     def randn(self, shape, device) -> torch.Tensor:
         if self.recorded is None:
-            out = torch.randn(shape, generator=self.generator, device=device)
+            source = self.generator.device if self.generator is not None else device
+            out = torch.randn(shape, generator=self.generator, device=source).to(device)
         else:
             if self.taken >= len(self.recorded):
                 raise IndexError(f"only {len(self.recorded)} recorded draws")

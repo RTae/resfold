@@ -90,8 +90,9 @@ def fold(params: OpenFold3Params, batch: dict, *, policy: FastPolicy = FLOAT32_P
     conditioned pair. Recompute mode still keeps it on the device as the token transformer's pair input,
     ``[N, N, 128]`` float32, 512 bytes per token pair.
     ``"template"``, ``"trunk"`` and ``"chained"`` keep the pair in host memory in the trunk too (``trunk.trunk``),
-    and ``"trunk"`` runs the confidence pairformer there. The trunk phase needs a float32 pair and triangle
-    multiplication in bands (``policy.trimul_band_rows``): one band would copy the whole grid to the device.
+    and ``"trunk"`` runs the confidence pairformer there. The trunk phase supports float32 or bfloat16 trunk pair
+    grids (exporting a float32 ``HostGrid`` when running in bfloat16) and triangle multiplication in bands
+    (``policy.trimul_band_rows``): one band would copy the whole grid to the device.
     ``copy_plan`` sets the bands that each pair stream loads ahead, per stage of ``offload.STAGES``
     (``src/runtime/residency.py``); every depth keeps every bit.
     """

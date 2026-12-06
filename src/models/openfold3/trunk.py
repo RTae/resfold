@@ -330,10 +330,10 @@ def msa_rows(msa_mask: torch.Tensor, num: int, draws: Draws) -> torch.Tensor:
     valid = msa_mask.sum(dim=-1) > 0
     valid_idx, invalid_idx = valid.nonzero().reshape(-1), (~valid).nonzero().reshape(-1)
     if valid_idx.numel() >= count:
-        return valid_idx[draws.randperm(valid_idx.numel())][:count]
+        return valid_idx[draws.randperm(valid_idx.numel()).to(valid_idx.device)][:count]
     if invalid_idx.numel() > 0:
         take = count - valid_idx.numel()
-        return torch.cat([valid_idx, invalid_idx[draws.randperm(invalid_idx.numel())][:take]])
+        return torch.cat([valid_idx, invalid_idx[draws.randperm(invalid_idx.numel()).to(invalid_idx.device)][:take]])
     return valid_idx
 
 
@@ -457,17 +457,18 @@ def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.T
     stores the band's new pair over it. The first pass reads a band of zeros, as :func:`trunk` reads its zero pair.
     The template module, the MSA stack and the pairformer then update the grid on the streamed stacks
     (``src/stacks/host.py``). Each band runs the operations of :func:`trunk` on the same rows, so the pair gets the
-    same values. Without ``residual_pair_format`` it needs a float32 pair; with ``residual_pair_format`` it streams
-    in BF16 over residual host bands and exports a float32 ``HostGrid`` at trunk end.
+    same values. Without ``residual_pair_format`` it keeps the trunk grid in ``policy.dtype`` (``float32`` or
+    ``bfloat16``); with ``bfloat16`` or ``residual_pair_format`` it exports a float32 ``HostGrid`` at trunk end.
     """
     if residual_pair_hi_placement not in ("gpu", "host"):
         raise ValueError(
             f"residual_pair_hi_placement must be 'gpu' or 'host', got {residual_pair_hi_placement!r}"
         )
     if residual_pair_format is None:
-        if policy.dtype != torch.float32:
-            raise NotImplementedError(f"the trunk phase keeps a float32 pair in host memory, the policy computes in "
-                                      f"{policy.dtype}: a BF16 stack would need a second grid")
+        if policy.dtype not in (torch.float32, torch.bfloat16):
+            raise NotImplementedError(
+                f"the trunk phase supports float32 or bfloat16 in host memory, got {policy.dtype}"
+            )
     else:
         if residual_pair_format not in RESIDUAL_PAIR_FORMATS:
             raise ValueError(
@@ -488,6 +489,7 @@ def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.T
     pin = device.type == "cuda"
     channels, template_channels = p.get("linear_z_i.weight").shape[0], embedder.get("linear_z.weight").shape[0]
     grid = None
+    work_grid = None
     pair = None
     trunk_slabs = tmpl_slabs = None
     returned, held = False, []
@@ -511,6 +513,9 @@ def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.T
             )
             if pair.channels != channels:
                 raise ValueError(f"ResidualPairStream requires {pair.channels} channels, got {channels}")
+        elif policy.dtype == torch.bfloat16:
+            work_grid = HostGrid(n, channels, policy.dtype, pin=pin)
+            pair = PairStream(work_grid, device, band_rows, prefetch_depth=prefetch_depth, slabs=trunk_slabs)
         else:
             grid = HostGrid(n, channels, torch.float32, pin=pin)
             pair = PairStream(grid, device, band_rows, prefetch_depth=prefetch_depth, slabs=trunk_slabs)
@@ -547,6 +552,13 @@ def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.T
         held = []
         if residual_pair_format is not None:
             grid = pair.export_to_host_grid(dtype=torch.float32, band_rows=band_rows, pin=pin)
+        elif work_grid is not None:
+            grid = HostGrid(n, channels, torch.float32, pin=pin)
+            out_stream = PairStream(grid, device, band_rows, prefetch_depth=prefetch_depth)
+            for (_, _, src_band), (_, _, dst_band) in lockstep(pair.read(), out_stream.write()):
+                dst_band.copy_(src_band.float())
+            work_grid.close()
+            work_grid = None
         returned = True
     finally:
         for sl in (tmpl_slabs, trunk_slabs):
@@ -556,6 +568,9 @@ def _trunk_in_host_memory(params: OpenFold3Params, batch: dict, s_input: torch.T
             g.close()
         if residual_pair_format is not None and pair is not None:
             pair.close()
+            release_cached_blocks(device)
+        if work_grid is not None:
+            work_grid.close()
             release_cached_blocks(device)
         if not returned and grid is not None:
             grid.close()

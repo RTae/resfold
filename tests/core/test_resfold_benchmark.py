@@ -672,3 +672,77 @@ def test_benchmark_audit_fixes_resume_cli_ceilings_and_scoring(tmp_path, monkeyp
     assert len(payload["rows"]) == 2
     by_case = {r["case"]: r for r in payload["rows"]}
     assert "bad usalign on 2k_a" in by_case["2k_a"]["tm_lddt_error"] and by_case["4k_b"]["tm_score"] == 0.9
+
+
+def test_resfold_bench_openfold3_bf16_control_and_cpu_rng_metadata(tmp_path):
+    out_dir = tmp_path / "bench_of3_bf16"
+    rc = bench.main([
+        "--synthetic",
+        "--tokens", "24",
+        "--models", "openfold3",
+        "--arms", "control_bf16,resfold_mxfp8_head_mixed",
+        "--stage", "all",
+        "--recycles", "0",
+        "--steps", "2",
+        "--samples", "1",
+        "--band-rows", "16",
+        "--trimul-band", "16",
+        "--device", "cpu",
+        "--backend", "torch",
+        "--seeds", "5",
+        "--out", str(out_dir),
+    ])
+    assert rc == 0
+    doc = json.loads((out_dir / "summary" / "benchmark_summary.json").read_text(encoding="utf-8"))
+    assert {(r["arm"], r["status"]) for r in doc["rows"]} == {
+        ("control_bf16", "fit"),
+        ("resfold_mxfp8_head_mixed", "fit"),
+    }
+    for arm_name in ("control_bf16", "resfold_mxfp8_head_mixed"):
+        cell = out_dir / "openfold3" / arm_name / "n24" / "seed-5"
+        rec = json.loads((cell / "record.json").read_text(encoding="utf-8"))
+        st = json.loads((cell / "status.json").read_text(encoding="utf-8"))
+        assert rec["rng_device"] == "cpu"
+        assert rec["config_signature"]["rng_device"] == "cpu"
+        assert st["config_signature"]["rng_device"] == "cpu"
+
+
+def test_cpu_seeded_rng_draws_deterministic_across_all_models(monkeypatch):
+    from src.models.af3 import diffusion as af3_dm
+    from src.models.af3 import model as af3_model
+    from src.models.boltz2 import diffusion as boltz2_dm
+    from src.models.openfold3 import trunk as of3_trunk
+
+    cpu_dev = torch.device("cpu")
+    got_af3 = af3_dm._randn((3, 4), bench._cpu_generator(11), cpu_dev)
+    want_af3 = torch.randn((3, 4), generator=torch.Generator(device="cpu").manual_seed(11))
+    assert torch.equal(got_af3, want_af3)
+
+    g1 = af3_model.gumbel_noise((2, 4), generator=bench._cpu_generator(13), device=cpu_dev)
+    g2 = af3_model.gumbel_noise((2, 4), generator=bench._cpu_generator(13), device=cpu_dev)
+    assert g1.isfinite().all() and torch.equal(g1, g2)
+
+    d1 = boltz2_dm.SamplerDraws(generator=bench._cpu_generator(17)).randn((2, 3), cpu_dev)
+    d2 = boltz2_dm.SamplerDraws(generator=bench._cpu_generator(17)).randn((2, 3), cpu_dev)
+    assert torch.equal(d1, d2)
+
+    seen: list[tuple[torch.device | None, torch.device | None, torch.device]] = []
+
+    class _MovedTensor:
+        def to(self, dst):
+            seen[-1] = (seen[-1][0], seen[-1][1], dst)
+            return self
+
+    def _spy_randn(shape, *, generator=None, device=None):
+        del shape
+        seen.append((generator.device if generator is not None else None, device, cpu_dev))
+        return _MovedTensor()
+
+    monkeypatch.setattr(boltz2_dm.torch, "randn", _spy_randn)
+    boltz2_dm.SamplerDraws(generator=bench._cpu_generator(17)).randn((2, 3), torch.device("cuda", 0))
+    assert seen == [(cpu_dev, cpu_dev, torch.device("cuda", 0))]
+
+    msa_mask = torch.tensor([[1, 0], [1, 1], [0, 0], [1, 0]])
+    rows1 = of3_trunk.msa_rows(msa_mask, 2, of3_trunk.Draws(generator=bench._cpu_generator(19)))
+    rows2 = of3_trunk.msa_rows(msa_mask, 2, of3_trunk.Draws(generator=bench._cpu_generator(19)))
+    assert torch.equal(rows1, rows2) and rows1.device == msa_mask.device

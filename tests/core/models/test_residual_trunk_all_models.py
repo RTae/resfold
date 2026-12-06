@@ -12,6 +12,7 @@ from src.models.boltz2 import diffusion as boltz2_dm
 from src.models.boltz2 import model as boltz2_model
 from src.models.boltz2.offload_rules import RULES as BOLTZ2_RULES
 from src.models.openfold3 import model as openfold3_model
+from src.models.openfold3.offload_rules import RULES as OF3_RULES
 from src.models.openfold3.trunk import FLOAT32_POLICY as OF3_FLOAT32_POLICY
 from src.models.openfold3.trunk import Draws as OF3Draws
 from src.runtime.legacy.offload_list import Offload, parse
@@ -274,3 +275,51 @@ def test_openfold3_residual_trunk_matches_bf16_control_on_cpu(fmt):
         assert t.isfinite().all()
     assert _rel_l2(got["zij_trunk"], want["zij_trunk"]) < 0.10
     assert _rel_l2(got["si_trunk"], want["si_trunk"]) < 0.10
+
+
+def test_openfold3_bf16_host_trunk_control_matches_gpu_bf16_on_cpu():
+    params = of3_reduced_params(blocks=2)
+    batch = of3_fold_batch(12, varied=True)
+    policy = FastPolicy(backend="torch", dtype=torch.bfloat16, band_rows=4, trimul_band_rows=4)
+    offload = parse("pair:trunk+diffusion+confidence", OF3_RULES, mode="recompute")
+
+    want = openfold3_model.fold(
+        params,
+        batch,
+        policy=policy,
+        num_recycles=1,
+        num_samples=1,
+        steps=2,
+        draws=OF3Draws(generator=torch.Generator(device="cpu").manual_seed(2)),
+        heads=True,
+        offload=Offload(),
+    )
+    got = openfold3_model.fold(
+        params,
+        batch,
+        policy=policy,
+        mode="recompute",
+        num_recycles=1,
+        num_samples=1,
+        steps=2,
+        draws=OF3Draws(generator=torch.Generator(device="cpu").manual_seed(2)),
+        heads=True,
+        offload=offload,
+    )
+
+    assert got["zij_trunk"].dtype == torch.float32
+    assert tuple(got["zij_trunk"].shape) == (12, 12, 128)
+    assert tuple(got["si_trunk"].shape) == (12, 384)
+    assert tuple(got["atom_positions_predicted"].shape) == (1, 108, 3)
+    for key in (
+        "si_trunk",
+        "zij_trunk",
+        "atom_positions_predicted",
+        "distogram_logits",
+        "plddt_logits",
+        "pde_logits",
+        "pae_logits",
+    ):
+        assert got[key].isfinite().all()
+    assert _rel_l2(got["zij_trunk"], want["zij_trunk"]) < 0.02
+    assert _rel_l2(got["si_trunk"], want["si_trunk"]) < 0.02

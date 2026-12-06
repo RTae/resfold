@@ -1189,6 +1189,11 @@ def _aggregate_comm_repeats(exec_comm: Sequence[Mapping[str, Any]]) -> dict[str,
     return out
 
 
+def _cpu_generator(seed: int) -> torch.Generator:
+    """Return a CPU-seeded generator so draws match across GPU architectures."""
+    return torch.Generator(device="cpu").manual_seed(int(seed))
+
+
 def _execute_one_forward(
     model_name: str,
     params,
@@ -1235,7 +1240,7 @@ def _execute_one_forward(
                     "token_bias_projection": "triton", "band_rows": args.band_rows, "offload_whole": True,
                     "cache_dtype": torch.bfloat16,
                 }
-                gen = torch.Generator(device=device).manual_seed(args.seed)
+                gen = _cpu_generator(args.seed)
                 gathers = model.atom_gathers(batch)
                 embeddings = model.run_trunk(batch, num_recycles=args.recycles, generator=gen, gathers=gathers)
                 mark_phase("trunk")
@@ -1259,7 +1264,7 @@ def _execute_one_forward(
                 )
                 offload = parse_offload("pair:trunk+diffusion+confidence", BOLTZ2_RULES, mode="recompute")
                 # Keep all MSA rows (msa_indices=None) to match native boltz predict and bioir-boltz2.
-                draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+                draws = boltz2_dm.SamplerDraws(generator=_cpu_generator(args.seed + 1))
                 out = boltz2_model.fold(
                     params, batch, recycling_steps=args.recycles, sampling_steps=args.steps, samples=args.samples,
                     msa_indices=None, draws=draws, mode="recompute", precision=precision, config=config,
@@ -1267,10 +1272,10 @@ def _execute_one_forward(
                 )
             else:
                 policy = FastPolicy(
-                    backend=args.backend, dtype=torch.float32, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
+                    backend=args.backend, dtype=torch.bfloat16, band_rows=args.band_rows, trimul_band_rows=args.trimul_band
                 )
                 offload = parse_offload("pair:trunk+diffusion+confidence", OF3_RULES, mode="recompute")
-                draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+                draws = OF3Draws(generator=_cpu_generator(args.seed + 1))
                 out = openfold3_model.fold(
                     params, batch, policy=policy, mode="recompute", offload=offload,
                     num_recycles=args.recycles, num_samples=args.samples, steps=args.steps,
@@ -1282,21 +1287,21 @@ def _execute_one_forward(
             channels = 128 if model_name != "openfold3" else int(config.c_z)
             plan_dict = asdict(cfg.resolve_plan(n, device, channels=channels))
             if model_name == "af3":
-                gen = torch.Generator(device=device).manual_seed(args.seed)
+                gen = _cpu_generator(args.seed)
                 out = af3_resfold_fold(
                     params, batch, cfg, config=config, num_recycles=args.recycles, num_samples=args.samples,
                     steps=args.steps, generator=gen, on_phase=mark_phase, packed_telemetry_out=telemetry,
                 )
             elif model_name == "boltz2":
                 # Keep all MSA rows (msa_indices=None) to match native boltz predict and bioir-boltz2.
-                draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+                draws = boltz2_dm.SamplerDraws(generator=_cpu_generator(args.seed + 1))
                 out = boltz2_model.resfold_fold(
                     params, batch, cfg, config=config, recycling_steps=args.recycles, sampling_steps=args.steps,
                     samples=args.samples, msa_indices=None, draws=draws, phase_hook=mark_phase,
                     packed_telemetry_out=telemetry,
                 )
             else:
-                draws = OF3Draws(generator=torch.Generator(device=device).manual_seed(args.seed + 1))
+                draws = OF3Draws(generator=_cpu_generator(args.seed + 1))
                 out = openfold3_model.resfold_fold(
                     params, batch, cfg, config=config, num_recycles=args.recycles, num_samples=args.samples,
                     steps=args.steps, draws=draws, heads=True, on_phase=mark_phase, packed_telemetry_out=telemetry,
@@ -1349,6 +1354,7 @@ def _cell_config_signature(args, arm_name: str, case: CaseSpec, seed: int) -> di
         "case": case.name,
         "tokens": case.tokens,
         "seed": int(seed),
+        "rng_device": "cpu",
         "recycles": int(args.recycles),
         "steps": int(args.steps),
         "samples": int(args.samples),
@@ -1428,6 +1434,7 @@ def _run_worker(args) -> int:
         "pdb_id": case.pdb_id,
         "tokens": case.tokens,
         "seed": int(args.seed),
+        "rng_device": "cpu",
         "device": str(device),
         "gpu_name": gpu_name,
         "gpu_pci_bus": gpu_bus,
@@ -1795,6 +1802,7 @@ def _write_skipped_after_oom(
             "pdb_id": case.pdb_id,
             "tokens": case.tokens,
             "seed": int(seed),
+        "rng_device": "cpu",
             "workload": {**wl, "warmup": int(args.warmup), "repeats": int(args.repeats)},
             "status": "skipped_after_oom",
             "failure_class": "skipped_after_oom",
@@ -1924,6 +1932,7 @@ def _score_and_aggregate(
                         "pdb_id": case.pdb_id or rec.get("pdb_id"),
                         "tokens": int(rec.get("tokens") or st.get("tokens") or case.tokens),
                         "seed": int(seed),
+        "rng_device": "cpu",
                         "status": status,
                         "failure_class": rec.get("failure_class") or st.get("failure_class"),
                         "first_error_line": rec.get("first_error_line") or st.get("first_error_line"),
