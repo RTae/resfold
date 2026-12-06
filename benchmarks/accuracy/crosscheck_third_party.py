@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -280,7 +281,9 @@ def run_ost_cli(
         str(model_cif),
         "-r",
         str(reference_cif),
+        "--fault-tolerant",
         "--lddt",
+        "--bb-lddt",
         "--qs-score",
         "--dockq",
         "--tm-score",
@@ -399,6 +402,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dockq-n-cpu", type=int, default=None, help="Worker count passed to DockQ --n_cpu (when > 1)")
     parser.add_argument("--monlib", type=Path, default=None, help="Verified CCP4 monomer library directory")
     parser.add_argument("--ost-cmd", default=None, help="Optional OpenStructure CLI prefix (e.g. 'ost' or docker wrapper)")
+    parser.add_argument(
+        "--ost-workers",
+        type=int,
+        default=1,
+        help="Concurrent worker processes for OpenStructure CLI scoring (default: 1)",
+    )
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for JSON/CSV/MD reports")
     parser.add_argument("--overwrite", action="store_true", help="Allow overwriting existing output files")
     return parser.parse_args(argv)
@@ -408,6 +417,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.dockq_n_cpu is not None and args.dockq_n_cpu < 1:
         raise ValueError(f"--dockq-n-cpu must be >= 1, got {args.dockq_n_cpu}")
+    if args.ost_workers < 1:
+        raise ValueError(f"--ost-workers must be >= 1, got {args.ost_workers}")
     entries: list[EntrySpec] = []
     if args.manifest is not None:
         entries.extend(load_manifest(args.manifest, default_seed=args.seed))
@@ -434,8 +445,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if path.exists() or path.is_symlink():
                 raise FileExistsError(f"refusing to overwrite existing output file without --overwrite: {path}")
 
-    all_rows: list[dict[str, Any]] = []
-    summaries: list[dict[str, Any]] = []
+    entry_rows_by_entry: list[list[dict[str, Any]]] = []
+    ost_tasks: list[tuple[dict[str, Any], Path, Path, Path]] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         for entry in entries:
@@ -473,20 +484,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "dockq_pass_rate": None,
                     }
                 )
-                ost_metrics: dict[str, Any] = (
-                    run_ost_cli(ost_parts, cif_path, entry.reference_cif, sub_dir)
-                    if ost_parts is not None
-                    else {
-                        "ost_status": "not_requested",
-                        "ost_lddt": None,
-                        "ost_bb_lddt": None,
-                        "ost_qs_global": None,
-                        "ost_qs_best": None,
-                        "ost_dockq_wave": None,
-                        "ost_dockq_ave": None,
-                        "ost_tm_score": None,
-                    }
-                )
+                ost_metrics: dict[str, Any] = {
+                    "ost_status": "not_requested",
+                    "ost_lddt": None,
+                    "ost_bb_lddt": None,
+                    "ost_qs_global": None,
+                    "ost_qs_best": None,
+                    "ost_dockq_wave": None,
+                    "ost_dockq_ave": None,
+                    "ost_tm_score": None,
+                }
                 row: dict[str, Any] = {
                     "label": entry.label,
                     "group": entry.group,
@@ -512,8 +519,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "reference_cif": str(entry.reference_cif),
                 }
                 entry_rows.append(row)
-                all_rows.append(row)
-            summaries.append(summarize_label_rows(entry_rows))
+                if ost_parts is not None:
+                    ost_tasks.append((row, cif_path, entry.reference_cif, sub_dir))
+            entry_rows_by_entry.append(entry_rows)
+
+        if ost_parts is not None and ost_tasks:
+            if args.ost_workers == 1:
+                results = [run_ost_cli(ost_parts, cif_path, ref_cif, sub_dir) for _, cif_path, ref_cif, sub_dir in ost_tasks]
+            else:
+                with ThreadPoolExecutor(max_workers=args.ost_workers) as pool:
+                    futs = [
+                        pool.submit(run_ost_cli, ost_parts, cif_path, ref_cif, sub_dir)
+                        for _, cif_path, ref_cif, sub_dir in ost_tasks
+                    ]
+                    results = [fut.result() for fut in futs]
+            for (target_row, _, _, _), ost_metrics in zip(ost_tasks, results, strict=True):
+                target_row.update({k: ost_metrics[k] for k in CSV_COLUMNS if k in ost_metrics})
+
+    all_rows = [row for entry_rows in entry_rows_by_entry for row in entry_rows]
+    summaries = [summarize_label_rows(entry_rows) for entry_rows in entry_rows_by_entry]
 
     tool_meta = {
         "usalign": usalign_exe,
@@ -521,6 +545,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "dockq_n_cpu": args.dockq_n_cpu,
         "monlib": str(args.monlib) if args.monlib is not None else None,
         "ost_cmd": args.ost_cmd,
+        "ost_workers": args.ost_workers if ost_parts is not None else None,
         "all_samples": bool(args.all_samples),
         "dockq_pass_threshold": DOCKQ_PASS_THRESHOLD,
     }

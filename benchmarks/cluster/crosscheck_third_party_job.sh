@@ -101,6 +101,10 @@ fi
 
 if [[ -n "$OST_CMD" ]]; then
   ARGS+=(--ost-cmd "$OST_CMD")
+  CROSSCHECK_OST_WORKERS="${CROSSCHECK_OST_WORKERS:-${SLURM_CPUS_PER_TASK:-1}}"
+  if (( CROSSCHECK_OST_WORKERS > 1 )); then
+    ARGS+=(--ost-workers "$CROSSCHECK_OST_WORKERS")
+  fi
 elif [[ "${CROSSCHECK_USE_OST:-0}" == "1" ]]; then
   echo "ERROR: CROSSCHECK_USE_OST=1 requested but no ost binary or runnable OpenStructure image was found" >&2
   exit 3

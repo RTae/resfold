@@ -95,6 +95,7 @@ def _write_fake_ost(path: Path, *, fail: bool = False) -> Path:
         body = (
             "#!" + sys.executable + "\n"
             "import json, pathlib, sys\n"
+            "assert '--fault-tolerant' in sys.argv and '--bb-lddt' in sys.argv\n"
             "out_idx = sys.argv.index('-o') + 1\n"
             "payload = {'result': {'m': {'r': {'lddt': 0.88, 'bb_lddt': 0.90, 'qs_global': 0.82, "
             "'qs_best': 0.85, 'dockq_wave': 0.79, 'dockq_ave': 0.77, 'tm_score': 0.91}}}}\n"
@@ -274,6 +275,8 @@ def test_fail_loud_on_missing_or_failing_clis(tmp_path: Path) -> None:
         ct.main(["--entry", f"m:{sroot}:{ref}", "--usalign", str(usa), "--ost-cmd", str(bad_ost), "--out-dir", str(tmp_path / "o3")])
     with pytest.raises(ValueError, match="--dockq-n-cpu must be >= 1"):
         ct.main(["--entry", f"m:{sroot}:{ref}", "--usalign", str(usa), "--dockq-n-cpu", "0", "--out-dir", str(tmp_path / "o4")])
+    with pytest.raises(ValueError, match="--ost-workers must be >= 1"):
+        ct.main(["--entry", f"m:{sroot}:{ref}", "--usalign", str(usa), "--ost-workers", "0", "--out-dir", str(tmp_path / "o5")])
 
 
 def test_end_to_end_main_with_mocked_clis_and_monlib_verify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -316,6 +319,8 @@ def test_end_to_end_main_with_mocked_clis_and_monlib_verify(tmp_path: Path, monk
             str(monlib),
             "--ost-cmd",
             str(ost),
+            "--ost-workers",
+            "2",
             "--out-dir",
             str(out_dir),
         ]
@@ -323,12 +328,14 @@ def test_end_to_end_main_with_mocked_clis_and_monlib_verify(tmp_path: Path, monk
     assert rc == 0
     summary = json.loads((out_dir / "crosscheck_summary.json").read_text(encoding="utf-8"))
     assert summary["tools"]["dockq_n_cpu"] == 4
+    assert summary["tools"]["ost_workers"] == 2
     assert len(summary["summaries"]) == 1
     entry = summary["summaries"][0]
     assert entry["top_sample"] == 1
     assert entry["metrics"]["dockq_global"] == {"top": 0.84, "median": 0.78, "min": 0.72, "max": 0.84, "n": 2}
     assert entry["metrics"]["dockq_pass_rate"] == {"top": 0.5, "median": 0.5, "min": 0.5, "max": 0.5, "n": 2}
     assert entry["metrics"]["ost_lddt"]["top"] == pytest.approx(0.88)
+    assert entry["metrics"]["ost_bb_lddt"]["top"] == pytest.approx(0.90)
     assert entry["metrics"]["ost_qs_global"]["top"] == pytest.approx(0.82)
     assert entry["clashes_top"] == 1 and entry["angle_outliers_max"] == 4
 
