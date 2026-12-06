@@ -500,7 +500,8 @@ def resfold_fold(
         diffusion_blocks=config.token_transformer_depth,
         diffusion_heads=config.token_transformer_heads,
     )
-    fast = cfg.fast_policy(dtype=torch.bfloat16, device=device, plan=plan)
+    # Hopper SM90 FP16-acc triangle attention implements AF3 conventions only; Boltz-2 uses _flash_cute.
+    fast = cfg.fast_policy(dtype=torch.bfloat16, device=device, plan=plan, allow_sm90_cute_fp16=False)
     policy = replace(fast, single_dtype=torch.float32)
     use_trimul_tiles = plan.trimul_tiles and policy.backend in ("triton", "cute")
     return _fold_body(

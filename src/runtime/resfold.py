@@ -290,6 +290,7 @@ class ResFoldConfig:
         dtype: torch.dtype = torch.bfloat16,
         device=None,
         plan: ResFoldMemoryPlan | None = None,
+        allow_sm90_cute_fp16: bool = True,
     ) -> FastPolicy:
         """Build the trunk/head :class:`FastPolicy` matching this configuration."""
         cute_preset: str | None = None
@@ -301,7 +302,8 @@ class ResFoldConfig:
                         "ResFold backend='cute' requires a CUDA SM90+ device (pass device='cuda' on H100/RTX PRO 6000)"
                     )
                 device = torch.device("cuda", torch.cuda.current_device())
-            cute_preset = self.check_cute_device(device)
+            detected_preset = self.check_cute_device(device)
+            cute_preset = detected_preset if allow_sm90_cute_fp16 else None
             kernel_backend = "cute"
         if plan is None:
             stream_logits = bool(self.stream_pair_logits)

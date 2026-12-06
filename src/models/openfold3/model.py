@@ -270,7 +270,8 @@ def resfold_fold(
     n = int(batch["token_mask"].shape[0])
     device = batch["token_mask"].device
     plan = cfg.resolve_plan(n, device, channels=config.c_z, diffusion_blocks=24, diffusion_heads=16)
-    policy = cfg.fast_policy(dtype=torch.bfloat16, device=device, plan=plan)
+    # Hopper SM90 FP16-acc triangle attention implements AF3 conventions only; OpenFold3 uses _flash_cute.
+    policy = cfg.fast_policy(dtype=torch.bfloat16, device=device, plan=plan, allow_sm90_cute_fp16=False)
     use_trimul_tiles = plan.trimul_tiles and policy.backend in ("triton", "cute")
     return _fold_body(
         params,

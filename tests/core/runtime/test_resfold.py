@@ -11,7 +11,9 @@ from src.models.af3 import OfficialAF3Config, PrecisionPolicy
 from src.models.af3 import model as af3_model
 from src.models.boltz2 import diffusion as boltz2_dm
 from src.models.boltz2 import model as boltz2_model
+from src.models.openfold3 import model as openfold3_model
 from src.models.openfold3.trunk import Draws as OF3Draws
+from src.runtime import resfold as resfold_mod
 from src.runtime.pair_stream import PairStream
 from src.runtime.resfold import BandStream, ResFoldConfig
 from src.runtime.residual_pair_stream import ResidualPairStream
@@ -69,6 +71,8 @@ def test_cute_device_check_and_fast_policy_mocked_capabilities(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (8, 9))
     with pytest.raises(RuntimeError, match="SM90"):
         cute_cfg.check_cute_device("cuda:0")
+    with pytest.raises(RuntimeError, match="SM90"):
+        cute_cfg.fast_policy(device="cuda:0", allow_sm90_cute_fp16=False)
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
     assert cute_cfg.check_cute_device("cuda:0") == CHAMPION_PRESET
@@ -78,6 +82,9 @@ def test_cute_device_check_and_fast_policy_mocked_capabilities(monkeypatch):
     assert policy.triangle_attention_cute == CHAMPION_PRESET
     assert policy.stream_pair_logits is True
     assert policy.trimul_tile_a_budget_gib == 12.0
+    no_fp16_policy = cute_cfg.fast_policy(device="cuda:0", plan=plan, allow_sm90_cute_fp16=False)
+    assert no_fp16_policy.backend == "cute"
+    assert no_fp16_policy.triangle_attention_cute is None
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 0))
     assert cute_cfg.check_cute_device("cuda:0") is None
@@ -347,3 +354,44 @@ def test_resfold_config_cute_device_check_and_policy_dispatch(monkeypatch):
     assert cfg.check_cute_device("cuda:0") is None
     p_sm120 = cfg.fast_policy(device="cuda:0")
     assert p_sm120.backend == "cute" and p_sm120.triangle_attention_cute is None
+
+
+def test_boltz2_and_openfold3_resfold_fold_clear_sm90_cute_fp16_preset(monkeypatch, random_af3_params):
+    cfg = ResFoldConfig(backend="cute", band_rows=16, trimul_band_rows=16)
+    monkeypatch.setattr(resfold_mod, "_check_cute_device", lambda dev: (9, 0))
+
+    captured: dict[str, object] = {}
+
+    def _capture_b2(*args, **kwargs):
+        captured["boltz2"] = kwargs["policy"]
+        return {}
+
+    def _capture_of3(*args, **kwargs):
+        captured["openfold3"] = kwargs["policy"]
+        return {}
+
+    class _CapturedAF3(Exception):
+        pass
+
+    def _capture_af3(self, *args, **kwargs):
+        captured["af3"] = kwargs["fast_policy"]
+        raise _CapturedAF3
+
+    monkeypatch.setattr(boltz2_model, "_fold_body", _capture_b2)
+    monkeypatch.setattr(openfold3_model, "_fold_body", _capture_of3)
+    monkeypatch.setattr(af3_model.Model, "__init__", _capture_af3)
+
+    boltz2_model.resfold_fold(
+        boltz2_small_params(), boltz2_tiny_batch(tokens=6), cfg, config=BOLTZ2_SMALL_CONFIG,
+    )
+    openfold3_model.resfold_fold(of3_reduced_params(blocks=2), of3_fold_batch(12, varied=False), cfg)
+    af3_batch, _ = synthetic_model_batch(seed=10)
+    with pytest.raises(_CapturedAF3):
+        af3_model.resfold_fold(random_af3_params, af3_batch, cfg, config=OfficialAF3Config(num_msa=4))
+
+    assert captured["boltz2"].backend == "cute"
+    assert captured["boltz2"].triangle_attention_cute is None
+    assert captured["openfold3"].backend == "cute"
+    assert captured["openfold3"].triangle_attention_cute is None
+    assert captured["af3"].backend == "cute"
+    assert captured["af3"].triangle_attention_cute == CHAMPION_PRESET
