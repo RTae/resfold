@@ -348,23 +348,34 @@ def _get_triton_kernels():
         bs_ptr = BS + batch * sbs_z + rn.to(tl.int64)
 
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for _ in range(0, NK):
-            a = tl.load(a_ptr, mask=rm_ok[:, None], other=0)
-            b = tl.load(b_ptr, mask=rn_ok[:, None], other=0)
-            dot_i32 = tl.dot(a, tl.trans(b), out_dtype=tl.int32)
-            a_ptr += BLOCK_K
-            b_ptr += BLOCK_K
-            for _s in tl.static_range(1, SUB_STEPS):
+        if SUB_STEPS == 1:
+            for _ in range(0, NK):
+                a = tl.load(a_ptr, mask=rm_ok[:, None], other=0)
+                b = tl.load(b_ptr, mask=rn_ok[:, None], other=0)
+                dot_i32 = tl.dot(a, tl.trans(b), out_dtype=tl.int32)
+                sa = tl.load(as_ptr, mask=rm_ok, other=0.0)
+                sb = tl.load(bs_ptr, mask=rn_ok, other=0.0)
+                acc += dot_i32.to(tl.float32) * (sa[:, None] * sb[None, :])
+                a_ptr += BLOCK_K
+                b_ptr += BLOCK_K
+                as_ptr += sas_k
+                bs_ptr += sbs_k
+        else:
+            dot_i32 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+            total_steps = NK * SUB_STEPS
+            for k_step in range(0, total_steps):
                 a = tl.load(a_ptr, mask=rm_ok[:, None], other=0)
                 b = tl.load(b_ptr, mask=rn_ok[:, None], other=0)
                 dot_i32 = tl.dot(a, tl.trans(b), dot_i32, out_dtype=tl.int32)
+                if (k_step & (SUB_STEPS - 1)) == (SUB_STEPS - 1):
+                    sa = tl.load(as_ptr, mask=rm_ok, other=0.0)
+                    sb = tl.load(bs_ptr, mask=rn_ok, other=0.0)
+                    acc += dot_i32.to(tl.float32) * (sa[:, None] * sb[None, :])
+                    dot_i32 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+                    as_ptr += sas_k
+                    bs_ptr += sbs_k
                 a_ptr += BLOCK_K
                 b_ptr += BLOCK_K
-            sa = tl.load(as_ptr, mask=rm_ok, other=0.0)
-            sb = tl.load(bs_ptr, mask=rn_ok, other=0.0)
-            acc += dot_i32.to(tl.float32) * (sa[:, None] * sb[None, :])
-            as_ptr += sas_k
-            bs_ptr += sbs_k
         o_ptr = OUT + batch * soz + rm[:, None].to(tl.int64) * som + rn[None, :].to(tl.int64)
         tl.store(o_ptr, acc.to(OUT.dtype.element_ty), mask=rm_ok[:, None] & rn_ok[None, :])
 
@@ -752,6 +763,8 @@ def gpu_contract_int8(
     nk = a_s.shape[0]
     cfg = DEFAULT_INT8_TILES[block_k] if tile is None else tile
     sub_steps = int(cfg.get("sub_steps", 1))
+    if sub_steps < 1 or (sub_steps & (sub_steps - 1)) != 0:
+        raise ValueError(f"sub_steps must be a positive power of 2, got {sub_steps}")
     expected_k = nk * int(cfg["block_k"]) * sub_steps
     if k_a != expected_k or bq.shape[2] != expected_k:
         raise ValueError(
