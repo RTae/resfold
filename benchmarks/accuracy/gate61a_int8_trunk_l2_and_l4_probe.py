@@ -746,7 +746,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         scale = tl.where(nz, tl.maximum(amax / 127.0, 1e-30), 1.0)
         q = tl.where(nz[:, None] & cmask[None, :], _round_even(vals / scale[:, None], 127.0), 0.0).to(tl.int8)
         tl.store(Q + rows[:, None].to(tl.int64) * sqr + cols[None, :].to(tl.int64), q, mask=rmask[:, None])
-        tl.store(S + rows.to(tl.int64) * ssr + pid_k * ssk, scale, mask=rmask)
+        tl.store(S + rows.to(tl.int64) * ssr + pid_k.to(tl.int64) * ssk, scale, mask=rmask)
 
     @triton.jit
     def _quant_row_int8_kernel(X, Q, S, NROWS, post_scale, D: tl.constexpr, BLOCK_M: tl.constexpr):
@@ -1126,8 +1126,8 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         b = (torch.randn((c_dim, n_len, n_len), generator=gen, device=device, dtype=torch.float32) * 0.2).to(torch.bfloat16).contiguous()
         idx_out = torch.randint(0, band_m, (c_dim, 4), generator=gen, device=device)
         idx_k = torch.randint(0, n_len, (c_dim, 4), generator=gen, device=device)
-        a.scatter_(1, idx_out[:, :, None].expand(c_dim, 4, n_len), a.abs().amax() * 6.0)
-        b.scatter_(2, idx_k[:, None, :].expand(c_dim, n_len, 4), b.abs().amax() * 6.0)
+        a.scatter_(1, idx_out[:, :, None].expand(c_dim, 4, n_len), float(a.abs().amax().item()) * 6.0)
+        b.scatter_(2, idx_k[:, None, :].expand(c_dim, n_len, 4), float(b.abs().amax().item()) * 6.0)
 
         b_t = b.transpose(1, 2)
         ref_fp32 = torch.empty((c_dim, band_m, n_len), device=device, dtype=torch.float32)
@@ -1409,6 +1409,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry:
         payload = _run_dry(device, seed=args.seed)
     else:
+        l4_data = None
+        if not args.skip_l4 and device.type == "cuda":
+            l4_data = run_l4_benchmarks(device, repeats=args.l4_repeats, seed=args.seed)
+            print("completed level4 benchmarks", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
         results: dict[str, Any] = {}
         if not args.l4_only:
             models = [m.strip() for m in args.models.split(",") if m.strip()]
@@ -1427,9 +1433,6 @@ def main(argv: list[str] | None = None) -> int:
                     c_chunk=args.c_chunk,
                     seed=args.seed,
                 )
-        l4_data = None
-        if not args.skip_l4 and device.type == "cuda":
-            l4_data = run_l4_benchmarks(device, repeats=args.l4_repeats, seed=args.seed)
         payload = {
             "gate": "gate61a",
             "mode": "real",
