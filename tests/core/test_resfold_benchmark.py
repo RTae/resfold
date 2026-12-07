@@ -746,3 +746,126 @@ def test_cpu_seeded_rng_draws_deterministic_across_all_models(monkeypatch):
     rows1 = of3_trunk.msa_rows(msa_mask, 2, of3_trunk.Draws(generator=bench._cpu_generator(19)))
     rows2 = of3_trunk.msa_rows(msa_mask, 2, of3_trunk.Draws(generator=bench._cpu_generator(19)))
     assert torch.equal(rows1, rows2) and rows1.device == msa_mask.device
+
+
+def test_write_predicted_structures_nucleic_and_nonpolymer_metadata(tmp_path):
+    """Preserve RNA/DNA/protein residue IDs via fold_input or tensor fallback, and mark UNK as HETATM."""
+
+    def _read_cols(cif_path: Path):
+        cols, rows = score_structures.atom_site(score_structures.read_text(cif_path))
+        return (
+            [r[cols.index("group_PDB")] for r in rows],
+            [r[cols.index("label_comp_id")] for r in rows],
+            [r[cols.index("label_asym_id")] for r in rows],
+        )
+
+    # 1. Mixed protein + rna + dna fold_input.json expansion.
+    mixed_input = tmp_path / "fold_input_mixed.json"
+    mixed_input.write_text(
+        json.dumps({
+            "dialect": "alphafold3",
+            "version": 4,
+            "modelSeeds": [1],
+            "sequences": [
+                {"protein": {"id": "A", "sequence": "AC"}},
+                {"rna": {"id": "B", "sequence": "AGCU"}},
+                {"dna": {"id": "C", "sequence": "AGCT"}},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    n_mix = 10
+    mix_mask = torch.zeros((n_mix, 24), dtype=torch.bool)
+    mix_mask[:, 0] = True
+    mix_chars = torch.zeros((n_mix, 24, 4), dtype=torch.int64)
+    mix_chars[:, 0, 0] = ord("C") - 32
+    mix_elem = torch.zeros((n_mix, 24), dtype=torch.int64)
+    mix_elem[:, 0] = 6
+    mix_batch = {
+        "pred_dense_atom_mask": mix_mask,
+        "ref_atom_name_chars": mix_chars,
+        "ref_element": mix_elem,
+        "asym_id": torch.tensor([1, 1, 2, 2, 2, 2, 3, 3, 3, 3], dtype=torch.int64),
+        "entity_id": torch.tensor([1, 1, 2, 2, 2, 2, 3, 3, 3, 3], dtype=torch.int64),
+        "residue_index": torch.tensor([1, 2, 1, 2, 3, 4, 1, 2, 3, 4], dtype=torch.int64),
+        "aatype": torch.zeros(n_mix, dtype=torch.int64),
+    }
+    mix_out = {"diffusion_samples": {"atom_positions": torch.zeros((1, n_mix, 24, 3), dtype=torch.float32)}}
+    mix_info = bench.write_predicted_structures(
+        model_name="af3",
+        case_name="mixed_input",
+        seed=1,
+        batch=mix_batch,
+        out=mix_out,
+        structures_dir=tmp_path / "structures_mixed",
+        fold_input_path=mixed_input,
+    )
+    mix_groups, mix_comps, mix_asyms = _read_cols(Path(mix_info["sample_cifs"][0]))
+    assert mix_comps == ["ALA", "CYS", "A", "G", "C", "U", "DA", "DG", "DC", "DT"]
+    assert mix_asyms == ["A", "A", "B", "B", "B", "B", "C", "C", "C", "C"]
+    assert all(g == "ATOM" for g in mix_groups)
+
+    # 2. AF3 tensor fallback without fold_input.json.
+    af3_aa = [0, 22, 23, 24, 25, 26, 27, 28, 29, 20]
+    af3_n = len(af3_aa)
+    af3_mask = torch.zeros((af3_n, 24), dtype=torch.bool)
+    af3_mask[:, 0] = True
+    af3_chars = torch.zeros((af3_n, 24, 4), dtype=torch.int64)
+    af3_chars[:, 0, 0] = ord("C") - 32
+    af3_elem = torch.zeros((af3_n, 24), dtype=torch.int64)
+    af3_elem[:, 0] = 6
+    af3_batch = {
+        "pred_dense_atom_mask": af3_mask,
+        "ref_atom_name_chars": af3_chars,
+        "ref_element": af3_elem,
+        "asym_id": torch.ones(af3_n, dtype=torch.int64),
+        "entity_id": torch.ones(af3_n, dtype=torch.int64),
+        "residue_index": torch.arange(1, af3_n + 1, dtype=torch.int64),
+        "aatype": torch.tensor(af3_aa, dtype=torch.int64),
+    }
+    af3_out = {"diffusion_samples": {"atom_positions": torch.zeros((1, af3_n, 24, 3), dtype=torch.float32)}}
+    af3_info = bench.write_predicted_structures(
+        model_name="af3",
+        case_name="af3_fallback",
+        seed=1,
+        batch=af3_batch,
+        out=af3_out,
+        structures_dir=tmp_path / "structures_af3",
+    )
+    af3_groups, af3_comps, _ = _read_cols(Path(af3_info["sample_cifs"][0]))
+    assert af3_comps == ["ALA", "A", "G", "C", "U", "DA", "DG", "DC", "DT", "UNK"]
+    assert af3_groups == ["ATOM"] * 9 + ["HETATM"]
+
+    # 3. OpenFold3 tensor fallback without fold_input.json.
+    of3_idx = [0, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 20]
+    of3_n = len(of3_idx)
+    of3_chars = torch.zeros((of3_n, 4, 64), dtype=torch.float32)
+    of3_chars[:, 0, ord("C") - 32] = 1.0
+    of3_elem = torch.zeros((of3_n, 119), dtype=torch.float32)
+    of3_elem[:, 5] = 1.0
+    of3_restype = torch.zeros((of3_n, 32), dtype=torch.float32)
+    for row_i, r_idx in enumerate(of3_idx):
+        of3_restype[row_i, r_idx] = 1.0
+    of3_batch = {
+        "atom_mask": torch.ones(of3_n, dtype=torch.bool),
+        "atom_to_token_index": torch.arange(of3_n, dtype=torch.int64),
+        "ref_atom_name_chars": of3_chars,
+        "ref_element": of3_elem,
+        "asym_id": torch.ones(of3_n, dtype=torch.int64),
+        "entity_id": torch.ones(of3_n, dtype=torch.int64),
+        "residue_index": torch.arange(1, of3_n + 1, dtype=torch.int64),
+        "restype": of3_restype,
+        "token_mask": torch.ones(of3_n, dtype=torch.bool),
+    }
+    of3_out = {"atom_positions_predicted": torch.zeros((1, of3_n, 3), dtype=torch.float32)}
+    of3_info = bench.write_predicted_structures(
+        model_name="openfold3",
+        case_name="of3_fallback",
+        seed=1,
+        batch=of3_batch,
+        out=of3_out,
+        structures_dir=tmp_path / "structures_of3",
+    )
+    of3_groups, of3_comps, _ = _read_cols(Path(of3_info["sample_cifs"][0]))
+    assert of3_comps == ["ALA", "A", "G", "C", "U", "N", "DA", "DG", "DC", "DT", "DN", "UNK"]
+    assert of3_groups == ["ATOM"] * 11 + ["HETATM"]

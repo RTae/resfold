@@ -161,26 +161,120 @@ def run(request, params32, reference_dir):
 # ------------------------------------------------------------------ reference: the whole forward
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(not (importlib.util.find_spec("triton") and torch.cuda.is_available()), reason="needs a GPU")
-@pytest.mark.parametrize("kind", KINDS)
-def test_fused_trunk_model_matches_official(kind, params32, reference_dir):
-    """The fused Triton stacks in float32, in bands with tail bands, against the whole official forward."""
+def _cute_available() -> bool:
+    return bool(
+        torch.cuda.is_available()
+        and importlib.util.find_spec("triton") is not None
+        and importlib.util.find_spec("cutlass") is not None
+        and torch.cuda.get_device_capability() >= (9, 0)
+    )
+
+
+def _assert_fused_trunk_model_matches_official(kind, params32, reference_dir, *, backend: str, log_prefix: str):
     ref = _load(reference_dir, f"{kind}_model")
     batch = {k: v.to("cuda") for k, v in batch_from_arrays(_load(reference_dir, f"{kind}_batch")).items()}
-    policy = FastPolicy(backend="triton", dtype=torch.float32, band_rows=24, trimul_band_rows=16)
+    policy = FastPolicy(backend=backend, dtype=torch.float32, band_rows=24, trimul_band_rows=16)
     model = Model(params32.to(device="cuda"), OfficialAF3Config(num_msa=int(ref["num_msa"])), fast_policy=policy)
-    out = model(batch, num_recycles=int(ref["num_recycles"]), msa_gumbel=torch.from_numpy(ref["draw_shuffle_gumbel"]),
-                sampling={"draws": _draws(ref)}, return_embeddings=True, return_distogram=True)
+    sampling = {"draws": _draws(ref)} if backend == "triton" else {"draws": _draws(ref), "attention_backend": backend}
+    out = model(
+        batch,
+        num_recycles=int(ref["num_recycles"]),
+        msa_gumbel=torch.from_numpy(ref["draw_shuffle_gumbel"]),
+        sampling=sampling,
+        return_embeddings=True,
+        return_distogram=True,
+    )
     flat = {k: v.cpu() for k, v in flatten(out).items()}
     valid = torch.nonzero(batch["seq_mask"]).squeeze(-1).cpu()
     failures = []
     for key in LAYOUT:
         rel = per_vector(key, flat[key], ref[f"out_{key}"], valid)
-        print(f"PARITY fused-model/{kind}/{key} per_vector_rel={rel:.3e} limit={LIMIT:.0e}")
+        print(f"PARITY {log_prefix}/{kind}/{key} per_vector_rel={rel:.3e} limit={LIMIT:.0e}")
         if rel > LIMIT:
             failures.append(f"{key}: {rel:.3e}")
     assert not failures, f"{kind}: above {LIMIT:.0e}: {failures}"
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not (importlib.util.find_spec("triton") and torch.cuda.is_available()), reason="needs a GPU")
+@pytest.mark.parametrize("kind", KINDS)
+def test_fused_trunk_model_matches_official(kind, params32, reference_dir):
+    """The fused Triton stacks in float32, in bands with tail bands, against the whole official forward."""
+    _assert_fused_trunk_model_matches_official(
+        kind, params32, reference_dir, backend="triton", log_prefix="fused-model"
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not _cute_available(), reason="needs SM90+ CUDA, Triton, and CuTe DSL")
+@pytest.mark.parametrize("kind", KINDS)
+def test_fused_cute_trunk_model_matches_official(kind, params32, reference_dir):
+    """The fused CuTe stacks in float32, in bands with tail bands, against the whole official forward."""
+    _assert_fused_trunk_model_matches_official(
+        kind, params32, reference_dir, backend="cute", log_prefix="fused-cute-model"
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not _cute_available(), reason="needs SM90+ CUDA, Triton, and CuTe DSL")
+@pytest.mark.parametrize("kind", KINDS)
+def test_bf16_offload_cute_matches_triton(kind, official_params, reference_dir):
+    """The BF16 whole-offload CuTe path agrees with Triton on embeddings, coordinates, and confidence scores."""
+    ref = _load(reference_dir, f"{kind}_model")
+    batch = {k: v.to("cuda") for k, v in batch_from_arrays(_load(reference_dir, f"{kind}_batch")).items()}
+    params_gpu = official_params.to(device="cuda")
+    cfg = OfficialAF3Config(num_msa=int(ref["num_msa"]))
+    gumbel = torch.from_numpy(ref["draw_shuffle_gumbel"])
+    num_recycles = int(ref["num_recycles"])
+    valid = torch.nonzero(batch["seq_mask"]).squeeze(-1).cpu()
+    compare_keys = (
+        "pair_embeddings",
+        "single_embeddings",
+        "atom_positions",
+        "predicted_lddt",
+        "ptm",
+        "iptm",
+        "ranking_confidence",
+    )
+    results = {}
+    for bk in ("triton", "cute"):
+        policy = FastPolicy(backend=bk, dtype=torch.bfloat16, band_rows=64, trimul_band_rows=256)
+        model = Model(
+            params_gpu,
+            cfg,
+            PrecisionPolicy("official"),
+            fast_policy=policy,
+            offload_whole_trunk=True,
+            offload_whole_chained=True,
+        )
+        sampling = {
+            "draws": _draws(ref),
+            "attention_backend": bk,
+            "token_bias_projection": "triton",
+            "band_rows": 64,
+            "offload_whole": True,
+            "cache_dtype": torch.bfloat16,
+        }
+        out = model(
+            batch,
+            num_recycles=num_recycles,
+            msa_gumbel=gumbel,
+            sampling=sampling,
+            return_embeddings=True,
+            return_distogram=False,
+        )
+        results[bk] = {
+            key: (out["diffusion_samples"]["atom_positions"] if key == "atom_positions" else out[key]).cpu()
+            for key in compare_keys
+        }
+    failures = []
+    limit = 2e-2
+    for key in compare_keys:
+        rel = per_vector(key, results["cute"][key], results["triton"][key], valid)
+        print(f"PARITY bf16-cute-vs-triton/{kind}/{key} per_vector_rel={rel:.3e} limit={limit:.0e}")
+        if rel > limit:
+            failures.append(f"{key}: {rel:.3e}")
+    assert not failures, f"{kind}: bf16 cute vs triton above {limit:.0e}: {failures}"
 
 
 def test_model_matches_official(run):

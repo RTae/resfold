@@ -34,6 +34,21 @@ needs_cuda = pytest.mark.skipif(
 )
 
 
+def _cute_available() -> bool:
+    return bool(
+        torch.cuda.is_available()
+        and importlib.util.find_spec("triton") is not None
+        and importlib.util.find_spec("cutlass") is not None
+        and torch.cuda.get_device_capability() >= (9, 0)
+    )
+
+
+needs_cute = pytest.mark.skipif(
+    not _cute_available(),
+    reason="needs SM90+ CUDA, Triton, and CuTe DSL",
+)
+
+
 def _rel_rmse(got: torch.Tensor, want: torch.Tensor) -> float:
     diff = (got.float() - want.float()).pow(2).sum().sqrt()
     denom = want.float().pow(2).sum().sqrt().clamp_min(1e-12)
@@ -584,3 +599,37 @@ def test_host_grid_fp32_cast_exports_match_dense_and_support_cuda():
             torch.testing.assert_close(g2.to_dense(), stream.whole().cpu().float())
         finally:
             g2.close()
+
+
+@pytest.mark.cuda
+@needs_cute
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_residual_pair_stream_cute_matches_triton_and_torch_on_cuda(fmt):
+    """CuTe residual stream read/update matches Triton and PyTorch reference across tail bands on SM90+ CUDA."""
+    n, band = 37, 16
+    num_bands = len(band_bounds(n, band))
+    z = torch.randn(n, n, 128, dtype=torch.bfloat16, device="cuda", generator=torch.Generator("cuda").manual_seed(73))
+    want = z.float().clone()
+    for start, stop in band_bounds(n, band):
+        want[start:stop] += 0.25 + 0.01 * start
+    for start, stop in band_bounds(n, band):
+        want[:, start:stop] -= 0.125 + 0.005 * start
+
+    read_outs: dict[str, torch.Tensor] = {}
+    wholes: dict[str, torch.Tensor] = {}
+    expected_hi_bands = num_bands if fmt == "mxfp8_i4lo" else 0
+    for backend in ("cute", "triton", "torch"):
+        with ResidualPairStream(n, "cuda", band, fmt=fmt, backend=backend, prefetch_depth=1) as stream:
+            stream.initialize_from_tensor(z)
+            read_outs[backend] = torch.cat([b.clone() for _, _, b in stream.read(exact=False)], dim=0)
+            assert stream.gpu_hi_only_read_bands == expected_hi_bands
+            for start, _, b in stream.update("rows"):
+                b.add_(0.25 + 0.01 * start)
+            for start, _, b in stream.update("columns"):
+                b.sub_(0.125 + 0.005 * start)
+            wholes[backend] = stream.whole().clone()
+
+    assert _rel_rmse(read_outs["cute"], read_outs["triton"]) < 1e-3
+    assert _rel_rmse(wholes["cute"], wholes["triton"]) < 1e-3
+    assert _rel_rmse(wholes["cute"], wholes["torch"]) < 1e-3
+    assert _rel_rmse(wholes["cute"], want) < TIGHT_RMSE[fmt]

@@ -88,6 +88,19 @@ STD_AA3_LIST = (
     "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
     "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
 )
+RNA1_TO_COMP = {"A": "A", "G": "G", "C": "C", "U": "U", "N": "N"}
+DNA1_TO_COMP = {"A": "DA", "G": "DG", "C": "DC", "T": "DT", "N": "DN"}
+STD_POLYMER_COMPS = frozenset((*STD_AA3_LIST, "A", "G", "C", "U", "N", "DA", "DG", "DC", "DT", "DN"))
+# AF3 token order: 0..19 AA, 20=protein UNK, 21=gap/other UNK, 22..25 RNA (A,G,C,U), 26..29 DNA (DA,DG,DC,DT)
+# (src/models/af3/templates.py:60-68).
+AF3_AATYPE_TO_COMP = {i: aa for i, aa in enumerate(STD_AA3_LIST)} | {
+    22: "A", 23: "G", 24: "C", 25: "U", 26: "DA", 27: "DG", 28: "DC", 29: "DT",
+}
+# OpenFold3 token order: 0..19 AA, 21..25 RNA (A,G,C,U,N), 26..30 DNA (DA,DG,DC,DT,DN)
+# (src/models/openfold3/heads.py:42-43).
+OF3_RESTYPE_TO_COMP = {i: aa for i, aa in enumerate(STD_AA3_LIST)} | {
+    21: "A", 22: "G", 23: "C", 24: "U", 25: "N", 26: "DA", 27: "DG", 28: "DC", 29: "DT", 30: "DN",
+}
 ATOMIC_SYMBOLS = {
     1: "H", 6: "C", 7: "N", 8: "O", 9: "F", 11: "NA", 12: "MG", 15: "P",
     16: "S", 17: "CL", 19: "K", 20: "CA", 25: "MN", 26: "FE", 29: "CU",
@@ -539,17 +552,24 @@ def _expand_fold_input_tokens(fold_input_path: Path | None) -> list[tuple[str, s
     if fold_input_path is None or not fold_input_path.is_file():
         return None
     doc = json.loads(fold_input_path.read_text(encoding="utf-8"))
+    polymer_maps = {
+        "protein": AA1_TO_AA3,
+        "rna": RNA1_TO_COMP,
+        "dna": DNA1_TO_COMP,
+    }
     rows: list[tuple[str, str, str, str]] = []
     for ent_idx, entry in enumerate(doc.get("sequences") or [], start=1):
-        if "protein" not in entry:
-            return None  # only pure-protein direct mapping uses this fast path; else fall back to batch tensors
-        prot = entry["protein"]
-        ids = prot["id"] if isinstance(prot["id"], list) else [prot["id"]]
-        seq = str(prot["sequence"])
+        kind = next((k for k in polymer_maps if k in entry), None)
+        if kind is None:
+            return None  # non-polymer entries (e.g. ligand) atomize across tokens; fall back to batch tensors
+        polymer = entry[kind]
+        ids = polymer["id"] if isinstance(polymer["id"], list) else [polymer["id"]]
+        seq = str(polymer["sequence"])
+        comp_map = polymer_maps[kind]
         ent_str = str(ent_idx)
         for cid in ids:
-            for pos, aa1 in enumerate(seq, start=1):
-                rows.append((str(cid), ent_str, str(pos), AA1_TO_AA3.get(aa1.upper(), "UNK")))
+            for pos, base1 in enumerate(seq, start=1):
+                rows.append((str(cid), ent_str, str(pos), comp_map.get(base1.upper(), "UNK")))
     return rows or None
 
 
@@ -604,7 +624,7 @@ def _extract_model_structure_payload(
         ent_tok = batch["entity_id"].detach().cpu().numpy().astype(np.int64)
         res_tok = batch["residue_index"].detach().cpu().numpy().astype(np.int64)
         aa_tok = batch["aatype"].detach().cpu().numpy().astype(np.int64)
-        comp_tok = [STD_AA3_LIST[i] if 0 <= int(i) < 20 else "UNK" for i in aa_tok]
+        comp_tok = [AF3_AATYPE_TO_COMP.get(int(i), "UNK") for i in aa_tok]
         valid_tok_mask = (
             batch["seq_mask"].detach().cpu().numpy().astype(bool).reshape(-1)
             if "seq_mask" in batch
@@ -668,7 +688,7 @@ def _extract_model_structure_payload(
         ent_tok = batch["entity_id"].detach().cpu().numpy().astype(np.int64)
         res_tok = batch["residue_index"].detach().cpu().numpy().astype(np.int64)
         aa_tok = batch["restype"].detach().cpu().numpy().argmax(-1).astype(np.int64)
-        comp_tok = [STD_AA3_LIST[i] if 0 <= int(i) < 20 else "UNK" for i in aa_tok]
+        comp_tok = [OF3_RESTYPE_TO_COMP.get(int(i), "UNK") for i in aa_tok]
         valid_tok_mask = (
             batch["token_mask"].detach().cpu().numpy().astype(bool).reshape(-1)
             if "token_mask" in batch
@@ -840,8 +860,9 @@ def write_predicted_structures(
         for a_i in range(n_atoms):
             asym, ent, seq_s, comp = tok_meta[int(tok_idx[a_i])]
             qname = _quote_cif(atom_names[a_i])
+            group_pdb = "ATOM" if comp in STD_POLYMER_COMPS else "HETATM"
             lines.append(
-                f"ATOM {a_i + 1} {atom_elems[a_i]} {qname} . {comp} {asym} {ent} {seq_s} ? "
+                f"{group_pdb} {a_i + 1} {atom_elems[a_i]} {qname} . {comp} {asym} {ent} {seq_s} ? "
                 f"{float(xyz[a_i, 0]):.6f} {float(xyz[a_i, 1]):.6f} {float(xyz[a_i, 2]):.6f} "
                 f"1.00 {float(plddt[a_i]):.2f} {seq_s} {comp} {asym} {qname} 1"
             )
