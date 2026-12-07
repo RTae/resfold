@@ -718,6 +718,8 @@ def gpu_flash_attention_int8_qk(
     """Quantize strided ``q`` and ``k`` into INT8 and execute grouped INT8 QK FlashAttention."""
     b, h, tq, d = q.shape
     tk = k.shape[2]
+    if bias is not None:
+        bias = bias.expand(b, h, tq, tk)
     if rows > 1 and bias is not None and bias.shape[0] > 1 and bias.stride(0) != 0:
         raise ValueError("rows > 1 requires shared bias with stride(0) == 0")
     if out is None:
@@ -1120,6 +1122,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
     from src.kernels._trimul_triton import contract as triton_bf16_contract
 
     prechecks = _run_cuda_prechecks(device, seed=seed)
+    print("[gate61b-l4] prechecks passed", flush=True)
     torch.cuda.empty_cache()
 
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -1207,6 +1210,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         return tile_results
 
     contraction_tiles = {f"n{n_len}": _bench_contraction_tiles(n_len) for n_len in (2048, 4096)}
+    print("[gate61b-l4] contraction_tiles done", flush=True)
 
     def _bench_full_trimul_op(n_len: int) -> dict[str, Any]:
         c_dim, band_m = 128, 256
@@ -1302,6 +1306,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
     for n_len in (2048, 4096):
         trimul_full_ops[f"n{n_len}"] = _bench_full_trimul_op(n_len)
         torch.cuda.empty_cache()
+    print("[gate61b-l4] trimul_full_ops done", flush=True)
 
     def _bench_triattn(n_len: int) -> dict[str, Any]:
         b_rows, heads, d_head = 64, 4, 32
@@ -1390,6 +1395,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         if n_len == 2048:
             triattn_bench["n2048"].update(_bench_triattn_full_op(2048))
             torch.cuda.empty_cache()
+    print("[gate61b-l4] triattn_flash done", flush=True)
     return {
         "device_name": torch.cuda.get_device_name(device),
         "prechecks": prechecks,
