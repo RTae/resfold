@@ -197,6 +197,27 @@ def _projected(p: ParamScope, x, depth: int):
     return torch.cat([_linear(p, f"{i}.1", _ln(p, f"{i}.0", x)) for i in range(depth)], dim=-1)
 
 
+def _center_packed_bias_rows(
+    layer_band: torch.Tensor,
+    valid_mask: torch.Tensor | None,
+    *,
+    has_valid: bool = True,
+) -> torch.Tensor:
+    """Center each row of ``layer_band [H, R, N]`` by its valid midpoint (softmax-invariant, helps INT4 scale)."""
+    if layer_band.numel() == 0 or not has_valid:
+        return layer_band
+    if valid_mask is None:
+        hi = layer_band.amax(dim=-1, keepdim=True)
+        lo = layer_band.amin(dim=-1, keepdim=True)
+    else:
+        hi = layer_band.masked_fill(~valid_mask, float("-inf")).amax(dim=-1, keepdim=True)
+        lo = layer_band.masked_fill(~valid_mask, float("inf")).amin(dim=-1, keepdim=True)
+    center = 0.5 * (hi + lo)
+    center = torch.where(center.isfinite(), center, torch.zeros_like(center))
+    layer_band.sub_(center)
+    return layer_band
+
+
 @torch.no_grad()
 def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding, feats, *, mode: str = "store",
                            backend: str = "torch", config: Boltz2Config = Boltz2Config(),
@@ -230,6 +251,8 @@ def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding,
     n = bands.size(z_trunk)
     writer: PackedLogitWriter | None = None
     valid_k: torch.Tensor | None = None
+    has_valid_k = False
+    center_valid_mask: torch.Tensor | None = None
     if packed_cache is not None:
         if packed_cache not in PACKED_LOGIT_FORMATS:
             raise ValueError(f"packed_cache must be one of {PACKED_LOGIT_FORMATS}, got {packed_cache!r}")
@@ -245,6 +268,8 @@ def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding,
             raise ValueError(f"packed_cache={packed_cache!r} needs band_rows to be a multiple of {PACKED_BIAS_TILE} "
                              f"(or >= N={n}), got {writer_band_rows}")
         valid_k = feats["token_pad_mask"][0].to(device=s_trunk.device, dtype=torch.bool)
+        has_valid_k = bool(valid_k.any())
+        center_valid_mask = None if bool(valid_k.all()) else valid_k.view(1, 1, -1)
         writer = PackedLogitWriter(
             fold.num_layers, heads, n, packed_cache, s_trunk.device,
             band_rows=writer_band_rows, host_bases=packed_host_bases,
@@ -271,6 +296,7 @@ def diffusion_conditioning(params, s_trunk, z_trunk, relative_position_encoding,
             for layer in range(fold.num_layers):
                 cols = slice(layer * heads, (layer + 1) * heads)
                 layer_band = attention_ops.project_pair_bias(norm, fold.projection[:, cols], backend=backend)
+                _center_packed_bias_rows(layer_band, center_valid_mask, has_valid=has_valid_k)
                 writer.write_band(layer, start, layer_band, valid_k=valid_k, backend=backend)
                 del layer_band
             return z

@@ -134,3 +134,41 @@ def test_the_sampler_matches_native_with_the_replayed_draws(case, boltz2_params,
     coords = dm.sample(denoiser, feats["atom_pad_mask"].float(), num_steps=STEPS, multiplicity=SAMPLES,
                        draws=dm.SamplerDraws(draws))
     check(f"{case}/sample/coords", coords, dump["sample/coords"], rtol=STACK_LIMIT, per_vector=STACK_LIMIT)
+
+
+def test_center_packed_bias_rows_preserves_softmax_and_improves_int4_accuracy():
+    from src.kernels.flash_attention import reference_attention
+    from src.kernels.packed_bias_attention import pack_int4_bias, unpack_int4_bias
+
+    g = torch.Generator().manual_seed(29)
+    h, n, d = 4, 48, 32
+    q = torch.randn((1, h, n, d), generator=g)
+    k = torch.randn((1, h, n, d), generator=g)
+    v = torch.randn((1, h, n, d), generator=g)
+    base_bias = torch.randn((h, n, n), generator=g) * 1.5 - 18.0
+    base_bias[..., :6] -= 2.0
+
+    # 1. All-valid exact softmax invariance (valid_mask=None).
+    centered_all = dm._center_packed_bias_rows(base_bias.clone(), None, has_valid=True)
+    ref_out = reference_attention(q, k, v, bias=base_bias[None], mask_mode="additive")
+    ctr_out = reference_attention(q, k, v, bias=centered_all[None], mask_mode="additive")
+    torch.testing.assert_close(ctr_out, ref_out, atol=1e-5, rtol=1e-5)
+
+    # 2. Padded key mask preserves valid softmax and avoids empty-mask corruption.
+    valid_k = torch.arange(n) < 40
+    shifted = base_bias.clone()
+    shifted[:, :, ~valid_k] = -1e4
+    centered_masked = dm._center_packed_bias_rows(shifted.clone(), valid_k.view(1, 1, -1), has_valid=True)
+    ref_masked = reference_attention(q, k, v, bias=shifted[None], key_mask=valid_k[None], mask_mode="additive")
+    ctr_masked = reference_attention(q, k, v, bias=centered_masked[None], key_mask=valid_k[None], mask_mode="additive")
+    torch.testing.assert_close(ctr_masked, ref_masked, atol=1e-5, rtol=1e-5)
+
+    noop = dm._center_packed_bias_rows(base_bias.clone(), valid_k.view(1, 1, -1), has_valid=False)
+    assert torch.equal(noop, base_bias)
+
+    # 3. Centered DC-shifted bias produces strictly more accurate INT4-quantized attention than uncentered.
+    raw_i4 = unpack_int4_bias(pack_int4_bias(base_bias, valid_k=valid_k, backend="torch"))
+    ctr_i4 = unpack_int4_bias(pack_int4_bias(centered_all, valid_k=valid_k, backend="torch"))
+    err_raw = (reference_attention(q, k, v, bias=raw_i4[None], key_mask=valid_k[None], mask_mode="additive") - ref_masked).abs().max()
+    err_ctr = (reference_attention(q, k, v, bias=ctr_i4[None], key_mask=valid_k[None], mask_mode="additive") - ref_masked).abs().max()
+    assert float(err_ctr) < float(err_raw) * 0.5

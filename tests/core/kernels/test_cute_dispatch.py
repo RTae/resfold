@@ -1320,9 +1320,21 @@ def test_cute_unaligned_length_dispatch_and_staging(monkeypatch):
     bias_pad = _aligned_tensor((h, n, n), torch.bfloat16, pad_last_to=8)[None].expand(band, h, n, n)
     mask_pad = _aligned_tensor((band, n), torch.uint8, pad_last_to=16)
     flash_cute.launch(q, k, v, bias_pad, mask_pad, 0.1767, False, 1e9, 64, 64, out=out)
-    # key = ("flash16", in_dt, bias_dt, out_dt, d_pad, eff_rows, has_bias, has_mask, additive, grouped, vec_qkv, vec_bias, vec_out, bq, vec_mask)
+    # key = ("flash16", ..., vec_qkv, vec_bias, vec_out, bq, vec_mask, tk_aligned_bias, tk_aligned_mask)
     k_pad = flash_keys[-1]
     assert (k_pad[5], k_pad[10], k_pad[11], k_pad[12], k_pad[13], k_pad[14]) == (2, True, True, True, 128, True)
+    assert k_pad[15:17] == (False, False)
+
+    n_al = 128
+    q_al = _aligned_tensor((band, h, n_al, d), torch.bfloat16)
+    k_al_t = _aligned_tensor((band, h, n_al, d), torch.bfloat16)
+    v_al = _aligned_tensor((band, h, n_al, d), torch.bfloat16)
+    out_al = _aligned_tensor((band, h, n_al, d), torch.bfloat16)
+    bias_al = _aligned_tensor((h, n_al, n_al), torch.bfloat16)[None].expand(band, h, n_al, n_al)
+    mask_al = _aligned_tensor((band, n_al), torch.uint8)
+    flash_cute.launch(q_al, k_al_t, v_al, bias_al, mask_al, 0.1767, False, 1e9, 64, 64, out=out_al)
+    k_al = flash_keys[-1]
+    assert (k_al[5], k_al[11], k_al[13], k_al[14], k_al[15], k_al[16]) == (2, True, 128, True, True, True)
 
     bias_dense = _aligned_tensor((h, n, n), torch.bfloat16)[None].expand(band, h, n, n)
     mask_dense = _aligned_tensor((band, n), torch.uint8)

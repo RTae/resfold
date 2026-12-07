@@ -209,6 +209,7 @@ def _flash_load_bias_async(
     tidx: cutlass.Int32,
     bq: int,
     threads: int,
+    tk_aligned: bool,
 ):
     iters = (bq * 8) // threads
     for it in cutlass.range_constexpr(iters):
@@ -222,10 +223,14 @@ def _flash_load_bias_async(
         ok = (qg < TQ) and (kg < TK)
         sq = cutlass.Int64(qg) if ok else cutlass.Int64(0)
         sk = cutlass.Int64(kg) if ok else cutlass.Int64(0)
-        rem = TK - kg
-        rem_c = cutlass.Int32(8) if rem > cutlass.Int32(8) else rem
-        src_bytes = (rem_c * cutlass.Int32(2)) if ok else cutlass.Int32(0)
-        cp_async_cg_16(smem_addr, bias_ptr + (sq * sb2 + sk) * cutlass.Int64(2), src_bytes)
+        if cutlass.const_expr(tk_aligned):
+            valid_i32 = cutlass.Int32(1) if ok else cutlass.Int32(0)
+            cp_async_cg_16_pred(smem_addr, bias_ptr + (sq * sb2 + sk) * cutlass.Int64(2), valid_i32)
+        else:
+            rem = TK - kg
+            rem_c = cutlass.Int32(8) if rem > cutlass.Int32(8) else rem
+            src_bytes = (rem_c * cutlass.Int32(2)) if ok else cutlass.Int32(0)
+            cp_async_cg_16(smem_addr, bias_ptr + (sq * sb2 + sk) * cutlass.Int64(2), src_bytes)
 
 
 @cute.jit
@@ -235,15 +240,20 @@ def _flash_load_mask_async(
     k0: cutlass.Int32,
     TK: cutlass.Int32,
     tidx: cutlass.Int32,
+    tk_aligned: bool,
 ):
     if tidx < 4:
         kg_m = k0 + tidx * 16
         ok_m = kg_m < TK
         sk_m = cutlass.Int64(kg_m) if ok_m else cutlass.Int64(0)
-        rem_m = TK - kg_m
-        rem_m_c = cutlass.Int32(16) if rem_m > cutlass.Int32(16) else rem_m
-        src_bytes = rem_m_c if ok_m else cutlass.Int32(0)
-        cp_async_cg_16(smask_stage_u32 + tidx * 16, mask_ptr + sk_m, src_bytes)
+        if cutlass.const_expr(tk_aligned):
+            vm_i32 = cutlass.Int32(1) if ok_m else cutlass.Int32(0)
+            cp_async_cg_16_pred(smask_stage_u32 + tidx * 16, mask_ptr + sk_m, vm_i32)
+        else:
+            rem_m = TK - kg_m
+            rem_m_c = cutlass.Int32(16) if rem_m > cutlass.Int32(16) else rem_m
+            src_bytes = rem_m_c if ok_m else cutlass.Int32(0)
+            cp_async_cg_16(smask_stage_u32 + tidx * 16, mask_ptr + sk_m, src_bytes)
 
 
 @cute.jit
@@ -536,6 +546,8 @@ class _FlashFwd16Kernel:
         vec_out: bool = False,
         bq: int = _BQ,
         vec_mask: bool = False,
+        tk_aligned_bias: bool = True,
+        tk_aligned_mask: bool = True,
     ):
         self.in_dt = int(in_dt)
         self.bias_dt = int(bias_dt)
@@ -554,6 +566,8 @@ class _FlashFwd16Kernel:
         self.bq = int(bq)
         self.threads = self.bq * 2
         self.vec_mask = bool(vec_mask)
+        self.tk_aligned_bias = bool(tk_aligned_bias)
+        self.tk_aligned_mask = bool(tk_aligned_mask)
         self.bias_bytes = 4 if self.bias_dt == DTYPE_FP32 else 2
         self.out_bytes = 4 if self.out_dt == DTYPE_FP32 else 2
 
@@ -783,7 +797,10 @@ class _FlashFwd16Kernel:
         if cutlass.const_expr(self.use_pipe):
             if k_tiles > 0:
                 if cutlass.const_expr(self.has_bias):
-                    _flash_load_bias_async(bb, sbias_base_u32, q0, cutlass.Int32(0), TQ, TK, sb2, tidx, self.bq, self.threads)
+                    _flash_load_bias_async(
+                        bb, sbias_base_u32, q0, cutlass.Int32(0), TQ, TK, sb2, tidx, self.bq, self.threads,
+                        self.tk_aligned_bias,
+                    )
                 br0_p = cutlass.Int64(b_base)
                 _flash_load_mat_async(
                     k_ptr + (br0_p * sk0 + h64 * sk1) * cutlass.Int64(2), kv_base_u32,
@@ -795,7 +812,10 @@ class _FlashFwd16Kernel:
                 )
                 if cutlass.const_expr(self.has_mask):
                     if cutlass.const_expr(self.vec_mask):
-                        _flash_load_mask_async(mask_ptr + br0_p * sm0, kv_base_u32 + sk_stage_bytes + sv_stage_bytes, cutlass.Int32(0), TK, tidx)
+                        _flash_load_mask_async(
+                            mask_ptr + br0_p * sm0, kv_base_u32 + sk_stage_bytes + sv_stage_bytes,
+                            cutlass.Int32(0), TK, tidx, self.tk_aligned_mask,
+                        )
                         cp_async_commit()
                     else:
                         cp_async_commit()
@@ -831,7 +851,10 @@ class _FlashFwd16Kernel:
                         )
                         if cutlass.const_expr(self.has_mask):
                             if cutlass.const_expr(self.vec_mask):
-                                _flash_load_mask_async(mask_ptr + n_br64 * sm0, kv_nxt_ptr + sk_stage_bytes + sv_stage_bytes, k0_p, TK, tidx)
+                                _flash_load_mask_async(
+                                    mask_ptr + n_br64 * sm0, kv_nxt_ptr + sk_stage_bytes + sv_stage_bytes,
+                                    k0_p, TK, tidx, self.tk_aligned_mask,
+                                )
                                 cp_async_commit()
                             else:
                                 cp_async_commit()
@@ -842,7 +865,10 @@ class _FlashFwd16Kernel:
                         if k_blk_p + 1 < k_tiles:
                             k0_next = (k_blk_p + 1) * _BK_16
                             if cutlass.const_expr(self.has_bias):
-                                _flash_load_bias_async(bb, sbias_nxt, q0, k0_next, TQ, TK, sb2, tidx, self.bq, self.threads)
+                                _flash_load_bias_async(
+                                    bb, sbias_nxt, q0, k0_next, TQ, TK, sb2, tidx, self.bq, self.threads,
+                                    self.tk_aligned_bias,
+                                )
                             n0_br64 = cutlass.Int64(b_base)
                             _flash_load_mat_async(
                                 k_ptr + (n0_br64 * sk0 + h64 * sk1) * cutlass.Int64(2), kv_nxt_ptr,
@@ -854,7 +880,10 @@ class _FlashFwd16Kernel:
                             )
                             if cutlass.const_expr(self.has_mask):
                                 if cutlass.const_expr(self.vec_mask):
-                                    _flash_load_mask_async(mask_ptr + n0_br64 * sm0, kv_nxt_ptr + sk_stage_bytes + sv_stage_bytes, k0_next, TK, tidx)
+                                    _flash_load_mask_async(
+                                        mask_ptr + n0_br64 * sm0, kv_nxt_ptr + sk_stage_bytes + sv_stage_bytes,
+                                        k0_next, TK, tidx, self.tk_aligned_mask,
+                                    )
                                     cp_async_commit()
                                 else:
                                     cp_async_commit()
@@ -879,7 +908,10 @@ class _FlashFwd16Kernel:
                 k0_s = k_blk_s * _BK_16
                 if cutlass.const_expr(self.has_bias):
                     if cutlass.const_expr(self.vec_bias):
-                        _flash_load_bias_async(bb, sbias_base_u32, q0, k0_s, TQ, TK, sb2, tidx, self.bq, self.threads)
+                        _flash_load_bias_async(
+                            bb, sbias_base_u32, q0, k0_s, TQ, TK, sb2, tidx, self.bq, self.threads,
+                            self.tk_aligned_bias,
+                        )
                         cp_async_commit()
                         cp_async_wait_group_0()
                     else:
@@ -897,7 +929,7 @@ class _FlashFwd16Kernel:
                         _flash_load_mat_async(kb, sk0_u32, k0_s, TK, D, sk2, tidx, _BK_16, self.d_chunks, self.threads)
                         _flash_load_mat_async(vb, sv0_u32, k0_s, TK, D, sv2, tidx, _BK_16, self.d_chunks, self.threads)
                         if cutlass.const_expr(self.has_mask and self.vec_mask):
-                            _flash_load_mask_async(mb, sm0_u32, k0_s, TK, tidx)
+                            _flash_load_mask_async(mb, sm0_u32, k0_s, TK, tidx, self.tk_aligned_mask)
                             cp_async_commit()
                             cp_async_wait_group_0()
                         else:
@@ -1826,9 +1858,13 @@ def launch(
     grid_x = (heads * num_b * nq) if grouped else nq
     grid_y = 1 if grouped else (num_b * heads)
 
+    tk_aligned_bias = (not vec_bias) or ((tk % 8) == 0)
+    tk_aligned_mask = (not vec_mask) or ((tk % 16) == 0)
+
     key = (
         "flash16", in_dt, bias_dt, out_dt, d_pad, eff_rows, has_bias, has_mask,
         bool(additive), grouped, vec_qkv, vec_bias, vec_out, bq, vec_mask,
+        tk_aligned_bias, tk_aligned_mask,
     )
     launch_compiled(
         _COMPILED_FLASH,
@@ -1836,6 +1872,7 @@ def launch(
         lambda: _FlashFwd16Kernel(
             in_dt, bias_dt, out_dt, d_pad, eff_rows, has_bias, has_mask,
             bool(additive), grouped, vec_qkv, vec_bias, vec_out, bq, vec_mask,
+            tk_aligned_bias, tk_aligned_mask,
         ),
         "qqqqqqiiiiiiiiffqqqqqqqqqqqqqqqqqqqqqqiiQ",
         q.data_ptr(),
