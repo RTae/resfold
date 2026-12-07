@@ -34,3 +34,4 @@ autoresearch-lessons.md
 benchmarks/figures/data/*
 
 *.cif
+benchmarks-models/foldbench/
