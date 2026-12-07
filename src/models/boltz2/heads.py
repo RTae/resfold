@@ -226,11 +226,11 @@ def compute_ptms(logits, x_preds, feats, multiplicity: int = 1, *, tm_expected=N
         ligand_iptm = _max_band(ligand_iptm, tm_b, iptm_mask_b * lig_col_b)
         prot_col_b = protein[:, r0:r1, None] * protein[:, None, :]
         protein_iptm = _max_band(protein_iptm, tm_b, iptm_mask_b * prot_col_b)
-        for idx1 in chains:
-            base_1 = mi_b * (asym_r == idx1) * mp_b
-            for idx2 in chains:
+        for idx2 in chains:
+            base_2 = mi_b * (asym_r == idx2) * mp_b
+            for idx1 in chains:
                 pair_chains[idx1][idx2] = _max_band(
-                    pair_chains[idx1][idx2], tm_b, base_1 * (asym_id[:, None, :] == idx2)
+                    pair_chains[idx1][idx2], tm_b, base_2 * (asym_id[:, None, :] == idx1)
                 )
     return ptm, iptm, ligand_iptm, protein_iptm, pair_chains
 

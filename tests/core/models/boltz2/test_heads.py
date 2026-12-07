@@ -197,3 +197,26 @@ def test_the_confidence_pairformer_and_module_match_native(case, boltz2_params, 
     out = _flat(out) | {"confidence_score": hd.confidence_score(out)}
     for key in sorted(k.removeprefix("out/") for k in dump if k.startswith("out/")):
         check(f"{case}/module/{key}", out[key], dump[f"out/{key}"], rtol=STACK_LIMIT, per_vector=STACK_LIMIT)
+
+
+def test_compute_ptms_pair_chains_keeps_native_column_row_orientation():
+    """Chunked ``compute_ptms`` matches native ``(asym_id[:, None, :] == idx1) * (asym_id[:, :, None] == idx2)``."""
+    feats, inputs = _two_chain_inputs(samples=2, seed=7, tokens=6)
+    g = torch.Generator().manual_seed(11)
+    logits = torch.randn(2, 6, 6, 64, generator=g)
+    logits[:, :3, 3:, 0] += 8.0
+    logits[:, 3:, :3, -1] += 8.0
+    _, _, _, _, pair_chains = hd.compute_ptms(logits, inputs["x_pred"], feats, multiplicity=2)
+
+    maski = hd.frame_mask(inputs["x_pred"], feats, multiplicity=2).reshape(-1, 6)
+    mask_pad = feats["token_pad_mask"].repeat_interleave(2, 0)
+    pad_pair = mask_pad[:, None, :] * mask_pad[:, :, None]
+    asym_id = feats["asym_id"].repeat_interleave(2, 0)
+    tm_val = hd._tm_value(feats, logits.shape[-1], logits.device, multiplicity=2)
+    tm_exp = torch.sum(F.softmax(logits, dim=-1) * tm_val, dim=-1)
+    for idx1 in (0, 1):
+        for idx2 in (0, 1):
+            mask = maski[:, :, None] * (asym_id[:, None, :] == idx1) * (asym_id[:, :, None] == idx2) * pad_pair
+            want = (torch.sum(tm_exp * mask, dim=-1) / (torch.sum(mask, dim=-1) + 1e-5)).amax(dim=1)
+            torch.testing.assert_close(pair_chains[idx1][idx2], want, atol=0.0, rtol=0.0)
+    assert not torch.allclose(pair_chains[0][1], pair_chains[1][0], atol=1e-2)
