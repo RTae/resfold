@@ -38,6 +38,7 @@ import torch  # noqa: E402
 
 from benchmarks.accuracy.gate60_trunk_mantissa_compaction_probe import SUPPORTED_MODELS  # noqa: E402
 from benchmarks.kernels.gate61b_fused_int8_trunk_kernels import (  # noqa: E402
+    DEFAULT_INT8_TILES,
     fused_r64_int8_triangle_multiplication,
     r32_int8_qk_triangle_attention,
 )
@@ -229,8 +230,9 @@ def _execute_cell_forward(
 
 
 def _config_sig(args, model_name: str, arm_name: str, case_name: str, tokens: int, seed: int) -> dict[str, Any]:
+    arm = L3_ARMS[arm_name]
     return {
-        "gate": "gate61c_l3",
+        "gate": "gate61d_l3",
         "model": model_name,
         "arm": arm_name,
         "backend": args.backend,
@@ -243,6 +245,7 @@ def _config_sig(args, model_name: str, arm_name: str, case_name: str, tokens: in
         "band_rows": int(args.band_rows),
         "trimul_band": int(args.trimul_band),
         "triattn_rows": 2,
+        "trimul_tile": dict(DEFAULT_INT8_TILES[arm.trimul_block_k]) if arm.patch_trimul else None,
     }
 
 
@@ -426,19 +429,7 @@ def _run_worker(args) -> int:
         return 3 if fclass == "oom" else 1
 
 
-def _run_cell_subprocess(args, model_name: str, arm_name: str, case, wl: dict[str, int], cell_dir: Path) -> dict[str, Any]:
-    cell_dir.mkdir(parents=True, exist_ok=True)
-    status_path = cell_dir / "status.json"
-    record_path = cell_dir / "record.json"
-    w_args = argparse.Namespace(**vars(args))
-    w_args.recycles, w_args.steps, w_args.samples = wl["recycles"], wl["steps"], wl["samples"]
-    expected_sig = _config_sig(w_args, model_name, arm_name, case.name, case.tokens, int(args.seed))
-    if args.resume and status_path.is_file() and record_path.is_file():
-        existing = json.loads(status_path.read_text(encoding="utf-8"))
-        if existing.get("status") == "fit" and existing.get("config_signature") == expected_sig:
-            return existing
-
-    status_path.unlink(missing_ok=True)
+def _build_worker_cmd(args, model_name: str, arm_name: str, case, wl: dict[str, int], cell_dir: Path) -> list[str]:
     bpath = case.batch_for(model_name)
     cmd = [
         sys.executable,
@@ -461,11 +452,29 @@ def _run_cell_subprocess(args, model_name: str, arm_name: str, case, wl: dict[st
         "--trimul-band", str(args.trimul_band),
         "--device", args.device,
         "--backend", args.backend,
+        "--out", str(args.out),
     ]
     if args.weights is not None:
         cmd.extend(["--weights", str(args.weights)])
     if args.resume:
         cmd.append("--resume")
+    return cmd
+
+
+def _run_cell_subprocess(args, model_name: str, arm_name: str, case, wl: dict[str, int], cell_dir: Path) -> dict[str, Any]:
+    cell_dir.mkdir(parents=True, exist_ok=True)
+    status_path = cell_dir / "status.json"
+    record_path = cell_dir / "record.json"
+    w_args = argparse.Namespace(**vars(args))
+    w_args.recycles, w_args.steps, w_args.samples = wl["recycles"], wl["steps"], wl["samples"]
+    expected_sig = _config_sig(w_args, model_name, arm_name, case.name, case.tokens, int(args.seed))
+    if args.resume and status_path.is_file() and record_path.is_file():
+        existing = json.loads(status_path.read_text(encoding="utf-8"))
+        if existing.get("status") == "fit" and existing.get("config_signature") == expected_sig:
+            return existing
+
+    status_path.unlink(missing_ok=True)
+    cmd = _build_worker_cmd(args, model_name, arm_name, case, wl, cell_dir)
 
     timeout_s = None if args.cell_timeout_s <= 0 else float(args.cell_timeout_s)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_s)

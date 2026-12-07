@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -138,3 +140,36 @@ def test_default_int8_tiles_avoid_dual_acc_spill_and_l3_arms():
         assert cfg["block_k"] * cfg["sub_steps"] == scale_k
     assert "trunk_r64_i8_128_triattn_qk_i8_r32" in gate61b_l3.L3_ARMS
     assert gate61b_l3.L3_ARMS["trunk_r64_i8_128_triattn_qk_i8_r32"].trimul_block_k == 128
+
+
+def test_l3_worker_cmd_parses_cleanly(tmp_path: Path):
+    args = argparse.Namespace(
+        seed=1,
+        band_rows=64,
+        trimul_band=256,
+        device="cpu",
+        backend="triton",
+        out=tmp_path,
+        weights=None,
+        resume=True,
+    )
+    case = SimpleNamespace(
+        name="2k_30gd",
+        pdb_id="30gd",
+        tokens=2248,
+        batch_for=lambda _m: tmp_path / "batch.pkl.zst",
+        fold_input=tmp_path / "input.json",
+        reference_cif=tmp_path / "ref.cif",
+    )
+    cmd = gate61b_l3._build_worker_cmd(
+        args,
+        "boltz2",
+        "trunk_r64_i8_64_triattn_qk_i8_r32",
+        case,
+        {"recycles": 3, "steps": 200, "samples": 5},
+        tmp_path / "cell",
+    )
+    parsed = gate61b_l3.build_parser().parse_args(cmd[2:])
+    assert parsed.worker is True
+    assert parsed.out == tmp_path
+    assert parsed.worker_arm == "trunk_r64_i8_64_triattn_qk_i8_r32"

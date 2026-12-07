@@ -679,9 +679,9 @@ def _get_triton_kernels():
 
 
 DEFAULT_INT8_TILES: dict[int, dict[str, int]] = {
-    64: {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 1, "num_warps": 8, "num_stages": 3},
-    128: {"block_m": 128, "block_n": 128, "block_k": 128, "sub_steps": 1, "num_warps": 8, "num_stages": 3},
-    256: {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 8, "num_stages": 3},
+    64: {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 1, "num_warps": 4, "num_stages": 4},
+    128: {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4},
+    256: {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4},
 }
 
 
@@ -1559,18 +1559,16 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         tile_results: dict[str, Any] = {}
         tile_specs = (
             ("128x128x64_s3", 64, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 1, "num_warps": 8, "num_stages": 3}),
-            ("128x128x64_s4", 64, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 1, "num_warps": 8, "num_stages": 4}),
             ("64x128x64_s4_w4", 64, {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 1, "num_warps": 4, "num_stages": 4}),
             ("128x64x64_s4_w4", 64, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 1, "num_warps": 4, "num_stages": 4}),
-            ("64x256x64_s3_w8", 64, {"block_m": 64, "block_n": 256, "block_k": 64, "sub_steps": 1, "num_warps": 8, "num_stages": 3}),
             ("128x128x128_s3", 128, {"block_m": 128, "block_n": 128, "block_k": 128, "sub_steps": 1, "num_warps": 8, "num_stages": 3}),
             ("128x128_sub2x64_s3", 128, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 8, "num_stages": 3}),
-            ("128x128_sub2x64_s4", 128, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 8, "num_stages": 4}),
             ("64x128_sub2x64_s4_w4", 128, {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4}),
-            ("64x256_sub2x64_s3_w8", 128, {"block_m": 64, "block_n": 256, "block_k": 64, "sub_steps": 2, "num_warps": 8, "num_stages": 3}),
-            ("128x128_sub4x64_s3", 256, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 8, "num_stages": 3}),
+            ("128x64_sub2x64_s4_w4", 128, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4}),
+            ("128x64_sub2x64_s3_w4", 128, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 3}),
             ("128x128_sub4x64_s4", 256, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 8, "num_stages": 4}),
-            ("64x256_sub4x64_s3_w8", 256, {"block_m": 64, "block_n": 256, "block_k": 64, "sub_steps": 4, "num_warps": 8, "num_stages": 3}),
+            ("64x128_sub4x64_s4_w4", 256, {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}),
+            ("128x64_sub4x64_s4_w4", 256, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}),
         )
         for bk in (64, 128, 256):
             aq, a_s = _quant_raw_chunks(a, bk)
@@ -1603,9 +1601,9 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         bs_pr = bs_pr.squeeze(0).contiguous()
         for label, cfg in (
             ("perrow_128x256x64_s3", {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 3}),
-            ("perrow_128x256x64_s4", {"block_m": 128, "block_n": 256, "block_k": 64, "num_warps": 8, "num_stages": 4}),
             ("perrow_128x128x128_s3", {"block_m": 128, "block_n": 128, "block_k": 128, "num_warps": 8, "num_stages": 3}),
             ("perrow_128x128x64_s4_w4", {"block_m": 128, "block_n": 128, "block_k": 64, "num_warps": 4, "num_stages": 4}),
+            ("perrow_128x64x64_s4_w4", {"block_m": 128, "block_n": 64, "block_k": 64, "num_warps": 4, "num_stages": 4}),
         ):
             try:
                 tile_results[label] = {
@@ -1646,7 +1644,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         num_slabs = math.ceil(n_len / slab_n)
         k_pad = math.ceil(n_len / 128) * 128
         pinned_lo = torch.empty((num_slabs, c_dim, slab_n, k_pad // 2), dtype=torch.uint8, device="cpu", pin_memory=True)
-        sub2_tile = {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 8, "num_stages": 3}
+        tile_128x64_w4 = {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4}
         op_repeats = 11 if n_len == 2048 else 5
         out_dir: dict[str, Any] = {}
         for outgoing in (True, False):
@@ -1671,10 +1669,10 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                         band_rows=band_m, residual=residual, block_k=128, use_r64=True,
                     )
 
-                def _i8_128_sub2():
+                def _i8_128_w4_128x64():
                     return fused_r64_int8_triangle_multiplication(
                         act, mask, w_tm, outgoing=outgoing, fast_variance=True,
-                        band_rows=band_m, residual=residual, block_k=128, use_r64=True, tile=sub2_tile,
+                        band_rows=band_m, residual=residual, block_k=128, use_r64=True, tile=tile_128x64_w4,
                     )
 
                 def _slab_gpu():
@@ -1690,9 +1688,16 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                         pinned_lo_buf=pinned_lo, residual=residual,
                     )
 
-                return _bf16, _i8_64, _i8_128, _i8_128_sub2, _slab_gpu, _slab_cpu
+                def _slab_cpu_a2048():
+                    return slab_i4split_r64_triangle_multiplication(
+                        act, mask, w_tm, outgoing=outgoing, fast_variance=True, block_k=128,
+                        band_rows=band_m, a_slab_n=2048, slab_n=slab_n, cpu_lo=True,
+                        pinned_lo_buf=pinned_lo, residual=residual,
+                    )
 
-            _bf16_op, _i8_64_op, _i8_128_op, _i8_128_s2_op, _slab_gpu_op, _slab_cpu_op = _make_ops(False)
+                return _bf16, _i8_64, _i8_128, _i8_128_w4_128x64, _slab_gpu, _slab_cpu, _slab_cpu_a2048
+
+            _bf16_op, _i8_64_op, _i8_128_op, _i8_128_w4_op, _slab_gpu_op, _slab_cpu_op, _slab_cpu_2k_op = _make_ops(False)
 
             ref_out, bf16_peak = _measure_peak_mib(device, _bf16_op)
             ref_cpu = ref_out.cpu()
@@ -1705,22 +1710,26 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
             out_128, i8_128_peak = _measure_peak_mib(device, _i8_128_op)
             rel_128, mx_128 = _rel_l2_and_max(out_128.cpu(), ref_cpu)
             del out_128
-            out_128_s2, i8_128_s2_peak = _measure_peak_mib(device, _i8_128_s2_op)
-            rel_128_s2, _ = _rel_l2_and_max(out_128_s2.cpu(), ref_cpu)
-            del out_128_s2
+            out_128_w4, i8_128_w4_peak = _measure_peak_mib(device, _i8_128_w4_op)
+            rel_128_w4, _ = _rel_l2_and_max(out_128_w4.cpu(), ref_cpu)
+            del out_128_w4
             out_slab_g, slab_g_peak = _measure_peak_mib(device, _slab_gpu_op)
             rel_sg, _ = _rel_l2_and_max(out_slab_g.cpu(), ref_cpu)
             del out_slab_g
             out_slab_c, slab_c_peak = _measure_peak_mib(device, _slab_cpu_op)
             rel_sc, _ = _rel_l2_and_max(out_slab_c.cpu(), ref_cpu)
-            del ref_cpu, out_slab_c
+            del out_slab_c
+            out_slab_2k, slab_2k_peak = _measure_peak_mib(device, _slab_cpu_2k_op)
+            rel_s2k, _ = _rel_l2_and_max(out_slab_2k.cpu(), ref_cpu)
+            del ref_cpu, out_slab_2k
             torch.cuda.empty_cache()
 
             # Measure real in-place model trunk peak (residual=True) without allocating a second GPU act
             res_ops = _make_ops(True)
             res_names = (
                 "bf16", "fused_r64_int8_1x64", "fused_r64_int8_1x128",
-                "fused_r64_int8_1x128_sub2x64", "slab_i4split_gpu_1x128", "slab_i4split_cpu_lo_1x128",
+                "fused_r64_int8_1x128_128x64_w4", "slab_i4split_gpu_1x128",
+                "slab_i4split_cpu_lo_1x128", "slab_i4split_cpu_lo_1x128_a2048",
             )
             res_peaks: dict[str, float] = {}
             for rname, rfn in zip(res_names, res_ops, strict=True):
@@ -1735,9 +1744,10 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                     "bf16": bf16_peak,
                     "fused_r64_int8_1x64": i8_64_peak,
                     "fused_r64_int8_1x128": i8_128_peak,
-                    "fused_r64_int8_1x128_sub2x64": i8_128_s2_peak,
+                    "fused_r64_int8_1x128_128x64_w4": i8_128_w4_peak,
                     "slab_i4split_gpu_1x128": slab_g_peak,
                     "slab_i4split_cpu_lo_1x128": slab_c_peak,
+                    "slab_i4split_cpu_lo_1x128_a2048": slab_2k_peak,
                 },
                 "peak_allocated_mib_residual_true": res_peaks,
                 "fused_r64_int8_1x64": {
@@ -1750,9 +1760,9 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                     "rel_l2_vs_bf16": rel_128,
                     "max_abs_vs_bf16": mx_128,
                 },
-                "fused_r64_int8_1x128_sub2x64": {
-                    **_paired_ab_timing(_bf16_op, _i8_128_s2_op, warmup=2, repeats=op_repeats),
-                    "rel_l2_vs_bf16": rel_128_s2,
+                "fused_r64_int8_1x128_128x64_w4": {
+                    **_paired_ab_timing(_bf16_op, _i8_128_w4_op, warmup=2, repeats=op_repeats),
+                    "rel_l2_vs_bf16": rel_128_w4,
                 },
                 "slab_i4split_gpu_1x128": {
                     **_paired_ab_timing(_bf16_op, _slab_gpu_op, warmup=2, repeats=op_repeats),
@@ -1761,6 +1771,10 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                 "slab_i4split_cpu_lo_1x128": {
                     **_paired_ab_timing(_bf16_op, _slab_cpu_op, warmup=2, repeats=op_repeats),
                     "rel_l2_vs_bf16": rel_sc,
+                },
+                "slab_i4split_cpu_lo_1x128_a2048": {
+                    **_paired_ab_timing(_bf16_op, _slab_cpu_2k_op, warmup=2, repeats=op_repeats),
+                    "rel_l2_vs_bf16": rel_s2k,
                 },
             }
         return out_dir
@@ -1804,13 +1818,10 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
             "rel_l2_int8_qk_r1": _rel_l2_and_max(_i8_r(1), ref_fa)[0],
             "rel_l2_int8_qk_r2": _rel_l2_and_max(_i8_r(2), ref_fa)[0],
             "rel_l2_int8_qk_r3": _rel_l2_and_max(_i8_r(3), ref_fa)[0],
-            "rel_l2_int8_qk_r4": _rel_l2_and_max(_i8_r(4), ref_fa)[0],
             "int8_qk_r1_vs_bf16_r1": _paired_ab_timing(partial(_bf16_r, None), partial(_i8_r, 1), warmup=warmup, repeats=repeats),
             "int8_qk_r2_vs_bf16_r1": _paired_ab_timing(partial(_bf16_r, None), partial(_i8_r, 2), warmup=warmup, repeats=repeats),
             "int8_qk_r2_vs_bf16_r2": _paired_ab_timing(partial(_bf16_r, 2), partial(_i8_r, 2), warmup=warmup, repeats=repeats),
             "int8_qk_r3_vs_bf16_r3": _paired_ab_timing(partial(_bf16_r, 3), partial(_i8_r, 3), warmup=warmup, repeats=repeats),
-            "int8_qk_r4_vs_bf16_r1": _paired_ab_timing(partial(_bf16_r, None), partial(_i8_r, 4), warmup=warmup, repeats=repeats),
-            "int8_qk_r4_vs_bf16_r2": _paired_ab_timing(partial(_bf16_r, 2), partial(_i8_r, 4), warmup=warmup, repeats=repeats),
         }
 
     def _bench_triattn_full_op(n_len: int) -> dict[str, Any]:
@@ -1828,7 +1839,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
             )
 
         res: dict[str, Any] = {}
-        rows_list = (1, 2, 4) if n_len == 2048 else (2, 4)
+        rows_list = (1, 2) if n_len == 2048 else (2,)
         for r in rows_list:
             res[f"full_op_n{n_len}_r{r}_vs_bf16"] = _paired_ab_timing(
                 _op_bf16,
@@ -1877,7 +1888,7 @@ def _run_dry(device: torch.device, seed: int) -> dict[str, Any]:
     rec = unpack_i4split_to_int8(hi, lo)
     w_rot = fold_triattn_r32_weights(w_ta)
     return {
-        "gate": "gate61c_l4",
+        "gate": "gate61d_l4",
         "mode": "dry",
         "commit": _git_head(),
         "hostname": socket.gethostname(),
@@ -1907,7 +1918,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = _run_dry(device, seed=args.seed)
     else:
         payload = {
-            "gate": "gate61c_l4",
+            "gate": "gate61d_l4",
             "mode": "real",
             "commit": _git_head(),
             "hostname": socket.gethostname(),
