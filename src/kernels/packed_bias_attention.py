@@ -47,6 +47,7 @@ __all__ = [
     "SparseResidualTiles",
     "pack_int4_bias",
     "pack_int4_bias_rows",
+    "pack_int4_local_band_rows",
     "pack_u2max_and_residual_rows",
     "pack_u2max_and_residuals",
     "packed_bias_attention",
@@ -78,6 +79,27 @@ def padded_size(n: int, multiple: int = PACKED_BIAS_GROUP) -> int:
     return ((n + multiple - 1) // multiple) * multiple
 
 
+def _validate_local_res(
+    local_res: LocalBandResidual | None,
+    *,
+    n: int,
+    num_heads: int,
+    device: torch.device,
+    owner: str,
+) -> None:
+    if local_res is None:
+        return
+    if not isinstance(local_res, LocalBandResidual):
+        raise TypeError(f"local_res must be LocalBandResidual or None, got {type(local_res).__name__}")
+    if local_res.codes.device != device:
+        raise ValueError(f"local_res and {owner} must share a device")
+    if local_res.num_heads != num_heads:
+        raise ValueError(f"local_res heads ({local_res.num_heads}) != {owner} ({num_heads})")
+    expected_nt = math.ceil(n / PACKED_BIAS_TILE)
+    if local_res.nt != expected_nt:
+        raise ValueError(f"local_res nt={local_res.nt} != ceil({n} / {PACKED_BIAS_TILE})={expected_nt}")
+
+
 @dataclass(frozen=True)
 class PackedInt4Bias:
     """Bit-packed 4-bit signed symmetric ``INT4 (1x32)`` pair bias for ``[H, N, N]``."""
@@ -85,6 +107,7 @@ class PackedInt4Bias:
     codes: torch.Tensor  # [H, N_pad, N_pad // 2] uint8 (2 x 4-bit codes per byte, biased +7 in 0..14)
     scale: torch.Tensor  # [H, N_pad, N_pad // 32] float16
     n: int
+    local_res: LocalBandResidual | None = None
 
     def __post_init__(self) -> None:
         _check_pos_int(self.n, "n")
@@ -102,6 +125,7 @@ class PackedInt4Bias:
         expected_scale = (h, n_pad, n_pad // PACKED_BIAS_GROUP)
         if tuple(self.scale.shape) != expected_scale:
             raise ValueError(f"scale shape must be {expected_scale}, got {tuple(self.scale.shape)}")
+        _validate_local_res(self.local_res, n=self.n, num_heads=h, device=self.codes.device, owner="int4 codes")
 
     @property
     def num_heads(self) -> int:
@@ -113,7 +137,9 @@ class PackedInt4Bias:
 
     @property
     def nbytes(self) -> int:
-        return int(self.codes.nbytes + self.scale.nbytes)
+        return int(self.codes.nbytes + self.scale.nbytes) + (
+            self.local_res.nbytes if self.local_res is not None else 0
+        )
 
 
 @dataclass(frozen=True)
@@ -187,18 +213,7 @@ class PackedU2MaxBias:
             raise ValueError(f"hi shape must be {expected_stat}, got {tuple(self.hi.shape)}")
         if tuple(self.step.shape) != expected_stat:
             raise ValueError(f"step shape must be {expected_stat}, got {tuple(self.step.shape)}")
-        if self.local_res is not None:
-            if not isinstance(self.local_res, LocalBandResidual):
-                raise TypeError(f"local_res must be LocalBandResidual or None, got {type(self.local_res).__name__}")
-            if self.local_res.codes.device != self.codes.device:
-                raise ValueError("local_res and u2 codes must share a device")
-            if self.local_res.num_heads != h:
-                raise ValueError(f"local_res heads ({self.local_res.num_heads}) != u2 num_heads ({h})")
-            expected_nt = math.ceil(self.n / PACKED_BIAS_TILE)
-            if self.local_res.nt != expected_nt:
-                raise ValueError(
-                    f"local_res nt={self.local_res.nt} != ceil({self.n} / {PACKED_BIAS_TILE})={expected_nt}"
-                )
+        _validate_local_res(self.local_res, n=self.n, num_heads=h, device=self.codes.device, owner="u2 codes")
 
     @property
     def num_heads(self) -> int:
@@ -311,6 +326,7 @@ class PackedTieredBias:
     head_tier: torch.Tensor  # [H] uint8 in {0=u2_only, 1=u2+3D, 2=INT4}
     head_slot: torch.Tensor  # [H] int32 slot inside int4_base (tier==2) or u2_base (tier in {0, 1})
     n: int
+    local_res: LocalBandResidual | None = None
 
     def __post_init__(self) -> None:
         _check_pos_int(self.n, "n")
@@ -344,6 +360,16 @@ class PackedTieredBias:
                 raise ValueError(f"int4_base.n={self.int4_base.n} != n={self.n}")
         if self.u2_base is not None and self.int4_base is not None and self.u2_base.n_pad != self.int4_base.n_pad:
             raise ValueError(f"u2_base.n_pad={self.u2_base.n_pad} != int4_base.n_pad={self.int4_base.n_pad}")
+        if self.local_res is not None:
+            _validate_local_res(
+                self.local_res, n=self.n, num_heads=self.num_heads, device=dev, owner="tiered head_tier"
+            )
+            if (self.u2_base is not None and self.u2_base.local_res is not None) or (
+                self.int4_base is not None and self.int4_base.local_res is not None
+            ):
+                raise ValueError("PackedTieredBias cannot combine unified local_res with per-base local_res")
+        elif self.int4_base is not None and self.int4_base.local_res is not None:
+            raise ValueError("PackedTieredBias with INT4 local_res must pass unified PackedTieredBias.local_res")
 
         is_int4 = self.head_tier == BIAS_TIER_INT4
         is_u2 = (self.head_tier == BIAS_TIER_U2_ONLY) | (self.head_tier == BIAS_TIER_U2_3D)
@@ -388,12 +414,15 @@ class PackedTieredBias:
         int4_base: PackedInt4Bias | None,
         head_tier: torch.Tensor,
         head_slot: torch.Tensor,
+        local_res: LocalBandResidual | None = None,
     ) -> PackedTieredBias:
         """Construct a staged copy on another device without device-syncing metadata validation."""
         if not isinstance(template, cls):
             raise TypeError(f"template must be PackedTieredBias, got {type(template).__name__}")
         if (u2_base is None) != (template.u2_base is None) or (int4_base is None) != (template.int4_base is None):
             raise ValueError("staged u2_base/int4_base presence must match template")
+        if (local_res is None) != (template.local_res is None):
+            raise ValueError("staged local_res presence must match template")
         if head_tier.dtype != torch.uint8 or tuple(head_tier.shape) != tuple(template.head_tier.shape):
             raise ValueError(
                 f"head_tier must be uint8 {tuple(template.head_tier.shape)}, got {head_tier.dtype} {tuple(head_tier.shape)}"
@@ -429,12 +458,21 @@ class PackedTieredBias:
                 or int4_base.n_pad != template.int4_base.n_pad
             ):
                 raise ValueError("int4_base geometry does not match template")
+            if int4_base.local_res is not None:
+                raise ValueError("staged int4_base inside PackedTieredBias must not carry separate local_res")
+        if local_res is not None and template.local_res is not None:
+            _validate_local_res(
+                local_res, n=template.n, num_heads=template.num_heads, device=dev, owner="tiered head_tier"
+            )
+            if local_res.band_tiles != template.local_res.band_tiles:
+                raise ValueError("staged local_res geometry does not match template")
         obj = object.__new__(cls)
         object.__setattr__(obj, "u2_base", u2_base)
         object.__setattr__(obj, "int4_base", int4_base)
         object.__setattr__(obj, "head_tier", head_tier)
         object.__setattr__(obj, "head_slot", head_slot)
         object.__setattr__(obj, "n", template.n)
+        object.__setattr__(obj, "local_res", local_res)
         object.__setattr__(obj, "_u2_identity", getattr(template, "_u2_identity"))
         object.__setattr__(obj, "_i4_identity", getattr(template, "_i4_identity"))
         return obj
@@ -446,6 +484,8 @@ class PackedTieredBias:
             total += self.u2_base.nbytes
         if self.int4_base is not None:
             total += self.int4_base.nbytes
+        if self.local_res is not None:
+            total += self.local_res.nbytes
         return total
 
 
@@ -505,6 +545,34 @@ def _bf16_ceil(x: torch.Tensor) -> torch.Tensor:
     bf = b.to(torch.float32)
     up = torch.nextafter(b, torch.full_like(b, math.inf)).to(torch.float32)
     return torch.where(bf < xf, up, bf)
+
+
+def _quantize_sym_int4_last_dim(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``x [..., G]`` (even ``G``) to biased-7 ``uint8`` codes ``[..., G // 2]`` + ``float16`` scales."""
+    amax = x.abs().amax(dim=-1, keepdim=True)
+    nz = amax > 0.0
+    raw_scale = torch.where(
+        nz,
+        _ieee_div_const(amax, float(PACKED_BIAS_INT4_BIAS)).clamp_max(PACKED_BIAS_FP16_MAX),
+        torch.ones_like(amax),
+    )
+    sc_f16 = raw_scale.to(torch.float16).float()
+    scale = torch.where(
+        nz,
+        torch.where(sc_f16 > 0.0, sc_f16, raw_scale.clamp_min(PACKED_BIAS_SCALE_FLOOR)),
+        torch.ones_like(amax),
+    )
+    q_signed = torch.where(
+        nz,
+        torch.clamp(torch.round(x / scale), -float(PACKED_BIAS_INT4_BIAS), float(PACKED_BIAS_INT4_BIAS)),
+        torch.zeros_like(x),
+    )
+    prefix = x.shape[:-1]
+    g = x.shape[-1]
+    q_u4 = (q_signed + float(PACKED_BIAS_INT4_BIAS)).to(torch.uint8).reshape(*prefix, g // 2, 2)
+    codes = q_u4[..., 0] | (q_u4[..., 1] << 4)
+    scales = torch.where(nz, scale, torch.zeros_like(scale)).squeeze(-1).to(torch.float16)
+    return codes, scales
 
 
 def _check_bias_rows(bias_rows: torch.Tensor, valid_k: torch.Tensor | None) -> tuple[int, int, int]:
@@ -596,28 +664,8 @@ def pack_int4_bias_rows(
     g = xf.reshape(h, r, ng, PACKED_BIAS_GROUP)
     vk = _effective_valid_k(n, n_pad, valid_k, bias_rows.device).reshape(1, 1, ng, PACKED_BIAS_GROUP)
     clean = torch.where(vk, g, torch.zeros_like(g))
-    amax = clean.abs().amax(dim=-1, keepdim=True)
-    nz = amax > 0.0
-    raw_scale = torch.where(
-        nz,
-        _ieee_div_const(amax, float(PACKED_BIAS_INT4_BIAS)).clamp_max(PACKED_BIAS_FP16_MAX),
-        torch.ones_like(amax),
-    )
-    sc_f16 = raw_scale.to(torch.float16).float()
-    scale = torch.where(
-        nz,
-        torch.where(sc_f16 > 0.0, sc_f16, raw_scale.clamp_min(PACKED_BIAS_SCALE_FLOOR)),
-        torch.ones_like(amax),
-    )
-    q_signed = torch.where(
-        nz,
-        torch.clamp(torch.round(clean / scale), -float(PACKED_BIAS_INT4_BIAS), float(PACKED_BIAS_INT4_BIAS)),
-        torch.zeros_like(clean),
-    )
-    q_u4 = (q_signed + float(PACKED_BIAS_INT4_BIAS)).to(torch.uint8).reshape(h, r, n_pad // 2, 2)
-    packed = q_u4[..., 0] | (q_u4[..., 1] << 4)
-    sc_out = torch.where(nz, scale, torch.zeros_like(scale)).squeeze(-1).to(torch.float16)
-    out_codes[:, row_start:row_stop, :].copy_(packed)
+    codes, sc_out = _quantize_sym_int4_last_dim(clean)
+    out_codes[:, row_start:row_stop, :].copy_(codes.reshape(h, r, n_pad // 2))
     out_scale[:, row_start:row_stop, :].copy_(sc_out)
 
 
@@ -639,7 +687,7 @@ def pack_int4_bias(
 
 
 def unpack_int4_bias(packed: PackedInt4Bias) -> torch.Tensor:
-    """Reference FP32 unpack of :class:`PackedInt4Bias` to ``[H, N, N]``."""
+    """Reference FP32 unpack of :class:`PackedInt4Bias` (plus optional local-band residual) to ``[H, N, N]``."""
     if not isinstance(packed, PackedInt4Bias):
         raise TypeError(f"expected PackedInt4Bias, got {type(packed).__name__}")
     h, n_pad, n2 = packed.codes.shape
@@ -647,7 +695,117 @@ def unpack_int4_bias(packed: PackedInt4Bias) -> torch.Tensor:
     c1 = ((packed.codes >> 4) & 15).to(torch.float32) - float(PACKED_BIAS_INT4_BIAS)
     q = torch.stack([c0, c1], dim=-1).reshape(h, n_pad, (n2 * 2) // PACKED_BIAS_GROUP, PACKED_BIAS_GROUP)
     rec = q * packed.scale.float().unsqueeze(-1)
-    return rec.reshape(h, n_pad, n_pad)[:, : packed.n, : packed.n].contiguous()
+    out = rec.reshape(h, n_pad, n_pad)[:, : packed.n, : packed.n].contiguous()
+    if packed.local_res is not None:
+        out = out + unpack_local_band_residual(packed.local_res, packed.n)
+    return out
+
+
+def pack_int4_local_band_rows(
+    bias_rows: torch.Tensor,
+    codes_band: torch.Tensor,
+    scale_band: torch.Tensor,
+    row_start: int,
+    n: int,
+    band_tiles: int,
+    out_loc_codes: torch.Tensor,
+    out_loc_scales: torch.Tensor,
+    *,
+    code_row_start: int = 0,
+    valid_k: torch.Tensor | None = None,
+) -> None:
+    """Quantize local-band ``16x16`` INT4 residuals ``|tk - tq| <= band_tiles`` from ``bias_rows - dequant(int4)``."""
+    h, r, n_cols = _check_bias_rows(bias_rows, valid_k)
+    _check_pos_int(n, "n")
+    if n_cols != n:
+        raise ValueError(f"bias_rows width {n_cols} != n={n}")
+    _check_pos_int(row_start, "row_start", allow_zero=True)
+    _check_pos_int(band_tiles, "band_tiles", allow_zero=True)
+    _check_pos_int(code_row_start, "code_row_start", allow_zero=True)
+    row_stop = row_start + r
+    if row_stop > n:
+        raise ValueError(f"row_start + R ({row_stop}) exceeds N ({n})")
+    if r == 0 or band_tiles == 0:
+        return
+
+    nt = math.ceil(n / PACKED_BIAS_TILE)
+    bw = 2 * band_tiles + 1
+    exp_loc_c = (h, nt, bw, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2)
+    exp_loc_s = (h, nt, bw, PACKED_BIAS_TILE)
+    if out_loc_codes.dtype != torch.uint8 or tuple(out_loc_codes.shape) != exp_loc_c:
+        raise ValueError(
+            f"out_loc_codes must be uint8 {exp_loc_c}, got {tuple(out_loc_codes.shape)} {out_loc_codes.dtype}"
+        )
+    if out_loc_scales.dtype != torch.float16 or tuple(out_loc_scales.shape) != exp_loc_s:
+        raise ValueError(
+            f"out_loc_scales must be float16 {exp_loc_s}, got {tuple(out_loc_scales.shape)} {out_loc_scales.dtype}"
+        )
+    if out_loc_scales.device != out_loc_codes.device:
+        raise ValueError("out_loc_codes and out_loc_scales must share a device")
+    if codes_band.ndim != 3 or codes_band.dtype != torch.uint8:
+        raise ValueError(f"codes_band must be 3D uint8, got {tuple(codes_band.shape)} {codes_band.dtype}")
+    if scale_band.ndim != 3 or scale_band.dtype != torch.float16:
+        raise ValueError(f"scale_band must be 3D float16, got {tuple(scale_band.shape)} {scale_band.dtype}")
+    n_pad = codes_band.shape[2] * 2
+    if n_pad < n or n_pad % PACKED_BIAS_GROUP != 0:
+        raise ValueError(f"codes_band N_pad={n_pad} must be a multiple of {PACKED_BIAS_GROUP} and >= n={n}")
+    if codes_band.shape[0] != h or codes_band.shape[1] < code_row_start + r:
+        raise ValueError(f"codes_band shape {tuple(codes_band.shape)} too small for H={h}, end={code_row_start + r}")
+    if tuple(scale_band.shape) != (h, codes_band.shape[1], n_pad // PACKED_BIAS_GROUP):
+        raise ValueError(f"scale_band shape {tuple(scale_band.shape)} incompatible with codes_band")
+
+    dev = bias_rows.device
+    tq_min = row_start // PACKED_BIAS_TILE
+    tq_max = (row_stop - 1) // PACKED_BIAS_TILE
+    tk_min = max(0, tq_min - band_tiles)
+    tk_max = min(nt - 1, tq_max + band_tiles)
+    tiles_per_group = PACKED_BIAS_GROUP // PACKED_BIAS_TILE
+    g0 = tk_min // tiles_per_group
+    g1 = math.ceil((tk_max + 1) / tiles_per_group)
+    col_start = g0 * PACKED_BIAS_GROUP
+    col_stop = g1 * PACKED_BIAS_GROUP
+    width = col_stop - col_start
+    ng_sl = g1 - g0
+
+    c_sl = codes_band[:, code_row_start : code_row_start + r, col_start // 2 : col_stop // 2].to(dev)
+    s_sl = scale_band[:, code_row_start : code_row_start + r, g0:g1].to(dev).float()
+    q0 = (c_sl & 15).to(torch.float32) - float(PACKED_BIAS_INT4_BIAS)
+    q1 = ((c_sl >> 4) & 15).to(torch.float32) - float(PACKED_BIAS_INT4_BIAS)
+    i4_rec = (torch.stack([q0, q1], dim=-1).reshape(h, r, ng_sl, PACKED_BIAS_GROUP) * s_sl.unsqueeze(-1)).reshape(
+        h, r, width
+    )
+
+    col_valid_end = min(n, col_stop)
+    xf = bias_rows[:, :, col_start:col_valid_end].to(torch.float32)
+    if col_stop > n:
+        xf = F.pad(xf, (0, col_stop - n), value=0.0)
+    vk_slice = torch.arange(col_start, col_stop, device=dev) < n
+    if valid_k is not None and col_valid_end > col_start:
+        vk_local = torch.zeros((width,), dtype=torch.bool, device=dev)
+        vk_local[: col_valid_end - col_start] = valid_k[col_start:col_valid_end].to(device=dev, dtype=torch.bool)
+        vk_slice = vk_slice & vk_local
+
+    rem = torch.where(vk_slice.reshape(1, 1, width), xf - i4_rec, torch.zeros_like(xf))
+    rem_tiles = rem.reshape(h, r, width // PACKED_BIAS_TILE, PACKED_BIAS_TILE)
+
+    out_dev = out_loc_codes.device
+    for tq in range(tq_min, tq_max + 1):
+        r0_t = max(row_start, tq * PACKED_BIAS_TILE)
+        r1_t = min(row_stop, (tq + 1) * PACKED_BIAS_TILE)
+        loc_q0 = r0_t - tq * PACKED_BIAS_TILE
+        loc_q1 = r1_t - tq * PACKED_BIAS_TILE
+        band_r0 = r0_t - row_start
+        band_r1 = r1_t - row_start
+        d0 = max(0, band_tiles - tq)
+        d1 = min(bw, nt + band_tiles - tq)
+        if d0 >= d1:
+            continue
+        local_t0 = (tq + d0 - band_tiles) - g0 * tiles_per_group
+        local_t1 = (tq + d1 - band_tiles) - g0 * tiles_per_group
+        vals = rem_tiles[:, band_r0:band_r1, local_t0:local_t1, :]
+        rc, rs = _quantize_sym_int4_last_dim(vals)
+        out_loc_codes[:, tq, d0:d1, loc_q0:loc_q1, :].copy_(rc.permute(0, 2, 1, 3).to(out_dev))
+        out_loc_scales[:, tq, d0:d1, loc_q0:loc_q1].copy_(rs.permute(0, 2, 1).to(out_dev))
 
 
 # ------------------------------------------------------------------ u2_max (1x32) + 16x16 Residual Pack / Unpack
@@ -790,29 +948,7 @@ def pack_u2max_and_residual_rows(
         .permute(1, 3, 0, 2, 4)
         .reshape(n_row_tiles * nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE)
     )
-    amax = tiles.abs().amax(dim=-1, keepdim=True)
-    nz = amax > 0.0
-    raw_sc = torch.where(
-        nz,
-        _ieee_div_const(amax, float(PACKED_BIAS_INT4_BIAS)).clamp_max(PACKED_BIAS_FP16_MAX),
-        torch.ones_like(amax),
-    )
-    sc_f16 = raw_sc.to(torch.float16).float()
-    scale = torch.where(
-        nz,
-        torch.where(sc_f16 > 0.0, sc_f16, raw_sc.clamp_min(PACKED_BIAS_SCALE_FLOOR)),
-        torch.ones_like(amax),
-    )
-    q_s = torch.where(
-        nz,
-        torch.clamp(torch.round(tiles / scale), -float(PACKED_BIAS_INT4_BIAS), float(PACKED_BIAS_INT4_BIAS)),
-        torch.zeros_like(tiles),
-    )
-    q_u4 = (q_s + float(PACKED_BIAS_INT4_BIAS)).to(torch.uint8).reshape(
-        n_row_tiles * nt, h, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2, 2
-    )
-    res_codes = q_u4[..., 0] | (q_u4[..., 1] << 4)
-    res_scales = torch.where(nz, scale, torch.zeros_like(scale)).squeeze(-1).to(torch.float16)
+    res_codes, res_scales = _quantize_sym_int4_last_dim(tiles)
     out_res_codes.copy_(res_codes)
     out_res_scales.copy_(res_scales)
 
@@ -940,6 +1076,8 @@ def unpack_tiered_bias(
         assert packed.u2_base is not None
         u2 = unpack_u2max_bias(packed.u2_base)
         out[is_u2] = u2.index_select(0, packed.head_slot[is_u2].to(torch.long))
+    if packed.local_res is not None:
+        out = out + unpack_local_band_residual(packed.local_res, n)
     if sparse_res is not None:
         if not isinstance(sparse_res, SparseResidualTiles):
             raise TypeError(f"expected SparseResidualTiles, got {type(sparse_res).__name__}")
@@ -957,7 +1095,9 @@ def unpack_tiered_bias(
             raise ValueError(f"sparse_res nt={sparse_res.nt} != ceil({n} / {PACKED_BIAS_TILE})={expected_nt}")
         if sparse_res.k_active > 0:
             sp = unpack_sparse_residual(sparse_res, n)
-            if bool(is_u2.any()) and packed.u2_base is not None and packed.u2_base.local_res is not None:
+            if packed.local_res is not None:
+                sp = _mask_out_local_band_tiles(sp, n, packed.local_res.band_tiles)
+            elif bool(is_u2.any()) and packed.u2_base is not None and packed.u2_base.local_res is not None:
                 sp = sp.clone()
                 sp[is_u2] = _mask_out_local_band_tiles(sp[is_u2], n, packed.u2_base.local_res.band_tiles)
             out = out + sp
@@ -1090,7 +1230,10 @@ def packed_bias_attention(
         else:
             bias = unpack_int4_bias(base)
             if sparse_res is not None and sparse_res.k_active > 0:
-                bias = bias + unpack_sparse_residual(sparse_res, n)
+                sp = unpack_sparse_residual(sparse_res, n)
+                if base.local_res is not None:
+                    sp = _mask_out_local_band_tiles(sp, n, base.local_res.band_tiles)
+                bias = bias + sp
         result = reference_attention(
             q,
             k,

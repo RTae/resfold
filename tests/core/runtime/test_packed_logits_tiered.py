@@ -214,9 +214,10 @@ def test_cuda_tiered_and_pruned_session_match_cpu_and_zero_leak(fmt):
                 assert torch.equal(cache_gpu.bases[blk].codes.cpu(), cache_cpu.bases[blk].codes)
             else:
                 assert torch.equal(cache_gpu.bases[blk].head_tier.cpu(), cache_cpu.bases[blk].head_tier)
-                if cache_cpu.bases[blk].u2_base is not None and cache_cpu.bases[blk].u2_base.local_res is not None:
-                    loc_g = cache_gpu.bases[blk].u2_base.local_res
-                    loc_c = cache_cpu.bases[blk].u2_base.local_res
+                assert cache_cpu.bases[blk].u2_base is None or cache_cpu.bases[blk].u2_base.local_res is None
+                loc_g = cache_gpu.bases[blk].local_res
+                loc_c = cache_cpu.bases[blk].local_res
+                if loc_c is not None:
                     assert loc_g is not None
                     assert torch.equal(loc_g.codes.cpu(), loc_c.codes)
                     assert torch.equal(loc_g.scales.cpu(), loc_c.scales)
@@ -344,13 +345,21 @@ def test_compact_band_packing_and_host_bases_session_parity(fmt):
             t0 = c_host.bases[0]
             assert isinstance(t0, PackedTieredBias)
             rebuilt = PackedTieredBias.from_validated(
-                t0, u2_base=t0.u2_base, int4_base=t0.int4_base, head_tier=t0.head_tier, head_slot=t0.head_slot
+                t0, u2_base=t0.u2_base, int4_base=t0.int4_base, head_tier=t0.head_tier, head_slot=t0.head_slot,
+                local_res=t0.local_res,
             )
             assert torch.equal(rebuilt.head_tier, t0.head_tier)
+            assert rebuilt.local_res is not None
+            with pytest.raises(ValueError, match="local_res"):
+                PackedTieredBias.from_validated(
+                    t0, u2_base=t0.u2_base, int4_base=t0.int4_base,
+                    head_tier=t0.head_tier, head_slot=t0.head_slot, local_res=None,
+                )
             with pytest.raises(ValueError, match="head_tier"):
                 PackedTieredBias.from_validated(
                     t0, u2_base=t0.u2_base, int4_base=t0.int4_base,
                     head_tier=torch.zeros(1, dtype=torch.uint8), head_slot=t0.head_slot,
+                    local_res=t0.local_res,
                 )
 
         idx_c = torch.arange(n, dtype=torch.float32)
@@ -365,14 +374,17 @@ def test_compact_band_packing_and_host_bases_session_parity(fmt):
                 if fmt == "int4":
                     assert torch.equal(bh.base.codes, bg.base.codes)
                     assert torch.equal(bh.base.scale, bg.base.scale)
+                    assert bh.base.local_res is not None and bg.base.local_res is not None
+                    assert torch.equal(bh.base.local_res.codes, bg.base.local_res.codes)
+                    assert torch.equal(unpack_int4_bias(bh.base), unpack_int4_bias(bg.base))
                 elif fmt == "u2max-3d":
                     assert torch.equal(bh.base.codes, bg.base.codes)
                     assert torch.equal(bh.base.hi, bg.base.hi)
                     assert torch.equal(bh.base.step, bg.base.step)
                 else:
-                    assert bh.base.u2_base is not None and bh.base.u2_base.local_res is not None
-                    assert bg.base.u2_base is not None and bg.base.u2_base.local_res is not None
-                    assert torch.equal(bh.base.u2_base.local_res.codes, bg.base.u2_base.local_res.codes)
+                    assert bh.base.local_res is not None and bg.base.local_res is not None
+                    assert bh.base.u2_base is None or bh.base.u2_base.local_res is None
+                    assert torch.equal(bh.base.local_res.codes, bg.base.local_res.codes)
                     assert torch.equal(unpack_tiered_bias(bh.base, bh.sparse_res), unpack_tiered_bias(bg.base, bg.sparse_res))
             tel = s_host.telemetry()
             assert tel["gpu_base_nbytes"] == 0
@@ -454,11 +466,12 @@ def test_u2max_3d_tiered_local_band_protects_all_heads_and_seams():
     with _build(None) as c_prot, _build(0) as c_bare:
         base_prot = c_prot.bases[0]
         base_bare = c_bare.bases[0]
-        assert base_prot.u2_base is not None and base_prot.u2_base.local_res is not None
-        assert base_prot.u2_base.local_res.band_tiles == 1
-        assert base_bare.u2_base is not None and base_bare.u2_base.local_res is None
+        assert base_prot.local_res is not None and base_prot.local_res.num_heads == h
+        assert base_prot.local_res.band_tiles == 1
+        assert base_prot.u2_base is not None and base_prot.u2_base.local_res is None
+        assert base_bare.local_res is None and base_bare.u2_base is not None and base_bare.u2_base.local_res is None
 
-        # Even at sigma=80.0 (zero streamed sparse residuals), EVERY head matches local band accurately.
+        # Even at sigma=80.0 (zero streamed sparse residuals), EVERY head (including INT4 & U2_ONLY) matches local band accurately.
         with PackedLogitSession(c_prot) as s_prot, PackedLogitSession(c_bare) as s_bare:
             blks_prot = list(s_prot.blocks_for_step(80.0))
             blks_bare = list(s_bare.blocks_for_step(80.0))
@@ -467,19 +480,19 @@ def test_u2max_3d_tiered_local_band_protects_all_heads_and_seams():
             rec_bare = unpack_tiered_bias(blks_bare[0].base, None)
 
         u2_only_heads = [hi for hi, t in enumerate(c_prot.tier_grid[0]) if t == BIAS_TIER_U2_ONLY]
-        assert len(u2_only_heads) == 4
-        # Compare peptide-bond pairs (including seams 15<->16 and 31<->32).
+        i4_heads = [hi for hi, t in enumerate(c_prot.tier_grid[0]) if t == BIAS_TIER_INT4]
+        assert len(u2_only_heads) == 4 and len(i4_heads) == 2
+        # Compare peptide-bond pairs (including seams 15<->16 and 31<->32) across ALL heads.
         raw_f = bias.float()
         err_prot = (rec_prot[:, diag, diag + 1] - raw_f[:, diag, diag + 1]).abs()
-        err_bare = (rec_bare[u2_only_heads][:, diag, diag + 1] - raw_f[u2_only_heads][:, diag, diag + 1]).abs()
-        # Span [-12, +12] -> bare u2 step = 8.0 (max |err| ~4.0), while u2 + INT4_res bounds max |err| <= step/14 (~0.29).
-        assert float(err_bare.max().item()) > 1.0
-        assert float(err_prot[u2_only_heads].max().item()) < 0.35
-        assert float(err_prot[u2_only_heads].mean().item()) < float(err_bare.mean().item()) * 0.2
-        # Specifically verify both off-diagonal seam bonds (15, 16) and (31, 32) on U2 heads.
-        u2_heads = [hi for hi, t in enumerate(c_prot.tier_grid[0]) if t != BIAS_TIER_INT4]
+        err_bare = (rec_bare[:, diag, diag + 1] - raw_f[:, diag, diag + 1]).abs()
+        assert float(err_bare[u2_only_heads].max().item()) > 1.0
+        assert float(err_bare[i4_heads].max().item()) >= 0.5
+        assert float(err_prot.max().item()) < 0.35
+        assert float(err_prot[u2_only_heads].mean().item()) < float(err_bare[u2_only_heads].mean().item()) * 0.2
+        assert float(err_prot[i4_heads].mean().item()) < float(err_bare[i4_heads].mean().item()) * 0.35
         for seam in (15, 31):
-            assert float((rec_prot[u2_heads, seam, seam + 1] - raw_f[u2_heads, seam, seam + 1]).abs().max().item()) < 0.35
+            assert float((rec_prot[:, seam, seam + 1] - raw_f[:, seam, seam + 1]).abs().max().item()) < 0.35
 
 
 def test_session_strips_local_band_from_sparse_h2d_without_double_counting():
@@ -517,20 +530,22 @@ def test_session_strips_local_band_from_sparse_h2d_without_double_counting():
             assert not bool((blk_band.sparse_res.slot_map[is_local] >= 0).any())
             assert s_band.telemetry()["pcie_h2d_bytes"] < s_noband.telemetry()["pcie_h2d_bytes"]
 
-            # Off-band tiles and INT4/U2_3D heads match bit-for-bit (zero double-counting), while U2_ONLY improves locally.
+            # Off-band tiles and U2_3D heads match bit-for-bit (zero double-counting), while U2_ONLY and INT4 improve locally.
             got_dense = unpack_tiered_bias(blk_band.base, blk_band.sparse_res)
             want_dense = unpack_tiered_bias(blk_noband.base, blk_noband.sparse_res)
             t_tok = torch.arange(n) // PACKED_BIAS_TILE
             off_band = (t_tok[:, None] - t_tok[None, :]).abs() > 1
             local_band = ~off_band
-            non_u2_only = [hi for hi, tier in enumerate(c_band.tier_grid[0]) if tier != BIAS_TIER_U2_ONLY]
+            u2_3d_heads = [hi for hi, tier in enumerate(c_band.tier_grid[0]) if tier == BIAS_TIER_U2_3D]
             u2_only = [hi for hi, tier in enumerate(c_band.tier_grid[0]) if tier == BIAS_TIER_U2_ONLY]
-            assert torch.equal(got_dense[non_u2_only], want_dense[non_u2_only])
+            i4_heads = [hi for hi, tier in enumerate(c_band.tier_grid[0]) if tier == BIAS_TIER_INT4]
+            assert torch.equal(got_dense[u2_3d_heads], want_dense[u2_3d_heads])
             assert torch.equal(got_dense[:, off_band], want_dense[:, off_band])
             raw_f = bias.float()
-            err_got = (got_dense[u2_only][:, local_band] - raw_f[u2_only][:, local_band]).abs().mean().item()
-            err_want = (want_dense[u2_only][:, local_band] - raw_f[u2_only][:, local_band]).abs().mean().item()
-            assert err_got < err_want * 0.25
+            for grp, ratio in ((u2_only, 0.25), (i4_heads, 0.35)):
+                err_got = (got_dense[grp][:, local_band] - raw_f[grp][:, local_band]).abs().mean().item()
+                err_want = (want_dense[grp][:, local_band] - raw_f[grp][:, local_band]).abs().mean().item()
+                assert err_got < err_want * ratio
 
 
 def test_score_head_residuals_is_scale_invariant_and_ignores_diagonal():
@@ -565,18 +580,19 @@ def test_score_head_residuals_is_scale_invariant_and_ignores_diagonal():
 
 @pytest.mark.cuda
 @needs_cuda_triton
-def test_cuda_host_bases_with_local_band_residual_roundtrip():
-    """host_bases=True stages LocalBandResidual cleanly on CUDA and matches GPU-resident bases."""
+@pytest.mark.parametrize("fmt", ["u2max-3d-tiered", "int4"])
+def test_cuda_host_bases_with_local_band_residual_roundtrip(fmt):
+    """host_bases=True stages LocalBandResidual cleanly on CUDA for both tiered and int4 and matches GPU-resident bases."""
     device = torch.device("cuda")
     g = torch.Generator(device="cpu").manual_seed(5303)
     num_blocks, h, n, b_sz, d = 3, 8, 45, 2, 32
     biases = [(torch.randn((h, n, n), generator=g) * 2.0).to(torch.bfloat16) for _ in range(num_blocks)]
     valid_k = torch.arange(n) < (n - 3)
-    scores = [[float((b * h + hi) % 7) for hi in range(h)] for b in range(num_blocks)]
+    scores = [[float((b * h + hi) % 7) for hi in range(h)] for b in range(num_blocks)] if fmt == "u2max-3d-tiered" else None
 
     def _build(host_bases: bool):
         w = PackedLogitWriter(
-            num_blocks, h, n, "u2max-3d-tiered", device, band_rows=32, host_bases=host_bases,
+            num_blocks, h, n, fmt, device, band_rows=32, host_bases=host_bases,
             tier_int4_frac=0.25, tier_u2_3d_frac=0.25, tier_scores=scores, local_band_tiles=1,
         )
         for r0 in range(0, n, 32):

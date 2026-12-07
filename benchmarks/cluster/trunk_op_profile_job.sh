@@ -29,6 +29,8 @@ PROF_BAND_ROWS="${PROF_BAND_ROWS:-64}"
 PROF_TRIMUL_BAND="${PROF_TRIMUL_BAND:-256}"
 PROF_SEED="${PROF_SEED:-1}"
 PROF_RUN_PARITY_TESTS="${PROF_RUN_PARITY_TESTS:-0}"
+PROF_PARITY_ONLY="${PROF_PARITY_ONLY:-0}"
+PROF_PARITY_TESTS="${PROF_PARITY_TESTS:-$REPO/tests/core/kernels/test_cute_dispatch.py}"
 
 echo "=== ResFold Trunk Op Profile ($RUN_TAG) ==="
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  Job: ${SLURM_JOB_ID:-local}"
@@ -37,7 +39,12 @@ echo "Models: $PROF_MODELS  Arms: $PROF_ARMS  Case: $PROF_CASE_DIR  Backend: $BA
 
 if [[ "$PROF_RUN_PARITY_TESTS" == "1" ]]; then
   echo "=== Running CuTe CUDA Parity Tests ==="
-  "$PY" -m pytest -o cache_dir="$TMPDIR/pytest_cache" -v -m cuda "$REPO/tests/core/kernels/test_cute_dispatch.py"
+  read -r -a PARITY_TARGETS <<< "$PROF_PARITY_TESTS"
+  "$PY" -m pytest -o cache_dir="$TMPDIR/pytest_cache" -v -m cuda "${PARITY_TARGETS[@]}"
+  if [[ "$PROF_PARITY_ONLY" == "1" ]]; then
+    echo "=== Completed Parity-Only Check ==="
+    exit 0
+  fi
 fi
 
 "$PY" "$REPO/benchmarks/kernels/trunk_op_profile.py" \

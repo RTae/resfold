@@ -36,6 +36,7 @@ from src.kernels.packed_bias_attention import (
     PackedU2MaxBias,
     SparseResidualTiles,
     pack_int4_bias_rows,
+    pack_int4_local_band_rows,
     pack_u2max_and_residual_rows,
     padded_size,
 )
@@ -72,6 +73,14 @@ DEFAULT_TIER_U2_3D_FRAC = 0.15
 DEFAULT_LOCAL_BAND_TILES = 1
 DEFAULT_RANK_TOP_K = 16
 _CDIST_ROW_STRIP = 1024  # multiple of PACKED_BIAS_TILE; bounds pairwise distance peak at <= 48 MiB at N=12288
+
+
+def _base_local_res(base: PackedInt4Bias | PackedU2MaxBias | PackedTieredBias) -> LocalBandResidual | None:
+    if isinstance(base, PackedTieredBias):
+        if base.local_res is not None:
+            return base.local_res
+        return None if base.u2_base is None else base.u2_base.local_res
+    return base.local_res
 
 
 def _cuda_device(device) -> torch.device:
@@ -428,13 +437,9 @@ class PackedLogitCache:
     def local_band_nbytes(self) -> int:
         total = 0
         for base in self.bases:
-            u2_b = (
-                base.u2_base
-                if isinstance(base, PackedTieredBias)
-                else (base if isinstance(base, PackedU2MaxBias) else None)
-            )
-            if u2_b is not None and u2_b.local_res is not None:
-                total += int(u2_b.local_res.nbytes)
+            lr = _base_local_res(base)
+            if lr is not None:
+                total += int(lr.nbytes)
         return total
 
     def close(self) -> None:
@@ -505,14 +510,12 @@ class PackedLogitWriter:
                 f"u2_3d_frac ({tier_u2_3d_frac}) and sum <= 1.0"
             )
         eff_local_band = (
-            DEFAULT_LOCAL_BAND_TILES if fmt == "u2max-3d-tiered" else 0
+            DEFAULT_LOCAL_BAND_TILES if fmt in ("u2max-3d-tiered", "int4") else 0
         ) if local_band_tiles is None else int(local_band_tiles)
         if isinstance(local_band_tiles, bool) or (
             local_band_tiles is not None and not isinstance(local_band_tiles, int)
         ) or eff_local_band < 0:
             raise ValueError(f"local_band_tiles must be a non-negative integer, got {local_band_tiles!r}")
-        if fmt == "int4" and eff_local_band > 0:
-            raise ValueError(f"int4 PackedLogitWriter does not support local_band_tiles > 0, got {eff_local_band}")
         scores_list = (
             tier_scores.detach().cpu().tolist()
             if isinstance(tier_scores, torch.Tensor)
@@ -561,7 +564,30 @@ class PackedLogitWriter:
             ]
             self._hi = self._step = None
             self._host_res_codes = self._host_res_scales = None
+            if self.local_band_tiles > 0:
+                bw = 2 * self.local_band_tiles + 1
+                zero_code = PACKED_BIAS_INT4_BIAS | (PACKED_BIAS_INT4_BIAS << 4)
+                self._loc_codes: list[torch.Tensor] | None = [
+                    torch.full(
+                        (self.num_heads, self.nt, bw, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2),
+                        zero_code,
+                        dtype=torch.uint8,
+                        device=self.base_device,
+                    )
+                    for _ in range(self.num_blocks)
+                ]
+                self._loc_scales: list[torch.Tensor] | None = [
+                    torch.zeros(
+                        (self.num_heads, self.nt, bw, PACKED_BIAS_TILE),
+                        dtype=torch.float16,
+                        device=self.base_device,
+                    )
+                    for _ in range(self.num_blocks)
+                ]
+            else:
+                self._loc_codes = self._loc_scales = None
         else:
+            self._loc_codes = self._loc_scales = None
             self._codes = [
                 torch.zeros((self.num_heads, self.n_pad, self.n_pad // 4), dtype=torch.uint8, device=self.base_device)
                 for _ in range(self.num_blocks)
@@ -782,6 +808,19 @@ class PackedLogitWriter:
                     valid_k=valid_k,
                     backend="torch" if self.host_bases else backend,
                 )
+                if self._loc_codes is not None and self._loc_scales is not None and r > 0:
+                    pack_int4_local_band_rows(
+                        bias_in,
+                        self._codes[block_idx],
+                        self._scale[block_idx],
+                        row_start,
+                        self.n,
+                        self.local_band_tiles,
+                        self._loc_codes[block_idx],
+                        self._loc_scales[block_idx],
+                        code_row_start=row_start,
+                        valid_k=valid_k,
+                    )
                 self._written[block_idx][row_start:row_stop] = True
                 return
             if r == 0:
@@ -798,6 +837,19 @@ class PackedLogitWriter:
             gpu_c = self._gpu_base_codes[slot][: self.num_heads * r * code_cols].view(self.num_heads, r, code_cols)
             gpu_s = self._gpu_base_scale[slot][: self.num_heads * r * ng].view(self.num_heads, r, ng)
             pack_int4_bias_rows(bias_rows, gpu_c, gpu_s, 0, valid_k=valid_k, backend=backend)
+            if self._loc_codes is not None and self._loc_scales is not None:
+                pack_int4_local_band_rows(
+                    bias_rows,
+                    gpu_c,
+                    gpu_s,
+                    row_start,
+                    self.n,
+                    self.local_band_tiles,
+                    self._loc_codes[block_idx],
+                    self._loc_scales[block_idx],
+                    code_row_start=0,
+                    valid_k=valid_k,
+                )
             pin_c = self._pin_base_codes[slot].data[: self.num_heads * r * code_cols].view(
                 self.num_heads, r, code_cols
             )
@@ -969,8 +1021,8 @@ class PackedLogitWriter:
         hres_c: torch.Tensor,
         hres_s: torch.Tensor,
         valid_k: torch.Tensor | None,
-    ) -> PackedInt4Bias:
-        """Reconstruct ``u2_max + INT4 residual`` band-by-band for ``i4_heads`` only and pack into ``PackedInt4Bias``."""
+    ) -> tuple[PackedInt4Bias, torch.Tensor | None, torch.Tensor | None]:
+        """Reconstruct ``u2_max + INT4 residual`` band-by-band for ``i4_heads`` and pack ``INT4`` (+ local band)."""
         h_i4 = len(i4_heads)
         idx_cpu = torch.tensor(i4_heads, dtype=torch.long)
         idx_base = idx_cpu.to(self.base_device)
@@ -982,6 +1034,22 @@ class PackedLogitWriter:
         out_scale = torch.zeros(
             (h_i4, self.n_pad, self.n_pad // PACKED_BIAS_GROUP), dtype=torch.float16, device=self.base_device
         )
+        i4_loc_c: torch.Tensor | None = None
+        i4_loc_s: torch.Tensor | None = None
+        if self.local_band_tiles > 0:
+            bw = 2 * self.local_band_tiles + 1
+            zero_code = PACKED_BIAS_INT4_BIAS | (PACKED_BIAS_INT4_BIAS << 4)
+            i4_loc_c = torch.full(
+                (h_i4, self.nt, bw, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2),
+                zero_code,
+                dtype=torch.uint8,
+                device=self.base_device,
+            )
+            i4_loc_s = torch.zeros(
+                (h_i4, self.nt, bw, PACKED_BIAS_TILE),
+                dtype=torch.float16,
+                device=self.base_device,
+            )
         chunk = min(
             self.n,
             max(PACKED_BIAS_TILE, (self.band_rows // PACKED_BIAS_TILE) * PACKED_BIAS_TILE),
@@ -1031,11 +1099,21 @@ class PackedLogitWriter:
                 tc = tmp_codes_flat[: h_i4 * r * (self.n_pad // 2)].view(h_i4, r, self.n_pad // 2)
                 ts = tmp_scale_flat[: h_i4 * r * ng].view(h_i4, r, ng)
                 pack_int4_bias_rows(band_bf16, tc, ts, 0, valid_k=valid_k, backend=pack_backend)
+                if i4_loc_c is not None and i4_loc_s is not None:
+                    pack_int4_local_band_rows(
+                        band_bf16, tc, ts, r0, self.n, self.local_band_tiles, i4_loc_c, i4_loc_s,
+                        code_row_start=0, valid_k=valid_k,
+                    )
                 out_codes[:, r0:r1, :].copy_(tc.cpu())
                 out_scale[:, r0:r1, :].copy_(ts.cpu())
             else:
                 pack_int4_bias_rows(band_bf16, out_codes, out_scale, r0, valid_k=valid_k, backend=pack_backend)
-        return PackedInt4Bias(codes=out_codes, scale=out_scale, n=self.n)
+                if i4_loc_c is not None and i4_loc_s is not None:
+                    pack_int4_local_band_rows(
+                        band_bf16, out_codes, out_scale, r0, self.n, self.local_band_tiles, i4_loc_c, i4_loc_s,
+                        code_row_start=r0, valid_k=valid_k,
+                    )
+        return PackedInt4Bias(codes=out_codes, scale=out_scale, n=self.n), i4_loc_c, i4_loc_s
 
     def finish(self) -> PackedLogitCache:
         """Finalize pending copies, verify every row of every block was written, and return :class:`PackedLogitCache`."""
@@ -1051,9 +1129,20 @@ class PackedLogitWriter:
                     raise ValueError(f"block {blk_idx} is incomplete: {missing} of {self.n} rows were not written")
             if self.fmt == "int4":
                 assert self._scale is not None
+                loc_c_list = self._loc_codes if self._loc_codes is not None else [None] * self.num_blocks
+                loc_s_list = self._loc_scales if self._loc_scales is not None else [None] * self.num_blocks
                 bases: list[PackedInt4Bias | PackedU2MaxBias | PackedTieredBias] = [
-                    PackedInt4Bias(codes=c, scale=s, n=self.n)
-                    for c, s in zip(self._codes, self._scale, strict=True)
+                    PackedInt4Bias(
+                        codes=c,
+                        scale=s,
+                        n=self.n,
+                        local_res=(
+                            LocalBandResidual(codes=lc, scales=ls, nt=self.nt, band_tiles=self.local_band_tiles)
+                            if lc is not None and ls is not None
+                            else None
+                        ),
+                    )
+                    for c, s, lc, ls in zip(self._codes, self._scale, loc_c_list, loc_s_list, strict=True)
                 ]
                 cache = PackedLogitCache(
                     self.num_blocks,
@@ -1149,17 +1238,39 @@ class PackedLogitWriter:
                     self._host_res_codes[b] = None  # type: ignore[call-overload]
                     self._host_res_scales[b] = None  # type: ignore[call-overload]
 
-                    i4_base = (
-                        self._repack_int4_heads_banded(
+                    if i4_heads:
+                        i4_base, i4_loc_c, i4_loc_s = self._repack_int4_heads_banded(
                             i4_heads, u2_codes_b, u2_hi_b, u2_step_b, hres_c, hres_s, self._valid_k[b]
                         )
-                        if i4_heads
-                        else None
-                    )
+                    else:
+                        i4_base = None
+                        i4_loc_c = i4_loc_s = None
+                    all_loc_c: torch.Tensor | None = None
+                    all_loc_s: torch.Tensor | None = None
+                    if self.local_band_tiles > 0:
+                        bw = 2 * self.local_band_tiles + 1
+                        zero_code = PACKED_BIAS_INT4_BIAS | (PACKED_BIAS_INT4_BIAS << 4)
+                        all_loc_c = torch.full(
+                            (self.num_heads, self.nt, bw, PACKED_BIAS_TILE, PACKED_BIAS_TILE // 2),
+                            zero_code,
+                            dtype=torch.uint8,
+                            device=self.base_device,
+                        )
+                        all_loc_s = torch.zeros(
+                            (self.num_heads, self.nt, bw, PACKED_BIAS_TILE),
+                            dtype=torch.float16,
+                            device=self.base_device,
+                        )
+                        if i4_loc_c is not None and i4_loc_s is not None:
+                            i4_idx_base = torch.tensor(i4_heads, dtype=torch.long, device=self.base_device)
+                            all_loc_c.index_copy_(0, i4_idx_base, i4_loc_c)
+                            all_loc_s.index_copy_(0, i4_idx_base, i4_loc_s)
+                    del i4_loc_c, i4_loc_s
+
                     if u2_heads:
                         u2_idx = torch.tensor(u2_heads, dtype=torch.long, device=self.base_device)
-                        u2_loc = (
-                            _extract_local_band_residual(
+                        if all_loc_c is not None and all_loc_s is not None:
+                            u2_loc = _extract_local_band_residual(
                                 hres_c,
                                 hres_s,
                                 u2_heads,
@@ -1167,19 +1278,31 @@ class PackedLogitWriter:
                                 band_tiles=self.local_band_tiles,
                                 device=self.base_device,
                             )
-                            if self.local_band_tiles > 0
-                            else None
-                        )
+                            all_loc_c.index_copy_(0, u2_idx, u2_loc.codes)
+                            all_loc_s.index_copy_(0, u2_idx, u2_loc.scales)
+                            del u2_loc
                         u2_base: PackedU2MaxBias | None = PackedU2MaxBias(
                             codes=u2_codes_b.index_select(0, u2_idx).contiguous(),
                             hi=u2_hi_b.index_select(0, u2_idx).contiguous(),
                             step=u2_step_b.index_select(0, u2_idx).contiguous(),
                             n=self.n,
-                            local_res=u2_loc,
+                            local_res=None,
                         )
                     else:
                         u2_base = None
                     del u2_codes_b, u2_hi_b, u2_step_b
+
+                    tiered_loc = (
+                        LocalBandResidual(
+                            codes=all_loc_c.contiguous(),
+                            scales=all_loc_s.contiguous(),
+                            nt=self.nt,
+                            band_tiles=self.local_band_tiles,
+                        )
+                        if all_loc_c is not None and all_loc_s is not None
+                        else None
+                    )
+                    del all_loc_c, all_loc_s
 
                     u2_slot_of = {h: i for i, h in enumerate(u2_heads)}
                     i4_slot_of = {h: i for i, h in enumerate(i4_heads)}
@@ -1196,6 +1319,7 @@ class PackedLogitWriter:
                             head_tier=head_tier_t,
                             head_slot=head_slot_t,
                             n=self.n,
+                            local_res=tiered_loc,
                         )
                     )
 
@@ -1239,6 +1363,7 @@ class PackedLogitWriter:
         self._finished = True
         self._codes = []
         self._scale = self._hi = self._step = None
+        self._loc_codes = self._loc_scales = None
         self._host_res_codes = self._host_res_scales = None
         self._valid_k = []
         return cache
@@ -1250,6 +1375,7 @@ class PackedLogitWriter:
         self._release_staging()
         self._codes = []
         self._scale = self._hi = self._step = None
+        self._loc_codes = self._loc_scales = None
         self._host_res_codes = self._host_res_scales = None
         self._valid_k = []
         self._closed = True
@@ -1303,13 +1429,9 @@ class PackedLogitSession:
         self.tile = int(tile)
         loc_bands: set[int] = set()
         for base in cache.bases:
-            u2_b = (
-                base.u2_base
-                if isinstance(base, PackedTieredBias)
-                else (base if isinstance(base, PackedU2MaxBias) else None)
-            )
-            if u2_b is not None:
-                loc_bands.add(0 if u2_b.local_res is None else int(u2_b.local_res.band_tiles))
+            lr = _base_local_res(base)
+            if isinstance(base, (PackedInt4Bias, PackedU2MaxBias, PackedTieredBias)):
+                loc_bands.add(0 if lr is None else int(lr.band_tiles))
         if len(loc_bands) > 1:
             raise ValueError(f"cache blocks have mismatched local_res band_tiles: {sorted(loc_bands)}")
         self._local_band_tiles = next(iter(loc_bands)) if loc_bands else 0
@@ -1518,22 +1640,20 @@ class PackedLogitSession:
         has_tiered = False
         n_pad = self.cache.bases[0].n_pad
         for base in self.cache.bases:
+            lr = _base_local_res(base)
+            if lr is not None:
+                max_loc_u2 = max(max_loc_u2, lr.num_heads)
+                loc_bw = max(loc_bw, lr.band_width)
             if isinstance(base, PackedInt4Bias):
                 max_i4 = max(max_i4, base.num_heads)
             elif isinstance(base, PackedU2MaxBias):
                 max_u2 = max(max_u2, base.num_heads)
-                if base.local_res is not None:
-                    max_loc_u2 = max(max_loc_u2, base.local_res.num_heads)
-                    loc_bw = max(loc_bw, base.local_res.band_width)
             elif isinstance(base, PackedTieredBias):
                 has_tiered = True
                 if base.int4_base is not None:
                     max_i4 = max(max_i4, base.int4_base.num_heads)
                 if base.u2_base is not None:
                     max_u2 = max(max_u2, base.u2_base.num_heads)
-                    if base.u2_base.local_res is not None:
-                        max_loc_u2 = max(max_loc_u2, base.u2_base.local_res.num_heads)
-                        loc_bw = max(loc_bw, base.u2_base.local_res.band_width)
         ng = n_pad // PACKED_BIAS_GROUP
         new_pins: list[HostTensor] = []
         try:
@@ -1655,6 +1775,15 @@ class PackedLogitSession:
         t_cpu = time.perf_counter() if recorder is not None else 0.0
 
         # Copy CPU pageable tensors into pinned staging BEFORE queuing non_blocking H2D on load_stream.
+        def _pin_loc_res(lr: LocalBandResidual):
+            lcn = lr.codes.numel()
+            lsn = lr.scales.numel()
+            plc = self._base_pin_loc_codes[buf_slot].data[:lcn].view_as(lr.codes)
+            pls = self._base_pin_loc_scales[buf_slot].data[:lsn].view_as(lr.scales)
+            plc.copy_(lr.codes)
+            pls.copy_(lr.scales)
+            return plc, pls, lcn, lsn, lr.nt, lr.band_tiles
+
         def _pin_u2(u2: PackedU2MaxBias):
             hu2 = u2.num_heads
             cn = hu2 * n_pad * (n_pad // 4)
@@ -1665,19 +1794,11 @@ class PackedLogitSession:
             pc.copy_(u2.codes)
             ph.copy_(u2.hi)
             pst.copy_(u2.step)
-            pin_loc = None
-            if u2.local_res is not None:
-                lr = u2.local_res
-                lcn = lr.codes.numel()
-                lsn = lr.scales.numel()
-                plc = self._base_pin_loc_codes[buf_slot].data[:lcn].view_as(lr.codes)
-                pls = self._base_pin_loc_scales[buf_slot].data[:lsn].view_as(lr.scales)
-                plc.copy_(lr.codes)
-                pls.copy_(lr.scales)
-                pin_loc = (plc, pls, lcn, lsn, lr.nt, lr.band_tiles)
+            pin_loc = None if u2.local_res is None else _pin_loc_res(u2.local_res)
             return pc, ph, pst, cn, sn, pin_loc
 
         pin_i4 = None
+        pin_tier_loc = None
         if isinstance(base, PackedInt4Bias):
             hi4 = base.num_heads
             cn = hi4 * n_pad * (n_pad // 2)
@@ -1686,7 +1807,8 @@ class PackedLogitSession:
             ps = self._base_pin_i4_scale[buf_slot].data[:sn].view_as(base.scale)
             pc.copy_(base.codes)
             ps.copy_(base.scale)
-            pin_i4 = (pc, ps, cn, sn)
+            pin_i4_loc = None if base.local_res is None else _pin_loc_res(base.local_res)
+            pin_i4 = (pc, ps, cn, sn, pin_i4_loc)
         elif isinstance(base, PackedU2MaxBias):
             pin_u2 = _pin_u2(base)
         else:
@@ -1702,18 +1824,30 @@ class PackedLogitSession:
                 ps = self._base_pin_i4_scale[buf_slot].data[:sn].view_as(i4.scale)
                 pc.copy_(i4.codes)
                 ps.copy_(i4.scale)
-                pin_i4 = (pc, ps, cn, sn)
+                pin_i4_loc = None if i4.local_res is None else _pin_loc_res(i4.local_res)
+                pin_i4 = (pc, ps, cn, sn, pin_i4_loc)
+            if base.local_res is not None:
+                pin_tier_loc = _pin_loc_res(base.local_res)
 
         if recorder is not None:
             recorder.cpu_pack(time.perf_counter() - t_cpu)
 
+        def _copy_loc_res(lr: LocalBandResidual, staged_loc) -> LocalBandResidual:
+            plc, pls, lcn, lsn, lnt, lband = staged_loc
+            glc = self._base_gpu_loc_codes[buf_slot][:lcn].view_as(lr.codes)
+            gls = self._base_gpu_loc_scales[buf_slot][:lsn].view_as(lr.scales)
+            glc.copy_(plc, non_blocking=True)
+            gls.copy_(pls, non_blocking=True)
+            return LocalBandResidual(codes=glc, scales=gls, nt=lnt, band_tiles=lband)
+
         def _copy_i4(i4: PackedInt4Bias, staged_i4) -> PackedInt4Bias:
-            pc, ps, cn, sn = staged_i4
+            pc, ps, cn, sn, pin_loc = staged_i4
             gc = self._base_gpu_i4_codes[buf_slot][:cn].view_as(i4.codes)
             gs = self._base_gpu_i4_scale[buf_slot][:sn].view_as(i4.scale)
             gc.copy_(pc, non_blocking=True)
             gs.copy_(ps, non_blocking=True)
-            return PackedInt4Bias(codes=gc, scale=gs, n=n)
+            gpu_loc = None if (i4.local_res is None or pin_loc is None) else _copy_loc_res(i4.local_res, pin_loc)
+            return PackedInt4Bias(codes=gc, scale=gs, n=n, local_res=gpu_loc)
 
         def _copy_u2(u2: PackedU2MaxBias, staged_u2) -> PackedU2MaxBias:
             pc, ph, pst, cn, sn, pin_loc = staged_u2
@@ -1723,15 +1857,7 @@ class PackedLogitSession:
             gc.copy_(pc, non_blocking=True)
             gh.copy_(ph, non_blocking=True)
             gst.copy_(pst, non_blocking=True)
-            gpu_loc = None
-            if pin_loc is not None:
-                plc, pls, lcn, lsn, lnt, lband = pin_loc
-                assert u2.local_res is not None
-                glc = self._base_gpu_loc_codes[buf_slot][:lcn].view_as(u2.local_res.codes)
-                gls = self._base_gpu_loc_scales[buf_slot][:lsn].view_as(u2.local_res.scales)
-                glc.copy_(plc, non_blocking=True)
-                gls.copy_(pls, non_blocking=True)
-                gpu_loc = LocalBandResidual(codes=glc, scales=gls, nt=lnt, band_tiles=lband)
+            gpu_loc = None if (u2.local_res is None or pin_loc is None) else _copy_loc_res(u2.local_res, pin_loc)
             return PackedU2MaxBias(codes=gc, hi=gh, step=gst, n=n, local_res=gpu_loc)
 
         self._pcie_h2d_bytes += int(base.nbytes)
@@ -1746,11 +1872,16 @@ class PackedLogitSession:
             else:
                 g_u2 = None if base.u2_base is None else _copy_u2(base.u2_base, pin_u2)
                 g_i4 = None if base.int4_base is None else _copy_i4(base.int4_base, pin_i4)
+                g_tier_loc = (
+                    None
+                    if (base.local_res is None or pin_tier_loc is None)
+                    else _copy_loc_res(base.local_res, pin_tier_loc)
+                )
                 gt = self._base_gpu_tier[blk_idx]
                 gs = self._base_gpu_hslot[blk_idx]
                 assert gt is not None and gs is not None
                 gpu_base = PackedTieredBias.from_validated(
-                    base, u2_base=g_u2, int4_base=g_i4, head_tier=gt, head_slot=gs
+                    base, u2_base=g_u2, int4_base=g_i4, head_tier=gt, head_slot=gs, local_res=g_tier_loc
                 )
             done = torch.cuda.Event()
             done.record(load_stream)

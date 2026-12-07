@@ -195,17 +195,37 @@ def test_3d_contact_tile_selection_and_session_lifecycle():
 
 
 def test_int4_session_yields_fixed_bases_with_zero_host_memory():
+    g = torch.Generator(device="cpu").manual_seed(76)
     h, n = 4, 32
-    bias = torch.randn((h, n, n), dtype=torch.bfloat16)
+    bias = (torch.randn((h, n, n), generator=g) * 1.5).to(torch.bfloat16)
+    diag = torch.arange(n - 1)
+    bias[:, diag, diag + 1] = 0.5
+    bias[:, :, 0] = -8.0
+
     w = PackedLogitWriter(2, h, n, "int4", "cpu", band_rows=32)
     w.write_band(0, 0, bias)
     w.write_band(1, 0, bias)
+    want_bare = pack_int4_bias(bias)
     with w.finish() as cache, PackedLogitSession(cache) as sess:
-        assert cache.host_nbytes == 0
+        assert cache.host_nbytes == 0 and cache.local_band_nbytes > 0
         blocks = list(sess.blocks_for_step(torch.tensor(1.0)))
         assert len(blocks) == 2 and all(b.sparse_res is None for b in blocks)
-        assert torch.equal(unpack_int4_bias(blocks[0].base), unpack_int4_bias(pack_int4_bias(bias)))
+        assert blocks[0].base.local_res is not None
+        assert torch.equal(blocks[0].base.codes, want_bare.codes)
+        assert torch.equal(blocks[0].base.scale, want_bare.scale)
+        raw_f = bias.float()
+        err_prot = (unpack_int4_bias(blocks[0].base) - raw_f).abs().mean().item()
+        err_bare = (unpack_int4_bias(want_bare) - raw_f).abs().mean().item()
+        assert err_prot * 3.0 < err_bare
     assert sess.closed and cache.closed
+
+    w0 = PackedLogitWriter(1, h, n, "int4", "cpu", band_rows=32, local_band_tiles=0)
+    w0.write_band(0, 0, bias)
+    with w0.finish() as cache0, PackedLogitSession(cache0) as sess0:
+        assert cache0.host_nbytes == 0 and cache0.local_band_nbytes == 0
+        blk0 = list(sess0.blocks_for_step(torch.tensor(1.0)))[0]
+        assert blk0.base.local_res is None
+        assert torch.equal(unpack_int4_bias(blk0.base), unpack_int4_bias(want_bare))
 
 
 # ------------------------------------------------------------------ GPU 3-Way Pipeline Parity Tests
@@ -331,6 +351,58 @@ def test_packed_logit_session_overlap_false_matches_overlap_true_on_cpu():
     finally:
         cache.close()
     assert cache.closed
+
+
+def test_int4_writer_preserves_local_band_with_unaligned_bands_and_host_bases():
+    g = torch.Generator(device="cpu").manual_seed(78)
+    num_blocks, h, n = 2, 4, 45
+    biases = []
+    diag = torch.arange(n - 1)
+    for b in range(num_blocks):
+        blk = (torch.randn((h, n, n), generator=g) * 0.4).to(torch.bfloat16)
+        # Positive local covalent diagonal inside a negative-offset group so bare INT4 suffers coarse scale.
+        blk[:, diag, diag + 1] = 1.25
+        blk[:, diag + 1, diag] = -0.75
+        blk[:, :, 0] = -12.0
+        blk[:, :, 31] = -10.5
+        blk[:, :, n - 2 :] = 9.0
+        biases.append(blk)
+    valid_k = torch.arange(n) < (n - 3)
+
+    def _build(*, local_band_tiles: int | None, host_bases: bool = False):
+        w = PackedLogitWriter(
+            num_blocks, h, n, "int4", "cpu", band_rows=17,
+            host_bases=host_bases, local_band_tiles=local_band_tiles,
+        )
+        for r0 in range(0, n, 17):
+            r1 = min(n, r0 + 17)
+            for b in range(num_blocks):
+                w.write_band(b, r0, biases[b][:, r0:r1, :], valid_k=valid_k, backend="torch")
+        return w.finish()
+
+    with (
+        _build(local_band_tiles=None) as c_prot,
+        _build(local_band_tiles=0) as c_bare,
+        _build(local_band_tiles=None, host_bases=True) as c_host,
+    ):
+        assert c_prot.local_band_nbytes > 0 and c_bare.local_band_nbytes == 0
+        assert c_host.gpu_nbytes == 0 and c_host.host_base_nbytes == c_prot.gpu_nbytes
+        with PackedLogitSession(c_prot) as s_prot:
+            tel = s_prot.telemetry()
+            assert tel["local_band_tiles"] == 1 and tel["local_band_nbytes"] == c_prot.local_band_nbytes
+
+        raw0 = biases[0][:, :, : n - 3].float()
+        rec_prot = unpack_int4_bias(c_prot.bases[0])[:, :, : n - 3]
+        rec_bare = unpack_int4_bias(c_bare.bases[0])[:, :, : n - 3]
+        assert torch.equal(unpack_int4_bias(c_host.bases[0]), unpack_int4_bias(c_prot.bases[0]))
+        d_valid = torch.arange(n - 4)
+        err_prot = (rec_prot[:, d_valid, d_valid + 1] - raw0[:, d_valid, d_valid + 1]).abs()
+        err_bare = (rec_bare[:, d_valid, d_valid + 1] - raw0[:, d_valid, d_valid + 1]).abs()
+        assert float(err_prot.mean().item()) * 5.0 < float(err_bare.mean().item())
+        assert float(err_prot.max().item()) < 0.25
+        # Verify tile-seam covalent pairs (15, 16) and (31, 32) specifically.
+        for seam in (15, 31):
+            assert float((rec_prot[:, seam, seam + 1] - raw0[:, seam, seam + 1]).abs().max().item()) < 0.25
 
 
 @pytest.mark.cuda

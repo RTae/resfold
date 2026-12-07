@@ -15,10 +15,12 @@ from src.kernels.packed_bias_attention import (
     BIAS_TIER_U2_ONLY,
     LocalBandResidual,
     PackedBlockBias,
+    PackedInt4Bias,
     PackedTieredBias,
     PackedU2MaxBias,
     SparseResidualTiles,
     pack_int4_bias,
+    pack_int4_local_band_rows,
     pack_u2max_and_residuals,
     packed_bias_attention,
     unpack_int4_bias,
@@ -301,6 +303,27 @@ def test_triton_tiered_packed_bias_attention_parity(dtype, rows):
             assert rel < 0.015 and mx < 0.05
 
 
+def _pack_int4_with_local_band(
+    bias: torch.Tensor,
+    *,
+    band_tiles: int = 1,
+    backend: str = "torch",
+) -> PackedInt4Bias:
+    h, n, _ = bias.shape
+    nt = math.ceil(n / 16)
+    bw = 2 * band_tiles + 1
+    raw = pack_int4_bias(bias, backend=backend)
+    loc_c = torch.full((h, nt, bw, 16, 8), 0x77, dtype=torch.uint8, device=bias.device)
+    loc_s = torch.zeros((h, nt, bw, 16), dtype=torch.float16, device=bias.device)
+    pack_int4_local_band_rows(bias, raw.codes, raw.scale, 0, n, band_tiles, loc_c, loc_s)
+    return PackedInt4Bias(
+        raw.codes,
+        raw.scale,
+        n=n,
+        local_res=LocalBandResidual(loc_c, loc_s, nt=nt, band_tiles=band_tiles),
+    )
+
+
 @pytest.mark.parametrize(("n", "band_tiles"), [(16, 1), (45, 1), (137, 2)])
 def test_local_band_residual_unpack_and_anti_double_counting_cpu(n, band_tiles):
     g = torch.Generator().manual_seed(3000 + n + band_tiles)
@@ -402,6 +425,117 @@ def test_local_band_residual_unpack_and_anti_double_counting_cpu(n, band_tiles):
     want_attn = reference_attention(q, k, v, bias=want_with_sp[None].expand(b, h, n, n), mask_mode="additive")
     assert torch.equal(got_attn, want_attn)
 
+    # PackedInt4Bias with LocalBandResidual + anti-double-counting + unified PackedTieredBias validation.
+    i4_all_loc = _pack_int4_with_local_band(bias, band_tiles=band_tiles)
+    assert i4_all_loc.local_res is not None
+    assert i4_all_loc.nbytes == i4_all.nbytes + i4_all_loc.local_res.nbytes
+    with pytest.raises(ValueError, match="local_res heads"):
+        PackedInt4Bias(i4_all.codes[:2], i4_all.scale[:2], n=n, local_res=i4_all_loc.local_res)
+    assert torch.equal(
+        unpack_int4_bias(i4_all_loc),
+        dense_i4 + unpack_local_band_residual(i4_all_loc.local_res, n),
+    )
+    if off_only_ids.numel() > 0:
+        got_i4_sp = packed_bias_attention(q, k, v, PackedBlockBias(i4_all_loc, sp_all_h), mask_mode="additive", backend="torch")
+        want_i4_sp = packed_bias_attention(q, k, v, PackedBlockBias(i4_all_loc, sp_off_h), mask_mode="additive", backend="torch")
+        assert torch.equal(got_i4_sp, want_i4_sp)
+
+    i4_sub_loc = _pack_int4_with_local_band(bias[i4_heads], band_tiles=band_tiles)
+    assert i4_sub_loc.local_res is not None
+    with pytest.raises(ValueError, match="unified PackedTieredBias.local_res"):
+        PackedTieredBias(u2_base=u2_sub_raw, int4_base=i4_sub_loc, head_tier=head_tier, head_slot=head_slot, n=n)
+
+    all_loc_c = torch.empty((h, nt, 2 * band_tiles + 1, 16, 8), dtype=torch.uint8)
+    all_loc_s = torch.empty((h, nt, 2 * band_tiles + 1, 16), dtype=torch.float16)
+    all_loc_c[i4_heads] = i4_sub_loc.local_res.codes
+    all_loc_s[i4_heads] = i4_sub_loc.local_res.scales
+    all_loc_c[u2_heads] = loc_u2.codes
+    all_loc_s[u2_heads] = loc_u2.scales
+    unified_loc = LocalBandResidual(all_loc_c, all_loc_s, nt=nt, band_tiles=band_tiles)
+    with pytest.raises(ValueError, match="cannot combine unified local_res"):
+        PackedTieredBias(u2_base=u2_sub, int4_base=i4_sub, head_tier=head_tier, head_slot=head_slot, n=n, local_res=unified_loc)
+
+    tiered_unified = PackedTieredBias(
+        u2_base=u2_sub_raw, int4_base=i4_sub, head_tier=head_tier, head_slot=head_slot, n=n, local_res=unified_loc,
+    )
+    assert tiered_unified.nbytes == u2_sub_raw.nbytes + i4_sub.nbytes + head_tier.nbytes + head_slot.nbytes + unified_loc.nbytes
+    if off_only_ids.numel() > 0:
+        want_unified = _expected_tiered_matrix(i4_all, u2_all, rc_all, rs_all, off_only_ids, tiers, n)
+    else:
+        want_unified = torch.stack(
+            [dense_i4[hi] if tiers[hi] == BIAS_TIER_INT4 else dense_u2[hi] for hi in range(h)],
+            dim=0,
+        )
+    want_unified = want_unified + unpack_local_band_residual(unified_loc, n)
+    assert torch.equal(unpack_tiered_bias(tiered_unified, sp_overlap), want_unified)
+    got_uni_attn = packed_bias_attention(
+        q, k, v, PackedBlockBias(tiered_unified, sp_overlap), mask_mode="additive", backend="torch",
+    )
+    want_uni_attn = reference_attention(q, k, v, bias=want_unified[None].expand(b, h, n, n), mask_mode="additive")
+    assert torch.equal(got_uni_attn, want_uni_attn)
+
+
+def _local_band_parity_blocks(
+    bias: torch.Tensor,
+    tiers: list[int],
+    n: int,
+    *,
+    backend: str,
+) -> tuple[PackedBlockBias, ...]:
+    h = len(tiers)
+    nt = math.ceil(n / 16)
+    device = bias.device
+    i4_heads = [i for i, t in enumerate(tiers) if t == BIAS_TIER_INT4]
+    u2_heads = [i for i, t in enumerate(tiers) if t != BIAS_TIER_INT4]
+    res_heads = [i for i, t in enumerate(tiers) if t == BIAS_TIER_U2_3D]
+
+    i4_sub = pack_int4_bias(bias[i4_heads], backend=backend)
+    i4_all_loc = _pack_int4_with_local_band(bias, band_tiles=1, backend=backend)
+    i4_sub_loc = _pack_int4_with_local_band(bias[i4_heads], band_tiles=1, backend=backend)
+    assert i4_sub_loc.local_res is not None
+
+    u2_raw, rc_all, rs_all = pack_u2max_and_residuals(bias, backend=backend)
+    loc_all = _extract_local_band(rc_all, rs_all, list(range(h)), nt=nt, band_tiles=1, device=device)
+    loc_u2 = _extract_local_band(rc_all, rs_all, u2_heads, nt=nt, band_tiles=1, device=device)
+    u2_sub_raw, _, _ = pack_u2max_and_residuals(bias[u2_heads], backend=backend)
+    u2_sub = PackedU2MaxBias(u2_sub_raw.codes, u2_sub_raw.hi, u2_sub_raw.step, n=n, local_res=loc_u2)
+    u2_all = PackedU2MaxBias(u2_raw.codes, u2_raw.hi, u2_raw.step, n=n, local_res=loc_all)
+
+    all_loc_c = torch.empty((h, nt, 3, 16, 8), dtype=torch.uint8, device=device)
+    all_loc_s = torch.empty((h, nt, 3, 16), dtype=torch.float16, device=device)
+    all_loc_c[i4_heads] = i4_sub_loc.local_res.codes
+    all_loc_s[i4_heads] = i4_sub_loc.local_res.scales
+    all_loc_c[u2_heads] = loc_u2.codes
+    all_loc_s[u2_heads] = loc_u2.scales
+    unified_loc = LocalBandResidual(all_loc_c, all_loc_s, nt=nt, band_tiles=1)
+
+    i4_slot = {i: idx for idx, i in enumerate(i4_heads)}
+    u2_slot = {i: idx for idx, i in enumerate(u2_heads)}
+    head_tier = torch.tensor(tiers, dtype=torch.uint8, device=device)
+    head_slot = torch.tensor(
+        [i4_slot[i] if tiers[i] == BIAS_TIER_INT4 else u2_slot[i] for i in range(h)],
+        dtype=torch.int32,
+        device=device,
+    )
+    mixed_legacy = PackedTieredBias(u2_base=u2_sub, int4_base=i4_sub, head_tier=head_tier, head_slot=head_slot, n=n)
+    mixed_unified = PackedTieredBias(
+        u2_base=u2_sub_raw, int4_base=i4_sub, head_tier=head_tier, head_slot=head_slot, n=n, local_res=unified_loc,
+    )
+    # Intentionally include diagonal + seam + off-band tiles to prove zero double counting on GPU kernels.
+    overlap_ids = torch.tensor([0, 1, nt + 1, nt * nt - 1], dtype=torch.long)
+    sp_res = _sparse_tiles_subset(rc_all, rs_all, res_heads, overlap_ids, num_heads=h, nt=nt, device=device)
+    sp_u2 = _sparse_tiles_subset(rc_all, rs_all, list(range(h)), overlap_ids, num_heads=h, nt=nt, device=device)
+    return (
+        PackedBlockBias(mixed_legacy, None),
+        PackedBlockBias(mixed_legacy, sp_res),
+        PackedBlockBias(mixed_unified, None),
+        PackedBlockBias(mixed_unified, sp_res),
+        PackedBlockBias(i4_all_loc, None),
+        PackedBlockBias(i4_all_loc, sp_u2),
+        PackedBlockBias(u2_all, None),
+        PackedBlockBias(u2_all, sp_u2),
+    )
+
 
 @pytest.mark.cuda
 @needs_cuda_triton
@@ -427,39 +561,7 @@ def test_triton_local_band_residual_parity(n, dtype, rows):
         BIAS_TIER_U2_ONLY, BIAS_TIER_INT4, BIAS_TIER_U2_3D, BIAS_TIER_U2_ONLY,
         BIAS_TIER_INT4, BIAS_TIER_U2_3D, BIAS_TIER_U2_3D, BIAS_TIER_U2_ONLY,
     ]
-    i4_heads = [i for i, t in enumerate(tiers) if t == BIAS_TIER_INT4]
-    u2_heads = [i for i, t in enumerate(tiers) if t != BIAS_TIER_INT4]
-    res_heads = [i for i, t in enumerate(tiers) if t == BIAS_TIER_U2_3D]
-    nt = math.ceil(n / 16)
-
-    i4_sub = pack_int4_bias(bias[i4_heads], backend="triton")
-    u2_raw, rc_all, rs_all = pack_u2max_and_residuals(bias, backend="triton")
-    loc_all = _extract_local_band(rc_all, rs_all, list(range(h)), nt=nt, band_tiles=1, device=device)
-    loc_u2 = _extract_local_band(rc_all, rs_all, u2_heads, nt=nt, band_tiles=1, device=device)
-    u2_sub_raw, _, _ = pack_u2max_and_residuals(bias[u2_heads], backend="triton")
-    u2_sub = PackedU2MaxBias(u2_sub_raw.codes, u2_sub_raw.hi, u2_sub_raw.step, n=n, local_res=loc_u2)
-    u2_all = PackedU2MaxBias(u2_raw.codes, u2_raw.hi, u2_raw.step, n=n, local_res=loc_all)
-
-    i4_slot = {i: idx for idx, i in enumerate(i4_heads)}
-    u2_slot = {i: idx for idx, i in enumerate(u2_heads)}
-    head_tier = torch.tensor(tiers, dtype=torch.uint8, device=device)
-    head_slot = torch.tensor(
-        [i4_slot[i] if tiers[i] == BIAS_TIER_INT4 else u2_slot[i] for i in range(h)],
-        dtype=torch.int32,
-        device=device,
-    )
-    mixed = PackedTieredBias(u2_base=u2_sub, int4_base=i4_sub, head_tier=head_tier, head_slot=head_slot, n=n)
-    # Deliberately include diagonal + seam + off-band tiles to prove zero double counting in Triton.
-    overlap_ids = torch.tensor([0, 1, nt + 1, nt * nt - 1], dtype=torch.long)
-    sp_res = _sparse_tiles_subset(rc_all, rs_all, res_heads, overlap_ids, num_heads=h, nt=nt, device=device)
-    sp_u2 = _sparse_tiles_subset(rc_all, rs_all, list(range(h)), overlap_ids, num_heads=h, nt=nt, device=device)
-
-    for obj in (
-        PackedBlockBias(mixed, None),
-        PackedBlockBias(mixed, sp_res),
-        PackedBlockBias(u2_all, None),
-        PackedBlockBias(u2_all, sp_u2),
-    ):
+    for obj in _local_band_parity_blocks(bias, tiers, n, backend="triton"):
         want = packed_bias_attention(q, k, v, obj, key_mask=key_mask, mask_mode="additive", backend="torch")
         got = packed_bias_attention(
             q, k, v, obj, key_mask=key_mask, mask_mode="additive", allow_tf32=False, rows=rows, backend="triton",
@@ -497,36 +599,7 @@ def test_cute_local_band_residual_parity(dtype, rows):
         BIAS_TIER_U2_ONLY, BIAS_TIER_INT4, BIAS_TIER_U2_3D, BIAS_TIER_U2_ONLY,
         BIAS_TIER_INT4, BIAS_TIER_U2_3D, BIAS_TIER_U2_3D, BIAS_TIER_U2_ONLY,
     ]
-    i4_heads = [i for i, t in enumerate(tiers) if t == BIAS_TIER_INT4]
-    u2_heads = [i for i, t in enumerate(tiers) if t != BIAS_TIER_INT4]
-    res_heads = [i for i, t in enumerate(tiers) if t == BIAS_TIER_U2_3D]
-    nt = math.ceil(n / 16)
-
-    i4_sub = pack_int4_bias(bias[i4_heads], backend="cute")
-    u2_raw, rc_all, rs_all = pack_u2max_and_residuals(bias, backend="cute")
-    loc_all = _extract_local_band(rc_all, rs_all, list(range(h)), nt=nt, band_tiles=1, device=device)
-    loc_u2 = _extract_local_band(rc_all, rs_all, u2_heads, nt=nt, band_tiles=1, device=device)
-    u2_sub_raw, _, _ = pack_u2max_and_residuals(bias[u2_heads], backend="cute")
-    u2_sub = PackedU2MaxBias(u2_sub_raw.codes, u2_sub_raw.hi, u2_sub_raw.step, n=n, local_res=loc_u2)
-    u2_all = PackedU2MaxBias(u2_raw.codes, u2_raw.hi, u2_raw.step, n=n, local_res=loc_all)
-
-    i4_slot = {i: idx for idx, i in enumerate(i4_heads)}
-    u2_slot = {i: idx for idx, i in enumerate(u2_heads)}
-    head_tier = torch.tensor(tiers, dtype=torch.uint8, device=device)
-    head_slot = torch.tensor(
-        [i4_slot[i] if tiers[i] == BIAS_TIER_INT4 else u2_slot[i] for i in range(h)],
-        dtype=torch.int32,
-        device=device,
-    )
-    mixed = PackedTieredBias(u2_base=u2_sub, int4_base=i4_sub, head_tier=head_tier, head_slot=head_slot, n=n)
-    overlap_ids = torch.tensor([0, 1, nt + 1, nt * nt - 1], dtype=torch.long)
-    sp_res = _sparse_tiles_subset(rc_all, rs_all, res_heads, overlap_ids, num_heads=h, nt=nt, device=device)
-
-    for obj in (
-        PackedBlockBias(mixed, None),
-        PackedBlockBias(mixed, sp_res),
-        PackedBlockBias(u2_all, None),
-    ):
+    for obj in _local_band_parity_blocks(bias, tiers, n, backend="cute"):
         want = packed_bias_attention(q, k, v, obj, key_mask=key_mask, mask_mode="additive", backend="torch")
         got = packed_bias_attention(
             q, k, v, obj, key_mask=key_mask, mask_mode="additive", allow_tf32=False, rows=rows, backend="cute",

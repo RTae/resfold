@@ -417,6 +417,7 @@ def _add_sparse_res_l2(
     EVEN_K: tl.constexpr,
     HAS_LOCAL_RES: tl.constexpr,
     LOCAL_BAND: tl.constexpr,
+    LOCAL_ALL_HEADS: tl.constexpr,
 ):
     """Add sparse ``16x16`` INT4 residual log2 logits directly into ``acc [64, 64]`` when the block is active."""
     blk_flag = tl.load(BLK_HAS_RES + pid_q.to(tl.int64) * NK_BLKS + k_blk_idx)
@@ -432,7 +433,10 @@ def _add_sparse_res_l2(
         )
         has_slot = (slot >= 0) & q_valid[:, None] & rk_valid[None, :]
         if HAS_LOCAL_RES:
-            if not use_int4:
+            if LOCAL_ALL_HEADS:
+                diff = tk[None, :] - tq[:, None]
+                has_slot = has_slot & ((diff < -LOCAL_BAND) | (diff > LOCAL_BAND))
+            elif not use_int4:
                 diff = tk[None, :] - tq[:, None]
                 has_slot = has_slot & ((diff < -LOCAL_BAND) | (diff > LOCAL_BAND))
         safe_slot = tl.where(has_slot, slot, 0).to(tl.int64)
@@ -525,6 +529,7 @@ def _packed_bias_fwd(
     BASE_MODE: tl.constexpr,
     HAS_LOCAL_RES: tl.constexpr,
     LOCAL_BAND: tl.constexpr,
+    LOCAL_ALL_HEADS: tl.constexpr,
     HAS_RES: tl.constexpr,
     HAS_HEAD_RES_MAP: tl.constexpr,
     HAS_MASK: tl.constexpr,
@@ -548,6 +553,7 @@ def _packed_bias_fwd(
     else:
         slot_h = h
         use_int4 = False
+    loc_h = h if LOCAL_ALL_HEADS else slot_h
 
     if HAS_RES:
         if HAS_HEAD_RES_MAP:
@@ -621,11 +627,22 @@ def _packed_bias_fwd(
                 BASE_MODE, EVEN_K,
             )
             if HAS_LOCAL_RES:
-                if not use_int4:
+                if LOCAL_ALL_HEADS:
                     s = _add_local_band_res_l2(
                         s,
                         LOC_CODES, LOC_SCALES,
-                        slot_h, pid_q, k_blk_idx, start,
+                        loc_h, pid_q, k_blk_idx, start,
+                        offs_q, q_valid,
+                        slc_h, slc_t, slc_d,
+                        sls_h, sls_t, sls_d,
+                        N,
+                        EVEN_K, LOCAL_BAND,
+                    )
+                elif not use_int4:
+                    s = _add_local_band_res_l2(
+                        s,
+                        LOC_CODES, LOC_SCALES,
+                        loc_h, pid_q, k_blk_idx, start,
                         offs_q, q_valid,
                         slc_h, slc_t, slc_d,
                         sls_h, sls_t, sls_d,
@@ -642,7 +659,7 @@ def _packed_bias_fwd(
                         srs_s, srs_h, srsc_s, srsc_h,
                         N, NT, NK_BLKS,
                         use_int4,
-                        EVEN_K, HAS_LOCAL_RES, LOCAL_BAND,
+                        EVEN_K, HAS_LOCAL_RES, LOCAL_BAND, LOCAL_ALL_HEADS,
                     )
             if HAS_MASK:
                 keep = tl.load(MASK + b0 * smb + offs_k64 * smk, mask=k_valid, other=0) != 0
@@ -676,11 +693,22 @@ def _packed_bias_fwd(
                 BASE_MODE, EVEN_K,
             )
             if HAS_LOCAL_RES:
-                if not use_int4:
+                if LOCAL_ALL_HEADS:
                     bias_l2 = _add_local_band_res_l2(
                         bias_l2,
                         LOC_CODES, LOC_SCALES,
-                        slot_h, pid_q, k_blk_idx, start,
+                        loc_h, pid_q, k_blk_idx, start,
+                        offs_q, q_valid,
+                        slc_h, slc_t, slc_d,
+                        sls_h, sls_t, sls_d,
+                        N,
+                        EVEN_K, LOCAL_BAND,
+                    )
+                elif not use_int4:
+                    bias_l2 = _add_local_band_res_l2(
+                        bias_l2,
+                        LOC_CODES, LOC_SCALES,
+                        loc_h, pid_q, k_blk_idx, start,
                         offs_q, q_valid,
                         slc_h, slc_t, slc_d,
                         sls_h, sls_t, sls_d,
@@ -697,7 +725,7 @@ def _packed_bias_fwd(
                         srs_s, srs_h, srsc_s, srsc_h,
                         N, NT, NK_BLKS,
                         use_int4,
-                        EVEN_K, HAS_LOCAL_RES, LOCAL_BAND,
+                        EVEN_K, HAS_LOCAL_RES, LOCAL_BAND, LOCAL_ALL_HEADS,
                     )
 
             m0, l0, acc0 = _sample_step(
@@ -908,11 +936,19 @@ def launch_attention(
     sbc_h, sbc_q = base_codes.stride(0), base_codes.stride(1)
     sbs_h, sbs_q = bp0.stride(0), bp0.stride(1)
 
-    local_res = (
-        base.u2_base.local_res
-        if (is_tiered and base.u2_base is not None)
-        else (base.local_res if is_u2max else None)
-    )
+    if is_tiered:
+        if base.local_res is not None:
+            local_res = base.local_res
+            local_all_heads = True
+        elif base.u2_base is not None and base.u2_base.local_res is not None:
+            local_res = base.u2_base.local_res
+            local_all_heads = False
+        else:
+            local_res = None
+            local_all_heads = False
+    else:
+        local_res = base.local_res
+        local_all_heads = local_res is not None
     has_local_res = local_res is not None
     local_band = int(local_res.band_tiles) if has_local_res else 0
     if has_local_res:
@@ -1001,7 +1037,7 @@ def launch_attention(
         b, h, n, nt, nq_blks, nk_blks, rblks, float(scale), float(mask_value),
         D=d, BLOCK_D=block_d, BLOCK_Q=block_q, BLOCK_K=block_k, R=rows,
         BASE_MODE=base_mode,
-        HAS_LOCAL_RES=has_local_res, LOCAL_BAND=local_band,
+        HAS_LOCAL_RES=has_local_res, LOCAL_BAND=local_band, LOCAL_ALL_HEADS=local_all_heads,
         HAS_RES=has_res, HAS_HEAD_RES_MAP=has_head_res_map, HAS_MASK=has_mask,
         IEEE=(q.dtype == torch.float32 and not allow_tf32),
         EVEN_K=(n % block_k == 0),
