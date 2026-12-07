@@ -73,8 +73,14 @@ L3_ARMS: dict[str, Gate61bArm] = {
     "trimul_r64_int8_1x64": Gate61bArm("trimul_r64_int8_1x64", True, 64, False),
     "trimul_r64_int8_1x128": Gate61bArm("trimul_r64_int8_1x128", True, 128, False),
     "trunk_r64_i8_64_triattn_qk_i8_r32": Gate61bArm("trunk_r64_i8_64_triattn_qk_i8_r32", True, 64, True),
+    "trunk_r64_i8_128_triattn_qk_i8_r32": Gate61bArm("trunk_r64_i8_128_triattn_qk_i8_r32", True, 128, True),
 }
-DEFAULT_ARM_NAMES = tuple(L3_ARMS.keys())
+DEFAULT_ARM_NAMES = (
+    "control_bf16",
+    "trimul_r64_int8_1x64",
+    "trimul_r64_int8_1x128",
+    "trunk_r64_i8_64_triattn_qk_i8_r32",
+)
 
 
 @contextlib.contextmanager
@@ -120,7 +126,7 @@ def patch_gate61b_trunk(arm_name: str, counts: dict[str, int]):
                 band_rows=policy.band_rows,
                 backend=policy.backend,
                 w_cache=w_cache,
-                rows=1,
+                rows=2,
                 **conventions.triangle_attention(),
             )
         counts["triattn_fallback"] += 1
@@ -224,7 +230,7 @@ def _execute_cell_forward(
 
 def _config_sig(args, model_name: str, arm_name: str, case_name: str, tokens: int, seed: int) -> dict[str, Any]:
     return {
-        "gate": "gate61b_l3",
+        "gate": "gate61c_l3",
         "model": model_name,
         "arm": arm_name,
         "backend": args.backend,
@@ -236,6 +242,7 @@ def _config_sig(args, model_name: str, arm_name: str, case_name: str, tokens: in
         "samples": int(args.samples),
         "band_rows": int(args.band_rows),
         "trimul_band": int(args.trimul_band),
+        "triattn_rows": 2,
     }
 
 

@@ -54,11 +54,14 @@ if [[ "$G61B_MODE" == "l4" ]]; then
     --seed "${G61B_SEED:-1}" \
     --out "$OUT_DIR/gate61b_l4_results.json"
 elif [[ "$G61B_MODE" == "l3_fold" ]]; then
+  G61B_CASES="${G61B_CASES:-2k_30gd}"
+  G61B_MODELS="${G61B_MODELS:-boltz2,af3}"
+  G61B_ARMS="${G61B_ARMS:-control_bf16,trimul_r64_int8_1x64,trimul_r64_int8_1x128,trunk_r64_i8_64_triattn_qk_i8_r32}"
   "$PY" "$REPO/benchmarks/accuracy/gate61b_l3_e2e_int8_trunk_verify.py" \
     --prepared-dir "${G61B_DATA_DIR:-/home/tae/protein-sequence-input-data}" \
-    --cases "${G61B_CASES:-2k_30gd}" \
-    --models "${G61B_MODELS:-boltz2,af3}" \
-    --arms "${G61B_ARMS:-control_bf16,trimul_r64_int8_1x64,trimul_r64_int8_1x128,trunk_r64_i8_64_triattn_qk_i8_r32}" \
+    --cases "${G61B_CASES//+/,}" \
+    --models "${G61B_MODELS//+/,}" \
+    --arms "${G61B_ARMS//+/,}" \
     --stage fold \
     --seed "${G61B_SEED:-1}" \
     --band-rows "${G61B_BAND_ROWS:-64}" \
@@ -69,11 +72,14 @@ elif [[ "$G61B_MODE" == "l3_fold" ]]; then
     --device cuda \
     --out "$OUT_DIR"
 else
+  G61B_CASES="${G61B_CASES:-2k_30gd}"
+  G61B_MODELS="${G61B_MODELS:-boltz2,af3}"
+  G61B_ARMS="${G61B_ARMS:-control_bf16,trimul_r64_int8_1x64,trimul_r64_int8_1x128,trunk_r64_i8_64_triattn_qk_i8_r32}"
   "$PY" "$REPO/benchmarks/accuracy/gate61b_l3_e2e_int8_trunk_verify.py" \
     --prepared-dir "${G61B_DATA_DIR:-/home/tae/protein-sequence-input-data}" \
-    --cases "${G61B_CASES:-2k_30gd}" \
-    --models "${G61B_MODELS:-boltz2,af3}" \
-    --arms "${G61B_ARMS:-control_bf16,trimul_r64_int8_1x64,trimul_r64_int8_1x128,trunk_r64_i8_64_triattn_qk_i8_r32}" \
+    --cases "${G61B_CASES//+/,}" \
+    --models "${G61B_MODELS//+/,}" \
+    --arms "${G61B_ARMS//+/,}" \
     --stage score \
     --seed "${G61B_SEED:-1}" \
     --usalign "${BENCH_USALIGN:-$SF_DATA/tools/USalign/USalign}" \

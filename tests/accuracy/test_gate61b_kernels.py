@@ -58,7 +58,7 @@ def test_i4split_pack_unpack_exact_full_range():
 
 @pytest.mark.parametrize("n", [64, 72])
 @pytest.mark.parametrize("outgoing", [True, False])
-@pytest.mark.parametrize("block_k", [64, 128])
+@pytest.mark.parametrize("block_k", [64, 128, 256])
 @pytest.mark.parametrize("fast_variance", [True, False])
 def test_ref_project_r64_int8_contraction_equivalence(n: int, outgoing: bool, block_k: int, fast_variance: bool):
     act, mask, w = _make_inputs(n, 32, seed=11)
@@ -130,3 +130,11 @@ def test_gate61b_dry_clis(tmp_path: Path):
     assert gate61b_l3.main(["--dry", "--device", "cpu", "--out", str(l3_out)]) == 0
     l3_doc = json.loads((l3_out / "dry_summary.json").read_text(encoding="utf-8"))
     assert l3_doc["passed"] is True and l3_doc["patched_ok"] is True
+
+
+def test_default_int8_tiles_avoid_dual_acc_spill_and_l3_arms():
+    for scale_k, cfg in gate61b_l4.DEFAULT_INT8_TILES.items():
+        assert cfg["block_m"] * cfg["block_n"] <= 128 * 128
+        assert cfg["block_k"] * cfg["sub_steps"] == scale_k
+    assert "trunk_r64_i8_128_triattn_qk_i8_r32" in gate61b_l3.L3_ARMS
+    assert gate61b_l3.L3_ARMS["trunk_r64_i8_128_triattn_qk_i8_r32"].trimul_block_k == 128
