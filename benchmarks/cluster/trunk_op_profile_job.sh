@@ -28,11 +28,17 @@ PROF_CASE_DIR="${PROF_CASE_DIR:-/home/tae/protein-sequence-input-data/4k_10fd}"
 PROF_BAND_ROWS="${PROF_BAND_ROWS:-64}"
 PROF_TRIMUL_BAND="${PROF_TRIMUL_BAND:-256}"
 PROF_SEED="${PROF_SEED:-1}"
+PROF_RUN_PARITY_TESTS="${PROF_RUN_PARITY_TESTS:-0}"
 
 echo "=== ResFold Trunk Op Profile ($RUN_TAG) ==="
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  Job: ${SLURM_JOB_ID:-local}"
 echo "Commit: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)  Card: ${SF_CARD_BUS:-unset}"
 echo "Models: $PROF_MODELS  Arms: $PROF_ARMS  Case: $PROF_CASE_DIR  Backend: $BACKEND  Out: $OUT_DIR"
+
+if [[ "$PROF_RUN_PARITY_TESTS" == "1" ]]; then
+  echo "=== Running CuTe CUDA Parity Tests ==="
+  "$PY" -m pytest -o cache_dir="$TMPDIR/pytest_cache" -v -m cuda "$REPO/tests/core/kernels/test_cute_dispatch.py"
+fi
 
 "$PY" "$REPO/benchmarks/kernels/trunk_op_profile.py" \
   --stage profile \

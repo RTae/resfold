@@ -22,6 +22,7 @@ from src.kernels._cute_common import (
     raw_cuda_stream,
 )
 from src.kernels._cute_dsl_primitives import (
+    cp_async_cg_16,
     cp_async_cg_16_pred,
     cp_async_commit,
     cp_async_wait_group_0,
@@ -1195,8 +1196,10 @@ def _tm_load_stage_async(
             ok_a = (am < M) and (ak < K)
             sm_a = cutlass.Int64(am) if ok_a else cutlass.Int64(0)
             sk_a = cutlass.Int64(ak) if ok_a else cutlass.Int64(0)
-            va_i32 = cutlass.Int32(1) if ok_a else cutlass.Int32(0)
-            cp_async_cg_16_pred(smem_a, az_base + (sm_a * a_s1 + sk_a) * cutlass.Int64(2), va_i32)
+            rem_a0 = K - ak
+            rem_a0_c = cutlass.Int32(8) if rem_a0 > cutlass.Int32(8) else rem_a0
+            bytes_a0 = (rem_a0_c * cutlass.Int32(2)) if ok_a else cutlass.Int32(0)
+            cp_async_cg_16(smem_a, az_base + (sm_a * a_s1 + sk_a) * cutlass.Int64(2), bytes_a0)
         else:
             pan_a = chunk_idx >> 8
             in_pa = chunk_idx & 255
@@ -1209,8 +1212,10 @@ def _tm_load_stage_async(
             ok_a = (ak < K) and (am < M)
             sk_a = cutlass.Int64(ak) if ok_a else cutlass.Int64(0)
             sm_a = cutlass.Int64(am) if ok_a else cutlass.Int64(0)
-            va_i32 = cutlass.Int32(1) if ok_a else cutlass.Int32(0)
-            cp_async_cg_16_pred(smem_a, az_base + (sk_a * a_s2 + sm_a) * cutlass.Int64(2), va_i32)
+            rem_a1 = M - am
+            rem_a1_c = cutlass.Int32(8) if rem_a1 > cutlass.Int32(8) else rem_a1
+            bytes_a1 = (rem_a1_c * cutlass.Int32(2)) if ok_a else cutlass.Int32(0)
+            cp_async_cg_16(smem_a, az_base + (sk_a * a_s2 + sm_a) * cutlass.Int64(2), bytes_a1)
 
         if cutlass.const_expr(b_mode == 0):
             pan_b = chunk_idx >> 8
@@ -1224,8 +1229,10 @@ def _tm_load_stage_async(
             ok_b = (bk < K) and (bn < N)
             sk_b = cutlass.Int64(bk) if ok_b else cutlass.Int64(0)
             sn_b = cutlass.Int64(bn) if ok_b else cutlass.Int64(0)
-            vb_i32 = cutlass.Int32(1) if ok_b else cutlass.Int32(0)
-            cp_async_cg_16_pred(smem_b, bz_base + (sk_b * b_s1 + sn_b) * cutlass.Int64(2), vb_i32)
+            rem_b0 = N - bn
+            rem_b0_c = cutlass.Int32(8) if rem_b0 > cutlass.Int32(8) else rem_b0
+            bytes_b0 = (rem_b0_c * cutlass.Int32(2)) if ok_b else cutlass.Int32(0)
+            cp_async_cg_16(smem_b, bz_base + (sk_b * b_s1 + sn_b) * cutlass.Int64(2), bytes_b0)
         else:
             n_loc = chunk_idx >> 2
             k_chk_b = chunk_idx & 3
@@ -1236,8 +1243,10 @@ def _tm_load_stage_async(
             ok_b = (bn < N) and (bk < K)
             sn_b = cutlass.Int64(bn) if ok_b else cutlass.Int64(0)
             sk_b = cutlass.Int64(bk) if ok_b else cutlass.Int64(0)
-            vb_i32 = cutlass.Int32(1) if ok_b else cutlass.Int32(0)
-            cp_async_cg_16_pred(smem_b, bz_base + (sk_b + sn_b * b_s2) * cutlass.Int64(2), vb_i32)
+            rem_b1 = K - bk
+            rem_b1_c = cutlass.Int32(8) if rem_b1 > cutlass.Int32(8) else rem_b1
+            bytes_b1 = (rem_b1_c * cutlass.Int32(2)) if ok_b else cutlass.Int32(0)
+            cp_async_cg_16(smem_b, bz_base + (sk_b + sn_b * b_s2) * cutlass.Int64(2), bytes_b1)
 
 
 @cute.jit
@@ -1260,13 +1269,21 @@ def _tm_load_stage_generic(
     b_dt: int,
     a_bytes: int,
     b_bytes: int,
+    a_col_major: bool,
+    b_col_major: bool,
 ):
     sa_u32 = stage_u32
     sb_u32 = stage_u32 + _CON_SB_OFF_16
     for it in cutlass.range_constexpr(16):
         flat = tidx + it * _THREADS_8
-        mr_a = flat >> 5
-        mk_a = flat & 31
+        mr_a = cutlass.Int32(0)
+        mk_a = cutlass.Int32(0)
+        if cutlass.const_expr(a_col_major):
+            mk_a = flat >> 7
+            mr_a = flat & 127
+        else:
+            mr_a = flat >> 5
+            mk_a = flat & 31
         am = m0 + mr_a
         ak = k0 + mk_a
         va = cutlass.Float32(0.0)
@@ -1275,8 +1292,14 @@ def _tm_load_stage_generic(
         swz_a = (mk_a >> 3) ^ ((mr_a >> 1) & 3)
         st_shared_half_from_f32(sa_u32 + (mr_a * 4 + swz_a) * 16 + (mk_a & 7) * 2, va, a_dt)
 
-        bk_loc = flat >> 7
-        bn_loc = flat & 127
+        bk_loc = cutlass.Int32(0)
+        bn_loc = cutlass.Int32(0)
+        if cutlass.const_expr(b_col_major):
+            bn_loc = flat >> 5
+            bk_loc = flat & 31
+        else:
+            bk_loc = flat >> 7
+            bn_loc = flat & 127
         bk = k0 + bk_loc
         bn = n0 + bn_loc
         vb = cutlass.Float32(0.0)
@@ -1363,7 +1386,7 @@ class _TrimulContractKernel:
         self.b_mode = int(b_mode)
         self.vec_out = bool(vec_out)
         self.is_fp32 = self.a_dt == DTYPE_FP32
-        self.use_async = (not self.is_fp32) and (self.a_mode != 2) and (self.b_mode != 2)
+        self.use_async = (not self.is_fp32) and (self.a_mode < 2) and (self.b_mode < 2)
         self.bm = _CON_BM_32 if self.is_fp32 else _CON_BM_16
         self.bn = _CON_BN_32 if self.is_fp32 else _CON_BN_16
         self.bk = _CON_BK_32 if self.is_fp32 else _CON_BK_16
@@ -1623,6 +1646,7 @@ class _TrimulContractKernel:
                 _tm_load_stage_generic(
                     az_base, bz_base, smem_u32, m0, n0, k_blk16 * _CON_BK_16, M, N, K,
                     a_s1, a_s2, b_s1, b_s2, tidx, self.a_dt, self.b_dt, self.a_bytes, self.b_bytes,
+                    self.a_mode == 3, self.b_mode == 3,
                 )
                 cute.arch.sync_threads()
                 _tm_mma_k32(smem_u32, acc16, h16_warp_r, h16_warp_c, lane, self.a_dt, 2, 2)
@@ -3009,26 +3033,31 @@ def contract(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor | None = None) 
     out_dt = dtype_code(out.dtype)
     is_fp32 = a_dt == DTYPE_FP32
 
-    def _is_16b_vec(ptr_b: int, s0: int, s_other: int, contig_dim: int) -> bool:
+    def _is_16b_vec(ptr_b: int, s0: int, s_other: int) -> bool:
         return (
             (not is_fp32)
+            and (s0 >= 0)
+            and (s_other >= 0)
             and ((ptr_b % 16) == 0)
             and ((s0 * 2) % 16 == 0)
             and ((s_other * 2) % 16 == 0)
-            and ((contig_dim % 8) == 0)
         )
 
-    if not is_fp32 and a.stride(2) == 1 and _is_16b_vec(a.data_ptr(), a.stride(0), a.stride(1), k):
+    if not is_fp32 and a.stride(2) == 1 and _is_16b_vec(a.data_ptr(), a.stride(0), a.stride(1)):
         a_mode = 0
-    elif not is_fp32 and a.stride(1) == 1 and _is_16b_vec(a.data_ptr(), a.stride(0), a.stride(2), m):
+    elif not is_fp32 and a.stride(1) == 1 and _is_16b_vec(a.data_ptr(), a.stride(0), a.stride(2)):
         a_mode = 1
+    elif not is_fp32 and a.stride(1) == 1 and a.stride(2) != 1:
+        a_mode = 3
     else:
         a_mode = 2
 
-    if not is_fp32 and b.stride(2) == 1 and _is_16b_vec(b.data_ptr(), b.stride(0), b.stride(1), n):
+    if not is_fp32 and b.stride(2) == 1 and _is_16b_vec(b.data_ptr(), b.stride(0), b.stride(1)):
         b_mode = 0
-    elif not is_fp32 and b.stride(1) == 1 and _is_16b_vec(b.data_ptr(), b.stride(0), b.stride(2), k):
+    elif not is_fp32 and b.stride(1) == 1 and _is_16b_vec(b.data_ptr(), b.stride(0), b.stride(2)):
         b_mode = 1
+    elif not is_fp32 and b.stride(1) == 1 and b.stride(2) != 1:
+        b_mode = 3
     else:
         b_mode = 2
 

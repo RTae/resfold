@@ -133,7 +133,13 @@ def _triton_update(act, mask, w, *, outgoing, residual, band_rows, contraction, 
     band = n if band_rows is None else min(band_rows, n)
     stages = TriangleMultiplicationStages(w, act, contraction=contraction, fast_variance=fast_variance, backend=backend)
     mask = mask.to(act.dtype)
-    b = stages.operand(act, mask).view(c, n, n)
+    b = stages.new_operand(n, act.device)
+    if b.is_contiguous():
+        stages.operand(act, mask, out=b.view(c, n * n))
+    else:
+        share = stages.operand(act, mask)
+        b.copy_(share.view(c, n, n))
+        del share
     out = act if residual else torch.empty_like(act)
     for r0 in range(0, n, band):
         rb = min(band, n - r0)
@@ -143,6 +149,23 @@ def _triton_update(act, mask, w, *, outgoing, residual, band_rows, contraction, 
             rows, dest, mask_rows = act[:, r0:r0 + rb], out[:, r0:r0 + rb], mask[:, r0:r0 + rb]
         stages.update(rows, mask_rows, b, outgoing=outgoing, dest=dest, residual=residual)
     return out
+
+
+def _align_last_dim_8(t: torch.Tensor) -> torch.Tensor:
+    """Return a 16B-aligned ``[Z, M, K]`` 16-bit view padded along its last dim to a multiple of 8."""
+    if (
+        t.stride(2) == 1
+        and (t.data_ptr() % 16) == 0
+        and (t.stride(1) * 2) % 16 == 0
+        and (t.stride(0) * 2) % 16 == 0
+    ):
+        return t
+    z, m, k = t.shape
+    k_pad = ((k + 7) // 8) * 8
+    buf = torch.empty((z, m, k_pad), device=t.device, dtype=t.dtype)
+    buf[:, :, :k].copy_(t)
+    buf[:, :, k:].zero_()
+    return buf[:, :, :k]
 
 
 class TriangleMultiplicationStages:
@@ -182,11 +205,27 @@ class TriangleMultiplicationStages:
         self.w, self.fast_variance, self.contraction, self.backend = w, fast_variance, contraction, backend
         self.tt = cute_launcher("_trimul_cute", like) if backend == "cute" else triton_launcher("_trimul_triton", like)
         dt = like.dtype
+        self._dtype = dt
         # De-interleave once: channel 2c+0 feeds a, channel 2c+1 feeds b.
         self.glu_a = torch.stack([w.w_gate[:, 0::2], w.w_projection[:, 0::2]], dim=1).to(dt).contiguous()
         self.glu_b = torch.stack([w.w_gate[:, 1::2], w.w_projection[:, 1::2]], dim=1).to(dt).contiguous()
         self.w_out, self.w_gating = w.w_output.to(dt).contiguous(), w.w_gating.to(dt).contiguous()
         self.bmm = torch.bmm if contraction == "cublas" else self.tt.contract
+
+    def new_operand(self, n: int, device) -> torch.Tensor:
+        """Allocate operand buffer ``[C, N, N]``, padding trailing columns to 8 elements for 16-bit CuTe kernels."""
+        c = self.w.ln_scale.shape[0]
+        if (
+            self.backend == "cute"
+            and self.contraction == "triton"
+            and self._dtype in (torch.bfloat16, torch.float16)
+            and n % 8 != 0
+        ):
+            n_pad = ((n + 7) // 8) * 8
+            buf = torch.empty((c, n, n_pad), device=device, dtype=self._dtype)
+            buf[:, :, n:].zero_()
+            return buf[:, :, :n]
+        return torch.empty((c, n, n), device=device, dtype=self._dtype)
 
     def operand(self, rows, mask_rows, *, out=None):
         """Operand ``b`` of ``rows`` ``[A, B, C]`` of the grid with their mask ``[A, B]`` (in the activations'
@@ -211,13 +250,15 @@ class TriangleMultiplicationStages:
         check_same_device(rows, mask_rows=mask_rows, b=b, dest=dest)
         c = rows.shape[-1]
         dest = rows if dest is None else dest
+        align_cute = self.backend == "cute" and self.contraction == "triton" and rows.dtype in (torch.bfloat16, torch.float16)
+        a = self.operand_a(rows, mask_rows).view(c, *rows.shape[:2])
+        if align_cute:
+            a = _align_last_dim_8(a)
         if outgoing:
             # out[c, i, j] = sum_k a[c, i, k] b[c, j, k] for the rows i of the band.
-            a = self.operand_a(rows, mask_rows).view(c, *rows.shape[:2])
             cij = self.bmm(a, b.transpose(1, 2))
         else:
             # out[c, i, j] = sum_k a[c, k, j] b[c, k, i] for the columns j of the band.
-            a = self.operand_a(rows, mask_rows).view(c, *rows.shape[:2])
             cij = self.bmm(b.transpose(1, 2), a)
         del a
         return self._epilogue(cij, rows, dest, residual)

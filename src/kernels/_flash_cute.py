@@ -25,6 +25,7 @@ from src.kernels._cute_common import (
 from src.kernels._cute_dsl_primitives import (
     abs_f32,
     clamp_f32,
+    cp_async_cg_16,
     cp_async_cg_16_pred,
     cp_async_commit,
     cp_async_wait_group_0,
@@ -221,8 +222,10 @@ def _flash_load_bias_async(
         ok = (qg < TQ) and (kg < TK)
         sq = cutlass.Int64(qg) if ok else cutlass.Int64(0)
         sk = cutlass.Int64(kg) if ok else cutlass.Int64(0)
-        valid_i32 = cutlass.Int32(1) if ok else cutlass.Int32(0)
-        cp_async_cg_16_pred(smem_addr, bias_ptr + (sq * sb2 + sk) * cutlass.Int64(2), valid_i32)
+        rem = TK - kg
+        rem_c = cutlass.Int32(8) if rem > cutlass.Int32(8) else rem
+        src_bytes = (rem_c * cutlass.Int32(2)) if ok else cutlass.Int32(0)
+        cp_async_cg_16(smem_addr, bias_ptr + (sq * sb2 + sk) * cutlass.Int64(2), src_bytes)
 
 
 @cute.jit
@@ -237,8 +240,10 @@ def _flash_load_mask_async(
         kg_m = k0 + tidx * 16
         ok_m = kg_m < TK
         sk_m = cutlass.Int64(kg_m) if ok_m else cutlass.Int64(0)
-        vm_i32 = cutlass.Int32(1) if ok_m else cutlass.Int32(0)
-        cp_async_cg_16_pred(smask_stage_u32 + tidx * 16, mask_ptr + sk_m, vm_i32)
+        rem_m = TK - kg_m
+        rem_m_c = cutlass.Int32(16) if rem_m > cutlass.Int32(16) else rem_m
+        src_bytes = rem_m_c if ok_m else cutlass.Int32(0)
+        cp_async_cg_16(smask_stage_u32 + tidx * 16, mask_ptr + sk_m, src_bytes)
 
 
 @cute.jit
@@ -1763,6 +1768,9 @@ def launch(
     def _is_16b_4d(t: torch.Tensor) -> bool:
         return (
             t.stride(3) == 1
+            and t.stride(0) >= 0
+            and t.stride(1) >= 0
+            and t.stride(2) >= 0
             and (t.data_ptr() % 16) == 0
             and ((t.stride(0) * 2) % 16 == 0)
             and ((t.stride(1) * 2) % 16 == 0)
@@ -1779,7 +1787,6 @@ def launch(
     vec_bias = (
         has_bias
         and (bias_dt != DTYPE_FP32)
-        and (tk % 8 == 0)
         and _is_16b_4d(bias)
     )
     vec_out = (
@@ -1795,9 +1802,9 @@ def launch(
     vec_mask = (
         has_mask
         and (mask_arg.stride(1) == 1)
+        and (mask_arg.stride(0) >= 0)
         and ((mask_arg.data_ptr() % 16) == 0)
         and ((mask_arg.stride(0) % 16) == 0)
-        and ((tk % 16) == 0)
     )
     shared_bias = has_bias and (batch >= 2) and (bias.stride(0) == 0)
     if rows is not None:

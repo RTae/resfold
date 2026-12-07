@@ -325,8 +325,9 @@ def test_streamed_pair_logits_and_cute_single_dispatch_prepare_finish_on_cpu(mon
             def bias_rows(self, band, bias, start):
                 pass
 
-            def prepare_bias(self, bias):
+            def prepare_bias(self, bias, *, transpose=False):
                 calls["prepare"] += 1
+                calls["transpose"] = transpose
                 return {"staged": True}
 
             def update(self, band, start, bias, *, transpose):
@@ -348,6 +349,44 @@ def test_streamed_pair_logits_and_cute_single_dispatch_prepare_finish_on_cpu(mon
             fast_variance=True, key_mask_swapped=True, bias_from_untransposed=True,
             mask_mode="where", cute_fp16=CHAMPION_PRESET,
         )
-        assert calls == {"prepare": 1, "update": 3, "finish": 1, "cute_arg": CHAMPION_PRESET}
+        assert calls == {"prepare": 1, "transpose": False, "update": 3, "finish": 1, "cute_arg": CHAMPION_PRESET}
     finally:
         grid.close()
+
+
+@pytest.mark.parametrize("outgoing", [True, False], ids=["outgoing", "incoming"])
+def test_pair_stream_padded_operand_parity_on_cpu(exact_stages, monkeypatch, outgoing):  # noqa: F811
+    """Non-contiguous ceil8-padded ``new_operand`` views match dense operand parity across stream & chain."""
+    n, c = 22, 16  # 22 % 8 != 0
+    act, mask, w = exact_inputs(n, c, seed=11)
+
+    def _padded_new_operand(self, n_, device):
+        n_pad = ((n_ + 7) // 8) * 8
+        buf = torch.empty((self.w.ln_scale.shape[0], n_, n_pad), device=device, dtype=self._dtype)
+        buf[:, :, n_:].zero_()
+        return buf[:, :, :n_]
+
+    kw = dict(outgoing=outgoing, contraction="triton", backend="triton", fast_variance=True)
+    ref_grid = _grid(act, pin=False)
+    triangle_multiplication(PairStream(ref_grid, "cpu", 8), mask, w, band_rows=16, **kw)
+
+    monkeypatch.setattr(TriangleMultiplicationStages, "new_operand", _padded_new_operand)
+    pad_grid = _grid(act, pin=False)
+    chain_stream = PairStream(pad_grid, "cpu", 8)
+    builder = pair_stream_ops.TriangleOperand(chain_stream, w, mask, contraction="triton", backend="triton", fast_variance=True)
+    for start, stop, band in chain_stream.read():
+        builder.add(start, stop, band, "rows")
+    operand_b = builder.finish()
+    assert not operand_b.is_contiguous() and operand_b.stride(1) == 24
+    triangle_multiplication(chain_stream, mask, w, band_rows=16, operand=operand_b, **kw)
+
+    pad_auto_grid = _grid(act, pin=False)
+    triangle_multiplication(PairStream(pad_auto_grid, "cpu", 8), mask, w, band_rows=16, **kw)
+
+    try:
+        assert torch.equal(pad_grid.to_dense(), ref_grid.to_dense())
+        assert torch.equal(pad_auto_grid.to_dense(), ref_grid.to_dense())
+    finally:
+        ref_grid.close()
+        pad_grid.close()
+        pad_auto_grid.close()

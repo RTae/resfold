@@ -291,10 +291,16 @@ def triangle_multiplication(stream: PairStream, pair_mask, w: TriangleMultiplica
         return _tiles(stream, mask, slabs, stages, outgoing=outgoing, tile_parts=tile_parts)
     b = operand
     if b is None:
-        b = torch.empty((c, n * n), dtype=stream.dtype, device=stream.device)
-        for start, stop, band in stream.read():
-            stages.operand(band, mask[start:stop], out=b[:, start * n:stop * n])
-        b = b.view(c, n, n)
+        b = stages.new_operand(n, stream.device)
+        if b.is_contiguous():
+            for start, stop, band in stream.read():
+                stages.operand(band, mask[start:stop], out=b.view(c, n * n)[:, start * n:stop * n])
+            b = b.view(c, n, n)
+        else:
+            for start, stop, band in stream.read():
+                share = stages.operand(band, mask[start:stop])
+                b[:, start:stop, :].copy_(share.view(c, stop - start, n))
+                del share
     elif tuple(b.shape) != (c, n, n):
         raise ValueError(f"the operand must be [{c}, {n}, {n}], got {tuple(b.shape)}")
     axis = "rows" if outgoing else "columns"
@@ -431,7 +437,7 @@ def triangle_attention(stream: PairStream, pair_mask, w: TriangleAttentionWeight
         else:
             for start, _, band in stream.read():
                 attn.bias_rows(band, bias, start)
-    bias = attn.prepare_bias(bias)
+    bias = attn.prepare_bias(bias, transpose=transpose)
     axis = "columns" if transpose else "rows"
     try:
         for start, stop, band in stream.update(axis, band_rows):
@@ -641,9 +647,14 @@ class TriangleOperand(WholeFromBands):
     def _add(self, start, stop, band, axis):
         c, n = self.stream.channels, self.stream.n
         if self.b is None:
-            self.b = torch.empty((c, n, n), dtype=self.stream.dtype, device=self.stream.device)
+            self.b = self.stages.new_operand(n, self.stream.device)
         if axis == "rows":
-            self.stages.operand(band, self.mask[start:stop], out=self.b.view(c, n * n)[:, start * n:stop * n])
+            if self.b.is_contiguous():
+                self.stages.operand(band, self.mask[start:stop], out=self.b.view(c, n * n)[:, start * n:stop * n])
+            else:
+                share = self.stages.operand(band, self.mask[start:stop])
+                self.b[:, start:stop, :].copy_(share.view(c, stop - start, n))
+                del share
             return
         share = self.stages.operand(band, self.mask[:, start:stop])  # [C, N * width], the band's own layout
         self.b[:, :, start:stop].copy_(share.view(c, n, stop - start))

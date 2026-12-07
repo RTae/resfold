@@ -1085,6 +1085,18 @@ def test_cute_residual_pair_and_dense_ops_parity_cuda():
     _trimul_cute.contract(a16, b16, out=out_c32)
     torch.testing.assert_close(out_c32, torch.bmm(a16.float(), b16.float()), atol=1e-2, rtol=1e-2)
 
+    for n_unalign in (74, 73):
+        act_u = torch.randn((n_unalign, n_unalign, c_tm), generator=g, device=dev, dtype=torch.bfloat16)
+        mask_u = (torch.rand((n_unalign, n_unalign), generator=g, device=dev) > 0.2).to(torch.float32)
+        for outgoing in (True, False):
+            got_u = tm_mod.triangle_multiplication(
+                act_u, mask_u, tm_w, outgoing=outgoing, fast_variance=True, band_rows=32, backend="cute",
+            )
+            ref_u = tm_mod.triangle_multiplication(
+                act_u, mask_u, tm_w, outgoing=outgoing, fast_variance=True, band_rows=32, backend="torch",
+            )
+            torch.testing.assert_close(got_u.float(), ref_u.float(), atol=1e-1, rtol=5e-2)
+
 
 @pytest.mark.cuda
 @_needs_cute_gpu
@@ -1136,6 +1148,35 @@ def test_cute_attention_and_packed_bias_parity_and_mixed_out_cuda():
     got_n = fa_mod.flash_attention(qn, kn, vn, bias=bn_t, key_mask=mn, mask_mode="additive", backend="cute")
     ref_n = fa_mod.reference_attention(qn.float(), kn.float(), vn.float(), bias=bn_t.float(), key_mask=mn, mask_mode="additive")
     torch.testing.assert_close(got_n.float(), ref_n, atol=3e-2, rtol=3e-2)
+
+    from src.ops import triangle as tri_ops
+
+    for n_unalign in (74, 73):
+        ta_w = tri_ops.TriangleAttentionWeights(
+            norm_scale=torch.ones(128, device=dev),
+            norm_offset=torch.zeros(128, device=dev),
+            pair_bias=torch.randn((128, 4), generator=g, device=dev, dtype=torch.bfloat16) * 0.2,
+            q=torch.randn((128, 128), generator=g, device=dev, dtype=torch.bfloat16) * 0.2,
+            k=torch.randn((128, 128), generator=g, device=dev, dtype=torch.bfloat16) * 0.2,
+            v=torch.randn((128, 128), generator=g, device=dev, dtype=torch.bfloat16) * 0.2,
+            gate=torch.randn((128, 128), generator=g, device=dev, dtype=torch.bfloat16) * 0.2,
+            output=torch.randn((128, 128), generator=g, device=dev, dtype=torch.bfloat16) * 0.2,
+            num_heads=4,
+        )
+        act_ta = torch.randn((n_unalign, n_unalign, 128), generator=g, device=dev, dtype=torch.bfloat16) * 0.25
+        pm_ta = torch.rand((n_unalign, n_unalign), generator=g, device=dev) > 0.2
+        pm_ta[:, 0] = True
+        pm_ta[0, :] = True
+        for transpose in (False, True):
+            got_ta = tri_ops.triangle_attention(
+                act_ta.clone(), pm_ta, ta_w, transpose=transpose, band_rows=32, backend="cute",
+                fast_variance=True, key_mask_swapped=False, bias_from_untransposed=False, mask_mode="additive",
+            )
+            ref_ta = tri_ops.triangle_attention(
+                act_ta.clone(), pm_ta, ta_w, transpose=transpose, band_rows=32, backend="torch",
+                fast_variance=True, key_mask_swapped=False, bias_from_untransposed=False, mask_mode="additive",
+            )
+            torch.testing.assert_close(got_ta.float(), ref_ta.float(), atol=5e-2, rtol=5e-2)
 
     # 7. _packed_bias_cute
     bias_pb = torch.randn((4, 32, 32), generator=g, device=dev, dtype=torch.float32)
@@ -1209,3 +1250,173 @@ def test_cute_kernels_use_all_stride_parameters() -> None:
                     checked += 1
                     assert arg in used, f"{name}:{node.lineno} ({node.name}) leaves stride arg {arg!r} unused"
     assert checked >= 400
+
+
+def _aligned_tensor(shape: tuple[int, ...], dtype: torch.dtype, *, pad_last_to: int | None = None) -> torch.Tensor:
+    last = shape[-1]
+    padded_last = last if pad_last_to is None else ((last + pad_last_to - 1) // pad_last_to) * pad_last_to
+    full_shape = (*shape[:-1], padded_last)
+    elem_bytes = torch.empty(0, dtype=dtype).element_size()
+    pad_elems = 16 // elem_bytes
+    numel = 1
+    for d in full_shape:
+        numel *= d
+    raw = torch.zeros(numel + pad_elems, dtype=dtype)
+    off = ((16 - (raw.data_ptr() % 16)) % 16) // elem_bytes
+    view = raw[off : off + numel].view(full_shape)
+    return view if pad_last_to is None or padded_last == last else view[..., :last]
+
+
+def _install_fake_cutlass_kernel_env(monkeypatch):
+    fake_cutlass, fake_cute, _ = _install_fake_cutlass_scalar_modules(monkeypatch)
+    fake_cute.jit = lambda fn: fn  # type: ignore[attr-defined]
+    fake_cute.kernel = lambda fn: fn  # type: ignore[attr-defined]
+    fake_cute.Tensor = object  # type: ignore[attr-defined]
+    fake_utils = ModuleType("cutlass.utils")
+    fake_llvm = ModuleType("cutlass._mlir.dialects.llvm")
+    fake_dialects = ModuleType("cutlass._mlir.dialects")
+    fake_dialects.llvm = fake_llvm  # type: ignore[attr-defined]
+    fake_mlir = ModuleType("cutlass._mlir")
+    fake_mlir.dialects = fake_dialects  # type: ignore[attr-defined]
+    fake_dsl = ModuleType("cutlass.cutlass_dsl")
+    fake_dsl.T = SimpleNamespace()  # type: ignore[attr-defined]
+    fake_dsl.dsl_user_op = lambda fn: fn  # type: ignore[attr-defined]
+    fake_cutlass.utils = fake_utils  # type: ignore[attr-defined]
+    fake_cutlass._mlir = fake_mlir  # type: ignore[attr-defined]
+    fake_cutlass.cutlass_dsl = fake_dsl  # type: ignore[attr-defined]
+    for name, mod in (
+        ("cutlass.utils", fake_utils),
+        ("cutlass._mlir", fake_mlir),
+        ("cutlass._mlir.dialects", fake_dialects),
+        ("cutlass._mlir.dialects.llvm", fake_llvm),
+        ("cutlass.cutlass_dsl", fake_dsl),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    for mod_name in ("src.kernels._cute_dsl_primitives", "src.kernels._flash_cute", "src.kernels._trimul_cute"):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+
+def test_cute_unaligned_length_dispatch_and_staging(monkeypatch):
+    """Verify padded ceil8/ceil16 layouts unlock vectorized async modes while dense unaligned stays safe."""
+    from src.ops import triangle as tri_ops
+
+    _install_fake_cutlass_kernel_env(monkeypatch)
+    flash_cute = importlib.import_module("src.kernels._flash_cute")
+    trimul_cute = importlib.import_module("src.kernels._trimul_cute")
+
+    monkeypatch.setattr(flash_cute, "raw_cuda_stream", lambda _dev: 1)
+    monkeypatch.setattr(trimul_cute, "raw_cuda_stream", lambda _dev: 1)
+    flash_keys: list[tuple[object, ...]] = []
+    trimul_keys: list[tuple[object, ...]] = []
+    monkeypatch.setattr(flash_cute, "launch_compiled", lambda _c, key, *_a, **_kw: flash_keys.append(key))
+    monkeypatch.setattr(trimul_cute, "launch_compiled", lambda _c, key, *_a, **_kw: trimul_keys.append(key))
+
+    # 1. _flash_cute.launch on N=130 (% 8 != 0)
+    n, h, d, band = 130, 4, 32, 32
+    q = _aligned_tensor((band, h, n, d), torch.bfloat16)
+    k = _aligned_tensor((band, h, n, d), torch.bfloat16)
+    v = _aligned_tensor((band, h, n, d), torch.bfloat16)
+    out = _aligned_tensor((band, h, n, d), torch.bfloat16)
+    bias_pad = _aligned_tensor((h, n, n), torch.bfloat16, pad_last_to=8)[None].expand(band, h, n, n)
+    mask_pad = _aligned_tensor((band, n), torch.uint8, pad_last_to=16)
+    flash_cute.launch(q, k, v, bias_pad, mask_pad, 0.1767, False, 1e9, 64, 64, out=out)
+    # key = ("flash16", in_dt, bias_dt, out_dt, d_pad, eff_rows, has_bias, has_mask, additive, grouped, vec_qkv, vec_bias, vec_out, bq, vec_mask)
+    k_pad = flash_keys[-1]
+    assert (k_pad[5], k_pad[10], k_pad[11], k_pad[12], k_pad[13], k_pad[14]) == (2, True, True, True, 128, True)
+
+    bias_dense = _aligned_tensor((h, n, n), torch.bfloat16)[None].expand(band, h, n, n)
+    mask_dense = _aligned_tensor((band, n), torch.uint8)
+    flash_cute.launch(q, k, v, bias_dense, mask_dense, 0.1767, False, 1e9, 64, 64, out=out)
+    k_unpad = flash_keys[-1]
+    assert (k_unpad[5], k_unpad[11], k_unpad[13], k_unpad[14]) == (1, False, 64, False)
+
+    bias_trans = bias_pad.transpose(-1, -2)
+    flash_cute.launch(q, k, v, bias_trans, mask_pad, 0.1767, False, 1e9, 64, 64, out=out)
+    k_trans = flash_keys[-1]
+    assert (k_trans[5], k_trans[11], k_trans[13]) == (1, False, 64)
+
+    # 2. _trimul_cute.contract on N=74, tail R=18 (% 8 != 0)
+    c_tm, n_tm, r_tm = 16, 74, 18
+    a_pad = _aligned_tensor((c_tm, r_tm, n_tm), torch.bfloat16, pad_last_to=8)
+    b_pad = _aligned_tensor((c_tm, n_tm, n_tm), torch.bfloat16, pad_last_to=8)
+    trimul_cute.contract(a_pad, b_pad.transpose(1, 2))
+    assert trimul_keys[-1][4:] == (0, 1, True)
+
+    a_in_pad = _aligned_tensor((c_tm, n_tm, r_tm), torch.bfloat16, pad_last_to=8)
+    trimul_cute.contract(b_pad.transpose(1, 2), a_in_pad)
+    assert trimul_keys[-1][4:] == (1, 0, True)
+
+    a_dense = _aligned_tensor((c_tm, r_tm, n_tm), torch.bfloat16)
+    b_dense = _aligned_tensor((c_tm, n_tm, n_tm), torch.bfloat16)
+    trimul_cute.contract(a_dense, b_dense.transpose(1, 2))
+    assert trimul_keys[-1][4:] == (2, 3, True)
+    a_in_dense = _aligned_tensor((c_tm, n_tm, r_tm), torch.bfloat16)
+    trimul_cute.contract(b_dense.transpose(1, 2), a_in_dense)
+    assert trimul_keys[-1][4:] == (3, 2, True)
+
+    # 3. TriangleAttentionBands + TriangleMultiplicationStages CPU staging checks under mocked cute device
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx=None: (12, 0))
+    seen_bmm: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+
+    class _FakeTrimulMod:
+        @staticmethod
+        def project(x, *_a, out=None, **_kw):
+            m = x.shape[0] * x.shape[1]
+            c_out = _a[2].shape[2]
+            return out if out is not None else _aligned_tensor((c_out, m), x.dtype)
+
+        @staticmethod
+        def contract(a, b, out=None):
+            seen_bmm.append((tuple(a.shape), a.stride(), tuple(b.shape), b.stride()))
+            return _aligned_tensor((a.shape[0], a.shape[1], b.shape[2]), a.dtype) if out is None else out
+
+        @staticmethod
+        def epilogue(*_a, **_kw):
+            return None
+
+    monkeypatch.setattr(
+        "src.kernels.triangle_multiplication.cute_launcher",
+        lambda _name, _like: _FakeTrimulMod,
+    )
+    ones_tm = torch.ones(c_tm, dtype=torch.bfloat16)
+    zeros_tm = torch.zeros(c_tm, dtype=torch.bfloat16)
+    w_tm = tm_mod.TriangleMultiplicationWeights(
+        ones_tm, zeros_tm,
+        torch.ones(c_tm, 2 * c_tm, dtype=torch.bfloat16), torch.ones(c_tm, 2 * c_tm, dtype=torch.bfloat16),
+        ones_tm, zeros_tm,
+        torch.ones(c_tm, c_tm, dtype=torch.bfloat16), torch.ones(c_tm, c_tm, dtype=torch.bfloat16),
+    )
+    stages = tm_mod.TriangleMultiplicationStages(
+        w_tm, torch.empty(0, dtype=torch.bfloat16), fast_variance=True, backend="cute"
+    )
+    op_b = stages.new_operand(n_tm, torch.device("cpu"))
+    assert op_b.shape == (c_tm, n_tm, n_tm) and op_b.stride() == (n_tm * 80, 80, 1)
+    assert torch.count_nonzero(op_b.as_strided((c_tm, n_tm, 6), (n_tm * 80, 80, 1), op_b.storage_offset() + n_tm)) == 0
+    rows_tail_out = _aligned_tensor((r_tm, n_tm, c_tm), torch.bfloat16)
+    mask_tail_out = torch.ones(r_tm, n_tm, dtype=torch.bfloat16)
+    stages.update(rows_tail_out, mask_tail_out, op_b, outgoing=True)
+    assert seen_bmm[-1][1] == (r_tm * 80, 80, 1) and seen_bmm[-1][3] == (n_tm * 80, 1, 80)
+    rows_tail_in = _aligned_tensor((n_tm, r_tm, c_tm), torch.bfloat16)
+    mask_tail_in = torch.ones(n_tm, r_tm, dtype=torch.bfloat16)
+    stages.update(rows_tail_in, mask_tail_in, op_b, outgoing=False)
+    assert seen_bmm[-1][1] == (n_tm * 80, 1, 80) and seen_bmm[-1][3] == (n_tm * 24, 24, 1)
+
+    w_ta = tri_ops.TriangleAttentionWeights(
+        torch.ones(c_tm), torch.zeros(c_tm),
+        torch.ones(c_tm, h), torch.ones(c_tm, 4 * 8), torch.ones(c_tm, 4 * 8),
+        torch.ones(c_tm, 4 * 8), torch.ones(c_tm, 4 * 8), torch.ones(4 * 8, c_tm), h,
+    )
+    pm_ta = torch.ones(n_tm, n_tm, dtype=torch.bool)
+    bands_ta = tri_ops.TriangleAttentionBands(
+        pm_ta, w_ta, dtype=torch.bfloat16, backend="cute", fast_variance=True,
+        key_mask_swapped=False, bias_from_untransposed=False, mask_mode="additive",
+    )
+    assert bands_ta.key_mask.shape == (n_tm, n_tm) and bands_ta.key_mask.stride() == (80, 1)
+    bias_raw = bands_ta.new_bias(n_tm, torch.device("cpu"))
+    assert bias_raw.shape == (h, n_tm, n_tm) and bias_raw.stride() == (n_tm * 80, 80, 1)
+    bias_raw.copy_(torch.randn(h, n_tm, n_tm, dtype=torch.bfloat16))
+    bias_t = bands_ta.prepare_bias(bias_raw, transpose=True)
+    assert bias_t.is_contiguous() is False and bias_t.stride() == (n_tm * 80, 80, 1)
+    assert torch.equal(bias_t, bias_raw.transpose(-1, -2))
+    bands_ta.finish()

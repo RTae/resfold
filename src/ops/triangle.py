@@ -130,13 +130,41 @@ def triangle_attention(act, pair_mask, w: TriangleAttentionWeights, *, transpose
     # The bias comes from the untransposed act (modules.py:225-228), before any band is updated.
     bias = attn.new_bias(n, act.device)
     attn.bias_rows(act, bias, 0)
-    staged_bias = attn.prepare_bias(bias)
+    staged_bias = attn.prepare_bias(bias, transpose=transpose)
     del bias
     for r0 in range(0, n, band_rows):
         band = min(band_rows, n - r0)
         attn.update(act[:, r0:r0 + band] if transpose else act[r0:r0 + band], r0, staged_bias, transpose=transpose)
     attn.finish()
     return act
+
+
+def _align_bias_last_dim(bias: torch.Tensor) -> torch.Tensor:
+    """Return a 16B-aligned ``[H, Q, K]`` bias view padded along its last dim to a multiple of 8."""
+    if (
+        bias.stride(2) == 1
+        and (bias.data_ptr() % 16) == 0
+        and (bias.stride(1) * 2) % 16 == 0
+        and (bias.stride(0) * 2) % 16 == 0
+    ):
+        return bias
+    h, q, k = bias.shape
+    k_pad = ((k + 7) // 8) * 8
+    buf = torch.empty((h, q, k_pad), device=bias.device, dtype=bias.dtype)
+    buf[:, :, :k].copy_(bias)
+    buf[:, :, k:].zero_()
+    return buf[:, :, :k]
+
+
+def _pad_mask_16(mask_u8: torch.Tensor) -> torch.Tensor:
+    """Return a 16B-aligned uint8 ``[R, C]`` mask view padded along columns to a multiple of 16."""
+    rows, cols = mask_u8.shape
+    if cols % 16 == 0 and mask_u8.is_contiguous() and (mask_u8.data_ptr() % 16) == 0:
+        return mask_u8
+    cols_pad = ((cols + 15) // 16) * 16
+    buf = torch.zeros((rows, cols_pad), device=mask_u8.device, dtype=torch.uint8)
+    buf[:, :cols].copy_(mask_u8)
+    return buf[:, :cols]
 
 
 class TriangleAttentionBands:
@@ -188,33 +216,54 @@ class TriangleAttentionBands:
         self._cute_staged: dict | None = None
         self._cute_all_bits: torch.Tensor | None = None
         self._cute_statuses: list[torch.Tensor] = []
+        self._prepared_transposed_bias: torch.Tensor | None = None
         # The switch, once for each object, so that the group and the mask's layout of one call cannot differ. A group
         # takes one row-major uint8 copy of the key mask for each operation call, so the keys of one row lie next to
         # each other and the Triton launch makes no uint8 copy of each band. The mask is bool first: a cast of 0.5 to
         # uint8 gives 0. The values do not change.
         self.batch_group, self._key_mask_columns = attention_batch_group, None
         if self.batch_group is not None and self._cute_fp16 is None:
-            self.key_mask = self.key_mask.contiguous().view(torch.uint8)
+            mask_u8 = self.key_mask.contiguous().view(torch.uint8)
+            self.key_mask = _pad_mask_16(mask_u8) if self.backend == "cute" else mask_u8
         # The tile, once for each object too, checked before any band runs.
         self.tile = attention_tile
         self._tile_keywords = attention_tile_keywords(self.tile, dtype)
 
     def new_bias(self, n: int, device) -> torch.Tensor:
-        """An empty pair bias ``[H, N, N]``."""
+        """An empty pair bias ``[H, N, N]`` (trailing columns padded to 8 elements for 16-bit CuTe calls)."""
+        if (
+            self.backend == "cute"
+            and self._cute_fp16 is None
+            and self.dtype in (torch.bfloat16, torch.float16)
+            and n % 8 != 0
+        ):
+            n_pad = ((n + 7) // 8) * 8
+            buf = torch.empty((self.heads, n, n_pad), device=device, dtype=self.dtype)
+            buf[:, :, n:].zero_()
+            return buf[:, :, :n]
         return torch.empty((self.heads, n, n), device=device, dtype=self.dtype)
 
-    def prepare_bias(self, bias: torch.Tensor):
-        """Stage ``bias`` once when opt-in SM90 CuTe FP16 attention is active; otherwise return ``bias``."""
-        if self._cute_fp16 is None:
-            return bias
-        self._cute_staged = triattn_cute.stage_call_fp16(
-            bias, self.dim ** -0.5, self._cute_key_mask_bool, backend=self.backend,
-        )
-        self._cute_all_bits = triattn_cute.row_flags(self._cute_key_mask_bool)
-        return self._cute_staged
+    def prepare_bias(self, bias: torch.Tensor, *, transpose: bool = False):
+        """Stage ``bias`` once when SM90 CuTe FP16 attention or 16-bit CuTe padding is active."""
+        if self._cute_fp16 is not None:
+            self._cute_staged = triattn_cute.stage_call_fp16(
+                bias, self.dim ** -0.5, self._cute_key_mask_bool, backend=self.backend,
+            )
+            self._cute_all_bits = triattn_cute.row_flags(self._cute_key_mask_bool)
+            return self._cute_staged
+        if self.backend == "cute" and bias.dtype in (torch.bfloat16, torch.float16):
+            if transpose and not self.bias_from_untransposed:
+                prepared = _align_bias_last_dim(bias.transpose(-1, -2))
+                self._prepared_transposed_bias = prepared
+                return prepared
+            self._prepared_transposed_bias = None
+            return _align_bias_last_dim(bias)
+        self._prepared_transposed_bias = None
+        return bias
 
     def finish(self) -> None:
         """Verify all SM90 CuTe band wait statuses once at the end of an operation call."""
+        self._prepared_transposed_bias = None
         if self._cute_statuses:
             bad = sum(int(s.item()) for s in self._cute_statuses)
             self._cute_statuses.clear()
@@ -277,10 +326,13 @@ class TriangleAttentionBands:
             key_mask = key_mask.transpose(0, 1)
             if self.batch_group is not None:   # the columns get their own row-major copy, once for each call
                 if self._key_mask_columns is None:
-                    self._key_mask_columns = key_mask.contiguous()
+                    cols_u8 = key_mask.contiguous()
+                    self._key_mask_columns = _pad_mask_16(cols_u8) if self.backend == "cute" else cols_u8
                 key_mask = self._key_mask_columns
-        if transpose and not self.bias_from_untransposed:
+        if transpose and not self.bias_from_untransposed and bias is not self._prepared_transposed_bias:
             bias = bias.transpose(-1, -2)  # a strided view: the flash kernel takes any bias strides
+            if self.backend == "cute" and bias.dtype in (torch.bfloat16, torch.float16):
+                bias = _align_bias_last_dim(bias)
         flash_attention(by_head(q), by_head(k), by_head(v), bias=bias[None].expand(band, heads, n, n),
                         key_mask=key_mask[start:start + band], mask_mode=self.mask_mode, backend=self.backend,
                         out=by_head(out), batch_group=self.batch_group, **self._tile_keywords)
