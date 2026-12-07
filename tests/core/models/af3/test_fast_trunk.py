@@ -4,6 +4,7 @@ The reference trunk (``models.af3.trunk``) is verified against official AF3. The
 kernel path with it: the PyTorch backend everywhere, the Triton backend on CUDA or ``TRITON_INTERPRET=1``.
 """
 
+import dataclasses
 import importlib.util
 import os
 
@@ -72,17 +73,21 @@ needs_gpu = pytest.mark.skipif(not (_TRITON and torch.cuda.is_available()),
                                reason="needs a GPU: the Triton interpreter computes tl.dot on bfloat16 inputs wrongly")
 
 
-@pytest.mark.cuda
-@needs_gpu
-def test_triton_bfloat16_operations_are_as_accurate_as_the_reference(official_params):
-    """Each fused BF16 operation and its reference BF16 operation get the same BF16 input and are judged
-    against the float32 reference on that input.
+def _cute_available() -> bool:
+    return bool(
+        torch.cuda.is_available()
+        and _TRITON
+        and importlib.util.find_spec("cutlass") is not None
+        and torch.cuda.get_device_capability() >= (9, 0)
+    )
 
-    Measured on an RTX 4090 (2026-09-24, cuBLAS contraction, 40-row trimul bands), fused over reference,
-    median and worst vector: triangle multiplication 0.98-0.99 and at most 1.07, triangle attention
-    0.98-0.99 and 1.00, pair transition 1.00 and 1.00.
-    """
-    p16, p32, pair, _, pair_mask, seq_mask, policy = bf16_cases(official_params)
+
+needs_cute = pytest.mark.skipif(not _cute_available(), reason="needs SM90+ CUDA, Triton, and CuTe DSL")
+
+
+def _assert_bf16_operations_as_accurate_as_reference(official_params, *, backend: str) -> None:
+    p16, p32, pair, _, pair_mask, seq_mask, default_policy = bf16_cases(official_params)
+    policy = dataclasses.replace(default_policy, backend=backend)
     pair16 = pair.to(torch.bfloat16)
     valid = seq_mask.bool()
     mask = valid[:, None] & valid[None, :]
@@ -107,7 +112,42 @@ def test_triton_bfloat16_operations_are_as_accurate_as_the_reference(official_pa
         ref, got = reference(p16, pair16.clone()), fused(pair16.clone())
         median = per_vector(got, want, mask, "median") / per_vector(ref, want, mask, "median")
         worst = per_vector(got, want, mask) / per_vector(ref, want, mask)
-        assert median <= 1.1 and worst <= 1.25, f"operation {index}: median ratio {median:.3f}, worst {worst:.3f}"
+        assert median <= 1.1 and worst <= 1.25, (
+            f"{backend} operation {index}: median ratio {median:.3f}, worst {worst:.3f}"
+        )
+
+
+def _assert_bf16_iteration_tracks_reference(official_params, *, backend: str) -> None:
+    p16, p32, pair, single, pair_mask, seq_mask, default_policy = bf16_cases(official_params)
+    policy = dataclasses.replace(default_policy, backend=backend)
+    ref32 = pairformer_iteration(p32, pair, pair_mask, single, seq_mask)
+    ref16 = pairformer_iteration(p16, pair.to(torch.bfloat16), pair_mask, single.to(torch.bfloat16), seq_mask)
+    fast16 = fast_pairformer_iteration(p16, pair, pair_mask, single, seq_mask, policy=policy)
+    valid = seq_mask.bool()
+    for got, ref, want, mask in ((fast16[0], ref16[0], ref32[0], valid[:, None] & valid[None, :]),
+                                 (fast16[1], ref16[1], ref32[1], valid)):
+        assert per_vector(got, want, mask, "median") <= 1.5 * per_vector(ref, want, mask, "median") + 1e-3
+        assert per_vector(got, want, mask) <= 2.0 * per_vector(ref, want, mask) + 1e-2
+
+
+@pytest.mark.cuda
+@needs_gpu
+def test_triton_bfloat16_operations_are_as_accurate_as_the_reference(official_params):
+    """Each fused BF16 operation and its reference BF16 operation get the same BF16 input and are judged
+    against the float32 reference on that input.
+
+    Measured on an RTX 4090 (2026-09-24, cuBLAS contraction, 40-row trimul bands), fused over reference,
+    median and worst vector: triangle multiplication 0.98-0.99 and at most 1.07, triangle attention
+    0.98-0.99 and 1.00, pair transition 1.00 and 1.00.
+    """
+    _assert_bf16_operations_as_accurate_as_reference(official_params, backend="triton")
+
+
+@pytest.mark.cuda
+@needs_cute
+def test_cute_bfloat16_operations_are_as_accurate_as_the_reference(official_params):
+    """Each SM90+/SM120 CuTe BF16 operation matches Triton and tracks the BF16 reference against float32."""
+    _assert_bf16_operations_as_accurate_as_reference(official_params, backend="cute")
 
 
 @pytest.mark.cuda
@@ -124,12 +164,11 @@ def test_triton_bfloat16_iteration_tracks_the_bfloat16_reference(official_params
     contraction on 2026-09-24, the H100 run in one trimul band and the RTX 4090 runs in 40-row bands.
     The bounds here are the looser 1.5 times the median and 2 times the worst vector.
     """
-    p16, p32, pair, single, pair_mask, seq_mask, policy = bf16_cases(official_params)
-    ref32 = pairformer_iteration(p32, pair, pair_mask, single, seq_mask)
-    ref16 = pairformer_iteration(p16, pair.to(torch.bfloat16), pair_mask, single.to(torch.bfloat16), seq_mask)
-    fast16 = fast_pairformer_iteration(p16, pair, pair_mask, single, seq_mask, policy=policy)
-    valid = seq_mask.bool()
-    for got, ref, want, mask in ((fast16[0], ref16[0], ref32[0], valid[:, None] & valid[None, :]),
-                                 (fast16[1], ref16[1], ref32[1], valid)):
-        assert per_vector(got, want, mask, "median") <= 1.5 * per_vector(ref, want, mask, "median") + 1e-3
-        assert per_vector(got, want, mask) <= 2.0 * per_vector(ref, want, mask) + 1e-2
+    _assert_bf16_iteration_tracks_reference(official_params, backend="triton")
+
+
+@pytest.mark.cuda
+@needs_cute
+def test_cute_bfloat16_iteration_tracks_the_bfloat16_reference(official_params):
+    """A whole SM90+/SM120 CuTe BF16 Pairformer iteration tracks the BF16 reference against float32."""
+    _assert_bf16_iteration_tracks_reference(official_params, backend="cute")

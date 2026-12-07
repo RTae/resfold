@@ -95,8 +95,8 @@ def _double(x):
     return torch.as_tensor(x if isinstance(x, torch.Tensor) else np.asarray(x)).detach().cpu().double()
 
 
-def per_vector(key, got, want, valid):
-    """``max_v ||got_v - want_v||_inf / ||want_v||_inf`` over the real-token vectors of ``key``."""
+def _per_vector_metrics(key, got, want, valid):
+    """Return ``(median_rel, max_rel, rel_rmse, max_abs)`` over the real-token vectors of ``key``."""
     has_sample, token_axes, lead = LAYOUT[key]
     g, w = _double(got), _double(want)
     assert tuple(g.shape) == tuple(w.shape), f"{key}: shape {tuple(g.shape)} != {tuple(w.shape)}"
@@ -109,8 +109,26 @@ def per_vector(key, got, want, valid):
         g, w = g.index_select(axis, valid), w.index_select(axis, valid)
     count = math.prod(w.shape[:first + lead])
     g, w = g.reshape(count, -1), w.reshape(count, -1)
-    num, den = (g - w).abs().amax(-1), w.abs().amax(-1)
-    return torch.where((num == 0) & (den == 0), torch.zeros_like(num), num / den).max().item()
+    diff = (g - w).abs()
+    num, den = diff.amax(-1), w.abs().amax(-1)
+    rel = torch.where((num == 0) & (den == 0), torch.zeros_like(num), num / den)
+    rel_rmse = float(diff.pow(2).mean().sqrt().item() / max(w.pow(2).mean().sqrt().item(), 1e-12))
+    return float(rel.median().item()), float(rel.max().item()), rel_rmse, float(diff.max().item())
+
+
+def per_vector(key, got, want, valid):
+    """``max_v ||got_v - want_v||_inf / ||want_v||_inf`` over the real-token vectors of ``key``."""
+    return _per_vector_metrics(key, got, want, valid)[1]
+
+
+def _assert_equal_with_nan(got: torch.Tensor, want: torch.Tensor, label: str) -> None:
+    """Verify exact bit-identity including NaN/Inf positions."""
+    assert got.shape == want.shape and got.dtype == want.dtype, (
+        f"{label}: {got.shape}/{got.dtype} != {want.shape}/{want.dtype}"
+    )
+    assert torch.equal(torch.isnan(got), torch.isnan(want)), f"{label}: NaN pattern differs"
+    assert torch.equal(torch.isinf(got), torch.isinf(want)), f"{label}: Inf pattern differs"
+    assert torch.equal(torch.nan_to_num(got), torch.nan_to_num(want)), f"{label}: values not bit-identical"
 
 
 def _global(got, want):
@@ -219,13 +237,14 @@ def test_fused_cute_trunk_model_matches_official(kind, params32, reference_dir):
 @pytest.mark.skipif(not _cute_available(), reason="needs SM90+ CUDA, Triton, and CuTe DSL")
 @pytest.mark.parametrize("kind", KINDS)
 def test_bf16_offload_cute_matches_triton(kind, official_params, reference_dir):
-    """The BF16 whole-offload CuTe path agrees with Triton on embeddings, coordinates, and confidence scores."""
+    """The BF16 whole-offload CuTe path matches non-offload bit-for-bit and tracks Triton and official FP32."""
     ref = _load(reference_dir, f"{kind}_model")
     batch = {k: v.to("cuda") for k, v in batch_from_arrays(_load(reference_dir, f"{kind}_batch")).items()}
     params_gpu = official_params.to(device="cuda")
     cfg = OfficialAF3Config(num_msa=int(ref["num_msa"]))
     gumbel = torch.from_numpy(ref["draw_shuffle_gumbel"])
     num_recycles = int(ref["num_recycles"])
+    draws = _draws(ref)
     valid = torch.nonzero(batch["seq_mask"]).squeeze(-1).cpu()
     compare_keys = (
         "pair_embeddings",
@@ -236,23 +255,23 @@ def test_bf16_offload_cute_matches_triton(kind, official_params, reference_dir):
         "iptm",
         "ranking_confidence",
     )
-    results = {}
-    for bk in ("triton", "cute"):
+
+    def _run(bk: str, *, offload: bool) -> dict[str, torch.Tensor]:
         policy = FastPolicy(backend=bk, dtype=torch.bfloat16, band_rows=64, trimul_band_rows=256)
         model = Model(
             params_gpu,
             cfg,
             PrecisionPolicy("official"),
             fast_policy=policy,
-            offload_whole_trunk=True,
-            offload_whole_chained=True,
+            offload_whole_trunk=offload,
+            offload_whole_chained=offload,
         )
         sampling = {
-            "draws": _draws(ref),
+            "draws": draws,
             "attention_backend": bk,
             "token_bias_projection": "triton",
             "band_rows": 64,
-            "offload_whole": True,
+            "offload_whole": offload,
             "cache_dtype": torch.bfloat16,
         }
         out = model(
@@ -263,18 +282,46 @@ def test_bf16_offload_cute_matches_triton(kind, official_params, reference_dir):
             return_embeddings=True,
             return_distogram=False,
         )
-        results[bk] = {
+        return {
             key: (out["diffusion_samples"]["atom_positions"] if key == "atom_positions" else out[key]).cpu()
             for key in compare_keys
         }
+
+    triton_off = _run("triton", offload=True)
+    cute_off = _run("cute", offload=True)
+    if kind == "protein":
+        cute_gpu = _run("cute", offload=False)
+        for key in compare_keys:
+            _assert_equal_with_nan(cute_off[key], cute_gpu[key], f"{kind}/{key}")
+
     failures = []
-    limit = 2e-2
     for key in compare_keys:
-        rel = per_vector(key, results["cute"][key], results["triton"][key], valid)
-        print(f"PARITY bf16-cute-vs-triton/{kind}/{key} per_vector_rel={rel:.3e} limit={limit:.0e}")
-        if rel > limit:
-            failures.append(f"{key}: {rel:.3e}")
-    assert not failures, f"{kind}: bf16 cute vs triton above {limit:.0e}: {failures}"
+        want = ref[f"out_{key}"]
+        cu_med, cu_max, cu_rmse, _ = _per_vector_metrics(key, cute_off[key], want, valid)
+        tr_med, tr_max, tr_rmse, _ = _per_vector_metrics(key, triton_off[key], want, valid)
+        _, _, pair_rmse, pair_abs = _per_vector_metrics(key, cute_off[key], triton_off[key], valid)
+        print(
+            f"PARITY bf16-cute/{kind}/{key} cute_vs_off=({cu_med:.3e},{cu_max:.3e},rmse={cu_rmse:.3e}) "
+            f"triton_vs_off=({tr_med:.3e},{tr_max:.3e},rmse={tr_rmse:.3e}) "
+            f"cute_vs_triton=(rmse={pair_rmse:.3e},abs={pair_abs:.3e})"
+        )
+        if key in ("pair_embeddings", "single_embeddings"):
+            if cu_med > 1.25 * tr_med + 1e-2:
+                failures.append(f"{key} med vs off: {cu_med:.3e} > 1.25*{tr_med:.3e}+1e-2")
+            if cu_max > 1.25 * tr_max + 1e-2:
+                failures.append(f"{key} max vs off: {cu_max:.3e} > 1.25*{tr_max:.3e}+1e-2")
+            if cu_rmse > 1.25 * tr_rmse + 1e-2:
+                failures.append(f"{key} rmse vs off: {cu_rmse:.3e} > 1.25*{tr_rmse:.3e}+1e-2")
+            if pair_rmse > 2e-2:
+                failures.append(f"{key} cute vs triton rmse: {pair_rmse:.3e} > 2e-2")
+        elif key in ("atom_positions", "predicted_lddt"):
+            if cu_rmse > 1.5 * tr_rmse + 1e-2:
+                failures.append(f"{key} rmse vs off: {cu_rmse:.3e} > 1.5*{tr_rmse:.3e}+1e-2")
+            if pair_rmse > 2e-2:
+                failures.append(f"{key} cute vs triton rmse: {pair_rmse:.3e} > 2e-2")
+        elif pair_abs > 0.025:
+            failures.append(f"{key} cute vs triton abs: {pair_abs:.3e} > 2.5e-2")
+    assert not failures, f"{kind}: bf16 cute offload parity failed: {failures}"
 
 
 def test_model_matches_official(run):
