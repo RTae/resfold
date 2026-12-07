@@ -1,46 +1,46 @@
-target,pdb_id,model,program,seed,status,failure_class,precision,allocator,memory_counter,tokens,padded_tokens,atoms,cold_s,peak_allocated_gib,peak_reserved_gib,xla_peak_in_use_gib,top_sample,ranking_score,tm_score,rmsd,lddt,lddt_matched_residues,lddt_reference_residues,geometry_status,coords_finite
-2k_30gd,30GD,af3,official-af3,1,fit,,official,XLA BFC (docker),XLA peak_bytes_in_use,2248,2560,17592,264.7328111920506,,,17.984140396118164,2,0.8600419479022859,0.9914,1.39,0.9378183997602637,2161,2161,not_requested,True
-2k_30gd,30GD,boltz2,native-boltz2,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,2248,2248,17586,350.13109917310067,53.30955743789673,77.431640625,,0,0.8537507057189941,0.6912,1.69,0.8785248726400959,2161,2161,not_requested,True
-2k_30gd,30GD,bioir_boltz2,bioir-boltz2,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,2248,2248,17586,98.0673918791581,30.775125980377197,40.427734375,,4,0.8573269844055176,0.6887,1.39,0.8894815702727,2161,2161,not_requested,True
-2k_30gd,30GD,openfold3,native-openfold3,1,fit,,32-true,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,2248,2248,17586,303.23980489117093,51.95806550979614,68.560546875,,2,0.684631,0.8532,2.07,0.9085480970931976,2161,2161,not_requested,True
-2k_30gd,30GD,bioir_openfold3,bioir-openfold3,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,2248,2248,17586,65.50267645693384,28.892014026641846,36.1875,,4,86.47333526611328,0.8509,2.37,0.8297198082109679,2161,2161,not_requested,True
-4k_10fd,10FD,af3,official-af3,1,fit,,official,XLA BFC (docker),XLA peak_bytes_in_use,3802,4096,29984,816.2418936560862,,,44.26185059547424,0,0.5795919365017388,0.812,4.76,0.8168728748027075,3589,3589,not_requested,True
-4k_10fd,10FD,boltz2,native-boltz2,1,oom,oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,3802,3802,29976,,88.45374727249146,93.4921875,,,,,,,,,not_scored,
-4k_10fd,10FD,bioir_boltz2,bioir-boltz2,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,3802,3802,29976,304.96111354604363,50.78147888183594,87.525390625,,3,0.7723447680473328,0.633,5.15,0.7745701937438428,3589,3589,not_requested,True
-4k_10fd,10FD,openfold3,native-openfold3,1,oom,oom,32-true,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,3802,3802,29976,,81.17216110229492,89.71484375,,,,,,,,,not_scored,
-4k_10fd,10FD,bioir_openfold3,bioir-openfold3,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,3802,3808,29976,208.23677109414712,52.0069899559021,68.052734375,,4,72.04634094238281,0.7867,5.74,0.7896862387847843,3589,3589,not_requested,True
-8k_8vb4,8VB4,af3,official-af3,1,oom,oom,official,XLA BFC (docker),XLA peak_bytes_in_use,8256,9216,64692,,,,,,,,,,,,not_scored,
-8k_8vb4,8VB4,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,8256,,,,,,,,,,,,,,not_scored,
-8k_8vb4,8VB4,bioir_boltz2,bioir-boltz2,1,oom,oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,8256,8256,64668,,78.1717619895935,83.7578125,,,,,,,,,not_scored,
-8k_8vb4,8VB4,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,8256,,,,,,,,,,,,,,not_scored,
-8k_8vb4,8VB4,bioir_openfold3,bioir-openfold3,1,oom,oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,8256,8256,64668,,90.87419080734253,92.38671875,,,,,,,,,not_scored,
-12k_9r9h,9R9H,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,12150,,,,,,,,,,,,,,not_scored,
-12k_9r9h,9R9H,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,12150,,,,,,,,,,,,,,not_scored,
-12k_9r9h,9R9H,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,12150,,,,,,,,,,,,,,not_scored,
-12k_9r9h,9R9H,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,12150,,,,,,,,,,,,,,not_scored,
-12k_9r9h,9R9H,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,12150,,,,,,,,,,,,,,not_scored,
-16k_8wht,8WHT,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,15522,,,,,,,,,,,,,,not_scored,
-16k_8wht,8WHT,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,15522,,,,,,,,,,,,,,not_scored,
-16k_8wht,8WHT,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,15522,,,,,,,,,,,,,,not_scored,
-16k_8wht,8WHT,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,15522,,,,,,,,,,,,,,not_scored,
-16k_8wht,8WHT,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,15522,,,,,,,,,,,,,,not_scored,
-20k_31li,31LI,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,20972,,,,,,,,,,,,,,not_scored,
-20k_31li,31LI,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,20972,,,,,,,,,,,,,,not_scored,
-20k_31li,31LI,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,20972,,,,,,,,,,,,,,not_scored,
-20k_31li,31LI,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,20972,,,,,,,,,,,,,,not_scored,
-20k_31li,31LI,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,20972,,,,,,,,,,,,,,not_scored,
-24k_9k09,9K09,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,23226,,,,,,,,,,,,,,not_scored,
-24k_9k09,9K09,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,23226,,,,,,,,,,,,,,not_scored,
-24k_9k09,9K09,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,23226,,,,,,,,,,,,,,not_scored,
-24k_9k09,9K09,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,23226,,,,,,,,,,,,,,not_scored,
-24k_9k09,9K09,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,23226,,,,,,,,,,,,,,not_scored,
-28k_9cba,9CBA,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,28380,,,,,,,,,,,,,,not_scored,
-28k_9cba,9CBA,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,28380,,,,,,,,,,,,,,not_scored,
-28k_9cba,9CBA,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,28380,,,,,,,,,,,,,,not_scored,
-28k_9cba,9CBA,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,28380,,,,,,,,,,,,,,not_scored,
-28k_9cba,9CBA,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,28380,,,,,,,,,,,,,,not_scored,
-32k_9e7z,9E7Z,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,32880,,,,,,,,,,,,,,not_scored,
-32k_9e7z,9E7Z,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,32880,,,,,,,,,,,,,,not_scored,
-32k_9e7z,9E7Z,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,32880,,,,,,,,,,,,,,not_scored,
-32k_9e7z,9E7Z,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,32880,,,,,,,,,,,,,,not_scored,
-32k_9e7z,9E7Z,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,32880,,,,,,,,,,,,,,not_scored,
+target,pdb_id,model,program,seed,status,failure_class,precision,allocator,memory_counter,tokens,padded_tokens,atoms,cold_s,peak_allocated_gib,peak_reserved_gib,xla_peak_in_use_gib,top_sample,ranking_score,tm_score,rmsd,lddt,lddt_matched_residues,lddt_reference_residues,geometry_status,clashes_top,bond_outliers_top,angle_outliers_top,clashes_max,bond_outliers_max,angle_outliers_max,coords_finite
+2k_30gd,30GD,af3,official-af3,1,fit,,official,XLA BFC (docker),XLA peak_bytes_in_use,2248,2560,17592,264.7328111920506,,,17.984140396118164,2,0.8600419479022859,0.9914,1.39,0.9378183997602637,2161,2161,ok,3,0,0,13,0,2,True
+2k_30gd,30GD,boltz2,native-boltz2,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,2248,2248,17586,350.13109917310067,53.30955743789673,77.431640625,,0,0.8537507057189941,0.6912,1.69,0.8785248726400959,2161,2161,ok,85,11,1,152,11,1,True
+2k_30gd,30GD,bioir_boltz2,bioir-boltz2,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,2248,2248,17586,98.0673918791581,30.775125980377197,40.427734375,,4,0.8573269844055176,0.6887,1.39,0.8894815702727,2161,2161,ok,80,161,4,107,176,4,True
+2k_30gd,30GD,openfold3,native-openfold3,1,fit,,32-true,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,2248,2248,17586,303.23980489117093,51.95806550979614,68.560546875,,2,0.684631,0.8532,2.07,0.9085480970931976,2161,2161,ok,27,135,2,50,135,8,True
+2k_30gd,30GD,bioir_openfold3,bioir-openfold3,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,2248,2248,17586,65.50267645693384,28.892014026641846,36.1875,,4,86.47333526611328,0.8509,2.37,0.8297198082109679,2161,2161,ok,61,82,6,123,95,7,True
+4k_10fd,10FD,af3,official-af3,1,fit,,official,XLA BFC (docker),XLA peak_bytes_in_use,3802,4096,29984,816.2418936560862,,,44.26185059547424,0,0.5795919365017388,0.812,4.76,0.8168728748027075,3589,3589,ok,53,1,12,83,1,12,True
+4k_10fd,10FD,boltz2,native-boltz2,1,oom,oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,3802,3802,29976,,88.45374727249146,93.4921875,,,,,,,,,not_scored,,,,,,,
+4k_10fd,10FD,bioir_boltz2,bioir-boltz2,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,3802,3802,29976,304.96111354604363,50.78147888183594,87.525390625,,3,0.7723447680473328,0.633,5.15,0.7745701937438428,3589,3589,ok,230,840,22,300,848,27,True
+4k_10fd,10FD,openfold3,native-openfold3,1,oom,oom,32-true,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,3802,3802,29976,,81.17216110229492,89.71484375,,,,,,,,,not_scored,,,,,,,
+4k_10fd,10FD,bioir_openfold3,bioir-openfold3,1,fit,,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,3802,3808,29976,208.23677109414712,52.0069899559021,68.052734375,,4,72.04634094238281,0.7867,5.74,0.7896862387847843,3589,3589,ok,146,389,16,208,401,16,True
+8k_8vb4,8VB4,af3,official-af3,1,oom,oom,official,XLA BFC (docker),XLA peak_bytes_in_use,8256,9216,64692,,,,,,,,,,,,not_scored,,,,,,,
+8k_8vb4,8VB4,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,8256,,,,,,,,,,,,,,not_scored,,,,,,,
+8k_8vb4,8VB4,bioir_boltz2,bioir-boltz2,1,oom,oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,8256,8256,64668,,78.1717619895935,83.7578125,,,,,,,,,not_scored,,,,,,,
+8k_8vb4,8VB4,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,8256,,,,,,,,,,,,,,not_scored,,,,,,,
+8k_8vb4,8VB4,bioir_openfold3,bioir-openfold3,1,oom,oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,8256,8256,64668,,90.87419080734253,92.38671875,,,,,,,,,not_scored,,,,,,,
+12k_9r9h,9R9H,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,12150,,,,,,,,,,,,,,not_scored,,,,,,,
+12k_9r9h,9R9H,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,12150,,,,,,,,,,,,,,not_scored,,,,,,,
+12k_9r9h,9R9H,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,12150,,,,,,,,,,,,,,not_scored,,,,,,,
+12k_9r9h,9R9H,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,12150,,,,,,,,,,,,,,not_scored,,,,,,,
+12k_9r9h,9R9H,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,12150,,,,,,,,,,,,,,not_scored,,,,,,,
+16k_8wht,8WHT,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,15522,,,,,,,,,,,,,,not_scored,,,,,,,
+16k_8wht,8WHT,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,15522,,,,,,,,,,,,,,not_scored,,,,,,,
+16k_8wht,8WHT,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,15522,,,,,,,,,,,,,,not_scored,,,,,,,
+16k_8wht,8WHT,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,15522,,,,,,,,,,,,,,not_scored,,,,,,,
+16k_8wht,8WHT,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,15522,,,,,,,,,,,,,,not_scored,,,,,,,
+20k_31li,31LI,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,20972,,,,,,,,,,,,,,not_scored,,,,,,,
+20k_31li,31LI,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,20972,,,,,,,,,,,,,,not_scored,,,,,,,
+20k_31li,31LI,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,20972,,,,,,,,,,,,,,not_scored,,,,,,,
+20k_31li,31LI,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,20972,,,,,,,,,,,,,,not_scored,,,,,,,
+20k_31li,31LI,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,20972,,,,,,,,,,,,,,not_scored,,,,,,,
+24k_9k09,9K09,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,23226,,,,,,,,,,,,,,not_scored,,,,,,,
+24k_9k09,9K09,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,23226,,,,,,,,,,,,,,not_scored,,,,,,,
+24k_9k09,9K09,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,23226,,,,,,,,,,,,,,not_scored,,,,,,,
+24k_9k09,9K09,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,23226,,,,,,,,,,,,,,not_scored,,,,,,,
+24k_9k09,9K09,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,23226,,,,,,,,,,,,,,not_scored,,,,,,,
+28k_9cba,9CBA,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,28380,,,,,,,,,,,,,,not_scored,,,,,,,
+28k_9cba,9CBA,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,28380,,,,,,,,,,,,,,not_scored,,,,,,,
+28k_9cba,9CBA,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,28380,,,,,,,,,,,,,,not_scored,,,,,,,
+28k_9cba,9CBA,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,28380,,,,,,,,,,,,,,not_scored,,,,,,,
+28k_9cba,9CBA,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,28380,,,,,,,,,,,,,,not_scored,,,,,,,
+32k_9e7z,9E7Z,af3,official-af3,1,skipped_after_oom,skipped_after_oom,official,xla default,xla.peak_bytes_in_use,32880,,,,,,,,,,,,,,not_scored,,,,,,,
+32k_9e7z,9E7Z,boltz2,native-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,torch.cuda.max_memory_allocated,32880,,,,,,,,,,,,,,not_scored,,,,,,,
+32k_9e7z,9E7Z,bioir_boltz2,bioir-boltz2,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,32880,,,,,,,,,,,,,,not_scored,,,,,,,
+32k_9e7z,9E7Z,openfold3,native-openfold3,1,skipped_after_oom,skipped_after_oom,32-true,pytorch default,torch.cuda.max_memory_allocated,32880,,,,,,,,,,,,,,not_scored,,,,,,,
+32k_9e7z,9E7Z,bioir_openfold3,bioir-openfold3,1,skipped_after_oom,skipped_after_oom,bf16-mixed,pytorch default,PyTorch max_memory_allocated / max_memory_reserved,32880,,,,,,,,,,,,,,not_scored,,,,,,,
