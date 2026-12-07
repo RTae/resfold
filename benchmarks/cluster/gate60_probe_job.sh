@@ -28,13 +28,14 @@ G60_TRIMUL_ROWS="${G60_TRIMUL_ROWS:-64}"
 G60_TRIATTN_ROWS="${G60_TRIATTN_ROWS:-32}"
 G60_C_CHUNK="${G60_C_CHUNK:-32}"
 G60_SEED="${G60_SEED:-1}"
+G60_SCRIPT="${G60_SCRIPT:-benchmarks/accuracy/gate60_trunk_mantissa_compaction_probe.py}"
 
 echo "=== ResFold Gate 60 Probe ($RUN_TAG) ==="
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  Job: ${SLURM_JOB_ID:-local}"
 echo "Commit: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)  Card: ${SF_CARD_BUS:-unset}"
-echo "Models: $G60_MODELS  Case: $G60_CASE_DIR  Backend: $BACKEND  Out: $OUT_DIR"
+echo "Models: $G60_MODELS  Case: $G60_CASE_DIR  Backend: $BACKEND  Script: $G60_SCRIPT  Out: $OUT_DIR"
 
-"$PY" "$REPO/benchmarks/accuracy/gate60_trunk_mantissa_compaction_probe.py" \
+"$PY" "$REPO/$G60_SCRIPT" \
   --models "$G60_MODELS" \
   --case-dir "$G60_CASE_DIR" \
   --backend "$BACKEND" \
