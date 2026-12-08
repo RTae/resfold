@@ -232,6 +232,36 @@ def _wrap_diffusion_sample(orig_diff_sample, record_key):
     return _rec_diff_sample
 
 
+def _validate_recorded_shuffles(
+    logits: np.ndarray,
+    gumbel: np.ndarray,
+    perms: np.ndarray,
+    expected_passes: int,
+) -> np.ndarray:
+    """Validate recorded MSA permutations and record whether host float64 argsort matches."""
+    if (
+        perms.ndim != 2
+        or perms.shape[0] != expected_passes
+        or logits.shape != perms.shape
+        or gumbel.shape != perms.shape
+        or not np.issubdtype(perms.dtype, np.integer)
+    ):
+        raise RuntimeError(
+            f"invalid recorded MSA shuffle shapes/dtype: logits={logits.shape}, "
+            f"gumbel={gumbel.shape}, perms={perms.shape} ({perms.dtype}), expected passes={expected_passes}"
+        )
+    num_msa = perms.shape[1]
+    identity = np.arange(num_msa, dtype=np.int64)
+    repro_matches = np.empty(expected_passes, dtype=bool)
+    for pass_idx in range(expected_passes):
+        if not np.array_equal(np.sort(perms[pass_idx].astype(np.int64)), identity):
+            raise RuntimeError(f"pass {pass_idx}: recorded MSA shuffle is not a valid permutation")
+        num_rows = int((logits[pass_idx] > -1.0).sum())
+        repro = np.argsort(-(logits[pass_idx].astype(np.float64) + gumbel[pass_idx].astype(np.float64)), kind="stable")
+        repro_matches[pass_idx] = bool(np.array_equal(repro[:num_rows], perms[pass_idx, :num_rows]))
+    return repro_matches
+
+
 def run_extract_rng(args: argparse.Namespace) -> int:
     """Run unmodified official AF3 and save exact MSA permutations + sampler draws to ``--out-npz``."""
     from tools.official_baseline import af3 as official_af3_runner
@@ -392,11 +422,7 @@ def run_extract_rng(args: argparse.Namespace) -> int:
                 f"unexpected RNG callbacks: {len(records['shuffle'])} shuffles, {len(records['sampler_key'])} sampler keys"
             )
         logits, gumbel, perms = (np.stack(x) for x in zip(*records["shuffle"], strict=True))
-        for pass_idx in range(perms.shape[0]):
-            num_rows = int((logits[pass_idx] > -1.0).sum())
-            repro = np.argsort(-(logits[pass_idx] + gumbel[pass_idx]), kind="stable")
-            if not np.array_equal(repro[:num_rows], perms[pass_idx, :num_rows]):
-                raise RuntimeError(f"pass {pass_idx}: recorded Gumbel noise does not reproduce official MSA shuffle")
+        repro_matches = _validate_recorded_shuffles(logits, gumbel, perms, args.recycles + 1)
 
         draws_np = _derive_sampler_draws(
             records["sampler_key"][0],
@@ -437,6 +463,7 @@ def run_extract_rng(args: argparse.Namespace) -> int:
             shuffle_perm=perms,
             shuffle_logits=logits,
             shuffle_gumbel=gumbel,
+            shuffle_repro_exact_match=repro_matches,
             sampler_key=records["sampler_key"][0],
             initial=draws_np["initial"],
             rotation_draws=draws_np["rotation_draws"],

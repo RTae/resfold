@@ -235,3 +235,17 @@ def test_wrap_diffusion_sample_accepts_batch_kwarg() -> None:
     assert recorded == ["k0"]
     assert forwarded == [{"denoising_step": "step", "batch": {"x": 1}, "key": "k0", "config": "cfg"}]
 
+
+def test_validate_recorded_shuffles_accepts_valid_perm_with_tie_diff_and_rejects_corrupt() -> None:
+    logits = np.array([[0.0, 0.0, 0.0, -1e6]], dtype=np.float32)
+    gumbel = np.array([[1.0, 1.0, 0.2, 0.5]], dtype=np.float32)
+    tie_diff_perm = np.array([[1, 0, 2, 3]], dtype=np.int64)
+
+    matches = parity._validate_recorded_shuffles(logits, gumbel, tie_diff_perm, expected_passes=1)
+    assert matches.dtype == np.dtype(bool)
+    assert matches.tolist() == [False]
+
+    corrupt_perm = np.array([[0, 0, 2, 3]], dtype=np.int64)
+    with pytest.raises(RuntimeError, match="not a valid permutation"):
+        parity._validate_recorded_shuffles(logits, gumbel, corrupt_perm, expected_passes=1)
+
