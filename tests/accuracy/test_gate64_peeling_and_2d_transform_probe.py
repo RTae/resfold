@@ -167,3 +167,82 @@ def test_dry_cli_and_hook_symbols(tmp_path: Path) -> None:
         trunk_gpu.triangle_attention,
     ):
         assert callable(fn)
+
+
+def test_capture_hooks_patch_and_restore(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_pf_stack = trunk_gpu.pairformer_stack
+    orig_triattn = trunk_gpu.triangle_attention
+    orig_af3_sa = af3_diffusion.self_attention
+    orig_b2_layer = boltz2_dm.diffusion_transformer_layer
+    seen: dict[str, bool] = {}
+
+    class _DummyAF3:
+        def __init__(self, *args, **kwargs) -> None:
+            _ = args, kwargs
+
+        def atom_gathers(self, batch):
+            _ = batch
+            return None
+
+        def run_trunk(self, batch, **kwargs):
+            _ = batch, kwargs
+            seen["af3_pf_patched"] = trunk_gpu.pairformer_stack is not orig_pf_stack
+            seen["af3_ta_patched"] = trunk_gpu.triangle_attention is not orig_triattn
+            return {"pair": torch.zeros((8, 8, 16))}
+
+        def sample_diffusion(self, batch, emb, **kwargs):
+            _ = batch, emb, kwargs
+            seen["af3_sa_patched"] = af3_diffusion.self_attention is not orig_af3_sa
+            seen["af3_pf_restored_in_diff"] = trunk_gpu.pairformer_stack is orig_pf_stack
+
+    monkeypatch.setattr(g64, "AF3Model", _DummyAF3)
+    ta_af3, df_af3, nv_af3 = g64._capture_af3_cells(
+        params=None,
+        config=None,
+        batch={"seq_mask": torch.ones((8,), dtype=torch.float32)},
+        backend="torch",
+        device=torch.device("cpu"),
+        seed=1,
+        triattn_rows=4,
+        target_diff_layers=(0,),
+    )
+    assert (ta_af3, df_af3, nv_af3) == ([], [], 8)
+    assert seen["af3_pf_patched"] is True
+    assert seen["af3_ta_patched"] is True
+    assert seen["af3_sa_patched"] is True
+    assert seen["af3_pf_restored_in_diff"] is True
+    assert trunk_gpu.pairformer_stack is orig_pf_stack
+    assert trunk_gpu.triangle_attention is orig_triattn
+    assert af3_diffusion.self_attention is orig_af3_sa
+
+    class _DummyB2Config:
+        pairformer_blocks = 64
+        token_transformer_depth = 24
+
+    def _dummy_fold(params, batch, **kwargs):
+        _ = params, batch, kwargs
+        seen["b2_pf_patched"] = trunk_gpu.pairformer_stack is not orig_pf_stack
+        seen["b2_ta_patched"] = trunk_gpu.triangle_attention is not orig_triattn
+        seen["b2_df_patched"] = boltz2_dm.diffusion_transformer_layer is not orig_b2_layer
+        raise g64._StopProbe()
+
+    monkeypatch.setattr(g64, "_boltz2_probe_offload", lambda: None)
+    monkeypatch.setattr(g64.boltz2_model, "fold", _dummy_fold)
+
+    ta_b2, df_b2, nv_b2 = g64._capture_boltz2_cells(
+        params=None,
+        config=_DummyB2Config(),
+        batch={"token_pad_mask": torch.ones((1, 8), dtype=torch.float32)},
+        backend="torch",
+        device=torch.device("cpu"),
+        seed=1,
+        triattn_rows=4,
+        target_diff_layers=(0,),
+    )
+    assert (ta_b2, df_b2, nv_b2) == ([], [], 8)
+    assert seen["b2_pf_patched"] is True
+    assert seen["b2_ta_patched"] is True
+    assert seen["b2_df_patched"] is True
+    assert trunk_gpu.pairformer_stack is orig_pf_stack
+    assert trunk_gpu.triangle_attention is orig_triattn
+    assert boltz2_dm.diffusion_transformer_layer is orig_b2_layer

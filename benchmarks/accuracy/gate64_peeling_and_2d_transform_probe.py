@@ -650,24 +650,19 @@ def _make_triattn_wrappers(
     ta_state: dict[str, Any] = {"blk": None}
     orig_triattn = trunk_gpu.triangle_attention
 
+    @torch.no_grad()
     def wrapped_pf_stack(blocks, pair, single, pair_mask, seq_mask, *, policy, conventions,
                          inplace=False, extra_logit_bias=None):
         capture_stack = len(blocks) >= 20
         act = trunk_gpu.working_copy(pair, policy.dtype, inplace=inplace)
-        if single is not None:
-            single = trunk_gpu.working_copy(single, policy.single_track_dtype, inplace=False)
+        single = trunk_gpu.working_copy(single, policy.single_track_dtype, inplace=False)
         for b_idx, blk in enumerate(blocks):
             ta_state["blk"] = b_idx if (capture_stack and b_idx in sampled_ta) else None
-            out = trunk_gpu.pairformer_iteration(
-                blk, act, pair_mask, single, seq_mask, policy=policy, conventions=conventions,
-                inplace=True, extra_logit_bias=extra_logit_bias,
+            act, single = trunk_gpu._pairformer_iteration(
+                blk, act, pair_mask, single, seq_mask, policy, conventions, extra_logit_bias,
             )
-            if single is not None:
-                act, single = out
-            else:
-                act = out
         ta_state["blk"] = None
-        return (act, single) if single is not None else act
+        return act, single
 
     def wrapped_triattn(w, act, pair_mask, *, transpose, policy, conventions):
         blk_idx = ta_state["blk"]
@@ -705,10 +700,10 @@ def _capture_af3_cells(
     diff_caps: list[dict[str, Any]] = []
 
     gathers = model.atom_gathers(batch)
-    with _patched_attrs(
+    with _patched_attrs([
         (trunk_gpu, "pairformer_stack", wrapped_pf_stack),
         (trunk_gpu, "triangle_attention", wrapped_triattn),
-    ):
+    ]):
         emb = model.run_trunk(
             batch, num_recycles=0, generator=torch.Generator("cpu").manual_seed(seed), gathers=gathers,
         )
@@ -756,7 +751,7 @@ def _capture_af3_cells(
                     raise _StopProbe()
         return orig_af3_sa(p, x, mask, pair_logits, num_head=num_head, single_cond=single_cond, name=name, **kw)
 
-    with _patched_attrs((af3_diffusion, "self_attention", wrapped_af3_sa)):
+    with _patched_attrs([(af3_diffusion, "self_attention", wrapped_af3_sa)]):
         try:
             model.sample_diffusion(
                 batch, emb, num_steps=1, num_samples=1,
@@ -826,13 +821,13 @@ def _capture_boltz2_cells(
             multiplicity=multiplicity, attention_backend=attention_backend,
         )
 
-    draws = boltz2_dm.SamplerDraws.from_generator(torch.Generator("cpu").manual_seed(seed))
+    draws = boltz2_dm.SamplerDraws(generator=torch.Generator("cpu").manual_seed(seed))
     prec = boltz2_model.Boltz2Precision("native", backend=backend, band_rows=64, trimul_band_rows=256)
-    with _patched_attrs(
+    with _patched_attrs([
         (trunk_gpu, "pairformer_stack", wrapped_pf_stack),
         (trunk_gpu, "triangle_attention", wrapped_triattn),
         (boltz2_dm, "diffusion_transformer_layer", wrapped_b2_layer),
-    ):
+    ]):
         try:
             boltz2_model.fold(
                 params, batch, recycling_steps=0, sampling_steps=BOLTZ2_PROBE_SAMPLING_STEPS, samples=1,
