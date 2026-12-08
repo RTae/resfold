@@ -190,16 +190,28 @@ def test_select_int8_tile_orientation_and_length_dispatch():
         128, 128, 128, 1, 8
     )
 
-    t256_out = gate61b_l4.select_int8_tile(256, 256, 4096, 4096)
-    t256_in = gate61b_l4.select_int8_tile(256, 4096, 256, 4096)
-    assert (t256_out["block_m"], t256_out["block_n"], t256_out["sub_steps"], t256_out["num_warps"]) == (128, 64, 4, 4)
-    assert (t256_in["block_m"], t256_in["block_n"], t256_in["sub_steps"], t256_in["num_warps"]) == (64, 128, 4, 4)
+    t256_2k_out = gate61b_l4.select_int8_tile(256, 256, 2048, 2048)
+    t256_2k_in = gate61b_l4.select_int8_tile(256, 2048, 256, 2048)
+    t256_4k_out = gate61b_l4.select_int8_tile(256, 256, 4096, 4096)
+    t256_4k_in = gate61b_l4.select_int8_tile(256, 4096, 256, 4096)
+    assert (t256_2k_out["block_m"], t256_2k_out["block_n"], t256_2k_out["sub_steps"], t256_2k_out["num_warps"]) == (
+        128, 64, 4, 4
+    )
+    assert (t256_2k_in["block_m"], t256_2k_in["block_n"], t256_2k_in["sub_steps"], t256_2k_in["num_warps"]) == (
+        64, 128, 4, 4
+    )
+    assert (t256_4k_out["block_m"], t256_4k_out["block_n"], t256_4k_out["sub_steps"], t256_4k_out["num_warps"]) == (
+        128, 128, 4, 8
+    )
+    assert t256_4k_in == t256_4k_out
 
     for scale_k, m, n, k in (
         (64, 256, 2048, 2048),
         (64, 4096, 256, 4096),
         (128, 256, 2048, 2048),
         (128, 256, 4096, 4096),
+        (256, 256, 2048, 2048),
+        (256, 2048, 256, 2048),
         (256, 256, 4096, 4096),
         (256, 4096, 256, 4096),
     ):

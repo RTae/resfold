@@ -602,31 +602,45 @@ def _get_triton_kernels():
 
     @triton.jit
     def _quant_bf16_perrow_int8_kernel(
-        X, Q, S,
-        K_valid, K_pad, sxc, sxm, sxk, sqc, sqm, ssc,
-        BLOCK_K: tl.constexpr,
+        X, R64_T, Q, S,
+        M, K_len, K_pad, sxc, sxm, sxk, sr0, sr1, sqc, sqm, ssc,
+        BLOCK_M: tl.constexpr, USE_R64: tl.constexpr,
     ):
-        m = tl.program_id(0).to(tl.int64)
+        pid_m = tl.program_id(0).to(tl.int64)
         c = tl.program_id(1).to(tl.int64)
-        vec_max = tl.zeros([BLOCK_K], dtype=tl.float32)
-        base_x = X + c * sxc + m * sxm
-        for k0 in range(0, K_valid, BLOCK_K):
-            rk = k0 + tl.arange(0, BLOCK_K)
-            k_ok = rk < K_valid
-            xv = tl.load(base_x + rk.to(tl.int64) * sxk, mask=k_ok, other=0.0).to(tl.float32)
-            vec_max = tl.maximum(vec_max, tl.abs(xv))
-        amax = tl.max(vec_max, axis=0)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_ok = offs_m < M
+        rk = tl.arange(0, 64)
+        if USE_R64:
+            r64_t = tl.load(R64_T + rk[:, None].to(tl.int64) * sr0 + rk[None, :].to(tl.int64) * sr1)
+        base_x = X + c * sxc + offs_m[:, None].to(tl.int64) * sxm
+        amax = tl.zeros([BLOCK_M], dtype=tl.float32)
+        for k0 in range(0, K_pad, 64):
+            kk = k0 + rk
+            xv = tl.load(
+                base_x + kk[None, :].to(tl.int64) * sxk,
+                mask=m_ok[:, None] & (kk[None, :] < K_len),
+                other=0.0,
+            )
+            v = tl.dot(xv, r64_t) if USE_R64 else xv.to(tl.float32)
+            amax = tl.maximum(amax, tl.max(tl.abs(v), axis=1))
         nz = amax > 0.0
         scale = tl.where(nz, tl.maximum(amax / 127.0, 1e-30), 1.0)
         inv_scale = tl.where(nz, 1.0 / scale, 0.0)
-        tl.store(S + c * ssc + m, scale)
-        base_q = Q + c * sqc + m * sqm
-        for k0 in range(0, K_pad, BLOCK_K):
-            rk = k0 + tl.arange(0, BLOCK_K)
-            k_ok = rk < K_valid
-            xv = tl.load(base_x + rk.to(tl.int64) * sxk, mask=k_ok, other=0.0).to(tl.float32)
-            q = tl.where(nz & k_ok, _round_even(xv * inv_scale, 127.0), 0.0).to(tl.int8)
-            tl.store(base_q + rk.to(tl.int64), q, mask=(rk < K_pad))
+        tl.store(S + c * ssc + offs_m.to(tl.int64), scale, mask=m_ok)
+        base_q = Q + c * sqc + offs_m[:, None].to(tl.int64) * sqm
+        for k0 in range(0, K_pad, 64):
+            kk = k0 + rk
+            k_valid_m = kk[None, :] < K_len
+            xv = tl.load(
+                base_x + kk[None, :].to(tl.int64) * sxk,
+                mask=m_ok[:, None] & k_valid_m,
+                other=0.0,
+            )
+            v = tl.dot(xv, r64_t) if USE_R64 else xv.to(tl.float32)
+            q_mask = nz[:, None] if USE_R64 else (nz[:, None] & k_valid_m)
+            q = tl.where(q_mask, _round_even(v * inv_scale[:, None], 127.0), 0.0).to(tl.int8)
+            tl.store(base_q + kk[None, :].to(tl.int64), q, mask=m_ok[:, None])
 
     @triton.jit
     def _flash_step_i8_qk(
@@ -811,6 +825,8 @@ def select_int8_tile(block_k: int, m: int, n: int, k: int) -> dict[str, int]:
             return {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4}
         return {"block_m": 128, "block_n": 128, "block_k": 128, "sub_steps": 1, "num_warps": 8, "num_stages": 3}
     if block_k == 256:
+        if k > 2048:
+            return {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 8, "num_stages": 4}
         if m <= n:
             return {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}
         return {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}
@@ -1105,14 +1121,14 @@ def gpu_quant_bf16_to_int8_block256(
 def gpu_quant_bf16_to_int8_perrow(
     x: torch.Tensor,
     *,
-    valid_k: int | None = None,
+    use_r64: bool = False,
+    seed: int = TRIMUL_R64_SEED,
     q_out: torch.Tensor | None = None,
     s_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Two-pass per-row INT8 quantization of ``[C, M, K]`` BF16 padded to a multiple of 64."""
-    c, m, k_in = x.shape
-    k_valid = k_in if valid_k is None else int(valid_k)
-    k_pad = math.ceil(k_in / 64) * 64
+    """2D-tiled two-pass per-row INT8 quantization of ``[C, M, K]`` BF16 with optional fused ``R_64``."""
+    c, m, k_len = x.shape
+    k_pad = math.ceil(k_len / 64) * 64
     if q_out is None:
         q_out = torch.empty((c, m, k_pad), device=x.device, dtype=torch.int8)
     elif tuple(q_out.shape) != (c, m, k_pad) or q_out.stride(2) != 1 or q_out.dtype != torch.int8:
@@ -1123,10 +1139,15 @@ def gpu_quant_bf16_to_int8_perrow(
         raise ValueError(f"invalid s_out {s_out.dtype} {tuple(s_out.shape)} stride={s_out.stride()}")
 
     kernels = _get_triton_kernels()
-    kernels["quant_bf16_perrow_int8"][(m, c)](
-        x, q_out, s_out,
-        k_valid, k_pad, *x.stride(), q_out.stride(0), q_out.stride(1), s_out.stride(0),
-        BLOCK_K=256, num_warps=4, num_stages=2,
+    triton = kernels["triton"]
+    r64_t = make_rhadamard_matrix(64, seed=seed, device=x.device, dtype=x.dtype).t().contiguous() if use_r64 else x
+    sr0, sr1 = r64_t.stride() if use_r64 else (0, 0)
+    block_m = 16
+    grid = (triton.cdiv(m, block_m), c)
+    kernels["quant_bf16_perrow_int8"][grid](
+        x, r64_t, q_out, s_out,
+        m, k_len, k_pad, *x.stride(), sr0, sr1, q_out.stride(0), q_out.stride(1), s_out.stride(0),
+        BLOCK_M=block_m, USE_R64=use_r64, num_warps=4, num_stages=2,
     )
     return q_out, s_out
 
@@ -1160,13 +1181,6 @@ def gpu_project_banded_int8(
 
     band = min(band_rows, m_outer)
     tmp_buf = torch.empty((c * band * k_len,), device=act.device, dtype=act.dtype)
-    r64_t = None
-    rot_pad = rot_out = None
-    if mode == "perrow" and use_r64:
-        r64_t = make_rhadamard_matrix(64, seed=seed, device=act.device, dtype=act.dtype).t().contiguous()
-        rot_out = torch.empty((c * band * k_pad,), device=act.device, dtype=act.dtype)
-        if not (outgoing and k_len == k_pad):
-            rot_pad = torch.empty((c * band * k_pad,), device=act.device, dtype=act.dtype)
 
     for r0 in range(0, m_outer, band):
         rb = min(band, m_outer - r0)
@@ -1182,27 +1196,11 @@ def gpu_project_banded_int8(
             gpu_quant_bf16_to_int8_block256(
                 cmk, use_r64=use_r64, seed=seed, q_out=q_out[:, r0:r0 + rb, :], s_out=s_out[:, :, r0:r0 + rb],
             )
-        elif use_r64:
-            assert r64_t is not None and rot_out is not None
-            if outgoing and k_len == k_pad:
-                src_rot = cmk.view(-1, 64)
-            else:
-                assert rot_pad is not None
-                in_view = rot_pad[:c * rb * k_pad].view(c, rb, k_pad)
-                in_view[:, :, :k_len].copy_(cmk)
-                if k_len < k_pad:
-                    in_view[:, :, k_len:].zero_()
-                src_rot = in_view.view(-1, 64)
-            out_view = rot_out[:c * rb * k_pad].view(c, rb, k_pad)
-            torch.mm(src_rot, r64_t, out=out_view.view(-1, 64))
-            gpu_quant_bf16_to_int8_perrow(
-                out_view, valid_k=k_pad, q_out=q_out[:, r0:r0 + rb, :], s_out=s_out[:, r0:r0 + rb],
-            )
         else:
             gpu_quant_bf16_to_int8_perrow(
-                cmk, valid_k=k_len, q_out=q_out[:, r0:r0 + rb, :], s_out=s_out[:, r0:r0 + rb],
+                cmk, use_r64=use_r64, seed=seed, q_out=q_out[:, r0:r0 + rb, :], s_out=s_out[:, r0:r0 + rb],
             )
-    del tmp_buf, rot_pad, rot_out
+    del tmp_buf
     return q_out, s_out
 
 
@@ -1220,7 +1218,7 @@ def gpu_flash_attention_int8_qk(
     block_q: int = 64,
     block_k: int = 64,
     num_warps: int = constants.FLASH_NUM_WARPS,
-    num_stages: int = constants.FLASH_NUM_STAGES,
+    num_stages: int = 3,
 ) -> torch.Tensor:
     """Quantize strided ``q`` and ``k`` into INT8 and execute grouped INT8 QK FlashAttention."""
     if rows not in (1, 2, 3, 4):
@@ -1511,7 +1509,7 @@ def r32_int8_qk_triangle_attention(
     block_q: int = 64,
     block_k: int = 64,
     num_warps: int = constants.FLASH_NUM_WARPS,
-    num_stages: int = constants.FLASH_NUM_STAGES,
+    num_stages: int = 3,
     seed: int = TRIATTN_R32_SEED,
 ) -> torch.Tensor:
     """Drop-in ``triangle_attention`` with offline weight-folded ``R_32`` + grouped INT8 QK FlashAttention."""
@@ -2016,20 +2014,12 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
 
         tile_results: dict[str, Any] = {}
         tile_specs = (
-            ("128x128x64_s3", 64, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 1, "num_warps": 8, "num_stages": 3}),
-            ("64x128x64_s4_w4", 64, {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 1, "num_warps": 4, "num_stages": 4}),
-            ("128x64x64_s4_w4", 64, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 1, "num_warps": 4, "num_stages": 4}),
             ("128x128x128_s3", 128, {"block_m": 128, "block_n": 128, "block_k": 128, "sub_steps": 1, "num_warps": 8, "num_stages": 3}),
-            ("128x128_sub2x64_s3", 128, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 8, "num_stages": 3}),
             ("64x128_sub2x64_s4_w4", 128, {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4}),
-            ("128x64_sub2x64_s4_w4", 128, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4}),
-            ("128x64_sub2x64_s3_w4", 128, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 3}),
             ("128x128_sub4x64_s4", 256, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 8, "num_stages": 4}),
-            ("128x128_sub4x64_s3_w4", 256, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 3}),
-            ("64x128_sub4x64_s4_w4", 256, {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}),
             ("128x64_sub4x64_s4_w4", 256, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}),
         )
-        for bk in (64, 128, 256):
+        for bk in (128, 256):
             aq, a_s = _quant_raw_chunks(a, bk)
             bq, b_s = _quant_raw_chunks(b, bk)
             for label, tbk, cfg in tile_specs:
@@ -2262,7 +2252,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                 backend="triton", batch_group=constants.TRIANGLE_ATTENTION_BATCH_GROUP, rows=r,
             )
 
-        def _i8_r(r: int, bq: int = 64, bk: int = 64, nw: int = 4, ns: int = 2):
+        def _i8_r(r: int, bq: int = 64, bk: int = 64, nw: int = 4, ns: int = 3):
             return gpu_flash_attention_int8_qk(
                 q, k, v, bias=bias, key_mask=km, mask_mode="where",
                 batch_group=constants.TRIANGLE_ATTENTION_BATCH_GROUP, rows=r,
@@ -2285,10 +2275,8 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
             "int8_qk_r3_vs_bf16_r3": _paired_ab_timing(partial(_bf16_r, 3), partial(_i8_r, 3), warmup=warmup, repeats=repeats),
         }
         for label_t, bq, bk, nw, ns in (
-            ("bq64_bk64_w4_s3", 64, 64, 4, 3),
+            ("bq64_bk64_w4_s2", 64, 64, 4, 2),
             ("bq64_bk128_w4_s2", 64, 128, 4, 2),
-            ("bq128_bk64_w4_s2", 128, 64, 4, 2),
-            ("bq128_bk64_w8_s2", 128, 64, 8, 2),
         ):
             out_ta[f"int8_qk_r2_{label_t}_vs_bf16_r2"] = _paired_ab_timing(
                 partial(_bf16_r, 2), partial(_i8_r, 2, bq, bk, nw, ns), warmup=warmup, repeats=repeats,
@@ -2359,7 +2347,7 @@ def _run_dry(device: torch.device, seed: int) -> dict[str, Any]:
     rec = unpack_i4split_to_int8(hi, lo)
     w_rot = fold_triattn_r32_weights(w_ta)
     return {
-        "gate": "gate61f_l4",
+        "gate": "gate61g_l4",
         "mode": "dry",
         "commit": _git_head(),
         "hostname": socket.gethostname(),
@@ -2389,7 +2377,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = _run_dry(device, seed=args.seed)
     else:
         payload = {
-            "gate": "gate61f_l4",
+            "gate": "gate61g_l4",
             "mode": "real",
             "commit": _git_head(),
             "hostname": socket.gethostname(),
