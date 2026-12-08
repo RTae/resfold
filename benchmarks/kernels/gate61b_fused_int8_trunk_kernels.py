@@ -550,8 +550,87 @@ def _get_triton_kernels():
                 )
 
     @triton.jit
+    def _quant_bf16_block256_int8_kernel(
+        X, R64_T, Q, S,
+        M, K_len, sxc, sxm, sxk, sr0, sr1, sqc, sqm, ssk, ssc,
+        BLOCK_M: tl.constexpr, USE_R64: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_k = tl.program_id(1).to(tl.int64)
+        c = tl.program_id(2).to(tl.int64)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_ok = offs_m < M
+        rk64 = tl.arange(0, 64)
+        k_base = pid_k * 256
+        base_x = X + c * sxc + offs_m[:, None].to(tl.int64) * sxm
+        k0 = k_base
+        k1 = k_base + 64
+        k2 = k_base + 128
+        k3 = k_base + 192
+        x0 = tl.load(base_x + (k0 + rk64)[None, :].to(tl.int64) * sxk, mask=m_ok[:, None] & ((k0 + rk64)[None, :] < K_len), other=0.0)
+        x1 = tl.load(base_x + (k1 + rk64)[None, :].to(tl.int64) * sxk, mask=m_ok[:, None] & ((k1 + rk64)[None, :] < K_len), other=0.0)
+        x2 = tl.load(base_x + (k2 + rk64)[None, :].to(tl.int64) * sxk, mask=m_ok[:, None] & ((k2 + rk64)[None, :] < K_len), other=0.0)
+        x3 = tl.load(base_x + (k3 + rk64)[None, :].to(tl.int64) * sxk, mask=m_ok[:, None] & ((k3 + rk64)[None, :] < K_len), other=0.0)
+        if USE_R64:
+            r64_t = tl.load(R64_T + rk64[:, None].to(tl.int64) * sr0 + rk64[None, :].to(tl.int64) * sr1)
+            v0 = tl.dot(x0, r64_t)
+            v1 = tl.dot(x1, r64_t)
+            v2 = tl.dot(x2, r64_t)
+            v3 = tl.dot(x3, r64_t)
+        else:
+            v0 = x0.to(tl.float32)
+            v1 = x1.to(tl.float32)
+            v2 = x2.to(tl.float32)
+            v3 = x3.to(tl.float32)
+        amax = tl.max(
+            tl.maximum(tl.maximum(tl.abs(v0), tl.abs(v1)), tl.maximum(tl.abs(v2), tl.abs(v3))),
+            axis=1,
+        )
+        nz = amax > 0.0
+        scale = tl.where(nz, tl.maximum(amax / 127.0, 1e-30), 1.0)
+        inv_scale = tl.where(nz, 1.0 / scale, 0.0)
+        q0 = tl.where(nz[:, None], _round_even(v0 * inv_scale[:, None], 127.0), 0.0).to(tl.int8)
+        q1 = tl.where(nz[:, None], _round_even(v1 * inv_scale[:, None], 127.0), 0.0).to(tl.int8)
+        q2 = tl.where(nz[:, None], _round_even(v2 * inv_scale[:, None], 127.0), 0.0).to(tl.int8)
+        q3 = tl.where(nz[:, None], _round_even(v3 * inv_scale[:, None], 127.0), 0.0).to(tl.int8)
+        base_q = Q + c * sqc + offs_m[:, None].to(tl.int64) * sqm
+        tl.store(base_q + (k0 + rk64)[None, :].to(tl.int64), q0, mask=m_ok[:, None])
+        tl.store(base_q + (k1 + rk64)[None, :].to(tl.int64), q1, mask=m_ok[:, None])
+        tl.store(base_q + (k2 + rk64)[None, :].to(tl.int64), q2, mask=m_ok[:, None])
+        tl.store(base_q + (k3 + rk64)[None, :].to(tl.int64), q3, mask=m_ok[:, None])
+        tl.store(S + pid_k * ssk + c * ssc + offs_m.to(tl.int64), scale, mask=m_ok)
+
+    @triton.jit
+    def _quant_bf16_perrow_int8_kernel(
+        X, Q, S,
+        K_valid, K_pad, sxc, sxm, sxk, sqc, sqm, ssc,
+        BLOCK_K: tl.constexpr,
+    ):
+        m = tl.program_id(0).to(tl.int64)
+        c = tl.program_id(1).to(tl.int64)
+        vec_max = tl.zeros([BLOCK_K], dtype=tl.float32)
+        base_x = X + c * sxc + m * sxm
+        for k0 in range(0, K_valid, BLOCK_K):
+            rk = k0 + tl.arange(0, BLOCK_K)
+            k_ok = rk < K_valid
+            xv = tl.load(base_x + rk.to(tl.int64) * sxk, mask=k_ok, other=0.0).to(tl.float32)
+            vec_max = tl.maximum(vec_max, tl.abs(xv))
+        amax = tl.max(vec_max, axis=0)
+        nz = amax > 0.0
+        scale = tl.where(nz, tl.maximum(amax / 127.0, 1e-30), 1.0)
+        inv_scale = tl.where(nz, 1.0 / scale, 0.0)
+        tl.store(S + c * ssc + m, scale)
+        base_q = Q + c * sqc + m * sqm
+        for k0 in range(0, K_pad, BLOCK_K):
+            rk = k0 + tl.arange(0, BLOCK_K)
+            k_ok = rk < K_valid
+            xv = tl.load(base_x + rk.to(tl.int64) * sxk, mask=k_ok, other=0.0).to(tl.float32)
+            q = tl.where(nz & k_ok, _round_even(xv * inv_scale, 127.0), 0.0).to(tl.int8)
+            tl.store(base_q + rk.to(tl.int64), q, mask=(rk < K_pad))
+
+    @triton.jit
     def _flash_step_i8_qk(
-        q, sq, m_i, l_i, acc, bias, K_I8, SK, V, MASK, b, h, offs_k, offs_d, k_valid,
+        q, sq, m_i, l_i, acc, bias_l2, K_I8, SK, V, MASK, b, h, offs_k, offs_d, k_valid,
         skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
         HAS_MASK: tl.constexpr, ADDITIVE: tl.constexpr, EVEN_K: tl.constexpr,
     ):
@@ -559,7 +638,7 @@ def _get_triton_kernels():
                     mask=k_valid[:, None], other=0)
         sk = tl.load(SK + b * sskb + h * sskh + offs_k * sskt, mask=k_valid, other=0.0)
         s = tl.dot(q, tl.trans(k), out_dtype=tl.int32).to(tl.float32) * (sq[:, None] * sk[None, :])
-        s += bias.to(tl.float32) * log2_e_c
+        s += bias_l2
         if HAS_MASK:
             keep = tl.load(MASK + b * smb + offs_k * smk, mask=k_valid, other=0) != 0
             if ADDITIVE:
@@ -574,7 +653,7 @@ def _get_triton_kernels():
         l_i = l_i * alpha + tl.sum(p, 1)
         v = tl.load(V + b * svb + h * svh + offs_k[:, None] * svt + offs_d[None, :] * svd,
                     mask=k_valid[:, None], other=0.0)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
         return m_new, l_i, acc
 
     @triton.jit(do_not_specialize=["B", "G"])
@@ -645,28 +724,28 @@ def _get_triton_kernels():
         for start in range(0, TK, BLOCK_K):
             offs_k = (start + tl.arange(0, BLOCK_K)).to(tl.int64)
             k_valid = (offs_k < TK) | EVEN_K
-            bias = tl.load(BIAS + b0 * sbb + h * sbh + offs_q[:, None] * sbq + offs_k[None, :] * sbk,
-                           mask=q_valid[:, None] & k_valid[None, :], other=0.0)
+            bias_l2 = tl.load(BIAS + b0 * sbb + h * sbh + offs_q[:, None] * sbq + offs_k[None, :] * sbk,
+                              mask=q_valid[:, None] & k_valid[None, :], other=0.0).to(tl.float32) * log2_e_c
             m0, l0, acc0 = _flash_step_i8_qk(
-                q0, sq0, m0, l0, acc0, bias, K_I8, SK, V, MASK, b0, h, offs_k, offs_d, k_valid,
+                q0, sq0, m0, l0, acc0, bias_l2, K_I8, SK, V, MASK, b0, h, offs_k, offs_d, k_valid,
                 skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
                 HAS_MASK, ADDITIVE, EVEN_K,
             )
             if R >= 2:
                 m1, l1, acc1 = _flash_step_i8_qk(
-                    q1, sq1, m1, l1, acc1, bias, K_I8, SK, V, MASK, b1, h, offs_k, offs_d, k_valid,
+                    q1, sq1, m1, l1, acc1, bias_l2, K_I8, SK, V, MASK, b1, h, offs_k, offs_d, k_valid,
                     skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
                     HAS_MASK, ADDITIVE, EVEN_K,
                 )
             if R >= 3:
                 m2, l2, acc2 = _flash_step_i8_qk(
-                    q2, sq2, m2, l2, acc2, bias, K_I8, SK, V, MASK, b2, h, offs_k, offs_d, k_valid,
+                    q2, sq2, m2, l2, acc2, bias_l2, K_I8, SK, V, MASK, b2, h, offs_k, offs_d, k_valid,
                     skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
                     HAS_MASK, ADDITIVE, EVEN_K,
                 )
             if R >= 4:
                 m3, l3, acc3 = _flash_step_i8_qk(
-                    q3, sq3, m3, l3, acc3, bias, K_I8, SK, V, MASK, b3, h, offs_k, offs_d, k_valid,
+                    q3, sq3, m3, l3, acc3, bias_l2, K_I8, SK, V, MASK, b3, h, offs_k, offs_d, k_valid,
                     skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
                     HAS_MASK, ADDITIVE, EVEN_K,
                 )
@@ -686,6 +765,8 @@ def _get_triton_kernels():
     return {
         "triton": triton,
         "project_r64_int8": _project_r64_int8_kernel,
+        "quant_bf16_block256_int8": _quant_bf16_block256_int8_kernel,
+        "quant_bf16_perrow_int8": _quant_bf16_perrow_int8_kernel,
         "contract_int8_block": _contract_int8_block_kernel,
         "contract_int8_perrow": _contract_int8_perrow_kernel,
         "pack_i4split": _pack_int8_to_i4split_kernel,
@@ -704,6 +785,19 @@ DEFAULT_INT8_TILES: dict[int, dict[str, int]] = {
     128: {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4},
     256: {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4},
 }
+DEFAULT_PERROW_INT8_TILE: dict[str, int] = {
+    "block_m": 128,
+    "block_n": 128,
+    "block_k": 64,
+    "num_warps": 4,
+    "num_stages": 4,
+}
+
+
+def select_perrow_int8_tile(m: int, n: int, k: int) -> dict[str, int]:
+    """Select per-row INT8 contraction tile balancing outgoing/incoming reuse on A10 6 MB L2."""
+    del m, n, k
+    return dict(DEFAULT_PERROW_INT8_TILE)
 
 
 def select_int8_tile(block_k: int, m: int, n: int, k: int) -> dict[str, int]:
@@ -973,6 +1067,143 @@ def gpu_quant_qk_pair_strided(
     return q_i8, sq, k_i8, sk
 
 
+def gpu_quant_bf16_to_int8_block256(
+    x: torch.Tensor,
+    *,
+    use_r64: bool = True,
+    seed: int = TRIMUL_R64_SEED,
+    q_out: torch.Tensor | None = None,
+    s_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``[C, M, K_len]`` BF16 (any strides) into ``block_k=256`` INT8 + optional ``R_64``."""
+    c, m, k_len = x.shape
+    nk = math.ceil(k_len / 256)
+    k_pad = nk * 256
+    if q_out is None:
+        q_out = torch.empty((c, m, k_pad), device=x.device, dtype=torch.int8)
+    elif tuple(q_out.shape) != (c, m, k_pad) or q_out.stride(2) != 1 or q_out.dtype != torch.int8:
+        raise ValueError(f"invalid q_out {q_out.dtype} {tuple(q_out.shape)} stride={q_out.stride()}")
+    if s_out is None:
+        s_out = torch.empty((nk, c, m), device=x.device, dtype=torch.float32)
+    elif tuple(s_out.shape) != (nk, c, m) or s_out.stride(2) != 1 or s_out.dtype != torch.float32:
+        raise ValueError(f"invalid s_out {s_out.dtype} {tuple(s_out.shape)} stride={s_out.stride()}")
+
+    kernels = _get_triton_kernels()
+    triton = kernels["triton"]
+    r64_t = make_rhadamard_matrix(64, seed=seed, device=x.device, dtype=x.dtype).t().contiguous() if use_r64 else x
+    sr0, sr1 = r64_t.stride() if use_r64 else (0, 0)
+    block_m = 16
+    grid = (triton.cdiv(m, block_m), nk, c)
+    kernels["quant_bf16_block256_int8"][grid](
+        x, r64_t, q_out, s_out,
+        m, k_len, *x.stride(), sr0, sr1, q_out.stride(0), q_out.stride(1), s_out.stride(0), s_out.stride(1),
+        BLOCK_M=block_m, USE_R64=use_r64, num_warps=4, num_stages=2,
+    )
+    return q_out, s_out
+
+
+def gpu_quant_bf16_to_int8_perrow(
+    x: torch.Tensor,
+    *,
+    valid_k: int | None = None,
+    q_out: torch.Tensor | None = None,
+    s_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two-pass per-row INT8 quantization of ``[C, M, K]`` BF16 padded to a multiple of 64."""
+    c, m, k_in = x.shape
+    k_valid = k_in if valid_k is None else int(valid_k)
+    k_pad = math.ceil(k_in / 64) * 64
+    if q_out is None:
+        q_out = torch.empty((c, m, k_pad), device=x.device, dtype=torch.int8)
+    elif tuple(q_out.shape) != (c, m, k_pad) or q_out.stride(2) != 1 or q_out.dtype != torch.int8:
+        raise ValueError(f"invalid q_out {q_out.dtype} {tuple(q_out.shape)} stride={q_out.stride()}")
+    if s_out is None:
+        s_out = torch.empty((c, m), device=x.device, dtype=torch.float32)
+    elif tuple(s_out.shape) != (c, m) or s_out.stride(1) != 1 or s_out.dtype != torch.float32:
+        raise ValueError(f"invalid s_out {s_out.dtype} {tuple(s_out.shape)} stride={s_out.stride()}")
+
+    kernels = _get_triton_kernels()
+    kernels["quant_bf16_perrow_int8"][(m, c)](
+        x, q_out, s_out,
+        k_valid, k_pad, *x.stride(), q_out.stride(0), q_out.stride(1), s_out.stride(0),
+        BLOCK_K=256, num_warps=4, num_stages=2,
+    )
+    return q_out, s_out
+
+
+def gpu_project_banded_int8(
+    act: torch.Tensor,
+    mask: torch.Tensor,
+    stages: TriangleMultiplicationStages,
+    glu: torch.Tensor,
+    *,
+    outgoing: bool,
+    mode: str,
+    use_r64: bool = True,
+    band_rows: int = 256,
+    seed: int = TRIMUL_R64_SEED,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run banded ``_trimul_triton._project_kernel`` + fast ``block256`` or ``perrow`` INT8 quantization."""
+    if mode not in ("block256", "perrow"):
+        raise ValueError(f"unsupported banded project mode {mode!r}")
+    c = int(act.shape[2])
+    m_outer, k_len = (int(act.shape[0]), int(act.shape[1])) if outgoing else (int(act.shape[1]), int(act.shape[0]))
+    if mode == "block256":
+        nk = math.ceil(k_len / 256)
+        k_pad = nk * 256
+        q_out = torch.empty((c, m_outer, k_pad), device=act.device, dtype=torch.int8)
+        s_out = torch.empty((nk, c, m_outer), device=act.device, dtype=torch.float32)
+    else:
+        k_pad = math.ceil(k_len / 64) * 64
+        q_out = torch.empty((c, m_outer, k_pad), device=act.device, dtype=torch.int8)
+        s_out = torch.empty((c, m_outer), device=act.device, dtype=torch.float32)
+
+    band = min(band_rows, m_outer)
+    tmp_buf = torch.empty((c, band * k_len), device=act.device, dtype=act.dtype)
+    r64_t = None
+    rot_pad = rot_out = None
+    if mode == "perrow" and use_r64:
+        r64_t = make_rhadamard_matrix(64, seed=seed, device=act.device, dtype=act.dtype).t().contiguous()
+        rot_out = torch.empty((c, band, k_pad), device=act.device, dtype=act.dtype)
+        if not (outgoing and k_len == k_pad):
+            rot_pad = torch.zeros((c, band, k_pad), device=act.device, dtype=act.dtype)
+
+    for r0 in range(0, m_outer, band):
+        rb = min(band, m_outer - r0)
+        src = act[r0:r0 + rb] if outgoing else act[:, r0:r0 + rb]
+        msk = mask[r0:r0 + rb] if outgoing else mask[:, r0:r0 + rb]
+        tmp_view = tmp_buf[:, :rb * k_len]
+        stages.tt.project(
+            src, stages.w.ln_scale, stages.w.ln_offset, glu, msk,
+            fast_variance=stages.fast_variance, out=tmp_view,
+        )
+        cmk = tmp_view.view(c, rb, k_len) if outgoing else tmp_view.view(c, k_len, rb).transpose(1, 2)
+        if mode == "block256":
+            gpu_quant_bf16_to_int8_block256(
+                cmk, use_r64=use_r64, seed=seed, q_out=q_out[:, r0:r0 + rb, :], s_out=s_out[:, :, r0:r0 + rb],
+            )
+        elif use_r64:
+            assert r64_t is not None and rot_out is not None
+            if outgoing and k_len == k_pad:
+                src_rot = cmk.reshape(-1, 64)
+            else:
+                assert rot_pad is not None
+                in_view = rot_pad[:, :rb, :]
+                in_view[:, :, :k_len].copy_(cmk)
+                src_rot = in_view.reshape(-1, 64)
+            out_view = rot_out[:, :rb, :]
+            torch.mm(src_rot, r64_t, out=out_view.reshape(-1, 64))
+            gpu_quant_bf16_to_int8_perrow(
+                out_view, valid_k=k_pad, q_out=q_out[:, r0:r0 + rb, :], s_out=s_out[:, r0:r0 + rb],
+            )
+        else:
+            gpu_quant_bf16_to_int8_perrow(
+                cmk, valid_k=k_len, q_out=q_out[:, r0:r0 + rb, :], s_out=s_out[:, r0:r0 + rb],
+            )
+    del tmp_buf, rot_pad, rot_out
+    return q_out, s_out
+
+
 def gpu_flash_attention_int8_qk(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -984,6 +1215,10 @@ def gpu_flash_attention_int8_qk(
     out: torch.Tensor | None = None,
     batch_group: int = constants.TRIANGLE_ATTENTION_BATCH_GROUP,
     rows: int = 1,
+    block_q: int = 64,
+    block_k: int = 64,
+    num_warps: int = constants.FLASH_NUM_WARPS,
+    num_stages: int = constants.FLASH_NUM_STAGES,
 ) -> torch.Tensor:
     """Quantize strided ``q`` and ``k`` into INT8 and execute grouped INT8 QK FlashAttention."""
     if rows not in (1, 2, 3, 4):
@@ -1004,15 +1239,15 @@ def gpu_flash_attention_int8_qk(
     kernels = _get_triton_kernels()
     triton = kernels["triton"]
     blocks = triton.cdiv(b, rows)
-    grid = (h * blocks * triton.cdiv(tq, 64),)
+    grid = (h * blocks * triton.cdiv(tq, block_q),)
     kernels["flash_fwd_int8_qk"][grid](
         q_i8, sq, k_i8, sk, v, bias_arg, km_u8, out,
         *q_i8.stride(), *sq.stride(), *k_i8.stride(), *sk.stride(), *v.stride(),
         *b_strides, *km_u8.stride(), *out.stride(),
         h, tq, tk, b, batch_group,
-        D=d, BLOCK_Q=64, BLOCK_K=64, R=rows,
-        HAS_MASK=True, ADDITIVE=(mask_mode == "additive"), EVEN_K=(tk % 64 == 0),
-        num_warps=constants.FLASH_NUM_WARPS, num_stages=constants.FLASH_NUM_STAGES,
+        D=d, BLOCK_Q=block_q, BLOCK_K=block_k, R=rows,
+        HAS_MASK=True, ADDITIVE=(mask_mode == "additive"), EVEN_K=(tk % block_k == 0),
+        num_warps=num_warps, num_stages=num_stages,
     )
     return out
 
@@ -1036,10 +1271,16 @@ def fused_r64_int8_triangle_multiplication(
     band = n if band_rows is None else min(band_rows, n)
     stages = TriangleMultiplicationStages(w, act, contraction="triton", fast_variance=fast_variance, backend="triton")
     mask = pair_mask.to(act.dtype)
-    bq, bs = gpu_project_r64_int8(
-        act, mask, stages.w.ln_scale, stages.w.ln_offset, stages.glu_b,
-        outgoing=outgoing, fast_variance=fast_variance, block_k=block_k, use_r64=use_r64, seed=seed,
-    )
+    if block_k == 256:
+        bq, bs = gpu_project_banded_int8(
+            act, mask, stages, stages.glu_b, outgoing=outgoing, mode="block256",
+            use_r64=use_r64, band_rows=band, seed=seed,
+        )
+    else:
+        bq, bs = gpu_project_r64_int8(
+            act, mask, stages.w.ln_scale, stages.w.ln_offset, stages.glu_b,
+            outgoing=outgoing, fast_variance=fast_variance, block_k=block_k, use_r64=use_r64, seed=seed,
+        )
     out = act if residual else torch.empty_like(act)
     for r0 in range(0, n, band):
         rb = min(band, n - r0)
@@ -1047,14 +1288,67 @@ def fused_r64_int8_triangle_multiplication(
             rows, dest, mask_rows = act[r0:r0 + rb], out[r0:r0 + rb], mask[r0:r0 + rb]
         else:
             rows, dest, mask_rows = act[:, r0:r0 + rb], out[:, r0:r0 + rb], mask[:, r0:r0 + rb]
-        aq, a_s = gpu_project_r64_int8(
-            rows, mask_rows, stages.w.ln_scale, stages.w.ln_offset, stages.glu_a,
-            outgoing=outgoing, fast_variance=fast_variance, block_k=block_k, use_r64=use_r64, seed=seed,
-        )
+        if block_k == 256:
+            aq, a_s = gpu_project_banded_int8(
+                rows, mask_rows, stages, stages.glu_a, outgoing=outgoing, mode="block256",
+                use_r64=use_r64, band_rows=band, seed=seed,
+            )
+        else:
+            aq, a_s = gpu_project_r64_int8(
+                rows, mask_rows, stages.w.ln_scale, stages.w.ln_offset, stages.glu_a,
+                outgoing=outgoing, fast_variance=fast_variance, block_k=block_k, use_r64=use_r64, seed=seed,
+            )
         if outgoing:
             cij = gpu_contract_int8(aq, a_s, bq, bs, block_k=block_k, tile=tile)
         else:
             cij = gpu_contract_int8(bq, bs, aq, a_s, block_k=block_k, tile=tile)
+        del aq, a_s
+        stages._epilogue(cij, rows, dest, residual)
+        del cij
+    del bq, bs
+    return out
+
+
+def perrow_int8_triangle_multiplication(
+    act: torch.Tensor,
+    pair_mask: torch.Tensor,
+    w: TriangleMultiplicationWeights,
+    *,
+    outgoing: bool,
+    fast_variance: bool,
+    band_rows: int | None = 256,
+    residual: bool = True,
+    use_r64: bool = True,
+    tile: dict[str, int] | None = None,
+    seed: int = TRIMUL_R64_SEED,
+) -> torch.Tensor:
+    """Drop-in ``triangle_multiplication`` using banded Stage-1 + per-row single-accumulator INT8 contraction."""
+    n, _, _ = act.shape
+    band = n if band_rows is None else min(band_rows, n)
+    stages = TriangleMultiplicationStages(w, act, contraction="triton", fast_variance=fast_variance, backend="triton")
+    mask = pair_mask.to(act.dtype)
+    bq, bs = gpu_project_banded_int8(
+        act, mask, stages, stages.glu_b, outgoing=outgoing, mode="perrow",
+        use_r64=use_r64, band_rows=band, seed=seed,
+    )
+    k_pad = int(bq.shape[2])
+    out = act if residual else torch.empty_like(act)
+    for r0 in range(0, n, band):
+        rb = min(band, n - r0)
+        if outgoing:
+            rows, dest, mask_rows = act[r0:r0 + rb], out[r0:r0 + rb], mask[r0:r0 + rb]
+            cfg = select_perrow_int8_tile(rb, n, k_pad) if tile is None else tile
+        else:
+            rows, dest, mask_rows = act[:, r0:r0 + rb], out[:, r0:r0 + rb], mask[:, r0:r0 + rb]
+            cfg = select_perrow_int8_tile(n, rb, k_pad) if tile is None else tile
+        aq, a_s = gpu_project_banded_int8(
+            rows, mask_rows, stages, stages.glu_a, outgoing=outgoing, mode="perrow",
+            use_r64=use_r64, band_rows=band, seed=seed,
+        )
+        if outgoing:
+            cij = gpu_contract_int8_perrow(aq, a_s, bq, bs, tile=cfg)
+        else:
+            cij = gpu_contract_int8_perrow(bq, bs, aq, a_s, tile=cfg)
         del aq, a_s
         stages._epilogue(cij, rows, dest, residual)
         del cij
@@ -1212,6 +1506,10 @@ def r32_int8_qk_triangle_attention(
     mask_mode: str,
     w_cache: dict[tuple[int, int, int, int, int, torch.dtype], torch.Tensor] | None = None,
     rows: int = 2,
+    block_q: int = 64,
+    block_k: int = 64,
+    num_warps: int = constants.FLASH_NUM_WARPS,
+    num_stages: int = constants.FLASH_NUM_STAGES,
     seed: int = TRIATTN_R32_SEED,
 ) -> torch.Tensor:
     """Drop-in ``triangle_attention`` with offline weight-folded ``R_32`` + grouped INT8 QK FlashAttention."""
@@ -1265,6 +1563,10 @@ def r32_int8_qk_triangle_attention(
             out=by_head(out),
             batch_group=constants.TRIANGLE_ATTENTION_BATCH_GROUP,
             rows=rows,
+            block_q=block_q,
+            block_k=block_k,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
         gated_projection(out, gate, w_out, residual=row_band, out=row_band, backend=backend)
         del proj, q, k, v, gate, out
@@ -1392,8 +1694,27 @@ def _run_cuda_prechecks(device: torch.device, seed: int) -> dict[str, Any]:
                         "block_k": block_k, "rel_l2_vs_ref": rel, "max_abs_vs_ref": mx,
                     })
 
-        # Full TriMul op check vs BF16 + bit-exact slab_i4split (GPU lo & pinned CPU lo)
+        # Full TriMul op check vs BF16 + bit-exact slab_i4split (GPU lo & pinned CPU lo) + 1x256/perrow/nor64
         for outgoing in (True, False):
+            q256_ref, s256_ref = ref_project_r64_int8(
+                act, mask, stages.w.ln_scale, stages.w.ln_offset, stages.glu_b,
+                outgoing=outgoing, fast_variance=True, block_k=256, use_r64=True, seed=TRIMUL_R64_SEED,
+            )
+            q256_gpu, s256_gpu = gpu_project_banded_int8(
+                act, mask, stages, stages.glu_b, outgoing=outgoing, mode="block256",
+                use_r64=True, band_rows=128, seed=TRIMUL_R64_SEED,
+            )
+            rel_256, mx_256 = _rel_l2_and_max(
+                dequant_int8_block_ref(q256_gpu, s256_gpu.permute(1, 2, 0), block=256),
+                dequant_int8_block_ref(q256_ref, s256_ref.permute(1, 2, 0), block=256),
+            )
+            if rel_256 > 0.015:
+                raise AssertionError(f"banded block256 mismatch n={n_len} out={outgoing}: rel={rel_256}")
+            proj_checks.append({
+                "n": n_len, "outgoing": outgoing, "fast_variance": True,
+                "block_k": 256, "rel_l2_vs_ref": rel_256, "max_abs_vs_ref": mx_256,
+            })
+
             for block_k in (64, 128):
                 ref_op = triangle_multiplication(
                     act.clone(), mask, w_tm, outgoing=outgoing, fast_variance=True,
@@ -1423,6 +1744,30 @@ def _run_cuda_prechecks(device: torch.device, seed: int) -> dict[str, Any]:
                                     f"slab_i4split(cpu_lo={cpu_lo}, res={residual}) not bit-exact at "
                                     f"n={n_len} out={outgoing}: diff={diff}"
                                 )
+                    for use_r64_v, label_v in ((True, "1x256_r64"), (False, "1x256_nor64")):
+                        op256 = fused_r64_int8_triangle_multiplication(
+                            act.clone(), mask, w_tm, outgoing=outgoing, fast_variance=True,
+                            band_rows=128, residual=True, block_k=256, use_r64=use_r64_v,
+                        )
+                        rel_v, _ = _rel_l2_and_max(op256, ref_op)
+                        lim_v = 0.04 if use_r64_v else 0.12
+                        if rel_v > lim_v:
+                            raise AssertionError(f"{label_v} TriMul mismatch n={n_len} out={outgoing}: {rel_v}")
+                    op_nor64_128 = fused_r64_int8_triangle_multiplication(
+                        act.clone(), mask, w_tm, outgoing=outgoing, fast_variance=True,
+                        band_rows=128, residual=True, block_k=128, use_r64=False,
+                    )
+                    rel_nor, _ = _rel_l2_and_max(op_nor64_128, ref_op)
+                    if rel_nor > 0.12:
+                        raise AssertionError(f"1x128_nor64 TriMul mismatch n={n_len} out={outgoing}: {rel_nor}")
+                    for use_r64_p in (True, False):
+                        op_pr = perrow_int8_triangle_multiplication(
+                            act.clone(), mask, w_tm, outgoing=outgoing, fast_variance=True,
+                            band_rows=128, residual=True, use_r64=use_r64_p,
+                        )
+                        rel_pr, _ = _rel_l2_and_max(op_pr, ref_op)
+                        if rel_pr > 0.12:
+                            raise AssertionError(f"perrow(r64={use_r64_p}) TriMul mismatch n={n_len} out={outgoing}: {rel_pr}")
 
     # Subloop (scale_k=64,128,256) and per-row INT8 contraction checks vs PyTorch ref
     subloop_checks: list[dict[str, Any]] = []
@@ -1495,6 +1840,25 @@ def _run_cuda_prechecks(device: torch.device, seed: int) -> dict[str, Any]:
                     "conventions": conv_name, "transpose": transpose, "rows": rows,
                     "rel_l2_vs_bf16_op": rel_ta, "max_abs_vs_bf16_op": mx_ta, "max_abs_vs_r1": diff_r1,
                 })
+            if conv_name == "af3":
+                assert r1_ta is not None
+                for bq, bk, nw, ns in ((64, 128, 4, 2), (128, 64, 4, 2)):
+                    tile_ta = r32_int8_qk_triangle_attention(
+                        act_ta.clone(), mask_ta, w_ta, transpose=transpose, band_rows=64, backend="triton",
+                        fast_variance=fv, key_mask_swapped=kms, bias_from_untransposed=bfu, mask_mode=mm,
+                        rows=2, block_q=bq, block_k=bk, num_warps=nw, num_stages=ns,
+                    )
+                    rel_t, mx_t = _rel_l2_and_max(tile_ta, ref_ta)
+                    diff_tr1 = float((tile_ta - r1_ta).abs().max().item())
+                    if rel_t > 0.02 or diff_tr1 > 1e-3:
+                        raise AssertionError(
+                            f"TriAttn tile ({bq},{bk}) mismatch {conv_name} tr={transpose}: rel={rel_t} diff_r1={diff_tr1}"
+                        )
+                    ta_checks.append({
+                        "conventions": conv_name, "transpose": transpose, "rows": 2,
+                        "tile": f"{bq}x{bk}", "rel_l2_vs_bf16_op": rel_t, "max_abs_vs_bf16_op": mx_t,
+                        "max_abs_vs_r1": diff_tr1,
+                    })
     return {
         "trimul_checks": proj_checks,
         "contraction_checks": subloop_checks,
@@ -1544,33 +1908,41 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         op_reps = 11 if n_len == 2048 else 5
         s1_dir: dict[str, Any] = {}
         variants = (
-            ("bk64_r64_orig", dict(
-                block_k=64, use_r64=True, block_n=32, num_warps=4, num_stages=2, cast_v0_bf16=False,
-                direct_store=False, use_inv_scale=False, grid_k_first=False,
+            ("bk64_r64_orig", partial(
+                gpu_project_r64_int8,
+                act, mask, stages.w.ln_scale, stages.w.ln_offset, stages.glu_b,
+                fast_variance=True, block_k=64, use_r64=True, block_n=32, num_warps=4, num_stages=2,
+                cast_v0_bf16=False, direct_store=False, use_inv_scale=False, grid_k_first=False,
             )),
-            ("bk64_r64_fast", dict(
-                block_k=64, use_r64=True, block_n=32, num_warps=4, num_stages=2, cast_v0_bf16=False,
-                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            ("bk64_nor64", partial(
+                gpu_project_r64_int8,
+                act, mask, stages.w.ln_scale, stages.w.ln_offset, stages.glu_b,
+                fast_variance=True, block_k=64, use_r64=False, block_n=32, num_warps=4, num_stages=2,
+                cast_v0_bf16=False, direct_store=True, use_inv_scale=True, grid_k_first=None,
             )),
-            ("bk64_r64_bn64_fast", dict(
-                block_k=64, use_r64=True, block_n=64, num_warps=4, num_stages=2, cast_v0_bf16=False,
-                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            ("bk128_r64_orig", partial(
+                gpu_project_r64_int8,
+                act, mask, stages.w.ln_scale, stages.w.ln_offset, stages.glu_b,
+                fast_variance=True, block_k=128, use_r64=True, block_n=16, num_warps=4, num_stages=1,
+                cast_v0_bf16=True, direct_store=False, use_inv_scale=False, grid_k_first=False,
             )),
-            ("bk128_bn16_w4_orig", dict(
-                block_k=128, use_r64=True, block_n=16, num_warps=4, num_stages=1, cast_v0_bf16=True,
-                direct_store=False, use_inv_scale=False, grid_k_first=False,
+            ("bk128_nor64", partial(
+                gpu_project_r64_int8,
+                act, mask, stages.w.ln_scale, stages.w.ln_offset, stages.glu_b,
+                fast_variance=True, block_k=128, use_r64=False, block_n=16, num_warps=4, num_stages=1,
+                cast_v0_bf16=False, direct_store=True, use_inv_scale=True, grid_k_first=None,
             )),
-            ("bk128_bn16_w4_fast", dict(
-                block_k=128, use_r64=True, block_n=16, num_warps=4, num_stages=1, cast_v0_bf16=True,
-                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            ("banded_bk256_r64", partial(
+                gpu_project_banded_int8,
+                act, mask, stages, stages.glu_b, mode="block256", use_r64=True, band_rows=256,
             )),
-            ("bk128_bn16_w4_s2_fast", dict(
-                block_k=128, use_r64=True, block_n=16, num_warps=4, num_stages=2, cast_v0_bf16=True,
-                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            ("banded_perrow_r64", partial(
+                gpu_project_banded_int8,
+                act, mask, stages, stages.glu_b, mode="perrow", use_r64=True, band_rows=256,
             )),
-            ("bk128_bn32_w4_fast", dict(
-                block_k=128, use_r64=True, block_n=32, num_warps=4, num_stages=1, cast_v0_bf16=True,
-                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            ("banded_perrow_nor64", partial(
+                gpu_project_banded_int8,
+                act, mask, stages, stages.glu_b, mode="perrow", use_r64=False, band_rows=256,
             )),
         )
         for outgoing in (True, False):
@@ -1580,14 +1952,10 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                 return stages.operand(act, mask)
 
             d_res: dict[str, Any] = {}
-            for label, kw in variants:
+            for label, cand_fn in variants:
                 d_res[label] = _paired_ab_timing(
                     _bf16_proj,
-                    partial(
-                        gpu_project_r64_int8,
-                        act, mask, stages.w.ln_scale, stages.w.ln_offset, stages.glu_b,
-                        outgoing=outgoing, fast_variance=True, **kw,
-                    ),
+                    partial(cand_fn, outgoing=outgoing),
                     warmup=2, repeats=op_reps,
                 )
             s1_dir[d_key] = d_res
@@ -1632,6 +2000,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
             ("128x64_sub2x64_s4_w4", 128, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4}),
             ("128x64_sub2x64_s3_w4", 128, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 3}),
             ("128x128_sub4x64_s4", 256, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 8, "num_stages": 4}),
+            ("128x128_sub4x64_s3_w4", 256, {"block_m": 128, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 3}),
             ("64x128_sub4x64_s4_w4", 256, {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}),
             ("128x64_sub4x64_s4_w4", 256, {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}),
         )
@@ -1709,7 +2078,6 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         num_slabs = math.ceil(n_len / slab_n)
         k_pad = math.ceil(n_len / 128) * 128
         pinned_lo = torch.empty((num_slabs, c_dim, slab_n, k_pad // 2), dtype=torch.uint8, device="cpu", pin_memory=True)
-        tile_128x64_w4 = {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4}
         op_repeats = 11 if n_len == 2048 else 5
         out_dir: dict[str, Any] = {}
         for outgoing in (True, False):
@@ -1722,35 +2090,34 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                         backend="triton", residual=residual, band_rows=band_m, contraction="triton",
                     )
 
-                def _i8_64():
-                    return fused_r64_int8_triangle_multiplication(
-                        act, mask, w_tm, outgoing=outgoing, fast_variance=True,
-                        band_rows=band_m, residual=residual, block_k=64, use_r64=True,
-                    )
-
                 def _i8_128():
                     return fused_r64_int8_triangle_multiplication(
                         act, mask, w_tm, outgoing=outgoing, fast_variance=True,
                         band_rows=band_m, residual=residual, block_k=128, use_r64=True,
                     )
 
-                def _i8_128_w4_128x64():
+                def _i8_128_nor64():
                     return fused_r64_int8_triangle_multiplication(
                         act, mask, w_tm, outgoing=outgoing, fast_variance=True,
-                        band_rows=band_m, residual=residual, block_k=128, use_r64=True, tile=tile_128x64_w4,
+                        band_rows=band_m, residual=residual, block_k=128, use_r64=False,
                     )
 
-                def _slab_gpu():
-                    return slab_i4split_r64_triangle_multiplication(
-                        act, mask, w_tm, outgoing=outgoing, fast_variance=True, block_k=128,
-                        band_rows=band_m, a_slab_n=1024, slab_n=slab_n, cpu_lo=False, residual=residual,
+                def _i8_256():
+                    return fused_r64_int8_triangle_multiplication(
+                        act, mask, w_tm, outgoing=outgoing, fast_variance=True,
+                        band_rows=band_m, residual=residual, block_k=256, use_r64=True,
                     )
 
-                def _slab_cpu():
-                    return slab_i4split_r64_triangle_multiplication(
-                        act, mask, w_tm, outgoing=outgoing, fast_variance=True, block_k=128,
-                        band_rows=band_m, a_slab_n=1024, slab_n=slab_n, cpu_lo=True,
-                        pinned_lo_buf=pinned_lo, residual=residual,
+                def _perrow_r64():
+                    return perrow_int8_triangle_multiplication(
+                        act, mask, w_tm, outgoing=outgoing, fast_variance=True,
+                        band_rows=band_m, residual=residual, use_r64=True,
+                    )
+
+                def _perrow_nor64():
+                    return perrow_int8_triangle_multiplication(
+                        act, mask, w_tm, outgoing=outgoing, fast_variance=True,
+                        band_rows=band_m, residual=residual, use_r64=False,
                     )
 
                 def _slab_cpu_a2048():
@@ -1760,30 +2127,30 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                         pinned_lo_buf=pinned_lo, residual=residual,
                     )
 
-                return _bf16, _i8_64, _i8_128, _i8_128_w4_128x64, _slab_gpu, _slab_cpu, _slab_cpu_a2048
+                return _bf16, _i8_128, _i8_128_nor64, _i8_256, _perrow_r64, _perrow_nor64, _slab_cpu_a2048
 
-            _bf16_op, _i8_64_op, _i8_128_op, _i8_128_w4_op, _slab_gpu_op, _slab_cpu_op, _slab_cpu_2k_op = _make_ops(False)
+            _bf16_op, _i8_128_op, _i8_128_nor_op, _i8_256_op, _pr_r64_op, _pr_nor_op, _slab_cpu_2k_op = _make_ops(False)
 
             ref_out, bf16_peak = _measure_peak_mib(device, _bf16_op)
             ref_cpu = ref_out.cpu()
             del ref_out
             torch.cuda.empty_cache()
 
-            out_64, i8_64_peak = _measure_peak_mib(device, _i8_64_op)
-            rel_64, mx_64 = _rel_l2_and_max(out_64.cpu(), ref_cpu)
-            del out_64
             out_128, i8_128_peak = _measure_peak_mib(device, _i8_128_op)
             rel_128, mx_128 = _rel_l2_and_max(out_128.cpu(), ref_cpu)
             del out_128
-            out_128_w4, i8_128_w4_peak = _measure_peak_mib(device, _i8_128_w4_op)
-            rel_128_w4, _ = _rel_l2_and_max(out_128_w4.cpu(), ref_cpu)
-            del out_128_w4
-            out_slab_g, slab_g_peak = _measure_peak_mib(device, _slab_gpu_op)
-            rel_sg, _ = _rel_l2_and_max(out_slab_g.cpu(), ref_cpu)
-            del out_slab_g
-            out_slab_c, slab_c_peak = _measure_peak_mib(device, _slab_cpu_op)
-            rel_sc, _ = _rel_l2_and_max(out_slab_c.cpu(), ref_cpu)
-            del out_slab_c
+            out_128_nor, i8_128_nor_peak = _measure_peak_mib(device, _i8_128_nor_op)
+            rel_128_nor, mx_128_nor = _rel_l2_and_max(out_128_nor.cpu(), ref_cpu)
+            del out_128_nor
+            out_256, i8_256_peak = _measure_peak_mib(device, _i8_256_op)
+            rel_256, mx_256 = _rel_l2_and_max(out_256.cpu(), ref_cpu)
+            del out_256
+            out_pr_r64, pr_r64_peak = _measure_peak_mib(device, _pr_r64_op)
+            rel_pr_r64, mx_pr_r64 = _rel_l2_and_max(out_pr_r64.cpu(), ref_cpu)
+            del out_pr_r64
+            out_pr_nor, pr_nor_peak = _measure_peak_mib(device, _pr_nor_op)
+            rel_pr_nor, mx_pr_nor = _rel_l2_and_max(out_pr_nor.cpu(), ref_cpu)
+            del out_pr_nor
             out_slab_2k, slab_2k_peak = _measure_peak_mib(device, _slab_cpu_2k_op)
             rel_s2k, _ = _rel_l2_and_max(out_slab_2k.cpu(), ref_cpu)
             del ref_cpu, out_slab_2k
@@ -1792,9 +2159,9 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
             # Measure real in-place model trunk peak (residual=True) without allocating a second GPU act
             res_ops = _make_ops(True)
             res_names = (
-                "bf16", "fused_r64_int8_1x64", "fused_r64_int8_1x128",
-                "fused_r64_int8_1x128_128x64_w4", "slab_i4split_gpu_1x128",
-                "slab_i4split_cpu_lo_1x128", "slab_i4split_cpu_lo_1x128_a2048",
+                "bf16", "fused_r64_int8_1x128", "fused_nor64_int8_1x128",
+                "fused_r64_int8_1x256", "perrow_r64_int8", "perrow_nor64_int8",
+                "slab_i4split_cpu_lo_1x128_a2048",
             )
             res_peaks: dict[str, float] = {}
             for rname, rfn in zip(res_names, res_ops, strict=True):
@@ -1807,35 +2174,38 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
             out_dir[key] = {
                 "peak_allocated_mib": {
                     "bf16": bf16_peak,
-                    "fused_r64_int8_1x64": i8_64_peak,
                     "fused_r64_int8_1x128": i8_128_peak,
-                    "fused_r64_int8_1x128_128x64_w4": i8_128_w4_peak,
-                    "slab_i4split_gpu_1x128": slab_g_peak,
-                    "slab_i4split_cpu_lo_1x128": slab_c_peak,
+                    "fused_nor64_int8_1x128": i8_128_nor_peak,
+                    "fused_r64_int8_1x256": i8_256_peak,
+                    "perrow_r64_int8": pr_r64_peak,
+                    "perrow_nor64_int8": pr_nor_peak,
                     "slab_i4split_cpu_lo_1x128_a2048": slab_2k_peak,
                 },
                 "peak_allocated_mib_residual_true": res_peaks,
-                "fused_r64_int8_1x64": {
-                    **_paired_ab_timing(_bf16_op, _i8_64_op, warmup=2, repeats=op_repeats),
-                    "rel_l2_vs_bf16": rel_64,
-                    "max_abs_vs_bf16": mx_64,
-                },
                 "fused_r64_int8_1x128": {
                     **_paired_ab_timing(_bf16_op, _i8_128_op, warmup=2, repeats=op_repeats),
                     "rel_l2_vs_bf16": rel_128,
                     "max_abs_vs_bf16": mx_128,
                 },
-                "fused_r64_int8_1x128_128x64_w4": {
-                    **_paired_ab_timing(_bf16_op, _i8_128_w4_op, warmup=2, repeats=op_repeats),
-                    "rel_l2_vs_bf16": rel_128_w4,
+                "fused_nor64_int8_1x128": {
+                    **_paired_ab_timing(_bf16_op, _i8_128_nor_op, warmup=2, repeats=op_repeats),
+                    "rel_l2_vs_bf16": rel_128_nor,
+                    "max_abs_vs_bf16": mx_128_nor,
                 },
-                "slab_i4split_gpu_1x128": {
-                    **_paired_ab_timing(_bf16_op, _slab_gpu_op, warmup=2, repeats=op_repeats),
-                    "rel_l2_vs_bf16": rel_sg,
+                "fused_r64_int8_1x256": {
+                    **_paired_ab_timing(_bf16_op, _i8_256_op, warmup=2, repeats=op_repeats),
+                    "rel_l2_vs_bf16": rel_256,
+                    "max_abs_vs_bf16": mx_256,
                 },
-                "slab_i4split_cpu_lo_1x128": {
-                    **_paired_ab_timing(_bf16_op, _slab_cpu_op, warmup=2, repeats=op_repeats),
-                    "rel_l2_vs_bf16": rel_sc,
+                "perrow_r64_int8": {
+                    **_paired_ab_timing(_bf16_op, _pr_r64_op, warmup=2, repeats=op_repeats),
+                    "rel_l2_vs_bf16": rel_pr_r64,
+                    "max_abs_vs_bf16": mx_pr_r64,
+                },
+                "perrow_nor64_int8": {
+                    **_paired_ab_timing(_bf16_op, _pr_nor_op, warmup=2, repeats=op_repeats),
+                    "rel_l2_vs_bf16": rel_pr_nor,
+                    "max_abs_vs_bf16": mx_pr_nor,
                 },
                 "slab_i4split_cpu_lo_1x128_a2048": {
                     **_paired_ab_timing(_bf16_op, _slab_cpu_2k_op, warmup=2, repeats=op_repeats),
@@ -1867,10 +2237,11 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
                 backend="triton", batch_group=constants.TRIANGLE_ATTENTION_BATCH_GROUP, rows=r,
             )
 
-        def _i8_r(r: int):
+        def _i8_r(r: int, bq: int = 64, bk: int = 64, nw: int = 4, ns: int = 2):
             return gpu_flash_attention_int8_qk(
                 q, k, v, bias=bias, key_mask=km, mask_mode="where",
                 batch_group=constants.TRIANGLE_ATTENTION_BATCH_GROUP, rows=r,
+                block_q=bq, block_k=bk, num_warps=nw, num_stages=ns,
             )
 
         ref_fa = torch.empty_like(q, dtype=torch.float32)
@@ -1878,7 +2249,7 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
             b1 = min(b0 + 4, b_rows)
             ref_fa[b0:b1] = reference_attention(q[b0:b1], k[b0:b1], v[b0:b1], bias=bias, key_mask=km[b0:b1], scale=inv_sqrt_d, mask_mode="where")
 
-        return {
+        out_ta = {
             "rel_l2_bf16_r1": _rel_l2_and_max(_bf16_r(None), ref_fa)[0],
             "rel_l2_int8_qk_r1": _rel_l2_and_max(_i8_r(1), ref_fa)[0],
             "rel_l2_int8_qk_r2": _rel_l2_and_max(_i8_r(2), ref_fa)[0],
@@ -1888,6 +2259,16 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
             "int8_qk_r2_vs_bf16_r2": _paired_ab_timing(partial(_bf16_r, 2), partial(_i8_r, 2), warmup=warmup, repeats=repeats),
             "int8_qk_r3_vs_bf16_r3": _paired_ab_timing(partial(_bf16_r, 3), partial(_i8_r, 3), warmup=warmup, repeats=repeats),
         }
+        for label_t, bq, bk, nw, ns in (
+            ("bq64_bk64_w4_s3", 64, 64, 4, 3),
+            ("bq64_bk128_w4_s2", 64, 128, 4, 2),
+            ("bq128_bk64_w4_s2", 128, 64, 4, 2),
+            ("bq128_bk64_w8_s2", 128, 64, 8, 2),
+        ):
+            out_ta[f"int8_qk_r2_{label_t}_vs_bf16_r2"] = _paired_ab_timing(
+                partial(_bf16_r, 2), partial(_i8_r, 2, bq, bk, nw, ns), warmup=warmup, repeats=repeats,
+            )
+        return out_ta
 
     def _bench_triattn_full_op(n_len: int) -> dict[str, Any]:
         act_ta = (torch.randn((n_len, n_len, 128), generator=gen, device=device, dtype=torch.float32) * 0.25).to(torch.bfloat16)
@@ -1953,7 +2334,7 @@ def _run_dry(device: torch.device, seed: int) -> dict[str, Any]:
     rec = unpack_i4split_to_int8(hi, lo)
     w_rot = fold_triattn_r32_weights(w_ta)
     return {
-        "gate": "gate61e_l4",
+        "gate": "gate61f_l4",
         "mode": "dry",
         "commit": _git_head(),
         "hostname": socket.gethostname(),
@@ -1983,7 +2364,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = _run_dry(device, seed=args.seed)
     else:
         payload = {
-            "gate": "gate61e_l4",
+            "gate": "gate61f_l4",
             "mode": "real",
             "commit": _git_head(),
             "hostname": socket.gethostname(),

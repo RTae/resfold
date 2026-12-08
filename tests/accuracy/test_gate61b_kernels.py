@@ -211,3 +211,53 @@ def test_select_int8_tile_orientation_and_length_dispatch():
 
     with pytest.raises(ValueError, match="block_k"):
         gate61b_l4.select_int8_tile(32, 256, 2048, 2048)
+
+
+def test_perrow_and_block256_quant_tail_equivalence_and_tile():
+    from torch.nn import functional as F
+
+    gen = torch.Generator(device="cpu").manual_seed(23)
+    for n_len in (256, 264):
+        x = (torch.randn((4, 8, n_len), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16)
+        q256, s256 = gate61b_l4.quant_int8_block_ref(x, block=256)
+        dq256 = gate61b_l4.dequant_int8_block_ref(q256, s256, block=256)
+        rel256 = float((dq256[:, :, :n_len] - x.float()).norm().item() / float(x.float().norm().item()))
+        assert rel256 < 0.015
+
+        k_pad = math.ceil(n_len / 64) * 64
+        xp = F.pad(x.float(), (0, k_pad - n_len))
+        q_pr, s_pr = gate61b_l4.quant_int8_block_ref(xp, block=k_pad)
+        dq_pr = gate61b_l4.dequant_int8_block_ref(q_pr, s_pr, block=k_pad)
+        rel_pr = float((dq_pr[:, :, :n_len] - x.float()).norm().item() / float(x.float().norm().item()))
+        assert rel_pr < 0.02
+
+    pr_tile = gate61b_l4.select_perrow_int8_tile(256, 4096, 4096)
+    assert pr_tile == gate61b_l4.DEFAULT_PERROW_INT8_TILE
+    assert pr_tile["block_m"] * pr_tile["block_n"] <= 128 * 128
+
+
+def test_gate61f_l3_arms_and_config_sig_backwards_compatibility():
+    expected_new = (
+        "trimul_nor64_int8_1x128",
+        "trunk_r64_i8_256_triattn_qk_i8_r32",
+        "trunk_r64_i8_perrow_triattn_qk_i8_r32",
+        "trunk_nor64_i8_perrow_triattn_qk_i8_r32",
+    )
+    for arm_name in expected_new:
+        assert arm_name in gate61b_l3.L3_ARMS
+
+    args = argparse.Namespace(backend="triton", recycles=3, steps=200, samples=5, band_rows=64, trimul_band=256)
+    sig_legacy = gate61b_l3._config_sig(args, "boltz2", "trunk_r64_i8_128_triattn_qk_i8_r32", "2k_30gd", 2248, 1)
+    assert "trimul_perrow" not in sig_legacy
+    assert "trimul_use_r64" not in sig_legacy
+    assert sig_legacy["trimul_tile"] == dict(gate61b_l4.DEFAULT_INT8_TILES[128])
+
+    sig_pr = gate61b_l3._config_sig(args, "af3", "trunk_nor64_i8_perrow_triattn_qk_i8_r32", "2k_30gd", 2560, 1)
+    assert sig_pr["trimul_perrow"] is True
+    assert sig_pr["trimul_use_r64"] is False
+    assert sig_pr["trimul_tile"] == dict(gate61b_l4.DEFAULT_PERROW_INT8_TILE)
+
+    sig_256 = gate61b_l3._config_sig(args, "boltz2", "trunk_r64_i8_256_triattn_qk_i8_r32", "2k_30gd", 2248, 1)
+    assert "trimul_perrow" not in sig_256
+    assert "trimul_use_r64" not in sig_256
+    assert sig_256["trimul_tile"] == dict(gate61b_l4.DEFAULT_INT8_TILES[256])

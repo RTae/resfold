@@ -39,7 +39,9 @@ import torch  # noqa: E402
 from benchmarks.accuracy.gate60_trunk_mantissa_compaction_probe import SUPPORTED_MODELS  # noqa: E402
 from benchmarks.kernels.gate61b_fused_int8_trunk_kernels import (  # noqa: E402
     DEFAULT_INT8_TILES,
+    DEFAULT_PERROW_INT8_TILE,
     fused_r64_int8_triangle_multiplication,
+    perrow_int8_triangle_multiplication,
     r32_int8_qk_triangle_attention,
 )
 from benchmarks.run import resfold_benchmark as bench_driver  # noqa: E402
@@ -67,6 +69,8 @@ class Gate61bArm:
     patch_trimul: bool
     trimul_block_k: int
     patch_triattn: bool
+    trimul_use_r64: bool = True
+    trimul_perrow: bool = False
 
 
 L3_ARMS: dict[str, Gate61bArm] = {
@@ -75,6 +79,16 @@ L3_ARMS: dict[str, Gate61bArm] = {
     "trimul_r64_int8_1x128": Gate61bArm("trimul_r64_int8_1x128", True, 128, False),
     "trunk_r64_i8_64_triattn_qk_i8_r32": Gate61bArm("trunk_r64_i8_64_triattn_qk_i8_r32", True, 64, True),
     "trunk_r64_i8_128_triattn_qk_i8_r32": Gate61bArm("trunk_r64_i8_128_triattn_qk_i8_r32", True, 128, True),
+    "trimul_nor64_int8_1x128": Gate61bArm("trimul_nor64_int8_1x128", True, 128, False, trimul_use_r64=False),
+    "trunk_r64_i8_256_triattn_qk_i8_r32": Gate61bArm(
+        "trunk_r64_i8_256_triattn_qk_i8_r32", True, 256, True, trimul_use_r64=True
+    ),
+    "trunk_r64_i8_perrow_triattn_qk_i8_r32": Gate61bArm(
+        "trunk_r64_i8_perrow_triattn_qk_i8_r32", True, 0, True, trimul_use_r64=True, trimul_perrow=True
+    ),
+    "trunk_nor64_i8_perrow_triattn_qk_i8_r32": Gate61bArm(
+        "trunk_nor64_i8_perrow_triattn_qk_i8_r32", True, 0, True, trimul_use_r64=False, trimul_perrow=True
+    ),
 }
 DEFAULT_ARM_NAMES = (
     "control_bf16",
@@ -101,6 +115,17 @@ def patch_gate61b_trunk(arm_name: str, counts: dict[str, int]):
     def patched_tm(w, act, pair_mask, *, outgoing: bool, policy: FastPolicy, conventions):
         if act.is_cuda and act.dtype == torch.bfloat16 and act.shape[-1] == 128:
             counts["trimul_int8"] += 1
+            if cfg.trimul_perrow:
+                return perrow_int8_triangle_multiplication(
+                    act,
+                    pair_mask,
+                    w,
+                    outgoing=outgoing,
+                    fast_variance=conventions.triangle_multiplication_fast_variance,
+                    band_rows=policy.trimul_band_rows,
+                    residual=True,
+                    use_r64=cfg.trimul_use_r64,
+                )
             return fused_r64_int8_triangle_multiplication(
                 act,
                 pair_mask,
@@ -110,7 +135,7 @@ def patch_gate61b_trunk(arm_name: str, counts: dict[str, int]):
                 band_rows=policy.trimul_band_rows,
                 residual=True,
                 block_k=cfg.trimul_block_k,
-                use_r64=True,
+                use_r64=cfg.trimul_use_r64,
             )
         counts["trimul_fallback"] += 1
         return orig_tm(w, act, pair_mask, outgoing=outgoing, policy=policy, conventions=conventions)
@@ -231,7 +256,10 @@ def _execute_cell_forward(
 
 def _config_sig(args, model_name: str, arm_name: str, case_name: str, tokens: int, seed: int) -> dict[str, Any]:
     arm = L3_ARMS[arm_name]
-    return {
+    trimul_tile = None
+    if arm.patch_trimul:
+        trimul_tile = dict(DEFAULT_PERROW_INT8_TILE) if arm.trimul_perrow else dict(DEFAULT_INT8_TILES[arm.trimul_block_k])
+    sig: dict[str, Any] = {
         "gate": "gate61d_l3",
         "model": model_name,
         "arm": arm_name,
@@ -245,8 +273,13 @@ def _config_sig(args, model_name: str, arm_name: str, case_name: str, tokens: in
         "band_rows": int(args.band_rows),
         "trimul_band": int(args.trimul_band),
         "triattn_rows": 2,
-        "trimul_tile": dict(DEFAULT_INT8_TILES[arm.trimul_block_k]) if arm.patch_trimul else None,
+        "trimul_tile": trimul_tile,
     }
+    if arm.trimul_perrow:
+        sig["trimul_perrow"] = True
+    if not arm.trimul_use_r64:
+        sig["trimul_use_r64"] = False
+    return sig
 
 
 def _run_worker(args) -> int:
