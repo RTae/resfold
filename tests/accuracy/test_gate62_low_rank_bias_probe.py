@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from benchmarks.accuracy import gate62_low_rank_bias_probe as g62
+from src.models.boltz2 import diffusion as boltz2_dm
 from src.models.boltz2 import model as boltz2_model
 
 
@@ -149,3 +150,13 @@ def test_boltz2_probe_offload_parses_valid_residency() -> None:
     residency = boltz2_model.residency_from_offload(offload)
     assert residency.pinned("pair", "diffusion")
     assert residency.pinned("pair", "confidence")
+
+
+def test_boltz2_probe_sampling_steps_accepted_by_schedule() -> None:
+    sigmas = boltz2_dm.sample_schedule(
+        g62.BOLTZ2_PROBE_SAMPLING_STEPS,
+        boltz2_model.Boltz2Config(),
+        device=torch.device("cpu"),
+    )
+    assert sigmas.shape == (g62.BOLTZ2_PROBE_SAMPLING_STEPS + 1,)
+    assert bool(torch.isfinite(sigmas).all().item())

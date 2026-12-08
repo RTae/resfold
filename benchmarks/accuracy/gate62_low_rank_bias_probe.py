@@ -83,6 +83,7 @@ DEFAULT_BAND_WIDTHS = (0, 16, 32, 64)
 DEFAULT_EVAL_RANKS = (16, 32, 64, 128)
 DEFAULT_SPECTRAL_RANKS = (8, 16, 32, 64, 96, 128)
 DEFAULT_RESIDUAL_PCTS = (0.01, 0.02, 0.05, 0.10)
+BOLTZ2_PROBE_SAMPLING_STEPS = 2
 
 
 class _StopAfterDiffusion(Exception):
@@ -962,8 +963,8 @@ def run_model_probe(
         draws = boltz2_dm.SamplerDraws(generator=torch.Generator(device="cpu").manual_seed(seed + 1))
         with _patched_attrs(patches), contextlib.suppress(_StopAfterDiffusion):
             boltz2_model.fold(
-                params, batch, recycling_steps=0, sampling_steps=1, samples=1, msa_indices=None,
-                draws=draws, mode="recompute", precision=b2_prec, config=config,
+                params, batch, recycling_steps=0, sampling_steps=BOLTZ2_PROBE_SAMPLING_STEPS, samples=1,
+                msa_indices=None, draws=draws, mode="recompute", precision=b2_prec, config=config,
                 offload=_boltz2_probe_offload(),
             )
 
