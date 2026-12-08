@@ -566,3 +566,154 @@ def test_lddt_spatial_empty_prep_crops_pdb_id_and_cuda_measurement(tmp_path, mon
     fake_torch = type("T", (), {"cuda": type("C", (), {"is_available": staticmethod(lambda: True)})()})()
     with pytest.raises(ValueError, match="warmup=True"):
         CudaMeasurement(warmup=False, repeats=2, torch_mod=fake_torch)
+
+
+def test_build_protein_assembly_opt_in_nonpolymer_and_modified_canonicalization(tmp_path, monkeypatch):
+    import pytest
+
+    entry = _sample_entry(
+        nonpolymer=[
+            {"rcsb_nonpolymer_entity_container_identifiers": {"entity_id": "2", "nonpolymer_comp_id": "SO4"}},
+            {"rcsb_nonpolymer_entity_container_identifiers": {"entity_id": "3", "nonpolymer_comp_id": "ZN"}},
+        ]
+    )
+    entry["assemblies"][0]["pdbx_struct_assembly_gen"][0]["asym_id_list"] = ["A", "E"]
+
+    with pytest.raises(ValueError, match="nonpolymer entities"):
+        fetch_pdb_assembly.build_protein_assembly_fold_input(entry, min_tokens=5)
+
+    doc, meta = fetch_pdb_assembly.build_protein_assembly_fold_input(
+        entry, min_tokens=5, allow_drop_nonpolymer=True
+    )
+    assert doc["sequences"][0]["protein"]["id"] == ["A", "B"]
+    assert meta["n_chains"] == 2
+    assert meta["total_tokens"] == 40
+    assert meta["dropped_nonpolymer_comps"] == ["SO4", "ZN"]
+    assert meta["skipped_nonpolymer_asyms"] == ["E"]
+
+    for bad_kwargs in (
+        {"branched": [{"rcsb_branched_entity_container_identifiers": {"entity_id": "4"}}]},
+        {"poly_type": "RNA"},
+    ):
+        with pytest.raises(ValueError):
+            fetch_pdb_assembly.build_protein_assembly_fold_input(
+                _sample_entry(**bad_kwargs), min_tokens=5, allow_drop_nonpolymer=True
+            )
+
+    mod_entry = _sample_entry(seq="ACDE(DHI)GHIK")
+    mod_entry["polymer_entities"][0]["entity_poly"]["pdbx_seq_one_letter_code_can"] = "ACDEHGHIK"
+    with pytest.raises(ValueError, match="modified residues"):
+        fetch_pdb_assembly.build_protein_assembly_fold_input(mod_entry, min_tokens=5)
+
+    mod_doc, mod_meta = fetch_pdb_assembly.build_protein_assembly_fold_input(
+        mod_entry, min_tokens=5, canonicalize_modified=True
+    )
+    assert mod_doc["sequences"][0]["protein"]["sequence"] == "ACDEHGHIK"
+    assert mod_meta["canonicalized_modified_residues"] == [{"entity_id": "1", "codes": ["DHI"]}]
+
+    bad_can_entry = _sample_entry(seq="ACDE(UNK)GHIK")
+    bad_can_entry["polymer_entities"][0]["entity_poly"]["pdbx_seq_one_letter_code_can"] = "ACDEXGHIK"
+    with pytest.raises(ValueError, match="non-standard"):
+        fetch_pdb_assembly.build_protein_assembly_fold_input(
+            bad_can_entry, min_tokens=5, canonicalize_modified=True
+        )
+
+    # Cached relaxed fetch must be rejected (and re-validated strictly) when strict flags are requested.
+    combined_entry = _sample_entry(
+        seq="ACDE(DHI)GHIK",
+        nonpolymer=[{"rcsb_nonpolymer_entity_container_identifiers": {"entity_id": "2", "nonpolymer_comp_id": "SO4"}}],
+    )
+    combined_entry["polymer_entities"][0]["entity_poly"]["pdbx_seq_one_letter_code_can"] = "ACDEHGHIK"
+    combined_entry["assemblies"][0]["pdbx_struct_assembly_gen"][0]["asym_id_list"] = ["A", "E"]
+    calls = {"entry": 0}
+
+    def fake_entry(_pdb_id):
+        calls["entry"] += 1
+        return combined_entry
+
+    monkeypatch.setattr(fetch_pdb_assembly, "_fetch_entry", fake_entry)
+    out_dir = tmp_path / "relaxed_cache"
+    assert (
+        fetch_pdb_assembly.main([
+            "--pdb-id", "9XYZ",
+            "--out", str(out_dir),
+            "--min-tokens", "10",
+            "--skip-cif",
+            "--allow-drop-nonpolymer",
+            "--canonicalize-modified",
+        ])
+        == 0
+    )
+    assert calls["entry"] == 1
+    assert (
+        fetch_pdb_assembly.main([
+            "--pdb-id", "9XYZ",
+            "--out", str(out_dir),
+            "--min-tokens", "10",
+            "--skip-cif",
+            "--allow-drop-nonpolymer",
+            "--canonicalize-modified",
+        ])
+        == 0
+    )
+    assert calls["entry"] == 1
+    assert (
+        fetch_pdb_assembly._existing_matches(
+            out_dir, "9XYZ", min_tokens=10, seeds=[1], skip_cif=True
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="nonpolymer entities"):
+        fetch_pdb_assembly.main(["--pdb-id", "9XYZ", "--out", str(out_dir), "--min-tokens", "10", "--skip-cif"])
+
+
+def test_prepare_inputs_dry_run_opt_in_flags(tmp_path):
+    script = Path(REPO) / "benchmarks" / "inputs" / "prepare_inputs.sh"
+    res = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--pdb-list",
+            "n495:8QK8,n7296:7UTD",
+            "--min-tokens",
+            "400",
+            "--allow-drop-nonpolymer",
+            "--canonicalize-modified",
+            "--models",
+            "af3,openfold3,boltz2",
+            "--out",
+            str(tmp_path / "ext_out"),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    stdout = res.stdout.replace("\\,", ",")
+    for expected in (
+        "fetch_pdb_assembly.py --pdb-id 8QK8 --min-tokens 400 --allow-drop-nonpolymer --canonicalize-modified",
+        "fetch_pdb_assembly.py --pdb-id 7UTD --min-tokens 400 --allow-drop-nonpolymer --canonicalize-modified",
+        "n495_8qk8",
+        "n7296_7utd",
+        "--cases n495_8qk8,n7296_7utd",
+    ):
+        assert expected in stdout, expected
+
+    default_res = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--pdb-list",
+            "2k:30GD",
+            "--models",
+            "af3",
+            "--out",
+            str(tmp_path / "default_out"),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--allow-drop-nonpolymer" not in default_res.stdout
+    assert "--canonicalize-modified" not in default_res.stdout

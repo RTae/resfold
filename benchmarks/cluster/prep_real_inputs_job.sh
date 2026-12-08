@@ -9,6 +9,9 @@
 #   PREP_OUT=/home/tae/protein-sequence-input-data
 #   PREP_PDB_LIST=2k:30GD,4k:10FD,8k:8VB4,12k:9R9H,16k:8WHT,20k:31LI,24k:9K09,28k:9CBA,32k:9E7Z
 #   PREP_MODELS=af3,openfold3,boltz2
+#   PREP_MIN_TOKENS=
+#   PREP_ALLOW_DROP_NONPOLYMER=0|1
+#   PREP_CANONICALIZE_MODIFIED=0|1
 #   PREP_COMPACT=0|1
 
 set -euo pipefail
@@ -17,6 +20,9 @@ REPO="${SF_REPO:-/home/tae/resfold}"
 PREP_OUT="${PREP_OUT:-/home/tae/protein-sequence-input-data}"
 PREP_PDB_LIST="${PREP_PDB_LIST:-2k:30GD,4k:10FD,8k:8VB4,12k:9R9H,16k:8WHT,20k:31LI,24k:9K09,28k:9CBA,32k:9E7Z}"
 PREP_MODELS="${PREP_MODELS:-af3,openfold3,boltz2}"
+PREP_MIN_TOKENS="${PREP_MIN_TOKENS:-}"
+PREP_ALLOW_DROP_NONPOLYMER="${PREP_ALLOW_DROP_NONPOLYMER:-0}"
+PREP_CANONICALIZE_MODIFIED="${PREP_CANONICALIZE_MODIFIED:-0}"
 PREP_COMPACT="${PREP_COMPACT:-0}"
 
 export CUDA_VISIBLE_DEVICES=""
@@ -41,6 +47,15 @@ echo "Out: $PREP_OUT  PDB list: $PREP_PDB_LIST  Models: $PREP_MODELS"
 df -h "$PREP_OUT"
 
 EXTRA_ARGS=()
+if [[ -n $PREP_MIN_TOKENS ]]; then
+  EXTRA_ARGS+=(--min-tokens "$PREP_MIN_TOKENS")
+fi
+if [[ $PREP_ALLOW_DROP_NONPOLYMER == 1 ]]; then
+  EXTRA_ARGS+=(--allow-drop-nonpolymer)
+fi
+if [[ $PREP_CANONICALIZE_MODIFIED == 1 ]]; then
+  EXTRA_ARGS+=(--canonicalize-modified)
+fi
 if [[ $PREP_COMPACT == 1 ]]; then
   EXTRA_ARGS+=(--compact)
 fi

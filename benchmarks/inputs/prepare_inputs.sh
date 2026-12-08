@@ -34,13 +34,14 @@ CROP=$REPO/benchmarks/inputs/crop_input.py
 CONVERT=$REPO/tools/port_accuracy/convert.py
 BATCH=$REPO/tools/port_accuracy/batch.py
 
-FOLD_INPUTS="" COMPLEXES="" PDB_ID="" PDB_LIST="" MIN_TOKENS="" SOURCE="" CROPS="" B2_CROPS="" MODELS="" LAYOUT="" OUT="" DRY_RUN=0 COMPACT=0
+FOLD_INPUTS="" COMPLEXES="" PDB_ID="" PDB_LIST="" MIN_TOKENS="" SOURCE="" CROPS="" B2_CROPS="" MODELS="" LAYOUT="" OUT="" DRY_RUN=0 COMPACT=0 ALLOW_DROP_NONPOLYMER=0 CANONICALIZE_MODIFIED=0
 
 usage() {
   printf '%s\n' \
     'Usage: prepare_inputs.sh --out DIR [--pdb-list SPEC | --pdb-id ID | --fold-inputs DIR] [options]' \
     'Options: --pdb-list SPEC (comma list of LABEL:PDB_ID or PDB_ID)' \
     '         --min-tokens N (minimum assembly tokens for --pdb-list, default 1000)' \
+    '         --allow-drop-nonpolymer --canonicalize-modified' \
     '         --complexes IDS --crop-source ID' \
     '         --crops SPEC (comma list or START:END:STEP)' \
     '         --models LIST (comma subset of af3,openfold3,boltz2)' \
@@ -55,6 +56,8 @@ while (($#)); do
     --pdb-id) need "$@"; PDB_ID=$2; shift 2 ;;
     --pdb-list) need "$@"; PDB_LIST=$2; shift 2 ;;
     --min-tokens) need "$@"; MIN_TOKENS=$2; shift 2 ;;
+    --allow-drop-nonpolymer) ALLOW_DROP_NONPOLYMER=1; shift ;;
+    --canonicalize-modified) CANONICALIZE_MODIFIED=1; shift ;;
     --fold-inputs) need "$@"; FOLD_INPUTS=$2; shift 2 ;;
     --complexes) need "$@"; COMPLEXES=$2; shift 2 ;;
     --crop-source) need "$@"; SOURCE=$2; shift 2 ;;
@@ -179,11 +182,19 @@ in_b2_crops() {
   [[ -n $B2_CROP_MATCH && $B2_CROP_MATCH == *" $1 "* ]]
 }
 
+FETCH_EXTRA_ARGS=()
+if ((ALLOW_DROP_NONPOLYMER)); then
+  FETCH_EXTRA_ARGS+=(--allow-drop-nonpolymer)
+fi
+if ((CANONICALIZE_MODIFIED)); then
+  FETCH_EXTRA_ARGS+=(--canonicalize-modified)
+fi
+
 if [[ -n $PDB_ID ]]; then
   PDB_UPPER=$(printf '%s' "$PDB_ID" | tr '[:lower:]' '[:upper:]')
   PDB_LOWER=$(printf '%s' "$PDB_ID" | tr '[:upper:]' '[:lower:]')
   SRC_DIR="$OUT/source/$PDB_LOWER"
-  run "$SF_PY" "$FETCH" --pdb-id "$PDB_UPPER" --out "$SRC_DIR"
+  run "$SF_PY" "$FETCH" --pdb-id "$PDB_UPPER" ${FETCH_EXTRA_ARGS[@]+"${FETCH_EXTRA_ARGS[@]}"} --out "$SRC_DIR"
   run "$SF_PY" "$MSA" --out-dir "$SRC_DIR" --cache-dir "$COLABFOLD_CACHE_DIR" "$SRC_DIR/raw/$PDB_LOWER.json"
   SOURCE=$PDB_LOWER
   FOLD_INPUTS=$SRC_DIR
@@ -217,7 +228,7 @@ if [[ -n $PDB_LIST ]]; then
     [[ -n $pdb_upper ]] || fail "empty PDB ID in --pdb-list entry '$item'"
     dest="$OUT/$case_dir_name"
     run mkdir -p "$dest"
-    run "$SF_PY" "$FETCH" --pdb-id "$pdb_upper" --min-tokens "$MIN_TOKENS" --out "$dest"
+    run "$SF_PY" "$FETCH" --pdb-id "$pdb_upper" --min-tokens "$MIN_TOKENS" ${FETCH_EXTRA_ARGS[@]+"${FETCH_EXTRA_ARGS[@]}"} --out "$dest"
     run "$SF_PY" "$MSA" --out-dir "$dest" --cache-dir "$COLABFOLD_CACHE_DIR" "$dest/raw/$pdb_lower.json"
     CASE_NAMES+=("$pdb_lower")
     CASE_SRC+=("$dest/$pdb_lower.json")

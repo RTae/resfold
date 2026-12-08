@@ -173,15 +173,22 @@ def build_protein_assembly_fold_input(
     *,
     min_tokens: int = 32768,
     seeds: tuple[int, ...] = (1,),
+    allow_drop_nonpolymer: bool = False,
+    canonicalize_modified: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate an RCSB Data API entry and construct an AF3 v4 fold input for assembly 1."""
     pdb_id = str(entry["rcsb_id"]).upper()
+    dropped_nonpolymer_comps: list[str] = []
+    skipped_nonpolymer_asyms: set[str] = set()
+    canonicalized_modified_residues: list[dict[str, Any]] = []
     if entry.get("nonpolymer_entities"):
         comps = sorted({
             str((n.get("rcsb_nonpolymer_entity_container_identifiers") or {}).get("nonpolymer_comp_id") or "?")
             for n in entry["nonpolymer_entities"]
         })
-        raise ValueError(f"{pdb_id}: entry has nonpolymer entities {comps}; expected protein-only assembly")
+        if not allow_drop_nonpolymer:
+            raise ValueError(f"{pdb_id}: entry has nonpolymer entities {comps}; expected protein-only assembly")
+        dropped_nonpolymer_comps = comps
     if entry.get("branched_entities"):
         raise ValueError(f"{pdb_id}: entry has branched entities (glycans); expected protein-only assembly")
 
@@ -197,8 +204,13 @@ def build_protein_assembly_fold_input(
             raise ValueError(f"{pdb_id} entity {entity_id}: unsupported polymer ({poly_type}, {chem_type})")
         raw_seq = re.sub(r"\s+", "", poly.get("pdbx_seq_one_letter_code") or "")
         if "(" in raw_seq:
-            raise ValueError(f"{pdb_id} entity {entity_id}: contains modified residues")
-        seq = raw_seq.upper()
+            if not canonicalize_modified:
+                raise ValueError(f"{pdb_id} entity {entity_id}: contains modified residues")
+            mods = re.findall(r"\(([^)]+)\)", raw_seq)
+            seq = re.sub(r"\s+", "", poly.get("pdbx_seq_one_letter_code_can") or "").upper()
+            canonicalized_modified_residues.append({"entity_id": entity_id, "codes": mods})
+        else:
+            seq = raw_seq.upper()
         bad = sorted(set(seq) - STANDARD_AA)
         if not seq or bad:
             raise ValueError(f"{pdb_id} entity {entity_id}: non-standard or missing residues {bad}")
@@ -223,7 +235,11 @@ def build_protein_assembly_fold_input(
                 if (asym_str, ops) in seen:
                     continue
                 if asym_str not in asym_to_entity:
-                    raise ValueError(f"{pdb_id}: assembly 1 chain {asym_str!r} is missing from polymer_entities")
+                    if not allow_drop_nonpolymer:
+                        raise ValueError(f"{pdb_id}: assembly 1 chain {asym_str!r} is missing from polymer_entities")
+                    # All polymer entities are in asym_to_entity and branched entities are rejected above.
+                    skipped_nonpolymer_asyms.add(asym_str)
+                    continue
                 seen.add((asym_str, ops))
                 eid = asym_to_entity[asym_str]
                 by_entity.setdefault(eid, []).append((asym_str, ops))
@@ -289,6 +305,9 @@ def build_protein_assembly_fold_input(
         "n_entities": len(entity_meta),
         "entities": entity_meta,
         "chain_map": chain_map,
+        "dropped_nonpolymer_comps": dropped_nonpolymer_comps,
+        "skipped_nonpolymer_asyms": sorted(skipped_nonpolymer_asyms),
+        "canonicalized_modified_residues": canonicalized_modified_residues,
     }
     return fold_doc, meta
 
@@ -300,6 +319,8 @@ def _existing_matches(
     min_tokens: int,
     seeds: list[int],
     skip_cif: bool,
+    allow_drop_nonpolymer: bool = False,
+    canonicalize_modified: bool = False,
 ) -> dict[str, Any] | None:
     pdb_lower = pdb_id.lower()
     raw_json_path = out_dir / "raw" / f"{pdb_lower}.json"
@@ -312,6 +333,10 @@ def _existing_matches(
     meta = json.loads(meta_path.read_text())
     total_tokens = meta.get("total_tokens")
     if meta.get("pdb_id") != pdb_id or total_tokens is None or int(total_tokens) < min_tokens or meta.get("seeds") != seeds:
+        return None
+    if not allow_drop_nonpolymer and (meta.get("dropped_nonpolymer_comps") or meta.get("skipped_nonpolymer_asyms")):
+        return None
+    if not canonicalize_modified and meta.get("canonicalized_modified_residues"):
         return None
     if meta.get("raw_json_sha256") != sha256_file(raw_json_path):
         return None
@@ -327,6 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-tokens", type=int, default=32768, help="minimum assembly 1 residue count")
     parser.add_argument("--seeds", type=int, nargs="+", default=[1], help="modelSeeds for the fold input")
     parser.add_argument("--skip-cif", action="store_true", help="skip downloading <pdb>-assembly1.cif")
+    parser.add_argument("--allow-drop-nonpolymer", action="store_true", help="skip nonpolymer ligands/ions/waters")
+    parser.add_argument("--canonicalize-modified", action="store_true", help="map modified residues via canonical sequence")
     parser.add_argument("--force", action="store_true", help="refetch and overwrite existing verified files")
     args = parser.parse_args(argv)
 
@@ -340,13 +367,27 @@ def main(argv: list[str] | None = None) -> int:
     meta_path = out_dir / "source_meta.json"
 
     if not args.force:
-        cached = _existing_matches(out_dir, pdb_id, min_tokens=args.min_tokens, seeds=args.seeds, skip_cif=args.skip_cif)
+        cached = _existing_matches(
+            out_dir,
+            pdb_id,
+            min_tokens=args.min_tokens,
+            seeds=args.seeds,
+            skip_cif=args.skip_cif,
+            allow_drop_nonpolymer=args.allow_drop_nonpolymer,
+            canonicalize_modified=args.canonicalize_modified,
+        )
         if cached is not None:
             print(f"exists, verified: {raw_json_path} ({cached['total_tokens']} tokens, {cached['n_chains']} chains)")
             return 0
 
     entry = _fetch_entry(pdb_id)
-    fold_doc, meta = build_protein_assembly_fold_input(entry, min_tokens=args.min_tokens, seeds=tuple(args.seeds))
+    fold_doc, meta = build_protein_assembly_fold_input(
+        entry,
+        min_tokens=args.min_tokens,
+        seeds=tuple(args.seeds),
+        allow_drop_nonpolymer=args.allow_drop_nonpolymer,
+        canonicalize_modified=args.canonicalize_modified,
+    )
     raw_bytes = (json.dumps(fold_doc, indent=2) + "\n").encode()
     write_atomic(raw_json_path, raw_bytes)
 
@@ -364,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
         "created_utc": utc_now(),
         "min_tokens": args.min_tokens,
         "seeds": list(args.seeds),
+        "allow_drop_nonpolymer": bool(args.allow_drop_nonpolymer),
+        "canonicalize_modified": bool(args.canonicalize_modified),
         "raw_json": f"raw/{pdb_lower}.json",
         "raw_json_sha256": sha256_bytes(raw_bytes),
         "cif_file": None if args.skip_cif else f"{pdb_lower}-assembly1.cif",
