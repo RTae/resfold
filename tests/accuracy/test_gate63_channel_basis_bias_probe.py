@@ -186,3 +186,58 @@ def test_boltz2_probe_offload_parses_valid_residency() -> None:
     residency = boltz2_model.residency_from_offload(offload)
     assert residency.pinned("pair", "diffusion")
     assert residency.pinned("pair", "confidence")
+
+
+def test_capture_hook_symbols_and_projection_shapes() -> None:
+    """Verify exact AF3 & Boltz-2 hook helpers exist and produce [1, H, N_v, D] projections."""
+    assert callable(g63.linear)
+    assert callable(g63.af3_blocks.adaptive_layernorm)
+    assert callable(g63.boltz2_atom_attn.adaln)
+    assert callable(g63.boltz2_atom_attn._linear)
+
+    class _MockScope:
+        def __init__(self, table: dict, prefix: str = "") -> None:
+            self._table = table
+            self._prefix = prefix
+
+        def child(self, name: str) -> _MockScope:
+            return _MockScope(self._table, f"{self._prefix}{name}.")
+
+        def get(self, sub: str, leaf: str | None = None):
+            key = f"{self._prefix}{sub}" if leaf is None else (f"{self._prefix}{sub}", leaf)
+            return self._table[key]
+
+    gen = torch.Generator(device="cpu").manual_seed(63)
+    n, n_v, c_x, c_s, h, d = 10, 7, 16, 12, 4, 4
+    valid_idx = torch.arange(n_v)
+
+    af3_tbl = {
+        ("single_cond_layer_norm", "scale"): torch.ones(c_s),
+        ("single_cond_scale", "weights"): torch.randn((c_s, c_x), generator=gen),
+        ("single_cond_scale", "bias"): torch.zeros(c_x),
+        ("single_cond_bias", "weights"): torch.randn((c_s, c_x), generator=gen),
+        ("q_projection", "weights"): torch.randn((c_x, h, d), generator=gen),
+        ("q_projection", "bias"): torch.zeros((h, d)),
+        ("k_projection", "weights"): torch.randn((c_x, h, d), generator=gen),
+        ("v_projection", "weights"): torch.randn((c_x, h, d), generator=gen),
+    }
+    x_af3 = torch.randn((n, c_x), generator=gen)
+    sc_af3 = torch.randn((n, c_s), generator=gen)
+    x_n = g63.af3_blocks.adaptive_layernorm(_MockScope(af3_tbl), x_af3, sc_af3, name="")
+    q_af3 = g63.linear(x_n, af3_tbl[("q_projection", "weights")], af3_tbl[("q_projection", "bias")]).float()
+    assert tuple(q_af3[valid_idx].permute(1, 0, 2).unsqueeze(0).shape) == (1, h, n_v, d)
+
+    b2_tbl = {
+        "adaln.s_norm.weight": torch.ones(c_x),
+        "adaln.s_scale.weight": torch.randn((c_x, c_x), generator=gen),
+        "adaln.s_scale.bias": torch.zeros(c_x),
+        "adaln.s_bias.weight": torch.randn((c_x, c_x), generator=gen),
+        "pair_bias_attn.proj_q.weight": torch.randn((h * d, c_x), generator=gen),
+        "pair_bias_attn.proj_q.bias": torch.zeros(h * d),
+    }
+    a_b2 = torch.randn((1, n, c_x), generator=gen)
+    s_b2 = torch.randn((1, n, c_x), generator=gen)
+    b2_scope = _MockScope(b2_tbl)
+    b_in = g63.boltz2_atom_attn.adaln(b2_scope.child("adaln"), a_b2, s_b2)
+    q_b2 = g63.boltz2_atom_attn._linear(b2_scope.child("pair_bias_attn"), "proj_q", b_in, bias=True).view(-1, h, d).float()
+    assert tuple(q_b2[valid_idx].permute(1, 0, 2).unsqueeze(0).shape) == (1, h, n_v, d)

@@ -61,6 +61,8 @@ from benchmarks.accuracy.gate60c_rhadamard_outlier_trimul_and_2stage_triattn imp
 from benchmarks.kernels.cute_profile_ab import _git_head  # noqa: E402
 from benchmarks.run import resfold_benchmark as bench_driver  # noqa: E402
 from benchmarks.run import resfold_e2e as e2e_driver  # noqa: E402
+from src.kernels.primitives import linear  # noqa: E402
+from src.models.af3 import blocks as af3_blocks  # noqa: E402
 from src.models.af3 import diffusion as af3_diffusion  # noqa: E402
 from src.models.af3.model import Model as AF3Model  # noqa: E402
 from src.models.af3.model import PrecisionPolicy as AF3PrecisionPolicy  # noqa: E402
@@ -971,10 +973,10 @@ def _capture_af3_diffusion(
         if pair_logits is not None and pair_logits.ndim == 3 and pair_logits.shape[1] == mask.shape[-1]:
             b_idx = captured["block_idx"]
             if b_idx in sampled:
-                x_n = af3_diffusion.adaptive_layernorm(p, x, single_cond, name=name)
-                q = af3_diffusion.linear(x_n, p.get(f"{name}q_projection", "weights"), p.get(f"{name}q_projection", "bias")).float()
-                k = af3_diffusion.linear(x_n, p.get(f"{name}k_projection", "weights")).float()
-                v = af3_diffusion.linear(x_n, p.get(f"{name}v_projection", "weights")).float()
+                x_n = af3_blocks.adaptive_layernorm(p, x, single_cond, name=name)
+                q = linear(x_n, p.get(f"{name}q_projection", "weights"), p.get(f"{name}q_projection", "bias")).float()
+                k = linear(x_n, p.get(f"{name}k_projection", "weights")).float()
+                v = linear(x_n, p.get(f"{name}v_projection", "weights")).float()
                 if q.ndim == 4:
                     q, k, v = q[0], k[0], v[0]
                 q_sub = q[valid_idx].permute(1, 0, 2).unsqueeze(0).cpu().contiguous()
