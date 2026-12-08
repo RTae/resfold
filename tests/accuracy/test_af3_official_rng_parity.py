@@ -220,3 +220,18 @@ def test_replay_fp32_fast_arm_runs_on_cpu_torch_backend() -> None:
     assert tuple(res["coords"].shape) == (2, *tuple(batch["pred_dense_atom_mask"].shape), 3)
     assert len(res["ranking_confidence"]) == 2
 
+
+def test_wrap_diffusion_sample_accepts_batch_kwarg() -> None:
+    recorded: list[object] = []
+    forwarded: list[dict[str, object]] = []
+
+    def _fake_sample(*, denoising_step, batch, key, config):
+        forwarded.append({"denoising_step": denoising_step, "batch": batch, "key": key, "config": config})
+        return "ok"
+
+    wrapped = parity._wrap_diffusion_sample(_fake_sample, recorded.append)
+    out = wrapped(denoising_step="step", batch={"x": 1}, key="k0", config="cfg")
+    assert out == "ok"
+    assert recorded == ["k0"]
+    assert forwarded == [{"denoising_step": "step", "batch": {"x": 1}, "key": "k0", "config": "cfg"}]
+

@@ -222,6 +222,16 @@ def _make_synthetic_rng_bundle(
 # ------------------------------------------------------------------ Subcommand 1: Official AF3 extract-rng
 
 
+def _wrap_diffusion_sample(orig_diff_sample, record_key):
+    """Wrap ``diffusion_head.sample`` matching its exact ``(denoising_step, batch, key, config)`` kwargs."""
+
+    def _rec_diff_sample(denoising_step, batch, key, config):
+        record_key(key)
+        return orig_diff_sample(denoising_step=denoising_step, batch=batch, key=key, config=config)
+
+    return _rec_diff_sample
+
+
 def run_extract_rng(args: argparse.Namespace) -> int:
     """Run unmodified official AF3 and save exact MSA permutations + sampler draws to ``--out-npz``."""
     from tools.official_baseline import af3 as official_af3_runner
@@ -310,9 +320,12 @@ def run_extract_rng(args: argparse.Namespace) -> int:
         def _key_data(key):
             return jax.random.key_data(key) if jnp.issubdtype(key.dtype, jax.dtypes.prng_key) else key
 
-        def _rec_diff_sample(denoising_step, batch_arg, key, config):
-            jax.debug.callback(lambda k: records["sampler_key"].append(np.asarray(k)), _key_data(key), ordered=True)
-            return orig_diff_sample(denoising_step=denoising_step, batch=batch_arg, key=key, config=config)
+        _rec_diff_sample = _wrap_diffusion_sample(
+            orig_diff_sample,
+            lambda key: jax.debug.callback(
+                lambda k: records["sampler_key"].append(np.asarray(k)), _key_data(key), ordered=True
+            ),
+        )
 
         def _derive_sampler_draws(key_arr: np.ndarray, num_steps: int, num_samples: int, mask_shape: tuple[int, ...]):
             key = jnp.asarray(key_arr)
