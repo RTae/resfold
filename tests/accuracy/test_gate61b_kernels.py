@@ -261,3 +261,30 @@ def test_gate61f_l3_arms_and_config_sig_backwards_compatibility():
     assert "trimul_perrow" not in sig_256
     assert "trimul_use_r64" not in sig_256
     assert sig_256["trimul_tile"] == dict(gate61b_l4.DEFAULT_INT8_TILES[256])
+
+
+def test_flat_prefix_banded_rotation_view_contiguity_on_tail():
+    from torch.nn import functional as F
+
+    c, n_len, band = 16, 264, 128
+    k_pad = math.ceil(n_len / 64) * 64
+    gen = torch.Generator(device="cpu").manual_seed(31)
+    cmk_full = (torch.randn((c, n_len, n_len), generator=gen, dtype=torch.float32) * 0.3).to(torch.bfloat16)
+    r64_t = gate61b_l4.make_rhadamard_matrix(64, seed=gate61b_l4.TRIMUL_R64_SEED, dtype=torch.bfloat16).t().contiguous()
+    rot_pad = torch.empty((c * band * k_pad,), dtype=torch.bfloat16)
+    rot_out = torch.empty((c * band * k_pad,), dtype=torch.bfloat16)
+    rot_out.fill_(float("nan"))
+
+    for r0 in range(0, n_len, band):
+        rb = min(band, n_len - r0)
+        cmk = cmk_full[:, r0:r0 + rb, :]
+        in_view = rot_pad[:c * rb * k_pad].view(c, rb, k_pad)
+        in_view[:, :, :n_len].copy_(cmk)
+        in_view[:, :, n_len:].zero_()
+        out_view = rot_out[:c * rb * k_pad].view(c, rb, k_pad)
+        assert out_view.is_contiguous()
+        assert out_view.data_ptr() == rot_out.data_ptr()
+        torch.mm(in_view.view(-1, 64), r64_t, out=out_view.view(-1, 64))
+        assert bool(torch.isfinite(out_view).all().item())
+        ref = (F.pad(cmk, (0, k_pad - n_len)).view(-1, 64) @ r64_t).view(c, rb, k_pad)
+        assert torch.equal(out_view, ref)

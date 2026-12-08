@@ -1159,20 +1159,20 @@ def gpu_project_banded_int8(
         s_out = torch.empty((c, m_outer), device=act.device, dtype=torch.float32)
 
     band = min(band_rows, m_outer)
-    tmp_buf = torch.empty((c, band * k_len), device=act.device, dtype=act.dtype)
+    tmp_buf = torch.empty((c * band * k_len,), device=act.device, dtype=act.dtype)
     r64_t = None
     rot_pad = rot_out = None
     if mode == "perrow" and use_r64:
         r64_t = make_rhadamard_matrix(64, seed=seed, device=act.device, dtype=act.dtype).t().contiguous()
-        rot_out = torch.empty((c, band, k_pad), device=act.device, dtype=act.dtype)
+        rot_out = torch.empty((c * band * k_pad,), device=act.device, dtype=act.dtype)
         if not (outgoing and k_len == k_pad):
-            rot_pad = torch.zeros((c, band, k_pad), device=act.device, dtype=act.dtype)
+            rot_pad = torch.empty((c * band * k_pad,), device=act.device, dtype=act.dtype)
 
     for r0 in range(0, m_outer, band):
         rb = min(band, m_outer - r0)
         src = act[r0:r0 + rb] if outgoing else act[:, r0:r0 + rb]
         msk = mask[r0:r0 + rb] if outgoing else mask[:, r0:r0 + rb]
-        tmp_view = tmp_buf[:, :rb * k_len]
+        tmp_view = tmp_buf[:c * rb * k_len].view(c, rb * k_len)
         stages.tt.project(
             src, stages.w.ln_scale, stages.w.ln_offset, glu, msk,
             fast_variance=stages.fast_variance, out=tmp_view,
@@ -1185,14 +1185,16 @@ def gpu_project_banded_int8(
         elif use_r64:
             assert r64_t is not None and rot_out is not None
             if outgoing and k_len == k_pad:
-                src_rot = cmk.reshape(-1, 64)
+                src_rot = cmk.view(-1, 64)
             else:
                 assert rot_pad is not None
-                in_view = rot_pad[:, :rb, :]
+                in_view = rot_pad[:c * rb * k_pad].view(c, rb, k_pad)
                 in_view[:, :, :k_len].copy_(cmk)
-                src_rot = in_view.reshape(-1, 64)
-            out_view = rot_out[:, :rb, :]
-            torch.mm(src_rot, r64_t, out=out_view.reshape(-1, 64))
+                if k_len < k_pad:
+                    in_view[:, :, k_len:].zero_()
+                src_rot = in_view.view(-1, 64)
+            out_view = rot_out[:c * rb * k_pad].view(c, rb, k_pad)
+            torch.mm(src_rot, r64_t, out=out_view.view(-1, 64))
             gpu_quant_bf16_to_int8_perrow(
                 out_view, valid_k=k_pad, q_out=q_out[:, r0:r0 + rb, :], s_out=s_out[:, r0:r0 + rb],
             )
@@ -1760,6 +1762,25 @@ def _run_cuda_prechecks(device: torch.device, seed: int) -> dict[str, Any]:
                     rel_nor, _ = _rel_l2_and_max(op_nor64_128, ref_op)
                     if rel_nor > 0.12:
                         raise AssertionError(f"1x128_nor64 TriMul mismatch n={n_len} out={outgoing}: {rel_nor}")
+                    k_pad_pr = math.ceil(n_len / 64) * 64
+                    x_ln_pr = layer_norm(act, stages.w.ln_scale, stages.w.ln_offset, fast_variance=True)
+                    val_pr = (gated_linear_unit(x_ln_pr, stages.glu_b, "sigmoid") * mask[..., None].to(act.dtype)).to(act.dtype)
+                    cmk_pr = val_pr.permute(2, 0, 1) if outgoing else val_pr.permute(2, 1, 0)
+                    xp_pr = F.pad(cmk_pr.float(), (0, k_pad_pr - n_len)) if k_pad_pr > n_len else cmk_pr.float()
+                    r64_ref = make_rhadamard_matrix(64, seed=TRIMUL_R64_SEED, device=device, dtype=torch.float32)
+                    xp_pr = (xp_pr.unflatten(-1, (-1, 64)) @ r64_ref.t()).flatten(-2)
+                    qpr_ref, spr_ref = quant_int8_block_ref(xp_pr, block=k_pad_pr)
+                    dqpr_ref = dequant_int8_block_ref(qpr_ref, spr_ref, block=k_pad_pr)
+                    qpr_gpu, spr_gpu = gpu_project_banded_int8(
+                        act, mask, stages, stages.glu_b, outgoing=outgoing, mode="perrow",
+                        use_r64=True, band_rows=128, seed=TRIMUL_R64_SEED,
+                    )
+                    dqpr_gpu = dequant_int8_block_ref(qpr_gpu, spr_gpu.unsqueeze(-1), block=k_pad_pr)
+                    rel_qpr, _ = _rel_l2_and_max(dqpr_gpu, dqpr_ref)
+                    if rel_qpr > 0.015:
+                        raise AssertionError(
+                            f"banded perrow(r64=True) proj mismatch n={n_len} out={outgoing}: rel={rel_qpr}"
+                        )
                     for use_r64_p in (True, False):
                         op_pr = perrow_int8_triangle_multiplication(
                             act.clone(), mask, w_tm, outgoing=outgoing, fast_variance=True,
