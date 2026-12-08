@@ -55,7 +55,7 @@
         "score_node": "fuse1"
       }
     },
-    "official_reference_file": "benchmarks/result-data/official_baselines_pro6000_9real.json",
+    "official_reference_file": "benchmarks/result-data/official_baselines_pro6000.json",
     "models_completed": [
       "boltz2",
       "af3"

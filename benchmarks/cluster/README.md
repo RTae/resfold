@@ -169,7 +169,7 @@ This single fenced TSV block is also machine-readable configuration. Preserve ta
 `bus` selects one PCI bus or a space-separated priority list of candidate buses. `guard_buses` lists every bus allowed in its allocation.
 `guard_tries` limits attempts, `numa` selects the NUMA node, and `max_mem` caps the requested host memory.
 `gres` is the exact Slurm resource request. `roles` records the permitted uses.
-On `fuse3`, one-GPU runs should use `pro6000-any` (or `pro6000-16` / `pro6000-one`) so the second Slurm PRO 6000 stays free for other users (`16:00.0` measured full Gen5 x16 at `52.45` / `53.13` GiB/s in the 1 GiB probe `comm_profile_pro6000_29620.json`), keeping two-card `pro6000` only as an optional exclusive fallback.
+On `fuse3`, one-GPU runs should use `pro6000-any` (or `pro6000-16` / `pro6000-one`) so the second Slurm PRO 6000 stays free for other users (`16:00.0` measured full Gen5 x16 at `52.45` / `53.13` GiB/s in Slurm job 29620 (1 GiB PCIe probe)), keeping two-card `pro6000` only as an optional exclusive fallback.
 
 ```tsv
 node	card	bus	gres	guard_buses	guard_tries	numa	roles	max_mem

@@ -1,6 +1,6 @@
 """Plot audited 5-model official baselines on fuse3 RTX PRO 6000 (9 real assemblies).
 
-Reads ``benchmarks/result-data/official_baselines_pro6000_9real.json`` and writes
+Reads ``benchmarks/result-data/official_baselines_pro6000.json`` and writes
 five focused ``figures4papers`` PNG (300 dpi with header and footnotes) and
 header-free PDF figures using ``figstyle.py``:
 
@@ -29,7 +29,7 @@ from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Patch, Rectangle  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_DATA = REPO / "benchmarks" / "result-data" / "official_baselines_pro6000_9real.json"
+DEFAULT_DATA = REPO / "benchmarks" / "result-data" / "official_baselines_pro6000.json"
 STEMS: tuple[str, ...] = (
     "fig-official-baselines-ceilings",
     "fig-official-baselines-memory",
@@ -48,6 +48,7 @@ TITLES: dict[str, str] = {
 MODELS: tuple[dict[str, Any], ...] = (
     {
         "key": "af3",
+        "precision": "official",
         "label": "Official AF3 (BF16, 10 rec.)",
         "short": "Official AF3\n(BF16, 10 rec.)",
         "color": fs.PALETTE["red_strong"],
@@ -55,6 +56,7 @@ MODELS: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "boltz2",
+        "precision": "bf16-mixed",
         "label": "Native Boltz-2 (bf16-mixed)",
         "short": "Native Boltz-2\n(bf16-mixed)",
         "color": fs.PALETTE["blue_main"],
@@ -62,6 +64,7 @@ MODELS: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "bioir_boltz2",
+        "precision": "bf16-mixed",
         "label": "BioIR Boltz-2 (bf16-mixed)",
         "short": "BioIR Boltz-2\n(bf16-mixed)",
         "color": fs.PALETTE["blue_secondary"],
@@ -69,6 +72,7 @@ MODELS: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "openfold3",
+        "precision": "32-true",
         "label": "Native OpenFold3 (32-true)",
         "short": "Native OpenFold3\n(32-true)",
         "color": fs.PALETTE["green_4"],
@@ -76,6 +80,7 @@ MODELS: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "bioir_openfold3",
+        "precision": "bf16-mixed",
         "label": "BioIR OpenFold3 (bf16-mixed)",
         "short": "BioIR OpenFold3\n(bf16-mixed)",
         "color": fs.PALETTE["teal"],
@@ -91,7 +96,20 @@ def load_data(path: Path = DEFAULT_DATA) -> dict[str, Any]:
 
 
 def _index_rows(doc: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
-    return {(str(r["target"]), str(r["model"])): r for r in doc["rows"]}
+    expected_precision = {spec["key"]: spec["precision"] for spec in MODELS}
+    indexed: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in doc["rows"]:
+        if int(row.get("seed", 1)) != 1:
+            continue
+        model_key = str(row["model"])
+        exp_prec = expected_precision.get(model_key)
+        if exp_prec is None or str(row.get("precision")) != exp_prec:
+            continue
+        key = (str(row["target"]), model_key)
+        if key in indexed:
+            raise ValueError(f"Duplicate seed=1 baseline row for {key}")
+        indexed[key] = row
+    return indexed
 
 
 def _fmt_bracket(ceil_entry: dict[str, Any]) -> str:
@@ -108,9 +126,10 @@ def _subtitle(doc: dict[str, Any]) -> str:
     wl = prov["workload"]
     rec = wl["recycles"]
     usable_vram = float(hw["usable_vram_gib"])
+    seed = wl.get("seed", wl.get("seeds", [1])[0])
     return (
         f"{hw['node']} RTX PRO 6000 ({usable_vram:.1f} GiB usable) · "
-        f"Seed {wl['seed']}, {wl['samples']}x{wl['steps']} steps, cold · "
+        f"Seed {seed}, {wl['samples']}x{wl['steps']} steps, cold · "
         f"AF3 {rec['af3']} / others {rec['boltz2']} rec."
     )
 
@@ -426,7 +445,7 @@ def _draw_accuracy(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, A
     fs.header(fig, TITLES[stem], _subtitle(doc))
     fs.footnote(
         fig,
-        "Top-ranked model out of 5 samples against experimental biological assembly mmCIF (--monlib unset; geometry unscored).",
+        "Top-ranked model out of 5 samples against experimental biological assembly mmCIF (CCP4 MonLib geometry scored).",
         "Official AF3 runs 10 trunk recycles, compared with 3 recycles on all four open-weight models.",
     )
 
@@ -522,7 +541,7 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
         "af3": (-14, -4, "right", "center"),
         "boltz2": (12, 8, "left", "bottom"),
         "bioir_boltz2": (0, 14, "center", "bottom"),
-        "openfold3": (12, 10, "left", "bottom"),
+        "openfold3": (14, -4, "left", "center"),
         "bioir_openfold3": (-4, 14, "left", "bottom"),
     }
     offsets_4k = {

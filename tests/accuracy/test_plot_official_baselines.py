@@ -11,12 +11,22 @@ from pathlib import Path
 import benchmarks.figures.plot_official_baselines as pb
 
 REPO = Path(__file__).resolve().parents[2]
-AUDITED_JSON = REPO / "benchmarks" / "result-data" / "official_baselines_pro6000_9real.json"
+AUDITED_JSON = REPO / "benchmarks" / "result-data" / "official_baselines_pro6000.json"
 
 
 def test_plot_official_baselines_writes_five_png_and_header_free_pdf(tmp_path, capsys):
     doc = pb.load_data(AUDITED_JSON)
-    assert len(doc["rows"]) == 45
+    assert len(doc["rows"]) == 95
+    keys = {(r["target"], r["model"], str(r["precision"]), int(r["seed"])) for r in doc["rows"]}
+    assert len(keys) == 95
+    batch_counts: dict[str, int] = {}
+    for row in doc["rows"]:
+        sb = row["source_batch"]
+        batch_counts[sb] = batch_counts.get(sb, 0) + 1
+        if row["status"] == "not_run":
+            assert row["cold_s"] is None
+            assert row["tm_score"] is None
+    assert batch_counts == {"s5_d8064ee": 35, "9real_v2_s1": 39, "not_run": 21}
     # Memory counters remain strictly separated between AF3 (XLA) and PyTorch runtimes.
     for row in doc["rows"]:
         if row["model"] == "af3":
@@ -36,20 +46,21 @@ def test_plot_official_baselines_writes_five_png_and_header_free_pdf(tmp_path, c
         "openfold3",
         "bioir_openfold3",
         "0.9914",
+        "0.9879",
         "17.98",
         "44.26",
         "53.31",
         "30.78",
         "51.96",
         "28.89",
-        "264.7",
-        "816.2",
+        "265.0",
+        "818.5",
         "350.1",
         "98.1",
-        "303.2",
-        "65.5",
+        "302.9",
+        "67.6",
         "3.57x",
-        "4.63x",
+        "4.48x",
     ):
         assert expected in stdout
 
@@ -73,12 +84,12 @@ def test_plot_official_baselines_computes_ratios_and_brackets_from_data(tmp_path
         doc["ceilings"][key]["smallest_oom_tokens"] = oom_tok
         doc["ceilings"][key]["bracket"] = f"[{fit_tok}, {oom_tok})"
 
-    by = {(r["target"], r["model"]): r for r in doc["rows"]}
-    by[("2k_30gd", "boltz2")]["cold_s"] = 490.34
-    by[("2k_30gd", "bioir_boltz2")]["cold_s"] = 100.0
-    by[("2k_30gd", "openfold3")]["cold_s"] = 550.0
-    by[("2k_30gd", "bioir_openfold3")]["cold_s"] = 100.0
-    by[("4k_10fd", "bioir_boltz2")]["cold_s"] = 400.0
+    by = {(r["target"], r["model"], str(r["precision"]), int(r["seed"])): r for r in doc["rows"]}
+    by[("2k_30gd", "boltz2", "bf16-mixed", 1)]["cold_s"] = 490.34
+    by[("2k_30gd", "bioir_boltz2", "bf16-mixed", 1)]["cold_s"] = 100.0
+    by[("2k_30gd", "openfold3", "32-true", 1)]["cold_s"] = 550.0
+    by[("2k_30gd", "bioir_openfold3", "bf16-mixed", 1)]["cold_s"] = 100.0
+    by[("4k_10fd", "bioir_boltz2", "bf16-mixed", 1)]["cold_s"] = 400.0
 
     perturbed_json = tmp_path / "perturbed.json"
     perturbed_json.write_text(json.dumps(doc), encoding="utf-8")
@@ -110,7 +121,7 @@ def test_plot_official_baselines_computes_ratios_and_brackets_from_data(tmp_path
     assert "[3,802, 8,256)" not in ceiling_texts
 
     time_texts = "\n".join(captured_texts["fig-official-baselines-time"])
-    assert "2.08x to 4.00x across fitting models" in time_texts
+    assert "2.17x to 4.00x across fitting models" in time_texts
 
     pareto_texts = "\n".join(captured_texts["fig-official-baselines-pareto"])
     assert "4.90×" in pareto_texts
@@ -118,5 +129,5 @@ def test_plot_official_baselines_computes_ratios_and_brackets_from_data(tmp_path
     assert "5.50x (BF16 vs. 32-true)" in pareto_texts
     assert "4.90x" in pareto_texts
     assert "3.57×" not in pareto_texts
-    assert "4.63×" not in pareto_texts
+    assert "4.48×" not in pareto_texts
 
