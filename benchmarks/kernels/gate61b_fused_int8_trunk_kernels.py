@@ -248,9 +248,14 @@ def _get_triton_kernels():
         M_outer, K_len, K_pad, sxm, sxk, sxc, smm, smk, swc, swg, swn, sr0, sr1, sqc, sqm, ssk, ssc,
         C: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, HALF_K: tl.constexpr,
         FAST_VAR: tl.constexpr, USE_R64: tl.constexpr, CAST_V0_BF16: tl.constexpr,
+        DIRECT_STORE: tl.constexpr, USE_INV_SCALE: tl.constexpr, GRID_K_FIRST: tl.constexpr,
     ):
-        m = tl.program_id(0).to(tl.int64)
-        pid_k = tl.program_id(1).to(tl.int64)
+        if GRID_K_FIRST:
+            pid_k = tl.program_id(0).to(tl.int64)
+            m = tl.program_id(1).to(tl.int64)
+        else:
+            m = tl.program_id(0).to(tl.int64)
+            pid_k = tl.program_id(1).to(tl.int64)
         cc = tl.arange(0, C)
         rk64 = tl.arange(0, 64)
         k0_base = pid_k * BLOCK_K
@@ -303,18 +308,33 @@ def _get_triton_kernels():
 
             nz = amax > 0.0
             scale = tl.where(nz, tl.maximum(amax / 127.0, 1e-30), 1.0)
-            if HALF_K == 2 and CAST_V0_BF16:
-                q0 = tl.where(nz[None, :], _round_even(v0_mid.to(tl.float32) / scale[None, :], 127.0), 0.0).to(tl.int8)
+            v0_src = v0_mid.to(tl.float32) if (HALF_K == 2 and CAST_V0_BF16) else v0f
+            if USE_INV_SCALE:
+                inv_scale = tl.where(nz, 1.0 / scale, 0.0)
+                q0 = tl.where(nz[None, :], _round_even(v0_src * inv_scale[None, :], 127.0), 0.0).to(tl.int8)
             else:
-                q0 = tl.where(nz[None, :], _round_even(v0f / scale[None, :], 127.0), 0.0).to(tl.int8)
-            q0_ptr = Q + nn[:, None].to(tl.int64) * sqc + m * sqm + (k0_base + rk64)[None, :].to(tl.int64)
-            tl.store(q0_ptr, tl.trans(q0))
+                q0 = tl.where(nz[None, :], _round_even(v0_src / scale[None, :], 127.0), 0.0).to(tl.int8)
+            if DIRECT_STORE:
+                q0_ptr = Q + nn[None, :].to(tl.int64) * sqc + m * sqm + (k0_base + rk64)[:, None].to(tl.int64)
+                tl.store(q0_ptr, q0)
+            else:
+                q0_ptr = Q + nn[:, None].to(tl.int64) * sqc + m * sqm + (k0_base + rk64)[None, :].to(tl.int64)
+                tl.store(q0_ptr, tl.trans(q0))
             if HALF_K == 2:
-                q1 = tl.where(nz[None, :], _round_even(v1f / scale[None, :], 127.0), 0.0).to(tl.int8)
-                q1_ptr = (
-                    Q + nn[:, None].to(tl.int64) * sqc + m * sqm + (k0_base + 64 + rk64)[None, :].to(tl.int64)
-                )
-                tl.store(q1_ptr, tl.trans(q1))
+                if USE_INV_SCALE:
+                    q1 = tl.where(nz[None, :], _round_even(v1f * inv_scale[None, :], 127.0), 0.0).to(tl.int8)
+                else:
+                    q1 = tl.where(nz[None, :], _round_even(v1f / scale[None, :], 127.0), 0.0).to(tl.int8)
+                if DIRECT_STORE:
+                    q1_ptr = (
+                        Q + nn[None, :].to(tl.int64) * sqc + m * sqm + (k0_base + 64 + rk64)[:, None].to(tl.int64)
+                    )
+                    tl.store(q1_ptr, q1)
+                else:
+                    q1_ptr = (
+                        Q + nn[:, None].to(tl.int64) * sqc + m * sqm + (k0_base + 64 + rk64)[None, :].to(tl.int64)
+                    )
+                    tl.store(q1_ptr, tl.trans(q1))
             s_ptr = S + pid_k * ssk + nn.to(tl.int64) * ssc + m
             tl.store(s_ptr, scale)
 
@@ -490,7 +510,8 @@ def _get_triton_kernels():
         amax = tl.max(tl.abs(vals), axis=1)
         nz = amax > 0.0
         scale = tl.where(nz, tl.maximum(amax / 127.0, 1e-30), 1.0)
-        q = tl.where(nz[:, None], _round_even(vals / scale[:, None], 127.0), 0.0).to(tl.int8)
+        inv_scale = tl.where(nz, 1.0 / scale, 0.0)
+        q = tl.where(nz[:, None], _round_even(vals * inv_scale[:, None], 127.0), 0.0).to(tl.int8)
         row_base = b * H * T + h * T + offs_t.to(tl.int64)
         tl.store(Q + row_base[:, None] * D + offs_d[None, :].to(tl.int64), q, mask=t_ok[:, None])
         tl.store(S + row_base, scale * post_scale, mask=t_ok)
@@ -685,6 +706,23 @@ DEFAULT_INT8_TILES: dict[int, dict[str, int]] = {
 }
 
 
+def select_int8_tile(block_k: int, m: int, n: int, k: int) -> dict[str, int]:
+    """Select orientation- and K-length-aware INT8 contraction tile (A10 6 MB L2 + M/N swap)."""
+    if block_k == 64:
+        if m <= n:
+            return {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 1, "num_warps": 4, "num_stages": 4}
+        return {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 1, "num_warps": 4, "num_stages": 4}
+    if block_k == 128:
+        if k <= 2048:
+            return {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 2, "num_warps": 4, "num_stages": 4}
+        return {"block_m": 128, "block_n": 128, "block_k": 128, "sub_steps": 1, "num_warps": 8, "num_stages": 3}
+    if block_k == 256:
+        if m <= n:
+            return {"block_m": 128, "block_n": 64, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}
+        return {"block_m": 64, "block_n": 128, "block_k": 64, "sub_steps": 4, "num_warps": 4, "num_stages": 4}
+    raise ValueError(f"unsupported INT8 contraction block_k={block_k}")
+
+
 def gpu_project_r64_int8(
     rows: torch.Tensor,
     mask_rows: torch.Tensor,
@@ -703,6 +741,9 @@ def gpu_project_r64_int8(
     num_warps: int | None = None,
     num_stages: int | None = None,
     cast_v0_bf16: bool | None = None,
+    direct_store: bool = True,
+    use_inv_scale: bool = True,
+    grid_k_first: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Stage-1 TriMul GPU kernel projecting directly into ``(Q [C, M, K_pad] int8, S [NK, C, M] f32)``."""
     if block_k not in (64, 128):
@@ -735,13 +776,15 @@ def gpu_project_r64_int8(
     cast_bf16 = (block_k == 128) if cast_v0_bf16 is None else bool(cast_v0_bf16)
     ln_sc = ln_scale.float().contiguous()
     ln_of = ln_offset.float().contiguous()
-    grid = (m_outer, nk)
+    gkf = outgoing if grid_k_first is None else bool(grid_k_first)
+    grid = (nk, m_outer) if gkf else (m_outer, nk)
     kernels["project_r64_int8"][grid](
         rows, ln_sc, ln_of, glu, mask_rows, r64, q_out, s_out,
         m_outer, k_len, k_pad, sxm, sxk, sxc, smm, smk, *glu.stride(), sr0, sr1,
         q_out.stride(0), q_out.stride(1), s_out.stride(0), s_out.stride(1),
         C=c, BLOCK_N=bn, BLOCK_K=block_k, HALF_K=block_k // 64,
         FAST_VAR=fast_variance, USE_R64=use_r64, CAST_V0_BF16=cast_bf16,
+        DIRECT_STORE=direct_store, USE_INV_SCALE=use_inv_scale, GRID_K_FIRST=gkf,
         num_warps=warps, num_stages=stages_k,
     )
     return q_out, s_out
@@ -761,7 +804,7 @@ def gpu_contract_int8(
     z, m, k_a = aq.shape
     n = bq.shape[1]
     nk = a_s.shape[0]
-    cfg = DEFAULT_INT8_TILES[block_k] if tile is None else tile
+    cfg = select_int8_tile(block_k, m, n, k_a) if tile is None else tile
     sub_steps = int(cfg.get("sub_steps", 1))
     if sub_steps < 1 or (sub_steps & (sub_steps - 1)) != 0:
         raise ValueError(f"sub_steps must be a positive power of 2, got {sub_steps}")
@@ -1501,12 +1544,34 @@ def run_l4_benchmarks(device: torch.device, *, repeats: int = 25, warmup: int = 
         op_reps = 11 if n_len == 2048 else 5
         s1_dir: dict[str, Any] = {}
         variants = (
-            ("bk64_r64", dict(block_k=64, use_r64=True, block_n=32, num_warps=4, num_stages=2, cast_v0_bf16=False)),
-            ("bk64_nor64", dict(block_k=64, use_r64=False, block_n=32, num_warps=4, num_stages=2, cast_v0_bf16=False)),
-            ("bk128_orig", dict(block_k=128, use_r64=True, block_n=32, num_warps=8, num_stages=2, cast_v0_bf16=False)),
-            ("bk128_bn32_w4_s1_bf16", dict(block_k=128, use_r64=True, block_n=32, num_warps=4, num_stages=1, cast_v0_bf16=True)),
-            ("bk128_bn16_w4_s1_bf16", dict(block_k=128, use_r64=True, block_n=16, num_warps=4, num_stages=1, cast_v0_bf16=True)),
-            ("bk128_bn16_w8_s1_bf16", dict(block_k=128, use_r64=True, block_n=16, num_warps=8, num_stages=1, cast_v0_bf16=True)),
+            ("bk64_r64_orig", dict(
+                block_k=64, use_r64=True, block_n=32, num_warps=4, num_stages=2, cast_v0_bf16=False,
+                direct_store=False, use_inv_scale=False, grid_k_first=False,
+            )),
+            ("bk64_r64_fast", dict(
+                block_k=64, use_r64=True, block_n=32, num_warps=4, num_stages=2, cast_v0_bf16=False,
+                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            )),
+            ("bk64_r64_bn64_fast", dict(
+                block_k=64, use_r64=True, block_n=64, num_warps=4, num_stages=2, cast_v0_bf16=False,
+                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            )),
+            ("bk128_bn16_w4_orig", dict(
+                block_k=128, use_r64=True, block_n=16, num_warps=4, num_stages=1, cast_v0_bf16=True,
+                direct_store=False, use_inv_scale=False, grid_k_first=False,
+            )),
+            ("bk128_bn16_w4_fast", dict(
+                block_k=128, use_r64=True, block_n=16, num_warps=4, num_stages=1, cast_v0_bf16=True,
+                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            )),
+            ("bk128_bn16_w4_s2_fast", dict(
+                block_k=128, use_r64=True, block_n=16, num_warps=4, num_stages=2, cast_v0_bf16=True,
+                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            )),
+            ("bk128_bn32_w4_fast", dict(
+                block_k=128, use_r64=True, block_n=32, num_warps=4, num_stages=1, cast_v0_bf16=True,
+                direct_store=True, use_inv_scale=True, grid_k_first=None,
+            )),
         )
         for outgoing in (True, False):
             d_key = "outgoing" if outgoing else "incoming"
@@ -1888,7 +1953,7 @@ def _run_dry(device: torch.device, seed: int) -> dict[str, Any]:
     rec = unpack_i4split_to_int8(hi, lo)
     w_rot = fold_triattn_r32_weights(w_ta)
     return {
-        "gate": "gate61d_l4",
+        "gate": "gate61e_l4",
         "mode": "dry",
         "commit": _git_head(),
         "hostname": socket.gethostname(),
@@ -1918,7 +1983,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = _run_dry(device, seed=args.seed)
     else:
         payload = {
-            "gate": "gate61d_l4",
+            "gate": "gate61e_l4",
             "mode": "real",
             "commit": _git_head(),
             "hostname": socket.gethostname(),

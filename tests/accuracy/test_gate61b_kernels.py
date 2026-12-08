@@ -173,3 +173,41 @@ def test_l3_worker_cmd_parses_cleanly(tmp_path: Path):
     assert parsed.worker is True
     assert parsed.out == tmp_path
     assert parsed.worker_arm == "trunk_r64_i8_64_triattn_qk_i8_r32"
+
+
+def test_select_int8_tile_orientation_and_length_dispatch():
+    t64_out = gate61b_l4.select_int8_tile(64, 256, 4096, 4096)
+    t64_in = gate61b_l4.select_int8_tile(64, 4096, 256, 4096)
+    assert (t64_out["block_m"], t64_out["block_n"], t64_out["num_warps"]) == (128, 64, 4)
+    assert (t64_in["block_m"], t64_in["block_n"], t64_in["num_warps"]) == (64, 128, 4)
+
+    t128_2k = gate61b_l4.select_int8_tile(128, 256, 2048, 2048)
+    t128_4k = gate61b_l4.select_int8_tile(128, 256, 4096, 4096)
+    assert (t128_2k["block_m"], t128_2k["block_n"], t128_2k["block_k"], t128_2k["sub_steps"], t128_2k["num_warps"]) == (
+        64, 128, 64, 2, 4
+    )
+    assert (t128_4k["block_m"], t128_4k["block_n"], t128_4k["block_k"], t128_4k["sub_steps"], t128_4k["num_warps"]) == (
+        128, 128, 128, 1, 8
+    )
+
+    t256_out = gate61b_l4.select_int8_tile(256, 256, 4096, 4096)
+    t256_in = gate61b_l4.select_int8_tile(256, 4096, 256, 4096)
+    assert (t256_out["block_m"], t256_out["block_n"], t256_out["sub_steps"], t256_out["num_warps"]) == (128, 64, 4, 4)
+    assert (t256_in["block_m"], t256_in["block_n"], t256_in["sub_steps"], t256_in["num_warps"]) == (64, 128, 4, 4)
+
+    for scale_k, m, n, k in (
+        (64, 256, 2048, 2048),
+        (64, 4096, 256, 4096),
+        (128, 256, 2048, 2048),
+        (128, 256, 4096, 4096),
+        (256, 256, 4096, 4096),
+        (256, 4096, 256, 4096),
+    ):
+        cfg = gate61b_l4.select_int8_tile(scale_k, m, n, k)
+        assert cfg["block_m"] * cfg["block_n"] <= 128 * 128
+        assert cfg["block_k"] * cfg["sub_steps"] == scale_k
+        smem_est = (cfg["block_m"] + cfg["block_n"]) * cfg["block_k"] * cfg["num_stages"]
+        assert smem_est <= 101_376
+
+    with pytest.raises(ValueError, match="block_k"):
+        gate61b_l4.select_int8_tile(32, 256, 2048, 2048)
