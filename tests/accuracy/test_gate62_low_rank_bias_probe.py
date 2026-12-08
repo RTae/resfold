@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from benchmarks.accuracy import gate62_low_rank_bias_probe as g62
+from src.models.boltz2 import model as boltz2_model
 
 
 def test_split_local_band_exact_identity() -> None:
@@ -141,3 +142,10 @@ def test_dry_cli_roundtrip_and_schema(tmp_path: Path) -> None:
         assert dry_m[sec]["spectrum_by_band"]
         assert dry_m[sec]["factor_quant_summary"]
         assert dry_m[sec]["residual_closure_summary"]
+
+
+def test_boltz2_probe_offload_parses_valid_residency() -> None:
+    offload = g62._boltz2_probe_offload()
+    residency = boltz2_model.residency_from_offload(offload)
+    assert residency.pinned("pair", "diffusion")
+    assert residency.pinned("pair", "confidence")

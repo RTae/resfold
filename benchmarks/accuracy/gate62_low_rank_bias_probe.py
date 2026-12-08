@@ -71,7 +71,9 @@ from src.models.af3.model import PrecisionPolicy as AF3PrecisionPolicy  # noqa: 
 from src.models.boltz2 import atom_attention as boltz2_atom_attn  # noqa: E402
 from src.models.boltz2 import diffusion as boltz2_dm  # noqa: E402
 from src.models.boltz2 import model as boltz2_model  # noqa: E402
+from src.models.boltz2.offload_rules import RULES as BOLTZ2_RULES  # noqa: E402
 from src.ops.weights import TriangleAttentionWeights  # noqa: E402
+from src.runtime.legacy.offload_list import parse as parse_offload  # noqa: E402
 from src.runtime.memory import close_pair  # noqa: E402
 from src.runtime.policy import FastPolicy  # noqa: E402
 from src.stacks import gpu  # noqa: E402
@@ -85,6 +87,11 @@ DEFAULT_RESIDUAL_PCTS = (0.01, 0.02, 0.05, 0.10)
 
 class _StopAfterDiffusion(Exception):
     """Raised cleanly after sampling the target diffusion token-transformer layers."""
+
+
+def _boltz2_probe_offload():
+    """Build a validated Boltz-2 offload object keeping trunk pair off GPU during diffusion."""
+    return parse_offload("pair:diffusion+confidence", BOLTZ2_RULES, mode="recompute")
 
 
 # ------------------------------------------------------------------ Math, Band Peeling & Quantizers
@@ -957,7 +964,7 @@ def run_model_probe(
             boltz2_model.fold(
                 params, batch, recycling_steps=0, sampling_steps=1, samples=1, msa_indices=None,
                 draws=draws, mode="recompute", precision=b2_prec, config=config,
-                offload=boltz2_model.Offload("pair:diffusion+confidence"),
+                offload=_boltz2_probe_offload(),
             )
 
     elapsed_s = round(time.perf_counter() - t0, 2)
