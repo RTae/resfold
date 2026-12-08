@@ -630,7 +630,7 @@ def _get_triton_kernels():
 
     @triton.jit
     def _flash_step_i8_qk(
-        q, sq, m_i, l_i, acc, bias_l2, K_I8, SK, V, MASK, b, h, offs_k, offs_d, k_valid,
+        q, sq, m_i, l_i, acc, bias, K_I8, SK, V, MASK, b, h, offs_k, offs_d, k_valid,
         skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
         HAS_MASK: tl.constexpr, ADDITIVE: tl.constexpr, EVEN_K: tl.constexpr,
     ):
@@ -638,7 +638,7 @@ def _get_triton_kernels():
                     mask=k_valid[:, None], other=0)
         sk = tl.load(SK + b * sskb + h * sskh + offs_k * sskt, mask=k_valid, other=0.0)
         s = tl.dot(q, tl.trans(k), out_dtype=tl.int32).to(tl.float32) * (sq[:, None] * sk[None, :])
-        s += bias_l2
+        s += bias.to(tl.float32) * log2_e_c
         if HAS_MASK:
             keep = tl.load(MASK + b * smb + offs_k * smk, mask=k_valid, other=0) != 0
             if ADDITIVE:
@@ -724,28 +724,28 @@ def _get_triton_kernels():
         for start in range(0, TK, BLOCK_K):
             offs_k = (start + tl.arange(0, BLOCK_K)).to(tl.int64)
             k_valid = (offs_k < TK) | EVEN_K
-            bias_l2 = tl.load(BIAS + b0 * sbb + h * sbh + offs_q[:, None] * sbq + offs_k[None, :] * sbk,
-                              mask=q_valid[:, None] & k_valid[None, :], other=0.0).to(tl.float32) * log2_e_c
+            bias = tl.load(BIAS + b0 * sbb + h * sbh + offs_q[:, None] * sbq + offs_k[None, :] * sbk,
+                           mask=q_valid[:, None] & k_valid[None, :], other=0.0)
             m0, l0, acc0 = _flash_step_i8_qk(
-                q0, sq0, m0, l0, acc0, bias_l2, K_I8, SK, V, MASK, b0, h, offs_k, offs_d, k_valid,
+                q0, sq0, m0, l0, acc0, bias, K_I8, SK, V, MASK, b0, h, offs_k, offs_d, k_valid,
                 skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
                 HAS_MASK, ADDITIVE, EVEN_K,
             )
             if R >= 2:
                 m1, l1, acc1 = _flash_step_i8_qk(
-                    q1, sq1, m1, l1, acc1, bias_l2, K_I8, SK, V, MASK, b1, h, offs_k, offs_d, k_valid,
+                    q1, sq1, m1, l1, acc1, bias, K_I8, SK, V, MASK, b1, h, offs_k, offs_d, k_valid,
                     skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
                     HAS_MASK, ADDITIVE, EVEN_K,
                 )
             if R >= 3:
                 m2, l2, acc2 = _flash_step_i8_qk(
-                    q2, sq2, m2, l2, acc2, bias_l2, K_I8, SK, V, MASK, b2, h, offs_k, offs_d, k_valid,
+                    q2, sq2, m2, l2, acc2, bias, K_I8, SK, V, MASK, b2, h, offs_k, offs_d, k_valid,
                     skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
                     HAS_MASK, ADDITIVE, EVEN_K,
                 )
             if R >= 4:
                 m3, l3, acc3 = _flash_step_i8_qk(
-                    q3, sq3, m3, l3, acc3, bias_l2, K_I8, SK, V, MASK, b3, h, offs_k, offs_d, k_valid,
+                    q3, sq3, m3, l3, acc3, bias, K_I8, SK, V, MASK, b3, h, offs_k, offs_d, k_valid,
                     skb, skh, skt, skd, sskb, sskh, sskt, svb, svh, svt, svd, smb, smk,
                     HAS_MASK, ADDITIVE, EVEN_K,
                 )
@@ -1862,15 +1862,19 @@ def _run_cuda_prechecks(device: torch.device, seed: int) -> dict[str, Any]:
                     "rel_l2_vs_bf16_op": rel_ta, "max_abs_vs_bf16_op": mx_ta, "max_abs_vs_r1": diff_r1,
                 })
             if conv_name == "af3":
-                assert r1_ta is not None
                 for bq, bk, nw, ns in ((64, 128, 4, 2), (128, 64, 4, 2)):
+                    tile_r1 = r32_int8_qk_triangle_attention(
+                        act_ta.clone(), mask_ta, w_ta, transpose=transpose, band_rows=64, backend="triton",
+                        fast_variance=fv, key_mask_swapped=kms, bias_from_untransposed=bfu, mask_mode=mm,
+                        rows=1, block_q=bq, block_k=bk, num_warps=nw, num_stages=ns,
+                    )
                     tile_ta = r32_int8_qk_triangle_attention(
                         act_ta.clone(), mask_ta, w_ta, transpose=transpose, band_rows=64, backend="triton",
                         fast_variance=fv, key_mask_swapped=kms, bias_from_untransposed=bfu, mask_mode=mm,
                         rows=2, block_q=bq, block_k=bk, num_warps=nw, num_stages=ns,
                     )
                     rel_t, mx_t = _rel_l2_and_max(tile_ta, ref_ta)
-                    diff_tr1 = float((tile_ta - r1_ta).abs().max().item())
+                    diff_tr1 = float((tile_ta - tile_r1).abs().max().item())
                     if rel_t > 0.02 or diff_tr1 > 1e-3:
                         raise AssertionError(
                             f"TriAttn tile ({bq},{bk}) mismatch {conv_name} tr={transpose}: rel={rel_t} diff_r1={diff_tr1}"
