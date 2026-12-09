@@ -40,6 +40,12 @@ To render the five audited official baseline figures (`ceilings`, `memory`, `tim
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_official_baselines.py --data benchmarks/result-data/official_baselines_pro6000.json --out-dir OUT_DIR
 ```
 
+To render the five unified ResFold RTX PRO 6000 four-metric figures (`memory`, `time`, `comm`, `accuracy-internal`, `accuracy-external`) from committed [resfold_pro6000.json](../result-data/resfold_pro6000.json) and [official_baselines_pro6000.json](../result-data/official_baselines_pro6000.json) using [plot_resfold_pro6000.py](plot_resfold_pro6000.py):
+
+```bash
+MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_resfold_pro6000.py --data benchmarks/result-data/resfold_pro6000.json --official-data benchmarks/result-data/official_baselines_pro6000.json --out-dir OUT_DIR
+```
+
 To plot 2D pair-table and diffusion outlier maps with [plot_pair_zl_outlier.py](plot_pair_zl_outlier.py), pass explicit JSON inputs and `--option-a` or `--option-b`:
 
 ```bash

@@ -45,24 +45,36 @@ def test_plot_official_baselines_writes_five_png_and_header_free_pdf(tmp_path, c
         "bioir_boltz2",
         "openfold3",
         "bioir_openfold3",
+        "n=5/5",
         "0.9914",
-        "0.9879",
+        "0.8185",
+        "0.6912",
+        "0.6928",
+        "0.7741",
+        "0.6927",
+        "0.7065",
+        "0.7897",
         "17.98",
         "44.26",
         "53.31",
         "30.78",
         "51.96",
         "28.89",
-        "265.0",
-        "818.5",
-        "350.0",
-        "97.9",
-        "302.9",
-        "67.6",
-        "3.58x",
-        "4.48x",
+        "264.6",
+        "817.0",
+        "344.2",
+        "95.8",
+        "306.4",
+        "297.1",
+        "65.6",
+        "217.1",
+        "bond=168",
+        "bond=802",
+        "bond=403",
+        "3.59x",
+        "4.53x",
     ):
-        assert expected in stdout
+        assert expected in stdout, f"missing {expected!r} in stdout:\n{stdout}"
 
     pdftotext = shutil.which("pdftotext")
     for stem in pb.STEMS:
@@ -84,12 +96,21 @@ def test_plot_official_baselines_computes_ratios_and_brackets_from_data(tmp_path
         doc["ceilings"][key]["smallest_oom_tokens"] = oom_tok
         doc["ceilings"][key]["bracket"] = f"[{fit_tok}, {oom_tok})"
 
-    by = {(r["target"], r["model"], str(r["precision"]), int(r["seed"])): r for r in doc["rows"]}
-    by[("2k_30gd", "boltz2", "bf16-mixed", 1)]["cold_s"] = 490.34
-    by[("2k_30gd", "bioir_boltz2", "bf16-mixed", 1)]["cold_s"] = 100.0
-    by[("2k_30gd", "openfold3", "32-true", 1)]["cold_s"] = 550.0
-    by[("2k_30gd", "bioir_openfold3", "bf16-mixed", 1)]["cold_s"] = 100.0
-    by[("4k_10fd", "bioir_boltz2", "bf16-mixed", 1)]["cold_s"] = 400.0
+    # Perturb all 5 seeds so n=5 medians genuinely move.
+    for row in doc["rows"]:
+        key = (row["target"], row["model"], str(row["precision"]))
+        if key == ("2k_30gd", "boltz2", "bf16-mixed"):
+            row["cold_s"] = 490.0
+        elif key == ("2k_30gd", "bioir_boltz2", "bf16-mixed"):
+            row["cold_s"] = 100.0
+            row["bond_outliers_top"] = 333
+        elif key == ("2k_30gd", "openfold3", "32-true"):
+            row["cold_s"] = 550.0
+        elif key == ("2k_30gd", "bioir_openfold3", "bf16-mixed"):
+            row["cold_s"] = 100.0
+        elif key == ("4k_10fd", "bioir_boltz2", "bf16-mixed"):
+            row["cold_s"] = 400.0
+            row["bond_outliers_top"] = 999
 
     perturbed_json = tmp_path / "perturbed.json"
     perturbed_json.write_text(json.dumps(doc), encoding="utf-8")
@@ -113,6 +134,7 @@ def test_plot_official_baselines_computes_ratios_and_brackets_from_data(tmp_path
     stdout = capsys.readouterr().out
     assert "4.90x" in stdout
     assert "5.50x" in stdout
+    assert "bond=333" in stdout
 
     ceiling_texts = "\n".join(captured_texts["fig-official-baselines-ceilings"])
     assert "[2,500, 4,500)" in ceiling_texts
@@ -123,11 +145,14 @@ def test_plot_official_baselines_computes_ratios_and_brackets_from_data(tmp_path
     time_texts = "\n".join(captured_texts["fig-official-baselines-time"])
     assert "2.17x to 4.00x across fitting models" in time_texts
 
+    acc_texts = "\n".join(captured_texts["fig-official-baselines-accuracy"])
+    assert "333" in acc_texts
+    assert "50 to 999 CCP4 bond outliers" in acc_texts
+
     pareto_texts = "\n".join(captured_texts["fig-official-baselines-pareto"])
     assert "4.90×" in pareto_texts
     assert "5.50× (BF16/FP32)" in pareto_texts
     assert "5.50x (BF16 vs. 32-true)" in pareto_texts
     assert "4.90x" in pareto_texts
-    assert "3.58×" not in pareto_texts
-    assert "4.48×" not in pareto_texts
-
+    assert "3.59×" not in pareto_texts
+    assert "4.53×" not in pareto_texts

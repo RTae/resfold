@@ -1,8 +1,9 @@
 """Plot audited 5-model official baselines on fuse3 RTX PRO 6000 (9 real assemblies).
 
-Reads ``benchmarks/result-data/official_baselines_pro6000.json`` and writes
-five focused ``figures4papers`` PNG (300 dpi with header and footnotes) and
-header-free PDF figures using ``figstyle.py``:
+Reads ``benchmarks/result-data/official_baselines_pro6000.json`` (5 seeds on
+``2k_30gd`` and ``4k_10fd``, plus ``8k_8vb4`` to ``32k_9e7z`` stop-after-OOM
+ceilings) and writes five focused ``figures4papers`` PNG (300 dpi with header
+and footnotes) and header-free PDF figures using ``figstyle.py``:
 
 - ``fig-official-baselines-ceilings``
 - ``fig-official-baselines-memory``
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import sys
 from pathlib import Path
 from typing import Any
@@ -40,18 +42,19 @@ STEMS: tuple[str, ...] = (
 TITLES: dict[str, str] = {
     "fig-official-baselines-ceilings": "Official five-model length ceiling map (2k to 32k)",
     "fig-official-baselines-memory": "Official five-model peak GPU memory",
-    "fig-official-baselines-time": "Official five-model cold end-to-end time",
-    "fig-official-baselines-accuracy": "Official five-model fold accuracy (global vs. local)",
-    "fig-official-baselines-pareto": "Official baselines: runtime vs. fold accuracy",
+    "fig-official-baselines-time": "Official five-model cold end-to-end time (n=5)",
+    "fig-official-baselines-accuracy": "Official five-model fold accuracy and covalent geometry (n=5)",
+    "fig-official-baselines-pareto": "Official baselines: runtime vs. fold accuracy (n=5)",
 }
 
+# Fixed baseline colors from figstyle.PROGRAM / PALETTE (distinct from ResFold blues/greens).
 MODELS: tuple[dict[str, Any], ...] = (
     {
         "key": "af3",
         "precision": "official",
         "label": "Official AF3 (BF16, 10 rec.)",
         "short": "Official AF3\n(BF16, 10 rec.)",
-        "color": fs.PALETTE["red_strong"],
+        "color": fs.PROGRAM["official AF3"],
         "is_xla": True,
     },
     {
@@ -59,7 +62,7 @@ MODELS: tuple[dict[str, Any], ...] = (
         "precision": "bf16-mixed",
         "label": "Native Boltz-2 (bf16-mixed)",
         "short": "Native Boltz-2\n(bf16-mixed)",
-        "color": fs.PALETTE["blue_main"],
+        "color": fs.PROGRAM["native Boltz-2"],
         "is_xla": False,
     },
     {
@@ -67,7 +70,7 @@ MODELS: tuple[dict[str, Any], ...] = (
         "precision": "bf16-mixed",
         "label": "BioIR Boltz-2 (bf16-mixed)",
         "short": "BioIR Boltz-2\n(bf16-mixed)",
-        "color": fs.PALETTE["blue_secondary"],
+        "color": fs.PROGRAM["BioIR Boltz-2"],
         "is_xla": False,
     },
     {
@@ -75,7 +78,7 @@ MODELS: tuple[dict[str, Any], ...] = (
         "precision": "32-true",
         "label": "Native OpenFold3 (32-true)",
         "short": "Native OpenFold3\n(32-true)",
-        "color": fs.PALETTE["green_4"],
+        "color": fs.PROGRAM["native OpenFold3"],
         "is_xla": False,
     },
     {
@@ -83,7 +86,7 @@ MODELS: tuple[dict[str, Any], ...] = (
         "precision": "bf16-mixed",
         "label": "BioIR OpenFold3 (bf16-mixed)",
         "short": "BioIR OpenFold3\n(bf16-mixed)",
-        "color": fs.PALETTE["teal"],
+        "color": fs.PALETTE["violet"],
         "is_xla": False,
     },
 )
@@ -95,21 +98,76 @@ def load_data(path: Path = DEFAULT_DATA) -> dict[str, Any]:
         return json.load(fh)
 
 
-def _index_rows(doc: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+def _stats(vals: list[float]) -> dict[str, float] | None:
+    if not vals:
+        return None
+    return {
+        "n": float(len(vals)),
+        "median": float(statistics.median(vals)),
+        "min": float(min(vals)),
+        "max": float(max(vals)),
+    }
+
+
+def _aggregate_groups(doc: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Aggregate all seeds per ``(target, model)`` directly from ``doc['rows']``."""
     expected_precision = {spec["key"]: spec["precision"] for spec in MODELS}
-    indexed: dict[tuple[str, str], dict[str, Any]] = {}
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    seen_seeds: dict[tuple[str, str], set[int]] = {}
     for row in doc["rows"]:
-        if int(row.get("seed", 1)) != 1:
-            continue
         model_key = str(row["model"])
         exp_prec = expected_precision.get(model_key)
         if exp_prec is None or str(row.get("precision")) != exp_prec:
             continue
         key = (str(row["target"]), model_key)
-        if key in indexed:
-            raise ValueError(f"Duplicate seed=1 baseline row for {key}")
-        indexed[key] = row
-    return indexed
+        seed = int(row.get("seed", 1))
+        if seed in seen_seeds.setdefault(key, set()):
+            raise ValueError(f"Duplicate baseline row for {(key[0], key[1], seed)}")
+        seen_seeds[key].add(seed)
+        grouped.setdefault(key, []).append(row)
+
+    agg: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, rows in grouped.items():
+        rows_sorted = sorted(rows, key=lambda r: int(r.get("seed", 1)))
+        fit_rows = [r for r in rows_sorted if r.get("status") == "fit"]
+        oom_rows = [r for r in rows_sorted if r.get("status") == "oom"]
+        if fit_rows:
+            status = "fit"
+            mem_rows = fit_rows
+        elif oom_rows:
+            status = "oom"
+            mem_rows = oom_rows
+        else:
+            status = str(rows_sorted[0].get("status", "skipped"))
+            mem_rows = []
+
+        agg[key] = {
+            "target": key[0],
+            "model": key[1],
+            "tokens": int(rows_sorted[0]["tokens"]),
+            "status": status,
+            "n_total": len(rows_sorted),
+            "n_fit": len(fit_rows),
+            "n_oom": len(oom_rows),
+            "cold_s": _stats([float(r["cold_s"]) for r in fit_rows if r.get("cold_s") is not None]),
+            "tm_score": _stats([float(r["tm_score"]) for r in fit_rows if r.get("tm_score") is not None]),
+            "lddt": _stats([float(r["lddt"]) for r in fit_rows if r.get("lddt") is not None]),
+            "rmsd": _stats([float(r["rmsd"]) for r in fit_rows if r.get("rmsd") is not None]),
+            "clashes_top": _stats([float(r["clashes_top"]) for r in fit_rows if r.get("clashes_top") is not None]),
+            "bond_outliers_top": _stats(
+                [float(r["bond_outliers_top"]) for r in fit_rows if r.get("bond_outliers_top") is not None]
+            ),
+            "peak_allocated_gib": _stats(
+                [float(r["peak_allocated_gib"]) for r in mem_rows if r.get("peak_allocated_gib") is not None]
+            ),
+            "peak_reserved_gib": _stats(
+                [float(r["peak_reserved_gib"]) for r in mem_rows if r.get("peak_reserved_gib") is not None]
+            ),
+            "xla_peak_in_use_gib": _stats(
+                [float(r["xla_peak_in_use_gib"]) for r in mem_rows if r.get("xla_peak_in_use_gib") is not None]
+            ),
+        }
+    return agg
 
 
 def _fmt_bracket(ceil_entry: dict[str, Any]) -> str:
@@ -120,56 +178,63 @@ def _fmt_bracket(ceil_entry: dict[str, Any]) -> str:
     return str(ceil_entry["bracket"])
 
 
-def _subtitle(doc: dict[str, Any]) -> str:
+def _seed_count_2k(by_tm: dict[tuple[str, str], dict[str, Any]]) -> int:
+    counts = [by_tm[("2k_30gd", spec["key"])]["n_total"] for spec in MODELS if ("2k_30gd", spec["key"]) in by_tm]
+    return min(counts) if counts else 1
+
+
+def _subtitle(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]]) -> str:
     prov = doc["provenance"]
     hw = prov["hardware"]
     wl = prov["workload"]
     rec = wl["recycles"]
     usable_vram = float(hw["usable_vram_gib"])
-    seed = wl.get("seed", wl.get("seeds", [1])[0])
+    n_seeds = _seed_count_2k(by_tm)
     return (
         f"{hw['node']} RTX PRO 6000 ({usable_vram:.1f} GiB usable) · "
-        f"Seed {seed}, {wl['samples']}x{wl['steps']} steps, cold · "
+        f"n={n_seeds} seeds on 2k/4k, {wl['samples']}x{wl['steps']} steps, cold · "
         f"AF3 {rec['af3']} / others {rec['boltz2']} rec."
     )
 
 
+def _err_bounds(stat: dict[str, float]) -> tuple[float, float]:
+    med = stat["median"]
+    return max(0.0, med - stat["min"]), max(0.0, stat["max"] - med)
+
+
 def _print_audited_summary(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]]) -> None:
-    print("=== Official Five-Model Baselines (RTX PRO 6000, 9 Real Assemblies) ===")
+    print("=== Official Five-Model Baselines (RTX PRO 6000, 9 Real Assemblies, n=5 medians on 2k/4k) ===")
     for t_key in ("2k_30gd", "4k_10fd", "8k_8vb4"):
         for spec in MODELS:
             m_key = spec["key"]
             r = by_tm[(t_key, m_key)]
             st = r["status"]
-            mem = (
-                f"xla={r['xla_peak_in_use_gib']:.2f}GiB"
-                if r.get("xla_peak_in_use_gib") is not None
-                else (
-                    f"alloc={r['peak_allocated_gib']:.2f}/resv={r['peak_reserved_gib']:.2f}GiB"
-                    if r.get("peak_allocated_gib") is not None
-                    else "mem=n/a"
-                )
-            )
-            cold = f"{r['cold_s']:.1f}s" if r.get("cold_s") is not None else "n/a"
-            tm = f"{r['tm_score']:.4f}" if r.get("tm_score") is not None else "n/a"
-            lddt = f"{r['lddt']:.4f}" if r.get("lddt") is not None else "n/a"
-            rmsd = f"{r['rmsd']:.2f}A" if r.get("rmsd") is not None else "n/a"
+            if r["xla_peak_in_use_gib"] is not None:
+                mem = f"xla={r['xla_peak_in_use_gib']['median']:.2f}GiB"
+            elif r["peak_allocated_gib"] is not None and r["peak_reserved_gib"] is not None:
+                mem = f"alloc={r['peak_allocated_gib']['median']:.2f}/resv={r['peak_reserved_gib']['median']:.2f}GiB"
+            else:
+                mem = "mem=n/a"
+            cold = f"{r['cold_s']['median']:.1f}s" if r["cold_s"] is not None else "n/a"
+            tm = f"{r['tm_score']['median']:.4f}" if r["tm_score"] is not None else "n/a"
+            lddt = f"{r['lddt']['median']:.4f}" if r["lddt"] is not None else "n/a"
+            bond = f"{int(round(r['bond_outliers_top']['median']))}" if r["bond_outliers_top"] is not None else "n/a"
             print(
-                f"  {t_key:8s} ({r['tokens']}) {m_key:15s} status={st:4s} {mem:26s} "
-                f"cold={cold:7s} tm={tm} lddt={lddt} rmsd={rmsd}"
+                f"  {t_key:8s} ({r['tokens']}) {m_key:15s} n={r['n_fit']}/{r['n_total']} status={st:4s} "
+                f"{mem:26s} cold={cold:7s} tm={tm} lddt={lddt} bond={bond}"
             )
-    b2_2k_mem = float(by_tm[("2k_30gd", "boltz2")]["peak_allocated_gib"])
-    bb2_2k_mem = float(by_tm[("2k_30gd", "bioir_boltz2")]["peak_allocated_gib"])
-    of3_2k_mem = float(by_tm[("2k_30gd", "openfold3")]["peak_allocated_gib"])
-    bof3_2k_mem = float(by_tm[("2k_30gd", "bioir_openfold3")]["peak_allocated_gib"])
-    b2_2k = float(by_tm[("2k_30gd", "boltz2")]["cold_s"])
-    bb2_2k = float(by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"])
-    of3_2k = float(by_tm[("2k_30gd", "openfold3")]["cold_s"])
-    bof3_2k = float(by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"])
+    b2_2k_mem = by_tm[("2k_30gd", "boltz2")]["peak_allocated_gib"]["median"]
+    bb2_2k_mem = by_tm[("2k_30gd", "bioir_boltz2")]["peak_allocated_gib"]["median"]
+    of3_2k_mem = by_tm[("2k_30gd", "openfold3")]["peak_allocated_gib"]["median"]
+    bof3_2k_mem = by_tm[("2k_30gd", "bioir_openfold3")]["peak_allocated_gib"]["median"]
+    b2_2k = by_tm[("2k_30gd", "boltz2")]["cold_s"]["median"]
+    bb2_2k = by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"]["median"]
+    of3_2k = by_tm[("2k_30gd", "openfold3")]["cold_s"]["median"]
+    bof3_2k = by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"]["median"]
     print(f"  BioIR Boltz-2 2k alloc reduction vs Native Boltz-2: {(1.0 - bb2_2k_mem / b2_2k_mem) * 100:.1f}%")
     print(f"  BioIR OpenFold3 2k alloc reduction vs Native OpenFold3: {(1.0 - bof3_2k_mem / of3_2k_mem) * 100:.1f}%")
-    print(f"  BioIR Boltz-2 2k speedup vs Native Boltz-2: {b2_2k / bb2_2k:.2f}x")
-    print(f"  BioIR OpenFold3 2k speedup vs Native OpenFold3 (bf16 vs 32-true): {of3_2k / bof3_2k:.2f}x")
+    print(f"  BioIR Boltz-2 2k median speedup vs Native Boltz-2: {b2_2k / bb2_2k:.2f}x")
+    print(f"  BioIR OpenFold3 2k median speedup vs Native OpenFold3 (bf16 vs 32-true): {of3_2k / bof3_2k:.2f}x")
 
 
 def _draw_ceilings(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
@@ -179,20 +244,20 @@ def _draw_ceilings(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, A
     usable_vram = float(doc["provenance"]["hardware"]["usable_vram_gib"])
 
     fig, ax = plt.subplots(figsize=(13.6, 6.0))
-    fs.header(fig, TITLES[stem], _subtitle(doc))
+    fs.header(fig, TITLES[stem], _subtitle(doc, by_tm))
     fs.footnote(
         fig,
-        f"*AF3 reports XLA peak_bytes_in_use; PyTorch reports alloc (fit) & resv (OOM) inside {usable_vram:.2f} GiB usable VRAM.",
-        "Stop-after-OOM ceiling brackets: all 5 baselines fail by 8k_8vb4 (8,256 tokens), leaving 12k to 32k unreachable.",
+        f"*AF3 reports XLA peak_bytes_in_use; PyTorch reports median alloc (fit) & resv (OOM) inside {usable_vram:.2f} GiB VRAM.",
+        "All 5 baselines hit GPU OOM by 8k_8vb4 (8,256 tokens); native Boltz-2 and OpenFold3 OOM on 5/5 seeds at 4k_10fd.",
     )
 
     legend_handles = [
-        Patch(facecolor=fs.tint(fs.PALETTE["blue_main"], 0.25), edgecolor=fs.PALETTE["blue_main"], linewidth=1.6, label="Fit (PyTorch alloc GiB)"),
-        Patch(facecolor="white", edgecolor=fs.PALETTE["red_strong"], hatch="///", linewidth=1.6, label="Fit (AF3 XLA in-use*)"),
-        Patch(facecolor=fs.PALETTE["red_1"], edgecolor=fs.PALETTE["red_strong"], linewidth=1.6, label="GPU OOM"),
+        Patch(facecolor=fs.tint(fs.PALETTE["gray"], 0.25), edgecolor=fs.PALETTE["dark"], linewidth=1.6, label="Fit (PyTorch alloc GiB)"),
+        Patch(facecolor="white", edgecolor=fs.PROGRAM["official AF3"], hatch="///", linewidth=1.6, label="Fit (AF3 XLA in-use* GiB)"),
+        Patch(facecolor=fs.PALETTE["red_1"], edgecolor=fs.PALETTE["red_strong"], linewidth=1.6, label="GPU OOM (resv GiB)"),
         Patch(facecolor="#F2F2F2", edgecolor=fs.PALETTE["neutral"], hatch="...", linewidth=1.2, label="Skipped after OOM"),
     ]
-    fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.54, 0.875), ncol=4, frameon=False, fontsize=12.0, columnspacing=1.8)
+    fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.54, 0.875), ncol=4, frameon=False, fontsize=11.8, columnspacing=1.6)
     fig.subplots_adjust(left=0.195, right=0.985, top=0.77, bottom=0.215)
 
     n_rows = len(MODELS)
@@ -210,14 +275,14 @@ def _draw_ceilings(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, A
             if st == "fit":
                 if spec["is_xla"]:
                     ax.add_patch(Rectangle((x0, y0), cell_w, cell_h, facecolor="white", edgecolor=spec["color"], hatch="///", linewidth=1.8, zorder=2))
-                    label = f"FIT\n{float(row['xla_peak_in_use_gib']):.1f}*"
+                    label = f"FIT ({row['n_fit']}/{row['n_total']})\n{row['xla_peak_in_use_gib']['median']:.1f}* GiB"
                     ax.text(
                         c_idx,
                         y,
                         label,
                         ha="center",
                         va="center",
-                        fontsize=9.6,
+                        fontsize=8.6,
                         fontweight="bold",
                         color=spec["color"],
                         bbox={"boxstyle": "round,pad=0.10", "facecolor": "white", "edgecolor": "none", "alpha": 0.94},
@@ -225,15 +290,17 @@ def _draw_ceilings(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, A
                     )
                 else:
                     ax.add_patch(Rectangle((x0, y0), cell_w, cell_h, facecolor=fs.tint(spec["color"], 0.22), edgecolor=spec["color"], linewidth=1.8, zorder=2))
-                    label = f"FIT\n{float(row['peak_allocated_gib']):.1f} GiB"
-                    ax.text(c_idx, y, label, ha="center", va="center", fontsize=10.0, fontweight="bold", color=fs.INK, zorder=4)
+                    label = f"FIT ({row['n_fit']}/{row['n_total']})\n{row['peak_allocated_gib']['median']:.1f} GiB"
+                    ax.text(c_idx, y, label, ha="center", va="center", fontsize=8.8, fontweight="bold", color=fs.INK, zorder=4)
             elif st == "oom":
                 ax.add_patch(Rectangle((x0, y0), cell_w, cell_h, facecolor=fs.PALETTE["red_1"], edgecolor=fs.PALETTE["red_strong"], linewidth=1.8, zorder=2))
                 if spec["is_xla"]:
                     label = "OOM\nXLA pool"
+                elif row["n_total"] > 1:
+                    label = f"OOM ({row['n_oom']}/{row['n_total']})\n{row['peak_reserved_gib']['median']:.1f} GiB"
                 else:
-                    label = f"OOM\n{float(row['peak_reserved_gib']):.1f} resv"
-                ax.text(c_idx, y, label, ha="center", va="center", fontsize=9.8, fontweight="bold", color=fs.PALETTE["red_strong"], zorder=4)
+                    label = f"OOM\n{row['peak_reserved_gib']['median']:.1f} GiB"
+                ax.text(c_idx, y, label, ha="center", va="center", fontsize=8.6, fontweight="bold", color=fs.PALETTE["red_strong"], zorder=4)
             else:
                 ax.add_patch(Rectangle((x0, y0), cell_w, cell_h, facecolor="#F3F3F3", edgecolor=fs.PALETTE["neutral"], hatch="...", linewidth=1.1, zorder=2))
                 ax.text(c_idx, y, "Skip", ha="center", va="center", fontsize=10.0, color=fs.MUTED, zorder=4)
@@ -254,7 +321,7 @@ def _draw_ceilings(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, A
         tick_label.set_color(spec["color"])
         tick_label.set_fontweight("bold")
 
-    ax.set_xlim(-0.55, len(targets) + 1.35)
+    ax.set_xlim(-0.55, len(targets) + 1.45)
     ax.set_ylim(-0.55, n_rows - 0.05)
     ax.spines["left"].set_visible(False)
     ax.spines["bottom"].set_visible(False)
@@ -266,8 +333,8 @@ def _draw_memory(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
     stem = "fig-official-baselines-memory"
     usable_vram = float(doc["provenance"]["hardware"]["usable_vram_gib"])
 
-    fig, ax = plt.subplots(figsize=(11.4, 7.0))
-    fs.header(fig, TITLES[stem], _subtitle(doc))
+    fig, ax = plt.subplots(figsize=(11.6, 7.0))
+    fs.header(fig, TITLES[stem], _subtitle(doc, by_tm))
     fs.footnote(
         fig,
         "*AF3 reports XLA peak_bytes_in_use (hatched); PyTorch reports allocated (solid) & reserved (cap).",
@@ -278,7 +345,7 @@ def _draw_memory(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
     enc_handles = [
         Patch(facecolor=fs.PALETTE["neutral"], edgecolor="black", linewidth=1.3, label="PyTorch alloc (primary)"),
         Patch(facecolor="white", edgecolor="black", linewidth=1.5, label="PyTorch reserved cap"),
-        Patch(facecolor="white", edgecolor=fs.PALETTE["red_strong"], hatch="///", linewidth=1.6, label="AF3 XLA in-use*"),
+        Patch(facecolor="white", edgecolor=fs.PROGRAM["official AF3"], hatch="///", linewidth=1.6, label="AF3 XLA in-use*"),
         Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=10, label="GPU OOM"),
     ]
     fig.legend(handles=model_handles, loc="upper center", bbox_to_anchor=(0.52, 0.865), ncol=3, frameon=False, fontsize=11.4, columnspacing=1.2)
@@ -300,32 +367,32 @@ def _draw_memory(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
             st = r["status"]
             if spec["is_xla"]:
                 if st == "fit":
-                    val = float(r["xla_peak_in_use_gib"])
+                    val = r["xla_peak_in_use_gib"]["median"]
                     ax.bar(xp, val, width=bar_w, facecolor="white", edgecolor=spec["color"], hatch="///", linewidth=1.8, zorder=3)
-                    ax.text(xp, val + 1.8, f"{val:.1f}*", ha="center", va="bottom", fontsize=10.8, fontweight="bold", color=spec["color"])
+                    ax.text(xp, val + 1.8, f"{val:.1f}*", ha="center", va="bottom", fontsize=10.6, fontweight="bold", color=spec["color"])
                 elif st == "oom":
                     ax.scatter([xp], [usable_vram], marker="X", s=100, color=spec["color"], edgecolor="black", lw=0.8, zorder=5)
                     ax.text(xp, usable_vram + 2.5, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=spec["color"])
             else:
                 if st == "fit":
-                    alloc = float(r["peak_allocated_gib"])
-                    resv = float(r["peak_reserved_gib"])
+                    alloc = r["peak_allocated_gib"]["median"]
+                    resv = r["peak_reserved_gib"]["median"]
                     ax.bar(xp, resv, width=bar_w, facecolor="none", edgecolor=spec["color"], linewidth=1.6, zorder=2)
                     ax.bar(xp, alloc, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
                     txt_y = 0.5 * (alloc + resv) if resv > 75.0 else resv + 1.8
                     txt_va = "center" if resv > 75.0 else "bottom"
-                    ax.text(xp, txt_y, f"{alloc:.1f}", ha="center", va=txt_va, fontsize=10.8, color=fs.INK)
+                    ax.text(xp, txt_y, f"{alloc:.1f}", ha="center", va=txt_va, fontsize=10.6, color=fs.INK)
                 elif st == "oom":
-                    resv = float(r["peak_reserved_gib"]) if r.get("peak_reserved_gib") is not None else usable_vram
+                    resv = r["peak_reserved_gib"]["median"] if r["peak_reserved_gib"] is not None else usable_vram
                     ax.scatter([xp], [resv], marker="X", s=100, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
                     ax.text(xp, usable_vram + 2.5, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=fs.PALETTE["red_strong"])
 
-    b2_alloc = float(by_tm[("2k_30gd", "boltz2")]["peak_allocated_gib"])
-    bb2_alloc = float(by_tm[("2k_30gd", "bioir_boltz2")]["peak_allocated_gib"])
-    bb2_resv = float(by_tm[("2k_30gd", "bioir_boltz2")]["peak_reserved_gib"])
-    of3_alloc = float(by_tm[("2k_30gd", "openfold3")]["peak_allocated_gib"])
-    bof3_alloc = float(by_tm[("2k_30gd", "bioir_openfold3")]["peak_allocated_gib"])
-    bof3_resv = float(by_tm[("2k_30gd", "bioir_openfold3")]["peak_reserved_gib"])
+    b2_alloc = by_tm[("2k_30gd", "boltz2")]["peak_allocated_gib"]["median"]
+    bb2_alloc = by_tm[("2k_30gd", "bioir_boltz2")]["peak_allocated_gib"]["median"]
+    bb2_resv = by_tm[("2k_30gd", "bioir_boltz2")]["peak_reserved_gib"]["median"]
+    of3_alloc = by_tm[("2k_30gd", "openfold3")]["peak_allocated_gib"]["median"]
+    bof3_alloc = by_tm[("2k_30gd", "bioir_openfold3")]["peak_allocated_gib"]["median"]
+    bof3_resv = by_tm[("2k_30gd", "bioir_openfold3")]["peak_reserved_gib"]["median"]
 
     ax.annotate(
         f"-{(1.0 - bb2_alloc / b2_alloc) * 100:.1f}%\nalloc",
@@ -335,8 +402,8 @@ def _draw_memory(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
         va="bottom",
         fontsize=10.2,
         fontweight="bold",
-        color=fs.PALETTE["blue_secondary"],
-        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["blue_secondary"], "lw": 1.3},
+        color=fs.PROGRAM["BioIR Boltz-2"],
+        arrowprops={"arrowstyle": "->", "color": fs.PROGRAM["BioIR Boltz-2"], "lw": 1.3},
     )
     ax.annotate(
         f"-{(1.0 - bof3_alloc / of3_alloc) * 100:.1f}%\nalloc",
@@ -346,8 +413,8 @@ def _draw_memory(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
         va="bottom",
         fontsize=10.2,
         fontweight="bold",
-        color=fs.PALETTE["teal"],
-        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["teal"], "lw": 1.3},
+        color=fs.PALETTE["violet"],
+        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["violet"], "lw": 1.3},
     )
 
     ax.set_xticks(x_mem)
@@ -361,22 +428,23 @@ def _draw_memory(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
 
 def _draw_time(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
     stem = "fig-official-baselines-time"
-    fig, ax = plt.subplots(figsize=(11.2, 6.8))
-    fs.header(fig, TITLES[stem], _subtitle(doc))
-    tok_ratio = int(by_tm[("4k_10fd", "af3")]["tokens"]) / int(by_tm[("2k_30gd", "af3")]["tokens"])
+    fig, ax = plt.subplots(figsize=(11.4, 6.8))
+    fs.header(fig, TITLES[stem], _subtitle(doc, by_tm))
+    tok_ratio = by_tm[("4k_10fd", "af3")]["tokens"] / by_tm[("2k_30gd", "af3")]["tokens"]
     growths = [
-        float(by_tm[("4k_10fd", spec["key"])]["cold_s"]) / float(by_tm[("2k_30gd", spec["key"])]["cold_s"])
+        by_tm[("4k_10fd", spec["key"])]["cold_s"]["median"] / by_tm[("2k_30gd", spec["key"])]["cold_s"]["median"]
         for spec in MODELS
         if by_tm[("4k_10fd", spec["key"])]["status"] == "fit" and by_tm[("2k_30gd", spec["key"])]["status"] == "fit"
     ]
+    n_seeds = _seed_count_2k(by_tm)
     fs.footnote(
         fig,
-        "All times are single-run cold durations (repeats=1, includes first-run compile).",
-        f"From 2k to 4k ({tok_ratio:.2f}x tokens), cold end-to-end time grows {min(growths):.2f}x to {max(growths):.2f}x across fitting models.",
+        f"Bars show n={n_seeds} seed medians with [min, max] whiskers (isolated cold runs including first-run compile).",
+        f"From 2k to 4k ({tok_ratio:.2f}x tokens), median cold time grows {min(growths):.2f}x to {max(growths):.2f}x across fitting models.",
     )
 
     handles = [Patch(facecolor=spec["color"], edgecolor="black", linewidth=1.3, label=spec["label"]) for spec in MODELS]
-    handles.append(Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=10, label="GPU OOM"))
+    handles.append(Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=10, label="GPU OOM (5/5)"))
     fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.52, 0.865), ncol=3, frameon=False, fontsize=11.4, columnspacing=1.2)
     fig.subplots_adjust(left=0.095, right=0.985, top=0.755, bottom=0.22)
 
@@ -391,22 +459,27 @@ def _draw_time(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]]
             r = by_tm[(t_key, m_key)]
             xp = x_two[t_idx] + offsets[m_idx]
             if r["status"] == "fit":
-                val = float(r["cold_s"])
+                stat = r["cold_s"]
+                val = stat["median"]
+                lo, hi = _err_bounds(stat)
                 ax.bar(xp, val, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
+                if lo > 0.0 or hi > 0.0:
+                    ax.errorbar(xp, val, yerr=[[lo], [hi]], fmt="none", ecolor="black", elinewidth=1.6, capsize=4, zorder=4)
+                top_y = stat["max"]
                 if t_key == "4k_10fd":
-                    val_2k = float(by_tm[("2k_30gd", m_key)]["cold_s"])
+                    val_2k = by_tm[("2k_30gd", m_key)]["cold_s"]["median"]
                     lbl = f"{val:.1f}\n({val / val_2k:.2f}× 2k)"
                 else:
                     lbl = f"{val:.1f}"
-                ax.text(xp, val + 16.0, lbl, ha="center", va="bottom", fontsize=10.6, color=fs.INK)
+                ax.text(xp, top_y + 16.0, lbl, ha="center", va="bottom", fontsize=10.5, color=fs.INK)
             else:
                 ax.scatter([xp], [32.0], marker="X", s=100, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
                 ax.text(xp, 58.0, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=fs.PALETTE["red_strong"])
 
-    b2_2k = float(by_tm[("2k_30gd", "boltz2")]["cold_s"])
-    bb2_2k = float(by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"])
-    of3_2k = float(by_tm[("2k_30gd", "openfold3")]["cold_s"])
-    bof3_2k = float(by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"])
+    b2_2k = by_tm[("2k_30gd", "boltz2")]["cold_s"]["median"]
+    bb2_2k = by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"]["median"]
+    of3_2k = by_tm[("2k_30gd", "openfold3")]["cold_s"]["median"]
+    bof3_2k = by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"]["median"]
     ax.annotate(
         f"{b2_2k / bb2_2k:.2f}× vs B2",
         xy=(x_two[0] + offsets[2], bb2_2k + 65.0),
@@ -415,8 +488,8 @@ def _draw_time(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]]
         va="bottom",
         fontsize=11.0,
         fontweight="bold",
-        color=fs.PALETTE["blue_secondary"],
-        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["blue_secondary"], "lw": 1.4},
+        color=fs.PROGRAM["BioIR Boltz-2"],
+        arrowprops={"arrowstyle": "->", "color": fs.PROGRAM["BioIR Boltz-2"], "lw": 1.4},
     )
     ax.annotate(
         f"{of3_2k / bof3_2k:.2f}× vs OF3\n(BF16 / FP32)",
@@ -426,8 +499,8 @@ def _draw_time(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]]
         va="bottom",
         fontsize=10.8,
         fontweight="bold",
-        color=fs.PALETTE["teal"],
-        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["teal"], "lw": 1.4},
+        color=fs.PALETTE["violet"],
+        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["violet"], "lw": 1.4},
     )
 
     ax.set_xticks(x_two)
@@ -441,76 +514,125 @@ def _draw_time(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]]
 
 def _draw_accuracy(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
     stem = "fig-official-baselines-accuracy"
-    fig, (ax_tm, ax_lddt) = plt.subplots(1, 2, figsize=(14.0, 6.6))
-    fs.header(fig, TITLES[stem], _subtitle(doc))
+    fig, (ax_tm, ax_lddt, ax_bond) = plt.subplots(1, 3, figsize=(17.2, 6.8))
+    fs.header(fig, TITLES[stem], _subtitle(doc, by_tm))
+    n_seeds = _seed_count_2k(by_tm)
+    bioir_bonds = [
+        int(round(by_tm[(t, m)]["bond_outliers_top"]["median"]))
+        for t in ("2k_30gd", "4k_10fd")
+        for m in ("bioir_boltz2", "bioir_openfold3")
+        if by_tm[(t, m)]["bond_outliers_top"] is not None
+    ]
+    af3_bonds = [
+        int(round(by_tm[(t, "af3")]["bond_outliers_top"]["median"]))
+        for t in ("2k_30gd", "4k_10fd")
+        if by_tm[(t, "af3")]["bond_outliers_top"] is not None
+    ]
     fs.footnote(
         fig,
-        "Top-ranked model out of 5 samples against experimental biological assembly mmCIF (CCP4 MonLib geometry scored).",
-        "Official AF3 runs 10 trunk recycles, compared with 3 recycles on all four open-weight models.",
+        f"Bars show n={n_seeds} seed medians with [min, max] whiskers (top-ranked of 5 samples vs. experimental assembly mmCIF).",
+        f"BioIR ports match native TM-score but introduce {min(bioir_bonds)} to {max(bioir_bonds)} CCP4 bond outliers, whereas Official AF3 holds {min(af3_bonds)} to {max(af3_bonds)}.",
     )
 
     handles = [Patch(facecolor=spec["color"], edgecolor="black", linewidth=1.3, label=spec["label"]) for spec in MODELS]
-    handles.append(Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=10, label="GPU OOM"))
-    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.52, 0.872), ncol=3, frameon=False, fontsize=11.6, columnspacing=1.5)
-    fig.subplots_adjust(left=0.068, right=0.985, top=0.69, bottom=0.22, wspace=0.20)
+    handles.extend([
+        Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=10, label="GPU OOM (5/5)"),
+        Line2D([0], [0], color="black", lw=1.6, marker="_", markersize=9, label=f"Whiskers: n={n_seeds} [min, max]"),
+    ])
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.52, 0.878), ncol=4, frameon=False, fontsize=11.0, columnspacing=1.2)
+    fig.subplots_adjust(left=0.058, right=0.988, top=0.695, bottom=0.22, wspace=0.24)
 
     two_targets = ("2k_30gd", "4k_10fd")
     x_two = np.arange(len(two_targets), dtype=float)
     bar_w = 0.145
-    offsets = (np.arange(len(MODELS)) - 2.0) * (bar_w + 0.012)
+    offsets = (np.arange(len(MODELS)) - 2.0) * (bar_w + 0.020)
+
+    max_bond_val = 10.0
+    for t_key in two_targets:
+        for spec in MODELS:
+            st_b = by_tm[(t_key, spec["key"])]["bond_outliers_top"]
+            if st_b is not None:
+                max_bond_val = max(max_bond_val, st_b["max"])
+    bond_ylim = max(920.0, max_bond_val * 1.16)
 
     for t_idx, t_key in enumerate(two_targets):
         for m_idx, spec in enumerate(MODELS):
             r = by_tm[(t_key, spec["key"])]
             xp = x_two[t_idx] + offsets[m_idx]
             if r["status"] == "fit":
-                tm = float(r["tm_score"])
-                lddt = float(r["lddt"])
-                rmsd = float(r["rmsd"])
-                ax_tm.bar(xp, tm, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
-                ax_tm.text(xp, tm + 0.008, f"{tm:.3f}", ha="center", va="bottom", fontsize=10.5, color=fs.INK)
+                # (a) TM-score
+                tm_st = r["tm_score"]
+                tm_med = tm_st["median"]
+                lo_t, hi_t = _err_bounds(tm_st)
+                ax_tm.bar(xp, tm_med, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
+                if lo_t > 0.0 or hi_t > 0.0:
+                    ax_tm.errorbar(xp, tm_med, yerr=[[lo_t], [hi_t]], fmt="none", ecolor="black", elinewidth=1.5, capsize=3.5, zorder=4)
+                ax_tm.text(xp, tm_st["max"] + 0.011, f"{tm_med:.3f}", ha="center", va="bottom", fontsize=8.4, color=fs.INK)
 
-                ax_lddt.bar(xp, lddt, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
-                ax_lddt.text(xp, lddt + 0.006, f"{lddt:.3f}", ha="center", va="bottom", fontsize=10.5, color=fs.INK)
-                ax_lddt.text(xp, lddt - 0.016, f"{rmsd:.1f}Å", ha="center", va="top", fontsize=9.4, fontweight="bold", color="white")
+                # (b) CA lDDT
+                ld_st = r["lddt"]
+                ld_med = ld_st["median"]
+                lo_l, hi_l = _err_bounds(ld_st)
+                ax_lddt.bar(xp, ld_med, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
+                if lo_l > 0.0 or hi_l > 0.0:
+                    ax_lddt.errorbar(xp, ld_med, yerr=[[lo_l], [hi_l]], fmt="none", ecolor="black", elinewidth=1.5, capsize=3.5, zorder=4)
+                ax_lddt.text(xp, ld_st["max"] + 0.008, f"{ld_med:.3f}", ha="center", va="bottom", fontsize=8.4, color=fs.INK)
+
+                # (c) CCP4 bond outliers
+                bd_st = r["bond_outliers_top"]
+                if bd_st is not None:
+                    bd_med = bd_st["median"]
+                    lo_b, hi_b = _err_bounds(bd_st)
+                    ax_bond.bar(xp, bd_med, width=bar_w, facecolor=spec["color"], edgecolor="black", linewidth=1.4, zorder=3)
+                    if lo_b > 0.0 or hi_b > 0.0:
+                        ax_bond.errorbar(xp, bd_med, yerr=[[lo_b], [hi_b]], fmt="none", ecolor="black", elinewidth=1.5, capsize=3.5, zorder=4)
+                    ax_bond.text(xp, bd_st["max"] + bond_ylim * 0.016, f"{int(round(bd_med))}", ha="center", va="bottom", fontsize=9.5, fontweight="bold" if bd_med >= 50 else "normal", color=fs.INK)
             else:
-                ax_tm.scatter([xp], [0.526], marker="X", s=95, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
-                ax_tm.text(xp, 0.548, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=fs.PALETTE["red_strong"])
+                ax_tm.scatter([xp], [0.526], marker="X", s=85, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
+                ax_tm.text(xp, 0.548, "OOM", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=fs.PALETTE["red_strong"])
 
-                ax_lddt.scatter([xp], [0.672], marker="X", s=95, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
-                ax_lddt.text(xp, 0.688, "OOM", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=fs.PALETTE["red_strong"])
+                ax_lddt.scatter([xp], [0.672], marker="X", s=85, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
+                ax_lddt.text(xp, 0.688, "OOM", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=fs.PALETTE["red_strong"])
 
-    for ax in (ax_tm, ax_lddt):
+                ax_bond.scatter([xp], [bond_ylim * 0.04], marker="X", s=85, color=fs.PALETTE["red_strong"], edgecolor="black", lw=0.8, zorder=5)
+                ax_bond.text(xp, bond_ylim * 0.075, "OOM", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=fs.PALETTE["red_strong"])
+
+    for ax in (ax_tm, ax_lddt, ax_bond):
         ax.set_xticks(x_two)
         ax.set_xticklabels(["2k_30gd\n(2,248 tokens)", "4k_10fd\n(3,802 tokens)"])
         ax.set_xlim(-0.52, len(two_targets) - 0.48)
         fs.light_grid(ax, "y")
 
-    ax_tm.set_ylim(0.50, 1.07)
-    ax_tm.set_ylabel("USalign TM-score (top model)")
-    ax_tm.set_title("(a) Global fold accuracy (TM-score, higher is better)", pad=10)
+    ax_tm.set_ylim(0.50, 1.09)
+    ax_tm.set_ylabel("USalign TM-score (median, range)")
+    ax_tm.set_title("(a) Global fold accuracy (higher is better)", pad=10, fontsize=13.5)
 
     ax_lddt.set_ylim(0.65, 1.02)
-    ax_lddt.set_ylabel("CA lDDT (bar text: CA RMSD in Å)")
-    ax_lddt.set_title("(b) Local accuracy (CA lDDT and RMSD)", pad=10)
+    ax_lddt.set_ylabel("CA lDDT (median, range)")
+    ax_lddt.set_title("(b) Local accuracy (higher is better)", pad=10, fontsize=13.5)
+
+    ax_bond.set_ylim(0.0, bond_ylim)
+    ax_bond.set_ylabel("CCP4 bond outliers (top model)")
+    ax_bond.set_title("(c) Covalent bond outliers (lower is better)", pad=10, fontsize=13.5)
     return fs.save(fig, out_dir, stem)
 
 
 def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any]], out_dir: Path) -> list[Path]:
     stem = "fig-official-baselines-pareto"
-    b2_x, b2_y = float(by_tm[("2k_30gd", "boltz2")]["cold_s"]), float(by_tm[("2k_30gd", "boltz2")]["tm_score"])
-    bb2_x, bb2_y = float(by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"]), float(by_tm[("2k_30gd", "bioir_boltz2")]["tm_score"])
-    of3_x, of3_y = float(by_tm[("2k_30gd", "openfold3")]["cold_s"]), float(by_tm[("2k_30gd", "openfold3")]["tm_score"])
-    bof3_x, bof3_y = float(by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"]), float(by_tm[("2k_30gd", "bioir_openfold3")]["tm_score"])
+    b2_x, b2_y = by_tm[("2k_30gd", "boltz2")]["cold_s"]["median"], by_tm[("2k_30gd", "boltz2")]["tm_score"]["median"]
+    bb2_x, bb2_y = by_tm[("2k_30gd", "bioir_boltz2")]["cold_s"]["median"], by_tm[("2k_30gd", "bioir_boltz2")]["tm_score"]["median"]
+    of3_x, of3_y = by_tm[("2k_30gd", "openfold3")]["cold_s"]["median"], by_tm[("2k_30gd", "openfold3")]["tm_score"]["median"]
+    bof3_x, bof3_y = by_tm[("2k_30gd", "bioir_openfold3")]["cold_s"]["median"], by_tm[("2k_30gd", "bioir_openfold3")]["tm_score"]["median"]
     b2_ratio = b2_x / bb2_x
     of3_ratio = of3_x / bof3_x
+    n_seeds = _seed_count_2k(by_tm)
 
-    fig, ax = plt.subplots(figsize=(11.4, 6.8))
-    fs.header(fig, TITLES[stem], _subtitle(doc))
+    fig, ax = plt.subplots(figsize=(11.6, 7.0))
+    fs.header(fig, TITLES[stem], _subtitle(doc, by_tm))
     fs.footnote(
         fig,
-        "Filled circles mark 2k_30gd (2,248); hollow diamonds mark 4k_10fd (3,802). Native models OOM at 4k.",
-        f"Dashed paths trace 2k to 4k; BioIR accelerates OF3 by {of3_ratio:.2f}x (BF16 vs. 32-true) and Boltz-2 by {b2_ratio:.2f}x at matching TM-score.",
+        f"Points show n={n_seeds} medians with [min, max] bars. Filled circles: 2k_30gd; hollow diamonds: 4k_10fd.",
+        f"BioIR accelerates OF3 by {of3_ratio:.2f}x (BF16 vs. 32-true) and Boltz-2 by {b2_ratio:.2f}x at matching 2k TM-score.",
     )
 
     handles = [
@@ -520,9 +642,11 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
     handles.extend([
         Line2D([0], [0], marker="o", linestyle="None", markerfacecolor=fs.PALETTE["dark"], markeredgecolor="black", markersize=9.5, label="2k_30gd (2,248)"),
         Line2D([0], [0], marker="D", linestyle="None", markerfacecolor="white", markeredgecolor=fs.PALETTE["dark"], markeredgewidth=2.0, markersize=8.5, label="4k_10fd (3,802)"),
+        Line2D([0], [0], color=fs.PALETTE["dark"], ls="--", lw=1.7, label="2k -> 4k scaling"),
+        Line2D([0], [0], color=fs.PALETTE["dark"], ls="-", lw=1.8, label="Native -> BioIR 2k speedup"),
     ])
-    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.52, 0.862), ncol=3, frameon=False, fontsize=11.0, columnspacing=1.1)
-    fig.subplots_adjust(left=0.095, right=0.98, top=0.725, bottom=0.225)
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.52, 0.872), ncol=3, frameon=False, fontsize=10.6, columnspacing=1.1)
+    fig.subplots_adjust(left=0.095, right=0.98, top=0.715, bottom=0.225)
 
     ax.text(
         0.02,
@@ -531,23 +655,23 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
         transform=ax.transAxes,
         ha="left",
         va="top",
-        fontsize=11.0,
+        fontsize=10.8,
         fontweight="bold",
         color=fs.PALETTE["dark"],
         bbox={"boxstyle": "round,pad=0.25", "facecolor": "#F7F7F7", "edgecolor": fs.PALETTE["neutral"], "lw": 1.0},
     )
 
     offsets_2k = {
-        "af3": (-14, -4, "right", "center"),
+        "af3": (14, 6, "left", "bottom"),
         "boltz2": (12, 8, "left", "bottom"),
-        "bioir_boltz2": (0, 14, "center", "bottom"),
-        "openfold3": (14, -4, "left", "center"),
-        "bioir_openfold3": (-4, 14, "left", "bottom"),
+        "bioir_boltz2": (-10, -20, "left", "top"),
+        "openfold3": (16, -24, "left", "top"),
+        "bioir_openfold3": (-18, 96, "left", "bottom"),
     }
     offsets_4k = {
-        "af3": (0, 14, "center", "bottom"),
-        "bioir_boltz2": (12, -10, "left", "top"),
-        "bioir_openfold3": (10, -14, "left", "top"),
+        "af3": (-6, 14, "center", "bottom"),
+        "bioir_boltz2": (14, 8, "left", "bottom"),
+        "bioir_openfold3": (0, 14, "center", "bottom"),
     }
     short_names = {
         "af3": "Official AF3",
@@ -562,7 +686,13 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
         color = spec["color"]
         r2 = by_tm[("2k_30gd", m_key)]
         r4 = by_tm[("4k_10fd", m_key)]
-        x2, y2 = float(r2["cold_s"]), float(r2["tm_score"])
+        x2, y2 = r2["cold_s"]["median"], r2["tm_score"]["median"]
+        x2_lo, x2_hi = _err_bounds(r2["cold_s"])
+        y2_lo, y2_hi = _err_bounds(r2["tm_score"])
+        ax.errorbar(
+            [x2], [y2], xerr=[[x2_lo], [x2_hi]], yerr=[[y2_lo], [y2_hi]],
+            fmt="none", ecolor=color, elinewidth=1.4, capsize=3, alpha=0.65, zorder=4,
+        )
         ax.scatter([x2], [y2], marker="o", s=165, facecolor=color, edgecolor="black", linewidth=1.4, zorder=5)
         dx, dy, ha, va = offsets_2k[m_key]
         ax.annotate(
@@ -572,13 +702,19 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
             textcoords="offset points",
             ha=ha,
             va=va,
-            fontsize=9.8,
+            fontsize=9.6,
             fontweight="bold",
             color=color,
             zorder=6,
         )
         if r4["status"] == "fit":
-            x4, y4 = float(r4["cold_s"]), float(r4["tm_score"])
+            x4, y4 = r4["cold_s"]["median"], r4["tm_score"]["median"]
+            x4_lo, x4_hi = _err_bounds(r4["cold_s"])
+            y4_lo, y4_hi = _err_bounds(r4["tm_score"])
+            ax.errorbar(
+                [x4], [y4], xerr=[[x4_lo], [x4_hi]], yerr=[[y4_lo], [y4_hi]],
+                fmt="none", ecolor=color, elinewidth=1.4, capsize=3, alpha=0.65, zorder=4,
+            )
             ax.scatter([x4], [y4], marker="D", s=145, facecolor="white", edgecolor=color, linewidth=2.3, zorder=5)
             ax.annotate(
                 "",
@@ -595,7 +731,7 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
                 textcoords="offset points",
                 ha=ha4,
                 va=va4,
-                fontsize=9.8,
+                fontsize=9.6,
                 color=color,
                 zorder=6,
             )
@@ -604,24 +740,60 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
         "",
         xy=(bb2_x, bb2_y),
         xytext=(b2_x, b2_y),
-        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["blue_secondary"], "lw": 1.8, "shrinkA": 10, "shrinkB": 10},
+        arrowprops={
+            "arrowstyle": "->",
+            "color": fs.PROGRAM["BioIR Boltz-2"],
+            "lw": 1.8,
+            "shrinkA": 10,
+            "shrinkB": 10,
+            "connectionstyle": "arc3,rad=-0.16",
+        },
         zorder=4,
     )
-    ax.text(0.5 * (b2_x + bb2_x), 0.5 * (b2_y + bb2_y) + 0.008, f"{b2_ratio:.2f}×", ha="center", va="bottom", fontsize=10.6, fontweight="bold", color=fs.PALETTE["blue_secondary"])
+    ax.text(
+        0.5 * (b2_x + bb2_x) + 12.0,
+        0.5 * (b2_y + bb2_y) - 0.042,
+        f"{b2_ratio:.2f}×",
+        ha="center",
+        va="top",
+        fontsize=10.2,
+        fontweight="bold",
+        color=fs.PROGRAM["BioIR Boltz-2"],
+        bbox={"boxstyle": "round,pad=0.14", "facecolor": "white", "edgecolor": "none", "alpha": 0.92},
+        zorder=6,
+    )
 
     ax.annotate(
         "",
         xy=(bof3_x, bof3_y),
         xytext=(of3_x, of3_y),
-        arrowprops={"arrowstyle": "->", "color": fs.PALETTE["teal"], "lw": 1.8, "shrinkA": 10, "shrinkB": 10},
+        arrowprops={
+            "arrowstyle": "->",
+            "color": fs.PALETTE["violet"],
+            "lw": 1.8,
+            "shrinkA": 10,
+            "shrinkB": 10,
+            "connectionstyle": "arc3,rad=0.14",
+        },
         zorder=4,
     )
-    ax.text(0.5 * (of3_x + bof3_x), 0.5 * (of3_y + bof3_y) + 0.008, f"{of3_ratio:.2f}× (BF16/FP32)", ha="center", va="bottom", fontsize=10.6, fontweight="bold", color=fs.PALETTE["teal"])
+    ax.text(
+        0.5 * (of3_x + bof3_x) + 46.0,
+        0.5 * (of3_y + bof3_y) + 0.004,
+        f"{of3_ratio:.2f}× (BF16/FP32)",
+        ha="center",
+        va="bottom",
+        fontsize=9.8,
+        fontweight="bold",
+        color=fs.PALETTE["violet"],
+        bbox={"boxstyle": "round,pad=0.14", "facecolor": "white", "edgecolor": "none", "alpha": 0.92},
+        zorder=6,
+    )
 
-    ax.set_xlim(0.0, 910.0)
-    ax.set_ylim(0.57, 1.05)
-    ax.set_xlabel("Cold end-to-end time (s)")
-    ax.set_ylabel("USalign TM-score (top model)")
+    ax.set_xlim(0.0, 920.0)
+    ax.set_ylim(0.56, 1.08)
+    ax.set_xlabel("Cold end-to-end time (s, n=5 median & [min, max])")
+    ax.set_ylabel("USalign TM-score (n=5 median & [min, max])")
     fs.light_grid(ax, "y")
     ax.grid(axis="x", color=fs.PALETTE["neutral"], lw=0.7, alpha=0.55)
     return fs.save(fig, out_dir, stem)
@@ -630,7 +802,7 @@ def _draw_pareto(doc: dict[str, Any], by_tm: dict[tuple[str, str], dict[str, Any
 def draw(doc: dict[str, Any], out_dir: Path) -> list[Path]:
     """Render all five official baseline figures in ``figures4papers`` style."""
     fs.apply()
-    by_tm = _index_rows(doc)
+    by_tm = _aggregate_groups(doc)
     _print_audited_summary(doc, by_tm)
     written: list[Path] = []
     written.extend(_draw_ceilings(doc, by_tm, out_dir))
