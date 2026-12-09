@@ -1,0 +1,200 @@
+{
+  "schema_version": 1,
+  "description": "Published external benchmark reference scores for ResFold External Batch A (6 unseen FoldBench and CASP targets). All published OpenStructure (OST TM, all-atom OST lDDT, DockQ, iLDDT) and CASP metrics use separate scorers from ResFold's USalign TM-score and CA lDDT harness and must stay explicitly labeled as separate scorers.",
+  "sources": {
+    "foldbench_paper": {
+      "citation": "Xu et al., Benchmarking all-atom biomolecular structure prediction with FoldBench, Nature Communications (2025), s41467-025-67127-3",
+      "file": "foldbench_results_other_models_from_paper.xlsx",
+      "scorer": "OpenStructure (OST TM / all-atom OST lDDT / DockQ)"
+    },
+    "of3_v20_collated": {
+      "citation": "OpenFold3-v20 FoldBench evaluation collation (of3p2_collated, n=25 unique seed x sample predictions per target)",
+      "files": [
+        "interface_protein_protein_collated.csv",
+        "monomer_protein_collated.csv"
+      ],
+      "scorer": "OpenStructure (OST TM / all-atom OST lDDT / DockQ_ave)"
+    },
+    "casp16_multimers": {
+      "citation": "CASP16 multimer evaluation collation for H1220 (9H1G, n=25 samples per model)",
+      "file": "casp16all_multimers.csv",
+      "scorer": "OpenStructure interface metrics (DockQ_ave / iLDDT; no global TM-score or global lDDT)"
+    },
+    "casp15_h1137": {
+      "citation": "CASP15 H1137 (8FEF) published multimer top-complex reference summary",
+      "scorer": "CASP15 assessment (top complex TM-score and QS-score)"
+    }
+  },
+  "targets": {
+    "n495_8qk8": {
+      "pdb_id": "8QK8",
+      "benchmark": "FoldBench",
+      "task": "interface_protein_protein",
+      "tokens": 495,
+      "foldbench_paper": {
+        "af3": {
+          "ost_lddt": 0.899,
+          "dockq": 0.891
+        },
+        "boltz1": {
+          "ost_lddt": 0.848,
+          "dockq": 0.841
+        }
+      },
+      "of3_v20": {
+        "n_samples": 25,
+        "ost_tm": {
+          "median": 0.973,
+          "min": 0.953,
+          "max": 0.985
+        },
+        "ost_lddt": {
+          "median": 0.851,
+          "min": 0.822,
+          "max": 0.891
+        },
+        "dockq_ave_median": 0.783
+      }
+    },
+    "n944_8qvc": {
+      "pdb_id": "8QVC",
+      "benchmark": "FoldBench",
+      "task": "interface_protein_protein",
+      "tokens": 944,
+      "foldbench_paper": {
+        "af3": {
+          "ost_lddt": 0.936,
+          "dockq_min": 0.861,
+          "dockq_max": 0.954
+        },
+        "boltz1": {
+          "ost_lddt": 0.902,
+          "dockq_min": 0.818,
+          "dockq_max": 0.877
+        }
+      },
+      "of3_v20": {
+        "n_samples": 25,
+        "ost_tm": {
+          "median": 0.989,
+          "min": 0.984,
+          "max": 0.991
+        },
+        "ost_lddt": {
+          "median": 0.903,
+          "min": 0.891,
+          "max": 0.916
+        },
+        "dockq_ave_median": 0.822
+      }
+    },
+    "n1464_8h6q": {
+      "pdb_id": "8H6Q",
+      "benchmark": "FoldBench",
+      "task": "interface_protein_protein",
+      "tokens": 1464,
+      "foldbench_paper": {
+        "af3": {
+          "ost_lddt": 0.934,
+          "dockq": 0.818
+        },
+        "boltz1": {
+          "ost_lddt": 0.899,
+          "dockq": 0.698
+        }
+      },
+      "of3_v20": {
+        "n_samples": 25,
+        "ost_tm": {
+          "median": 0.988,
+          "min": 0.915,
+          "max": 0.994
+        },
+        "ost_lddt": {
+          "median": 0.914,
+          "min": 0.897,
+          "max": 0.92
+        },
+        "dockq_ave_median": 0.852
+      }
+    },
+    "n1596_8uxt": {
+      "pdb_id": "8UXT",
+      "benchmark": "FoldBench",
+      "task": "monomer_protein",
+      "tokens": 1596,
+      "foldbench_paper": {
+        "af3": {
+          "ost_tm": 0.9662,
+          "ost_lddt": 0.8567,
+          "rmsd": 4.0205
+        },
+        "boltz1": {
+          "ost_tm": 0.9636,
+          "ost_lddt": 0.8283,
+          "rmsd": 5.4655
+        }
+      },
+      "of3_v20": {
+        "n_samples": 25,
+        "ost_tm": {
+          "median": 0.964,
+          "min": 0.955,
+          "max": 0.973
+        },
+        "ost_lddt": {
+          "median": 0.839,
+          "min": 0.832,
+          "max": 0.846
+        }
+      }
+    },
+    "n2624_9h1g": {
+      "pdb_id": "9H1G",
+      "casp_target": "CASP16 H1220",
+      "benchmark": "CASP16",
+      "task": "multimer",
+      "tokens": 2624,
+      "casp16_multimers": {
+        "alphafold3": {
+          "n_samples": 25,
+          "dockq_ave": {
+            "median": 0.596,
+            "min": 0.539,
+            "max": 0.77
+          },
+          "ilddt": {
+            "median": 0.586,
+            "min": 0.558,
+            "max": 0.689
+          }
+        },
+        "protenix": {
+          "n_samples": 25,
+          "dockq_ave": {
+            "median": 0.618,
+            "min": 0.35,
+            "max": 0.693
+          },
+          "ilddt": {
+            "median": 0.556,
+            "min": 0.396,
+            "max": 0.654
+          }
+        }
+      }
+    },
+    "n4592_8fef": {
+      "pdb_id": "8FEF",
+      "casp_target": "CASP15 H1137",
+      "benchmark": "CASP15",
+      "task": "multimer",
+      "tokens": 4592,
+      "casp15_top": {
+        "complex_tm_approx": 0.94,
+        "qs_score_min": 0.89,
+        "qs_score_max": 0.9
+      }
+    }
+  }
+}

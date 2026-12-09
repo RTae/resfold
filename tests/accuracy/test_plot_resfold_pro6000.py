@@ -13,30 +13,46 @@ import benchmarks.figures.plot_resfold_pro6000 as pr
 REPO = Path(__file__).resolve().parents[2]
 RESFOLD_JSON = REPO / "benchmarks" / "result-data" / "resfold_pro6000.json"
 OFFICIAL_JSON = REPO / "benchmarks" / "result-data" / "official_baselines_pro6000.json"
+EXT_REFS_JSON = REPO / "benchmarks" / "result-data" / "external_references_batcha.json"
 
 
-def test_plot_resfold_pro6000_writes_five_png_and_header_free_pdf(tmp_path, capsys):
+def test_plot_resfold_pro6000_writes_eleven_png_and_header_free_pdf(tmp_path, capsys):
     rf_doc = pr.load_json(RESFOLD_JSON)
     off_doc = pr.load_json(OFFICIAL_JSON)
+    ext_doc = pr.load_json(EXT_REFS_JSON)
     assert len(rf_doc["rows"]) == 292
     assert len(off_doc["rows"]) == 95
+    assert len(ext_doc["targets"]) == 6
+    assert len(pr.STEMS) == 11
 
-    rc = pr.main(["--data", str(RESFOLD_JSON), "--official-data", str(OFFICIAL_JSON), "--out-dir", str(tmp_path)])
+    rc = pr.main(
+        [
+            "--data",
+            str(RESFOLD_JSON),
+            "--official-data",
+            str(OFFICIAL_JSON),
+            "--external-refs",
+            str(EXT_REFS_JSON),
+            "--out-dir",
+            str(tmp_path),
+        ]
+    )
     assert rc == 0
 
     stdout = capsys.readouterr().out
     for expected in (
         "af3",
         "boltz2",
-        "8k_8vb4",
+        "2k_30gd",
+        "4k_10fd",
         "n4592_8fef",
-        "31.04",
-        "31.72",
-        "2.13x",
-        "2.59x",
-        "BioIR=802 vs ResFold INT4+INT4=26",
-        "95.0%",
-        "95.1%",
+        "resfold_mxfp8_head_mixed",
+        "resfold_int4_head_mixed",
+        "resfold_int4_u2_only",
+        "status=oom (0/5)",
+        "EXTREF n1596_8uxt",
+        "0.9662",
+        "CASP15_top(tm~0.94",
     ):
         assert expected in stdout, f"missing {expected!r} in stdout:\n{stdout}"
 
@@ -49,36 +65,50 @@ def test_plot_resfold_pro6000_writes_five_png_and_header_free_pdf(tmp_path, caps
         if pdftotext:
             txt = subprocess.run([pdftotext, str(pdf), "-"], capture_output=True, text=True, check=True).stdout
             assert pr.TITLES[stem] not in txt, f"header leaked into {pdf}"
-            assert "Never ratio XLA" not in txt, f"footnote leaked into {pdf}"
-            assert "dual-GPU multi-seed sweeps are excluded" not in txt, f"footnote leaked into {pdf}"
+            assert "never form a ratio to PyTorch" not in txt, f"footnote leaked into {pdf}"
+            assert "Higher is better for" not in txt, f"footnote leaked into {pdf}"
+            assert "separate scorer" not in txt, f"external footnote leaked into {pdf}"
 
 
 def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, monkeypatch):
     rf_doc = copy.deepcopy(pr.load_json(RESFOLD_JSON))
     off_doc = copy.deepcopy(pr.load_json(OFFICIAL_JSON))
+    ext_doc = copy.deepcopy(pr.load_json(EXT_REFS_JSON))
+    ext_doc["targets"]["n1596_8uxt"]["foldbench_paper"]["af3"]["ost_tm"] = 0.9123
+    ext_doc["targets"]["n2624_9h1g"]["casp16_multimers"]["alphafold3"]["dockq_ave"]["median"] = 0.77
+    ext_doc["targets"]["n4592_8fef"]["casp15_top"]["complex_tm_approx"] = 0.91
 
-    # Perturb key single-GPU & multi-seed metrics to verify zero hardcoded annotations.
+    # Perturb representative phase, E2E, PCIe, and accuracy values to verify zero hardcoded text.
     for row in rf_doc["rows"]:
-        if row["suite"] == "stagea2_8k" and row["model"] == "boltz2" and row["arm"] == "control_bf16":
-            row["peak_allocated_gib"] = 90.0
-            row["cold_s"] = 4000.0
-            row["comm_total_gib"] = 61440.0
-        elif row["suite"] == "stagea2_8k" and row["model"] == "boltz2" and row["arm"] == "resfold_mxfp8_int4":
-            row["cold_s"] = 2000.0
-        elif row["suite"] == "stagea2_8k" and row["model"] == "boltz2" and row["arm"] == "resfold_int4_int4":
-            row["peak_allocated_gib"] = 30.0
-            row["cold_s"] = 2500.0
-            row["comm_total_gib"] = 15360.0
-        elif row["suite"] == "ext_batcha" and row["model"] == "af3" and row["target"] == "n4592_8fef":
+        if row["suite"] == "stagea1_s1" and row["model"] == "boltz2" and row["target"] == "4k_10fd":
             if row["arm"] == "control_bf16":
-                row["peak_allocated_gib"] = 30.0
+                row["diffusion_peak_allocated_gib"] = 30.0
+                row["diffusion_s"] = 600.0
+                row["trunk_comm_h2d_gib"] = 8192.0
+                row["comm_d2h_gib"] = 4096.0
+            elif row["arm"] == "resfold_int4_u2_only":
+                row["diffusion_peak_allocated_gib"] = 10.0
+            elif row["arm"] == "resfold_mxfp8_int4":
+                row["diffusion_s"] = 150.0
+                row["trunk_comm_h2d_gib"] = 2048.0
+                row["comm_d2h_gib"] = 1024.0
+            elif row["arm"] == "resfold_mxfp8_head_mixed":
+                row["diffusion_comm_wait_s"] = 42.5
+        elif row["suite"] == "stagea1_s1" and row["model"] == "af3" and row["target"] == "4k_10fd":
+            if row["arm"] == "resfold_mxfp8_int4":
+                row["cold_s"] = 650.0
+        elif row["suite"] == "ext_batcha" and row["model"] == "af3":
+            if row["arm"] == "control_bf16":
+                row["tm_score"] = 0.80
             elif row["arm"] == "resfold_int4_int4":
-                row["peak_allocated_gib"] = 10.0
+                row["tm_score"] = 0.85
 
     p_rf = tmp_path / "rf.json"
     p_off = tmp_path / "off.json"
+    p_ext = tmp_path / "ext.json"
     p_rf.write_text(json.dumps(rf_doc), encoding="utf-8")
     p_off.write_text(json.dumps(off_doc), encoding="utf-8")
+    p_ext.write_text(json.dumps(ext_doc), encoding="utf-8")
 
     captured: dict[str, list[str]] = {}
     orig_save = pr.fs.save
@@ -92,27 +122,31 @@ def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, mon
 
     monkeypatch.setattr(pr.fs, "save", _spy)
 
-    rc = pr.main(["--data", str(p_rf), "--official-data", str(p_off), "--out-dir", str(tmp_path / "figs")])
+    rc = pr.main(
+        [
+            "--data",
+            str(p_rf),
+            "--official-data",
+            str(p_off),
+            "--external-refs",
+            str(p_ext),
+            "--out-dir",
+            str(tmp_path / "figs"),
+        ]
+    )
     assert rc == 0
+    _ = capsys.readouterr()
 
-    stdout = capsys.readouterr().out
-    assert "3.00x" in stdout
-
-    mem_txt = "\n".join(captured["fig-resfold-pro6000-memory"])
-    assert "3.00× less alloc" in mem_txt
-    assert "2.59× less alloc" not in mem_txt
-    assert "30.00 GiB (Boltz-2)" in mem_txt
-
-    time_txt = "\n".join(captured["fig-resfold-pro6000-time"])
-    assert "2000s\n(2.00×)" in time_txt
-    # Part-2 8k arms must NOT synthesize a cross-job speedup ratio.
-    assert "2500s\n(1.60×)" not in time_txt
-    assert "2500s" in time_txt
-
-    comm_txt = "\n".join(captured["fig-resfold-pro6000-comm"])
-    assert "15.0\n(4.00×)" in comm_txt
-    assert "0.99% to 1.14% wait" in comm_txt
-
+    assert "3.00x (Boltz-2)" in "\n".join(captured["fig-resfold-pro6000-memory-diffusion"])
+    assert "4.00x (4k)" in "\n".join(captured["fig-resfold-pro6000-time-diffusion"])
+    assert "650.0 s" in "\n".join(captured["fig-resfold-pro6000-e2e-time"])
+    assert "4.00x (Boltz-2)" in "\n".join(captured["fig-resfold-pro6000-pcie-trunk"])
+    assert "42.5 s (Boltz-2 4k)" in "\n".join(captured["fig-resfold-pro6000-pcie-diffusion"])
+    assert "NVIDIA BioNeMo Boltz-2" in "\n".join(captured["fig-resfold-pro6000-e2e-memory"])
+    assert "NVIDIA BioNeMo Boltz-2" in "\n".join(captured["fig-resfold-pro6000-e2e-time"])
+    assert "NVIDIA BioNeMo Boltz-2" in "\n".join(captured["fig-resfold-pro6000-accuracy-internal-boltz2"])
     ext_txt = "\n".join(captured["fig-resfold-pro6000-accuracy-external"])
-    assert "3.00× cut" in ext_txt
-    assert "up to 3.00x" in ext_txt
+    assert "+0.0500 (AF3)" in ext_txt
+    assert "0.9123" in ext_txt
+    assert "DockQ 0.77" in ext_txt
+    assert "~0.91 TM" in ext_txt
