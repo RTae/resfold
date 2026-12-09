@@ -26,7 +26,7 @@ def test_plot_official_baselines_writes_five_png_and_header_free_pdf(tmp_path, c
         if row["status"] == "not_run":
             assert row["cold_s"] is None
             assert row["tm_score"] is None
-    assert batch_counts == {"s5_d8064ee": 35, "9real_v2_s1": 39, "not_run": 21}
+    assert batch_counts == {"s5_d8064ee": 35, "s5_f5c1d1c": 20, "9real_v2_s1": 35, "not_run": 5}
     # Memory counters remain strictly separated between AF3 (XLA) and PyTorch runtimes.
     for row in doc["rows"]:
         if row["model"] == "af3":
@@ -55,11 +55,11 @@ def test_plot_official_baselines_writes_five_png_and_header_free_pdf(tmp_path, c
         "28.89",
         "265.0",
         "818.5",
-        "350.1",
-        "98.1",
+        "350.0",
+        "97.9",
         "302.9",
         "67.6",
-        "3.57x",
+        "3.58x",
         "4.48x",
     ):
         assert expected in stdout
@@ -128,6 +128,6 @@ def test_plot_official_baselines_computes_ratios_and_brackets_from_data(tmp_path
     assert "5.50× (BF16/FP32)" in pareto_texts
     assert "5.50x (BF16 vs. 32-true)" in pareto_texts
     assert "4.90x" in pareto_texts
-    assert "3.57×" not in pareto_texts
+    assert "3.58×" not in pareto_texts
     assert "4.48×" not in pareto_texts
 
