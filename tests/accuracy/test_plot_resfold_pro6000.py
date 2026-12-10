@@ -20,7 +20,11 @@ def test_plot_resfold_pro6000_writes_eleven_png_and_header_free_pdf(tmp_path, ca
     rf_doc = pr.load_json(RESFOLD_JSON)
     off_doc = pr.load_json(OFFICIAL_JSON)
     ext_doc = pr.load_json(EXT_REFS_JSON)
-    assert len(rf_doc["rows"]) == 292
+    assert len(rf_doc["rows"]) == 325
+    assert len({r["record_path"] for r in rf_doc["rows"]}) == 325
+    s2_s5 = [r for r in rf_doc["rows"] if r["suite"] == "stagea2_s5"]
+    assert len(s2_s5) == 33
+    assert all(r["status"] == "fit" and r["geometry_status"] == "ok" and r["tm_score"] is not None for r in s2_s5)
     assert len(off_doc["rows"]) == 95
     assert len(ext_doc["targets"]) == 6
     assert len(pr.STEMS) == 11

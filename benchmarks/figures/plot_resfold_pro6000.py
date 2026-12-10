@@ -1,6 +1,6 @@
 """Plot unified ResFold RTX PRO 6000 results by metric, phase, and benchmark split.
 
-Reads committed ``benchmarks/result-data/resfold_pro6000.json`` (292 rows),
+Reads committed ``benchmarks/result-data/resfold_pro6000.json`` (325 rows),
 ``benchmarks/result-data/official_baselines_pro6000.json`` (95 rows), and
 ``benchmarks/result-data/external_references_batcha.json`` (published FoldBench
 and CASP external reference scores) and writes 11 standalone ``figures4papers``
