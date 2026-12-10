@@ -39,6 +39,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from benchmarks.run import resfold_e2e as e2e_driver  # noqa: E402
+from benchmarks.run import timeline_trace  # noqa: E402
 from src.models.af3.model import Model as AF3Model  # noqa: E402
 from src.models.af3.model import PrecisionPolicy as AF3PrecisionPolicy  # noqa: E402
 from src.models.af3.model import resfold_fold as af3_resfold_fold  # noqa: E402
@@ -1223,19 +1224,29 @@ def _execute_one_forward(
     arm,
     args,
     device: torch.device,
+    *,
+    trace_out: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], e2e_driver._PhaseTracker, dict[str, Any] | None, float, dict[str, Any]]:
     tracker = e2e_driver._PhaseTracker(device)
     telemetry: dict[str, Any] = {}
     plan_dict: dict[str, Any] | None = None
     use_comm = device.type == "cuda" and not bool(getattr(args, "no_comm_events", False))
     recorder = offload_events.Recorder() if use_comm else None
+    sampler = (
+        timeline_trace.TimelineSampler(device, interval_s=float(getattr(args, "trace_interval_s", 0.1)))
+        if trace_out is not None
+        else None
+    )
     seg_idx = [0]
     seg_to_phase: dict[str, str] = {}
 
     def mark_phase(name: str) -> None:
+        norm = _normalize_phase_name(name)
         tracker.mark(name)
+        if sampler is not None:
+            sampler.mark_phase_end(norm)
         if recorder is not None:
-            seg_to_phase[f"seg_{seg_idx[0]}"] = _normalize_phase_name(name)
+            seg_to_phase[f"seg_{seg_idx[0]}"] = norm
             seg_idx[0] += 1
             recorder.phase(f"seg_{seg_idx[0]}")
 
@@ -1243,6 +1254,8 @@ def _execute_one_forward(
     try:
         t0 = time.perf_counter()
         tracker.start_run()
+        if sampler is not None:
+            sampler.start(initial_phase="trunk" if model_name == "af3" else "embedding")
         if recorder is not None:
             recorder.phase("seg_0")
 
@@ -1329,9 +1342,24 @@ def _execute_one_forward(
                 )
 
         wall = tracker.wall_seconds() if device.type == "cuda" else round(time.perf_counter() - t0, 6)
+        if sampler is not None:
+            sampler.stop()
         comm = summarize_communication(recorder, seg_to_phase, wall, telemetry)
+        if trace_out is not None and sampler is not None:
+            raw_events = recorder.timeline(seg_to_phase) if recorder is not None else None
+            trace_out.clear()
+            trace_out.update(
+                {
+                    "samples": list(sampler.samples),
+                    "phase_spans": list(sampler.phase_spans),
+                    "raw_events": raw_events,
+                    "wall_s": float(wall),
+                }
+            )
         return out, telemetry, tracker, plan_dict, wall, comm
     finally:
+        if sampler is not None:
+            sampler.stop()
         if recorder is not None:
             offload_events.set_recorder(prev_rec)
 
@@ -1506,6 +1534,7 @@ def _run_worker(args) -> int:
         exec_comm: list[dict[str, Any]] = []
         last_out: dict[str, Any] | None = None
         last_telemetry: dict[str, Any] = {}
+        last_trace: dict[str, Any] | None = None
         plan_dict: dict[str, Any] | None = None
         checks: dict[str, bool] = {}
 
@@ -1515,9 +1544,13 @@ def _run_worker(args) -> int:
                 gc.collect()
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
+            capture_trace = bool(getattr(args, "trace_timeline", False)) and (run_idx == total_execs - 1)
+            trace_buf: dict[str, Any] | None = {} if capture_trace else None
             out, tel, tracker, p_dict, wall, comm = _execute_one_forward(
-                args.model, params, config, batch, arm, args, device
+                args.model, params, config, batch, arm, args, device, trace_out=trace_buf
             )
+            if trace_buf is not None:
+                last_trace = trace_buf
             norm_phases: dict[str, dict[str, float | None]] = {}
             for pname, pvals in tracker.phases.items():
                 norm_phases[_normalize_phase_name(pname)] = pvals
@@ -1608,6 +1641,36 @@ def _run_worker(args) -> int:
             "structures": struct_info or None,
         }
         _write_json_atomic(record_path, record)
+        if last_trace is not None:
+            timeline_payload = timeline_trace.build_timeline_payload(
+                meta={
+                    "model": args.model,
+                    "arm": arm.name,
+                    "case": case.name,
+                    "pdb_id": case.pdb_id,
+                    "tokens": record["tokens"],
+                    "bucket_tokens": record["bucket_tokens"],
+                    "seed": int(args.seed),
+                    "backend": args.backend,
+                    "gpu_name": gpu_name,
+                    "gpu_total_gib": gpu_total_gib,
+                    "resfold_commit": record["resfold_commit"],
+                    "recycles": int(args.recycles),
+                    "steps": int(args.steps),
+                    "samples": int(args.samples),
+                    "comm_overlap_pct": comm_record.get("overlap_pct"),
+                    "comm_exposed_wait_s": comm_record.get("exposed_wait_s"),
+                    "comm_quant_s": comm_record.get("quant_s"),
+                    "comm_cpu_pack_s": comm_record.get("cpu_pack_s"),
+                },
+                samples=last_trace["samples"],
+                phase_spans=last_trace["phase_spans"],
+                raw_events=last_trace["raw_events"],
+                wall_s=last_trace["wall_s"],
+                bin_s=1.0,
+                window_s=1.5,
+            )
+            _write_json_atomic(cell_dir / "timeline.json", timeline_payload)
         _write_json_atomic(
             status_path,
             {
@@ -1640,6 +1703,36 @@ def _run_worker(args) -> int:
             "coords_finite": False,
         }
         _write_json_atomic(record_path, record)
+        if last_trace is not None:
+            timeline_payload = timeline_trace.build_timeline_payload(
+                meta={
+                    "model": args.model,
+                    "arm": arm.name,
+                    "case": case.name,
+                    "pdb_id": case.pdb_id,
+                    "tokens": record["tokens"],
+                    "bucket_tokens": record["bucket_tokens"],
+                    "seed": int(args.seed),
+                    "backend": args.backend,
+                    "gpu_name": gpu_name,
+                    "gpu_total_gib": gpu_total_gib,
+                    "resfold_commit": record["resfold_commit"],
+                    "recycles": int(args.recycles),
+                    "steps": int(args.steps),
+                    "samples": int(args.samples),
+                    "comm_overlap_pct": comm_record.get("overlap_pct"),
+                    "comm_exposed_wait_s": comm_record.get("exposed_wait_s"),
+                    "comm_quant_s": comm_record.get("quant_s"),
+                    "comm_cpu_pack_s": comm_record.get("cpu_pack_s"),
+                },
+                samples=last_trace["samples"],
+                phase_spans=last_trace["phase_spans"],
+                raw_events=last_trace["raw_events"],
+                wall_s=last_trace["wall_s"],
+                bin_s=1.0,
+                window_s=1.5,
+            )
+            _write_json_atomic(cell_dir / "timeline.json", timeline_payload)
         _write_json_atomic(
             status_path,
             {
@@ -1743,6 +1836,9 @@ def _run_cell_subprocess(
         cmd.append("--no-write-structures")
     if args.no_comm_events:
         cmd.append("--no-comm-events")
+    if getattr(args, "trace_timeline", False):
+        cmd.append("--trace-timeline")
+        cmd.extend(["--trace-interval-s", str(getattr(args, "trace_interval_s", 0.1))])
 
     timeout_s = None if args.cell_timeout_s <= 0 else float(args.cell_timeout_s)
     stdout_log = cell_dir / "stdout.log"
@@ -2248,6 +2344,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-comm-events",
         action="store_true",
         help="Disable offload_events CUDA copy/stall telemetry collection",
+    )
+    p.add_argument(
+        "--trace-timeline",
+        action="store_true",
+        help="Write opt-in macro memory/phase and micro stream-overlap timeline.json per cell",
+    )
+    p.add_argument(
+        "--trace-interval-s",
+        type=float,
+        default=0.1,
+        help="Host sampling period in seconds when --trace-timeline is enabled",
     )
     p.add_argument("--usalign", type=str, default=DEFAULT_USALIGN, help="Path to USalign executable")
     p.add_argument("--monlib", type=Path, default=None, help="Optional CCP4 monomer library for geometry checks")

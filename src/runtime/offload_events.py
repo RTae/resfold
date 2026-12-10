@@ -235,3 +235,47 @@ class Recorder:
                                    min_gib_per_s=min(rates, default=float("nan")),
                                    median_gib_per_s=statistics.median(rates) if rates else float("nan"))
         return out
+
+    def timeline(self, phase_map: dict[str, str] | None = None) -> dict:
+        """Return raw ``(start_s, end_s)`` spans for copies, kernels, and stalls relative to ``origin``.
+
+        Call after device synchronization. ``phase_map``, when given, renames recorded segment keys
+        (such as ``"seg_0" -> "trunk"``).
+        """
+        if self.origin is None:
+            return {"copies": [], "kernels": [], "stalls": []}
+
+        def _map(phase: str) -> str:
+            return phase_map.get(phase, phase) if phase_map is not None else phase
+
+        copies = [
+            {
+                "phase": _map(phase),
+                "kind": kind,
+                "start_s": self._seconds(start),
+                "end_s": self._seconds(end),
+                "nbytes": int(nbytes),
+                "item": item,
+            }
+            for phase, kind, start, end, nbytes, item in self._copies
+        ]
+        kernels = [
+            {
+                "phase": _map(phase),
+                "kind": kind,
+                "start_s": self._seconds(start),
+                "end_s": self._seconds(end),
+            }
+            for phase, kind, start, end in self._kernels
+        ]
+        stalls = [
+            {
+                "phase": _map(phase),
+                "ring": ring,
+                "band": band,
+                "start_s": self._seconds(start),
+                "end_s": self._seconds(end),
+            }
+            for phase, ring, band, start, end in self._stalls
+        ]
+        return {"copies": copies, "kernels": kernels, "stalls": stalls}

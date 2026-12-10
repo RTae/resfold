@@ -145,6 +145,8 @@ if [[ "$BENCH_STAGE" != "plot" ]]; then
   [[ "${BENCH_STOP_AFTER_OOM:-0}" != "1" ]] || ARGS+=(--stop-after-oom)
   [[ "${BENCH_WRITE_STRUCTURES:-1}" != "0" ]] || ARGS+=(--no-write-structures)
   [[ "${BENCH_NO_COMM_EVENTS:-0}" != "1" ]] || ARGS+=(--no-comm-events)
+  [[ "${BENCH_TRACE_TIMELINE:-0}" != "1" ]] || ARGS+=(--trace-timeline)
+  [[ -z "${BENCH_TRACE_INTERVAL_S:-}" ]] || ARGS+=(--trace-interval-s "$BENCH_TRACE_INTERVAL_S")
 
   "$PY" "$SF_REPO/benchmarks/run/resfold_benchmark.py" "${ARGS[@]}"
 fi

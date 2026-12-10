@@ -381,3 +381,12 @@ def test_overhead_tracks_kernel_pack_unpack_and_cpu_staging():
 
     assert ov["diffusion"]["cpu_pack_s"] == pytest.approx(0.04)
     assert ov["diffusion"]["quant_s"] == 0.0
+
+    tl = rec.timeline({"trunk": "trunk_mapped", "diffusion": "diff_mapped"})
+    assert len(tl["copies"]) == 0
+    assert len(tl["kernels"]) == 3
+    assert [k["phase"] for k in tl["kernels"]] == ["trunk_mapped", "trunk_mapped", "trunk_mapped"]
+    assert [k["kind"] for k in tl["kernels"]] == ["pack", "unpack", "unpack_hi"]
+    assert tl["kernels"][0]["start_s"] == pytest.approx(0.001)
+    assert tl["kernels"][0]["end_s"] == pytest.approx(0.0055)
+    assert tl["stalls"] == []
