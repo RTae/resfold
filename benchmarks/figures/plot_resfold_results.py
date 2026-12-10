@@ -1095,11 +1095,11 @@ def draw_scaling_diff_memory(data: dict[str, Any], out_dir: Path) -> list[Path]:
             ("bf16_resident", "BF16 (GPU)", COLOR_CONTROL),
             ("bf16_host_offload", "BF16 (CPU offload)", COLOR_RED_MILD),
             ("packed_int4", "INT4 GPU (0 CPU)", COLOR_INT4),
-            ("packed_u2max_3d", "2-bit GPU + INT4 CPU", COLOR_GREEN),
+            ("packed_u2max_3d", "UINT2 GPU + INT4 CPU", COLOR_GREEN),
         ),
         key_pairs=DIFF_SCALING_KEYS,
         ylim=112.0,
-        foot="At 10k, BF16 (GPU) OOMs; INT4 (58.7 GiB) and 2-bit+INT4 (51.8 GiB, 6.35% 3D tiles) fit cleanly.",
+        foot="At 10k, BF16 (GPU) OOMs; INT4 (58.7 GiB) and UINT2+INT4 (51.8 GiB, 6.35% 3D tiles) fit cleanly.",
         out_dir=out_dir,
     )
 
@@ -1165,7 +1165,7 @@ def draw_scaling_diff_time(data: dict[str, Any], out_dir: Path) -> list[Path]:
         ("bf16_resident", "BF16 (GPU)", COLOR_CONTROL),
         ("bf16_host_offload", "BF16 (CPU offload)", COLOR_RED_MILD),
         ("packed_int4", "INT4 GPU (0 CPU)", COLOR_INT4),
-        ("packed_u2max_3d", "2-bit GPU + INT4 CPU", COLOR_GREEN),
+        ("packed_u2max_3d", "UINT2 GPU + INT4 CPU", COLOR_GREEN),
     )
     rows = data["diff_rows"]
     xs = np.arange(len(DIFF_SCALING_KEYS), dtype=float)

@@ -78,7 +78,7 @@ TITLES: dict[str, str] = {
     "fig-mot-f1-trunk-drift": "Compounding trunk drift repeats across AF3 and Boltz-2",
     "fig-mot-f1-boltz2-diffusion": "Boltz-2 diffusion repeats static |L| failure",
     "fig-mot-f2-selectors": "Static |L| selection loses to random in diffusion",
-    "fig-mot-f2-pareto": "Peak-anchored u2_max + INT4 leads bit Pareto",
+    "fig-mot-f2-pareto": "Peak-anchored UINT2 + INT4 leads bit Pareto",
     "fig-mot-f3-contact-scaling": "Active 3D contact tiles shrink as O(1/N)",
     "fig-mot-f3-noise-bonds": "Covalent bond loss isolates to t_hat <= 2 A",
     "fig-mot-f3-noise-confidence": "Ranking confidence drops in the 2 to 8 A window",
@@ -312,7 +312,7 @@ def draw_llm_diff_mse(pzl_data: dict[str, Any], out_dir: Path) -> list[Path]:
         zorder=6,
     )
 
-    fam_short = {"int4": "INT4", "mxfp4": "MXFP4", "bit2": "2b", "ours": "u2+INT4"}
+    fam_short = {"int4": "INT4", "mxfp4": "MXFP4", "bit2": "UINT2", "ours": "UINT2+INT4"}
     xlabels = [f"{b['label']}\n({fam_short[b['family']]})" for b in bars]
     ax.set_xticks(xs)
     ax.set_xticklabels(xlabels, fontsize=9.1)
@@ -323,10 +323,10 @@ def draw_llm_diff_mse(pzl_data: dict[str, Any], out_dir: Path) -> list[Path]:
     fs.light_grid(ax, axis="y")
     ax.legend(
         handles=[
-            Patch(facecolor=COLOR_RED, edgecolor="black", label="Failed 4b/2b or Hadamard rotation"),
+            Patch(facecolor=COLOR_RED, edgecolor="black", label="Failed 4b/UINT2 or Hadamard rotation"),
             Patch(facecolor=COLOR_GRAY, edgecolor="black", label="Plain INT4 / MXFP4 + sparse |L|"),
-            Patch(facecolor=COLOR_ORANGE, edgecolor="black", label="2-bit u2_max + static |L|"),
-            Patch(facecolor=COLOR_PRIMARY, edgecolor="black", label="ResFold: 2-bit u2_max + INT4 3D residual"),
+            Patch(facecolor=COLOR_ORANGE, edgecolor="black", label="UINT2 + static |L|"),
+            Patch(facecolor=COLOR_PRIMARY, edgecolor="black", label="ResFold: UINT2 + INT4 3D residual"),
         ],
         loc="upper left",
         bbox_to_anchor=(0.0, 1.18),
@@ -334,7 +334,7 @@ def draw_llm_diff_mse(pzl_data: dict[str, Any], out_dir: Path) -> list[Path]:
         frameon=False,
         fontsize=9.6,
     )
-    fs.footnote(fig, "Sparse |L| fails because diffusion noise dominates local L magnitude. u2_max guarantees 0.000 peak MAE.")
+    fs.footnote(fig, "Sparse |L| fails because diffusion noise dominates local L magnitude. UINT2 guarantees 0.000 peak MAE.")
     return fs.save(fig, out_dir, stem)
 
 
@@ -456,7 +456,7 @@ def draw_s12_diff_e2e_bonds(s12_data: dict[str, Any], out_dir: Path) -> list[Pat
             ax.text(1.4, y, txt, va="center", ha="left", fontsize=9.6, fontweight="bold" if r["role"] != "diff_pass" else "normal", color=COLOR_INK, bbox=WHITE_PILL, zorder=6)
 
     ax.set_yticks(ys)
-    ax.set_yticklabels([r["label"] for r in rows], fontsize=9.8)
+    ax.set_yticklabels([r["label"].replace("2-bit", "UINT2").replace("2b+INT4", "UINT2+INT4") for r in rows], fontsize=9.8)
     ax.set_xticks([0, 3, 10, 100, 1000, 10000])
     ax.xaxis.set_major_formatter(FixedFormatter(["0", "3", "10", "100", "1,000", "10,000"]))
     ax.xaxis.set_minor_formatter(NullFormatter())
@@ -475,7 +475,7 @@ def draw_s12_diff_e2e_bonds(s12_data: dict[str, Any], out_dir: Path) -> list[Pat
         frameon=False,
         fontsize=9.4,
     )
-    fs.footnote(fig, "Only INT4 and u2_max + 3D INT4 residual achieve zero bond and angle outliers while matching BF16 TM-score.")
+    fs.footnote(fig, "Only INT4 and UINT2 + 3D INT4 residual achieve zero bond and angle outliers while matching BF16 TM-score.")
     return fs.save(fig, out_dir, stem)
 
 
@@ -598,7 +598,7 @@ def draw_f1_boltz2_diffusion(tb_data: dict[str, Any], out_dir: Path) -> list[Pat
     )
 
     ax.set_xticks(xs)
-    ax.set_xticklabels([b["label"] for b in bars_c], fontsize=9.4)
+    ax.set_xticklabels([b["label"].replace("u2_max", "UINT2") for b in bars_c], fontsize=9.4)
     ax.set_ylabel("Diffusion L MSE (10^-3 labeled above bars, log scale)")
     fs.light_grid(ax, axis="y")
     ax.legend(
@@ -699,8 +699,8 @@ def draw_f2_pareto(sel_data: dict[str, Any], out_dir: Path) -> list[Path]:
     c1 = curves["u2_max_plus_int4"]
     c2 = curves["u2_max_plus_bf16"]
     c3 = curves["mxfp4_plus_int4"]
-    ax.plot([p["bits"] for p in c1], [p["mse"] for p in c1], color=COLOR_PRIMARY, ls="-", marker="o", ms=7.8, lw=2.8, label="u2_max GPU + INT4 3D CPU (0.000 peak MAE)", zorder=5)
-    ax.plot([p["bits"] for p in c2], [p["mse"] for p in c2], color=COLOR_TEAL, ls="--", marker="^", ms=7.2, lw=2.2, label="u2_max GPU + BF16 3D CPU (4x PCIe)", zorder=4)
+    ax.plot([p["bits"] for p in c1], [p["mse"] for p in c1], color=COLOR_PRIMARY, ls="-", marker="o", ms=7.8, lw=2.8, label="UINT2 GPU + INT4 3D CPU (0.000 peak MAE)", zorder=5)
+    ax.plot([p["bits"] for p in c2], [p["mse"] for p in c2], color=COLOR_TEAL, ls="--", marker="^", ms=7.2, lw=2.2, label="UINT2 GPU + BF16 3D CPU (4x PCIe)", zorder=4)
     ax.plot([p["bits"] for p in c3], [p["mse"] for p in c3], color=COLOR_ORANGE, ls="-.", marker="s", ms=6.8, lw=2.2, label="MXFP4 GPU + INT4 3D CPU (0.06-0.42 peak MAE)", zorder=4)
 
     st = sel_data["standalone"]
@@ -732,7 +732,7 @@ def draw_f2_pareto(sel_data: dict[str, Any], out_dir: Path) -> list[Path]:
     ax.set_ylabel("Diffusion L MSE vs BF16 (log scale, lower is better)")
     fs.light_grid(ax, axis="y")
     ax.legend(loc="upper left", bbox_to_anchor=(0.0, 1.18), ncol=2, frameon=False, fontsize=9.4)
-    fs.footnote(fig, "u2_max + INT4 dominates both u2_max + BF16 and MXFP4 + INT4 because 3.00 b GPU + 0.45-1.12 b CPU yields strictly lower MSE.")
+    fs.footnote(fig, "UINT2 + INT4 dominates both UINT2 + BF16 and MXFP4 + INT4 because 3.00 b GPU + 0.45-1.12 b CPU yields strictly lower MSE.")
     return fs.save(fig, out_dir, stem)
 
 
@@ -794,7 +794,7 @@ def draw_f3_noise_bonds(sn_data: dict[str, Any], out_dir: Path) -> list[Path]:
     fig, ax = _new_canvas((11.2, 6.7), left=0.095, right=0.975, top=0.72, bottom=0.19)
     subtitle = (
         f"{_short_gpu(sn_data['gpu_name'])}  |  AF3 L1 (N={sn_data['l1_n_valid']:,}), "
-        f"{sn_data['samples']} samples, {sn_data['steps']} steps (u2_max window probe)"
+        f"{sn_data['samples']} samples, {sn_data['steps']} steps (UINT2 window probe)"
     )
     fs.header(fig, TITLES[stem], subtitle)
 
@@ -834,7 +834,7 @@ def draw_f3_noise_bonds(sn_data: dict[str, Any], out_dir: Path) -> list[Path]:
     ax.set_xticks(xs)
     ax.set_xticklabels([f"{r['label']} A" if r["label"] != "All 200" else "All 200\n(no residual)" for r in rows], fontsize=9.8)
     ax.set_ylim(0, 225)
-    ax.set_xlabel("u2_max perturbation window t_hat (all other steps run in BF16)")
+    ax.set_xlabel("UINT2 perturbation window t_hat (all other steps run in BF16)")
     ax.set_ylabel("Max covalent bond outliers per sample (0 required)")
     fs.light_grid(ax, axis="y")
     ax.legend(
@@ -848,7 +848,7 @@ def draw_f3_noise_bonds(sn_data: dict[str, Any], out_dir: Path) -> list[Path]:
         frameon=False,
         fontsize=9.5,
     )
-    fs.footnote(fig, "Over 80% of denoising steps (t_hat > 2 A) never distort covalent bonds under 2-bit u2_max without residual.")
+    fs.footnote(fig, "Over 80% of denoising steps (t_hat > 2 A) never distort covalent bonds under UINT2 without residual.")
     return fs.save(fig, out_dir, stem)
 
 
@@ -858,7 +858,7 @@ def draw_f3_noise_confidence(sn_data: dict[str, Any], out_dir: Path) -> list[Pat
     fig, ax = _new_canvas((11.2, 6.7), left=0.10, right=0.975, top=0.72, bottom=0.19)
     subtitle = (
         f"{_short_gpu(sn_data['gpu_name'])}  |  AF3 L1 (N={sn_data['l1_n_valid']:,}), "
-        f"{sn_data['samples']} samples, {sn_data['steps']} steps (u2_max window probe)"
+        f"{sn_data['samples']} samples, {sn_data['steps']} steps (UINT2 window probe)"
     )
     fs.header(fig, TITLES[stem], subtitle)
 

@@ -611,7 +611,7 @@ def draw_diffusion_pruning(data: dict[str, Any], out_dir: Path) -> list[Path]:
         data["samples"],
         data["passes"],
         data["steps"],
-        "u2_max + 16x16 3D residual pruning; L1 & 7NU0",
+        "UINT2 + 16x16 3D residual pruning; L1 & 7NU0",
     )
     fs.header(fig, TITLES[stem], subtitle)
 

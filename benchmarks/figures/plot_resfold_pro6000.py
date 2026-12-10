@@ -106,7 +106,7 @@ ARM_STYLE: dict[str, dict[str, Any]] = {
     "resfold_mxfp8_head_mixed": {"label": "MXFP8 + head-mixed", "color": fs.PALETTE["teal"], "marker": "s", "hollow": False},
     "resfold_int4_int4": {"label": "INT4 + INT4", "color": fs.PALETTE["blue_main"], "marker": "s", "hollow": False},
     "resfold_int4_head_mixed": {"label": "INT4 + head-mixed", "color": fs.PALETTE["green_4"], "marker": "s", "hollow": False},
-    "resfold_int4_u2_only": {"label": "INT4 + 2-bit", "color": fs.PALETTE["green_2"], "marker": "s", "hollow": False},
+    "resfold_int4_u2_only": {"label": "INT4 + UINT2", "color": fs.PALETTE["green_2"], "marker": "s", "hollow": False},
 }
 
 BASELINE_STYLE: dict[str, dict[str, Any]] = {

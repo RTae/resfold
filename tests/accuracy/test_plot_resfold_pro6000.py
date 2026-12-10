@@ -157,6 +157,14 @@ def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, mon
         joined = "\n".join(captured_texts[stem])
         assert "2k" not in joined and "4k" not in joined, f"unexpected 2k/4k label in {stem}: {joined}"
         assert "n=5" not in joined and "n=25" not in joined, f"unexpected n= label in {stem}: {joined}"
+        assert "u2_max" not in joined and "INT4 + 2-bit" not in joined, f"legacy 2-bit label in {stem}: {joined}"
+    for stem in (
+        "fig-resfold-pro6000-memory-diffusion",
+        "fig-resfold-pro6000-e2e-time",
+        "fig-resfold-pro6000-accuracy-internal-af3",
+        "fig-resfold-pro6000-accuracy-internal-boltz2",
+    ):
+        assert "INT4 + UINT2" in "\n".join(captured_texts[stem]), f"missing INT4 + UINT2 label in {stem}"
     assert "30GD\n(N=2,248)" in captured_texts["fig-resfold-pro6000-e2e-time"]
     assert "10FD\n(N=3,802)" in captured_texts["fig-resfold-pro6000-e2e-time"]
     assert "8QK8 (N=495)" in captured_texts["fig-resfold-pro6000-accuracy-external"]
