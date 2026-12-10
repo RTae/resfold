@@ -65,6 +65,7 @@ PHASE_BAND_COLOR: dict[str, str] = {
 MICRO_LANES: tuple[tuple[str, str, str], ...] = (
     ("stall", "GPU Stall", fs.PALETTE["red_strong"]),
     ("quant", "Pack / Unpack", fs.PALETTE["violet"]),
+    ("compute", "GPU Compute", fs.PALETTE["green_4"]),
     ("h2d", "PCIe H2D", fs.PALETTE["blue_main"]),
     ("d2h", "PCIe D2H", fs.PALETTE["teal"]),
 )
@@ -134,20 +135,20 @@ def draw_macro_timeline(
     traces: Sequence[Mapping[str, Any]],
     out_dir: Path,
 ) -> list[Path]:
-    """Render 4-track whole-fold timeline: GPU VRAM, CPU RSS/Pinned, PCIe BW, and Exposed GPU Wait."""
+    """Render 5-track whole-fold timeline: GPU VRAM, CPU RAM/Pinned, PCIe BW, GPU Compute %, and Exposed GPU Stall %."""
     if not traces:
         raise ValueError(f"no traces for model {model!r}")
     stem = f"fig-timeline-macro-{model}"
     meta0 = traces[0].get("meta") or {}
     model_name = MODEL_DISPLAY.get(model, model)
-    title = f"{model_name} GPU/CPU Memory and PCIe Overlap Timeline"
+    title = f"{model_name} Resource and Compute Timeline"
     subtitle = (
         f"{_short_gpu(meta0.get('gpu_name'))} · {_target_label(meta0)} · "
         f"1 GPU, {meta0.get('samples', 5)}x{meta0.get('steps', 200)} steps"
     )
 
-    fig, axes = plt.subplots(4, 1, figsize=(12.2, 9.8), sharex=True)
-    fig.subplots_adjust(left=0.085, right=0.985, top=0.81, bottom=0.075, hspace=0.28)
+    fig, axes = plt.subplots(5, 1, figsize=(12.2, 11.4), sharex=True)
+    fig.subplots_adjust(left=0.085, right=0.985, top=0.835, bottom=0.065, hspace=0.30)
     fs.header(fig, title, subtitle)
 
     # Pick primary reference trace for subtle background phase shading (prefer INT4+INT4, else first).
@@ -171,7 +172,7 @@ def draw_macro_timeline(
                 ax.axvspan(s0, s1, color=PHASE_BAND_COLOR.get(ph, "#f7f7f7"), alpha=0.55, zorder=0)
                 ax.axvline(s1, color=fs.PALETTE["neutral"], lw=0.7, ls=":", alpha=0.7, zorder=1)
 
-    ax_gpu, ax_cpu, ax_bw, ax_wait = axes
+    ax_gpu, ax_cpu, ax_bw, ax_comp, ax_wait = axes
     gpu_max = 1.0
     cpu_max = 1.0
     bw_max = 1.0
@@ -198,20 +199,22 @@ def draw_macro_timeline(
             if any(v is not None for v in pinned_vals):
                 has_pinned = True
                 c_pin = np.asarray([0.0 if v is None else float(v) for v in pinned_vals], dtype=float)
-                ax_cpu.plot(ts, c_pin, color=st["color"], ls=":", lw=1.2, alpha=0.8, zorder=2)
+                ax_cpu.plot(ts, c_pin, color=st["color"], ls=":", lw=1.3, alpha=0.85, zorder=2)
 
         if bins:
             tb = np.asarray([float(b["t_mid_s"]) for b in bins], dtype=float)
             bw = np.asarray([float(b["h2d_gib_per_s"]) + float(b["d2h_gib_per_s"]) for b in bins], dtype=float)
+            comp_pct = np.asarray([100.0 * float(b.get("compute_busy_frac") or 0.0) for b in bins], dtype=float)
             wait_pct = np.asarray([100.0 * float(b["stall_busy_frac"]) for b in bins], dtype=float)
             ax_bw.plot(tb, bw, color=st["color"], ls=st["ls"], lw=max(1.4, st["lw"] - 0.3), alpha=0.92, zorder=3)
+            ax_comp.plot(tb, comp_pct, color=st["color"], ls=st["ls"], lw=max(1.4, st["lw"] - 0.3), alpha=0.92, zorder=3)
             ax_wait.plot(tb, wait_pct, color=st["color"], ls=st["ls"], lw=max(1.4, st["lw"] - 0.3), alpha=0.92, zorder=3)
             bw_max = max(bw_max, float(np.max(bw)))
 
         legend_handles.append(Line2D([0], [0], color=st["color"], ls=st["ls"], lw=st["lw"], label=st["label"]))
 
     if has_pinned:
-        legend_handles.append(Line2D([0], [0], color=fs.PALETTE["ink"], ls=":", lw=1.3, label="Pinned CPU (VmLck)"))
+        legend_handles.append(Line2D([0], [0], color=fs.PALETTE["ink"], ls=":", lw=1.3, label="Pinned CPU"))
 
     # Phase text badges at the top of Panel (a)
     ax_gpu.set_ylim(0.0, gpu_max * 1.18)
@@ -230,25 +233,28 @@ def draw_macro_timeline(
                 color=fs.PALETTE["dark"],
             )
 
-    ax_gpu.set_ylabel("GPU VRAM (GiB)", fontsize=10.0)
-    ax_cpu.set_ylabel("CPU RAM (GiB)", fontsize=10.0)
+    ax_gpu.set_ylabel("GPU VRAM (GiB)", fontsize=9.8)
+    ax_cpu.set_ylabel("CPU RAM (GiB)", fontsize=9.8)
     ax_cpu.set_ylim(0.0, cpu_max * 1.15)
-    ax_bw.set_ylabel("PCIe H2D+D2H\n(GiB/s)", fontsize=9.8)
+    ax_bw.set_ylabel("PCIe H2D+D2H\n(GiB/s)", fontsize=9.6)
     ax_bw.set_ylim(0.0, bw_max * 1.15)
-    ax_wait.set_ylabel("Exposed GPU\nWait (%)", fontsize=9.8)
+    ax_comp.set_ylabel("GPU Compute\n(%)", fontsize=9.6)
+    ax_comp.set_ylim(0.0, 105.0)
+    ax_wait.set_ylabel("Exposed GPU\nStall (%)", fontsize=9.6)
     ax_wait.set_ylim(0.0, 105.0)
     ax_wait.set_xlim(0.0, max_t * 1.01)
     ax_wait.set_xlabel("Wall time from fold start (s)", fontsize=10.5)
 
-    ax_gpu.set_title("(a) GPU Allocated Memory", loc="left", fontsize=10.4, fontweight="bold", pad=4)
-    ax_cpu.set_title("(b) CPU Host Memory (VmRSS solid, Pinned dotted)", loc="left", fontsize=10.4, fontweight="bold", pad=4)
-    ax_bw.set_title("(c) Host-GPU PCIe Bandwidth (1 s bins)", loc="left", fontsize=10.4, fontweight="bold", pad=4)
-    ax_wait.set_title("(d) Compute-Stream Wait / Stall Share (1 s bins)", loc="left", fontsize=10.4, fontweight="bold", pad=4)
+    ax_gpu.set_title("(a) GPU Allocated Memory", loc="left", fontsize=10.2, fontweight="bold", pad=4)
+    ax_cpu.set_title("(b) CPU Host Memory (VmRSS solid, Pinned dotted)", loc="left", fontsize=10.2, fontweight="bold", pad=4)
+    ax_bw.set_title("(c) Host-GPU PCIe Bandwidth (1 s bins)", loc="left", fontsize=10.2, fontweight="bold", pad=4)
+    ax_comp.set_title("(d) GPU Compute Activity (1 s bins)", loc="left", fontsize=10.2, fontweight="bold", pad=4)
+    ax_wait.set_title("(e) Exposed GPU Stall Share (1 s bins)", loc="left", fontsize=10.2, fontweight="bold", pad=4)
 
     fig.legend(
         handles=legend_handles,
         loc="upper center",
-        bbox_to_anchor=(0.52, 0.895),
+        bbox_to_anchor=(0.52, 0.905),
         ncol=min(4, len(legend_handles)),
         frameon=False,
         fontsize=9.4,
@@ -257,7 +263,7 @@ def draw_macro_timeline(
 
 
 def _window_lane_spans(win: Mapping[str, Any]) -> dict[str, list[tuple[float, float]]]:
-    spans: dict[str, list[tuple[float, float]]] = {"stall": [], "quant": [], "h2d": [], "d2h": []}
+    spans: dict[str, list[tuple[float, float]]] = {"stall": [], "quant": [], "compute": [], "h2d": [], "d2h": []}
     for ev in win.get("stalls") or ():
         s, e = float(ev["start_ms"]), float(ev["end_ms"])
         if e > s:
@@ -266,6 +272,10 @@ def _window_lane_spans(win: Mapping[str, Any]) -> dict[str, list[tuple[float, fl
         s, e = float(ev["start_ms"]), float(ev["end_ms"])
         if e > s:
             spans["quant"].append((s, e - s))
+    for ev in win.get("computes") or ():
+        s, e = float(ev["start_ms"]), float(ev["end_ms"])
+        if e > s:
+            spans["compute"].append((s, e - s))
     for ev in win.get("copies") or ():
         s, e = float(ev["start_ms"]), float(ev["end_ms"])
         if e <= s:
@@ -288,12 +298,13 @@ def draw_micro_overlap(
     stem = f"fig-timeline-micro-{model}"
     meta0 = traces[0].get("meta") or {}
     model_name = MODEL_DISPLAY.get(model, model)
-    title = f"{model_name} Stream Overlap in Trunk and Low-Noise Diffusion"
+    title = f"{model_name} Stream Overlap Timeline"
     subtitle = f"{_short_gpu(meta0.get('gpu_name'))} · {_target_label(meta0)} · CUDA stream event Gantt"
 
     n_arms = len(traces)
-    fig, axes = plt.subplots(n_arms, 2, figsize=(12.6, max(4.6, 1.75 * n_arms + 2.0)), squeeze=False)
-    fig.subplots_adjust(left=0.115, right=0.985, top=0.785, bottom=0.09, wspace=0.16, hspace=0.58)
+    n_lanes = len(MICRO_LANES)
+    fig, axes = plt.subplots(n_arms, 2, figsize=(12.6, max(5.2, 2.0 * n_arms + 2.1)), squeeze=False)
+    fig.subplots_adjust(left=0.115, right=0.985, top=0.79, bottom=0.085, wspace=0.16, hspace=0.58)
     fs.header(fig, title, subtitle)
 
     for col_idx, phase in enumerate(("trunk", "diffusion")):
@@ -308,8 +319,8 @@ def draw_micro_overlap(
             arm = str(meta.get("arm") or f"arm_{row_idx}")
             win = (tr.get("windows") or {}).get(phase)
 
-            y_centers = [0.5, 1.5, 2.5, 3.5]
-            ax.set_ylim(0.0, 4.15)
+            y_centers = [i + 0.5 for i in range(n_lanes)]
+            ax.set_ylim(0.0, n_lanes + 0.2)
             ax.set_yticks(y_centers)
             if col_idx == 0:
                 ax.set_yticklabels([lbl for _, lbl, _ in MICRO_LANES], fontsize=8.4)
@@ -321,8 +332,8 @@ def draw_micro_overlap(
                 ax.set_xlim(0.0, 100.0)
                 ax.text(
                     50.0,
-                    2.0,
-                    f"{_arm_label(arm)}: no host copy events",
+                    0.5 * n_lanes,
+                    f"{_arm_label(arm)}: no stream events",
                     ha="center",
                     va="center",
                     fontsize=8.8,
@@ -340,7 +351,7 @@ def draw_micro_overlap(
                 t_start = float(win.get("window_start_s", 0.0))
                 ax.text(
                     0.01 * w_ms,
-                    4.02,
+                    n_lanes + 0.04,
                     f"{_arm_label(arm)} (t={t_start:.1f}s)",
                     ha="left",
                     va="bottom",
@@ -357,7 +368,7 @@ def draw_micro_overlap(
     fig.legend(
         handles=lane_handles,
         loc="upper center",
-        bbox_to_anchor=(0.53, 0.88),
+        bbox_to_anchor=(0.53, 0.885),
         ncol=len(lane_handles),
         frameon=False,
         fontsize=9.5,
@@ -379,10 +390,8 @@ def main(argv: list[str] | None = None) -> int:
 
     by_model = load_traces(args.traces)
     for model, traces in sorted(by_model.items()):
-        p1 = draw_macro_timeline(model, traces, args.out_dir)
-        p2 = draw_micro_overlap(model, traces, args.out_dir)
-        for path in (*p1, *p2):
-            print(f"wrote {path}")
+        draw_macro_timeline(model, traces, args.out_dir)
+        draw_micro_overlap(model, traces, args.out_dir)
     return 0
 
 

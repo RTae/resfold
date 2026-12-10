@@ -33,6 +33,7 @@ from typing import Any
 
 import torch
 
+from src.runtime.host_grid import active_pinned_bytes
 from src.runtime.offload_events import union_seconds
 
 SCHEMA_VERSION = "resfold.timeline.v1"
@@ -89,7 +90,12 @@ class TimelineSampler:
         else:
             gpu_alloc = 0.0
             gpu_resv = 0.0
-        cpu_rss, cpu_pinned = read_proc_memory_gib()
+        cpu_rss, proc_pinned = read_proc_memory_gib()
+        host_pinned = active_pinned_bytes() / _GIB
+        if host_pinned > 0.0:
+            cpu_pinned: float | None = max(host_pinned, proc_pinned or 0.0)
+        else:
+            cpu_pinned = proc_pinned
         return {
             "t_s": round(max(0.0, t_now - self._t0), 4),
             "phase": phase,
@@ -185,12 +191,14 @@ def bin_stream_events(
     copies = raw_events.get("copies", ())
     kernels = raw_events.get("kernels", ())
     stalls = raw_events.get("stalls", ())
+    computes = raw_events.get("computes", ())
 
     max_end = max(
         [float(wall_s)]
         + [float(ev["end_s"]) for ev in copies]
         + [float(ev["end_s"]) for ev in kernels]
-        + [float(ev["end_s"]) for ev in stalls],
+        + [float(ev["end_s"]) for ev in stalls]
+        + [float(ev["end_s"]) for ev in computes],
         default=0.0,
     )
     n_bins = max(1, int(math.ceil(max_end / bin_s)))
@@ -201,6 +209,7 @@ def bin_stream_events(
     d2h_bytes = [0.0] * n_bins
     quant_bins: list[list[tuple[float, float]]] = [[] for _ in range(n_bins)]
     stall_bins: list[list[tuple[float, float]]] = [[] for _ in range(n_bins)]
+    compute_bins: list[list[tuple[float, float]]] = [[] for _ in range(n_bins)]
 
     def _scatter(s: float, e: float, target: list[list[tuple[float, float]]], byte_acc: list[float] | None, nbytes: float) -> None:
         if e <= s or e <= 0.0:
@@ -232,6 +241,9 @@ def bin_stream_events(
     for ev in stalls:
         _scatter(float(ev["start_s"]), float(ev["end_s"]), stall_bins, None, 0.0)
 
+    for ev in computes:
+        _scatter(float(ev["start_s"]), float(ev["end_s"]), compute_bins, None, 0.0)
+
     bins: list[dict[str, Any]] = []
     for idx in range(n_bins):
         b0 = idx * bin_s
@@ -242,6 +254,7 @@ def bin_stream_events(
         copy_u = union_seconds(h2d_bins[idx] + d2h_bins[idx])
         quant_u = union_seconds(quant_bins[idx])
         stall_u = union_seconds(stall_bins[idx])
+        compute_u = union_seconds(compute_bins[idx])
         bins.append(
             {
                 "t_start_s": round(b0, 3),
@@ -254,6 +267,7 @@ def bin_stream_events(
                 "copy_busy_frac": round(min(1.0, copy_u / width), 4),
                 "quant_busy_frac": round(min(1.0, quant_u / width), 4),
                 "stall_busy_frac": round(min(1.0, stall_u / width), 4),
+                "compute_busy_frac": round(min(1.0, compute_u / width), 4),
             }
         )
     return bins
@@ -266,24 +280,46 @@ def extract_micro_window(
     anchor_frac: float = 0.5,
     window_s: float = 1.5,
     max_events_per_kind: int = 2000,
+    phase_span: tuple[float, float] | None = None,
 ) -> dict[str, Any] | None:
     """Slice a compact millisecond-resolution stream-overlap window inside ``phase``."""
     copies = [ev for ev in raw_events.get("copies", ()) if ev.get("phase") == phase]
     kernels = [ev for ev in raw_events.get("kernels", ()) if ev.get("phase") == phase]
     stalls = [ev for ev in raw_events.get("stalls", ()) if ev.get("phase") == phase]
-    all_ev = [*copies, *kernels, *stalls]
+    computes = [ev for ev in raw_events.get("computes", ()) if ev.get("phase") == phase]
+    all_ev = [*copies, *kernels, *stalls, *computes]
     if not all_ev:
         return None
 
-    # Anchor on copies if present (more informative for PCIe overlap), else all events in the phase.
-    anchor_pool = copies if copies else all_ev
+    # In diffusion, prefer low-noise copies in the second half of the phase when present;
+    # otherwise anchor inside the denoising compute loop instead of startup table copies.
+    effective_anchor = anchor_frac
+    if phase == "diffusion":
+        if phase_span is not None and phase_span[1] > phase_span[0]:
+            late_cut = phase_span[0] + 0.45 * (phase_span[1] - phase_span[0])
+            late_copies = [ev for ev in copies if float(ev["start_s"]) >= late_cut]
+        else:
+            all_t0 = min(float(ev["start_s"]) for ev in all_ev)
+            all_t1 = max(float(ev["end_s"]) for ev in all_ev)
+            late_cut = all_t0 + 0.45 * (all_t1 - all_t0)
+            late_copies = [ev for ev in copies if float(ev["start_s"]) >= late_cut]
+        if late_copies:
+            anchor_pool = late_copies
+            effective_anchor = 0.5
+        elif computes:
+            anchor_pool = computes
+        else:
+            anchor_pool = copies if copies else all_ev
+    else:
+        anchor_pool = copies if copies else (computes if computes else all_ev)
+
     t_min = min(float(ev["start_s"]) for ev in anchor_pool)
     t_max = max(float(ev["end_s"]) for ev in anchor_pool)
     span = max(0.0, t_max - t_min)
     if span <= window_s:
         w0, w1 = t_min, t_max
     else:
-        center = t_min + anchor_frac * span
+        center = t_min + effective_anchor * span
         w0 = max(t_min, min(t_max - window_s, center - 0.5 * window_s))
         w1 = w0 + window_s
 
@@ -313,6 +349,7 @@ def extract_micro_window(
         "copies": _slice(copies, ("kind", "nbytes", "item")),
         "kernels": _slice(kernels, ("kind",)),
         "stalls": _slice(stalls, ("ring", "band")),
+        "computes": _slice(computes, ("kind",)),
     }
 
 
@@ -327,12 +364,27 @@ def build_timeline_payload(
     window_s: float = 1.5,
 ) -> dict[str, Any]:
     """Assemble the compact ``timeline.json`` artifact for plotting macro and micro overlap."""
-    events = raw_events or {"copies": [], "kernels": [], "stalls": []}
+    events = raw_events or {"copies": [], "kernels": [], "stalls": [], "computes": []}
     bins = bin_stream_events(events, wall_s=wall_s, bin_s=bin_s)
+    span_by_phase: dict[str, tuple[float, float]] = {}
+    for sp in phase_spans:
+        ph = str(sp.get("phase") or "")
+        if ph:
+            span_by_phase[ph] = (float(sp.get("start_s", 0.0)), float(sp.get("end_s", 0.0)))
     windows = {
-        "trunk": extract_micro_window(events, phase="trunk", anchor_frac=0.5, window_s=window_s),
-        "diffusion": extract_micro_window(events, phase="diffusion", anchor_frac=0.82, window_s=window_s),
-        "heads": extract_micro_window(events, phase="heads", anchor_frac=0.5, window_s=window_s),
+        "trunk": extract_micro_window(
+            events, phase="trunk", anchor_frac=0.5, window_s=window_s, phase_span=span_by_phase.get("trunk")
+        ),
+        "diffusion": extract_micro_window(
+            events,
+            phase="diffusion",
+            anchor_frac=0.82,
+            window_s=window_s,
+            phase_span=span_by_phase.get("diffusion"),
+        ),
+        "heads": extract_micro_window(
+            events, phase="heads", anchor_frac=0.5, window_s=window_s, phase_span=span_by_phase.get("heads")
+        ),
     }
     return {
         "schema_version": SCHEMA_VERSION,

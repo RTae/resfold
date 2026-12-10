@@ -57,6 +57,12 @@ def _synthetic_timeline(
     stalls = [
         {"phase": "trunk", "ring": "update", "band": "inner", "start_s": 1.3, "end_s": 1.3 + stall_frac},
     ]
+    computes = [
+        {"phase": "trunk", "kind": "band", "start_s": 1.45, "end_s": 1.5},
+        {"phase": "trunk", "kind": "band", "start_s": 3.45, "end_s": 3.95},
+        {"phase": "diffusion", "kind": "diffusion", "start_s": 6.05, "end_s": 6.95},
+        {"phase": "diffusion", "kind": "diffusion", "start_s": 8.2, "end_s": 9.1},
+    ]
     if has_diff_copies:
         stalls.append({"phase": "diffusion", "ring": "read_only", "band": "first", "start_s": 8.4, "end_s": 8.6})
     return tt.build_timeline_payload(
@@ -73,7 +79,7 @@ def _synthetic_timeline(
         },
         samples=samples,
         phase_spans=phase_spans,
-        raw_events={"copies": copies, "kernels": kernels, "stalls": stalls},
+        raw_events={"copies": copies, "kernels": kernels, "stalls": stalls, "computes": computes},
         wall_s=12.0,
         bin_s=1.0,
         window_s=1.5,
@@ -103,6 +109,10 @@ def test_timeline_sampler_and_binning_invariants() -> None:
         ],
         "kernels": [{"phase": "trunk", "kind": "pack", "start_s": 0.8, "end_s": 0.9}],
         "stalls": [{"phase": "trunk", "ring": "update", "band": "inner", "start_s": 1.0, "end_s": 1.2}],
+        "computes": [
+            {"phase": "trunk", "kind": "band", "start_s": 0.1, "end_s": 0.8},
+            {"phase": "trunk", "kind": "band", "start_s": 1.2, "end_s": 1.9},
+        ],
     }
     bins = tt.bin_stream_events(raw, wall_s=2.0, bin_s=1.0)
     assert len(bins) == 2
@@ -110,8 +120,25 @@ def test_timeline_sampler_and_binning_invariants() -> None:
     assert bins[0]["d2h_gib_per_s"] == pytest.approx(0.5, abs=1e-3)
     assert bins[0]["copy_busy_frac"] == pytest.approx(0.5, abs=1e-3)
     assert bins[0]["quant_busy_frac"] == pytest.approx(0.1, abs=1e-3)
+    assert bins[0]["compute_busy_frac"] == pytest.approx(0.7, abs=1e-3)
+    assert bins[1]["compute_busy_frac"] == pytest.approx(0.7, abs=1e-3)
     assert bins[1]["stall_busy_frac"] == pytest.approx(0.2, abs=1e-3)
     assert all(0.0 <= b["copy_busy_frac"] <= 1.0 for b in bins)
+
+    # Diffusion window ignores startup-only copies and anchors inside the denoising compute loop.
+    diff_raw = {
+        "copies": [{"phase": "diffusion", "kind": "load", "start_s": 100.0, "end_s": 100.4, "nbytes": 1024, "item": "slice"}],
+        "kernels": [],
+        "stalls": [],
+        "computes": [
+            {"phase": "diffusion", "kind": "diffusion", "start_s": 101.0 + i * 2.0, "end_s": 102.5 + i * 2.0}
+            for i in range(40)
+        ],
+    }
+    win = tt.extract_micro_window(diff_raw, phase="diffusion", anchor_frac=0.82, window_s=1.5, phase_span=(100.0, 185.0))
+    assert win is not None
+    assert win["window_start_s"] > 150.0
+    assert len(win["computes"]) >= 1
 
 
 def test_plot_timeline_renders_macro_and_micro_with_real_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,4 +203,6 @@ def test_plot_timeline_renders_macro_and_micro_with_real_data(tmp_path: Path, mo
     macro_ys = captured_line_ys["fig-timeline-macro-boltz2"]
     assert any(abs(v - 51.3) < 1e-6 for v in macro_ys), "perturbed CPU RSS peak not plotted"
     assert any(abs(v - 20.1) < 1e-6 for v in macro_ys), "perturbed GPU VRAM peak not plotted"
+    assert any(abs(v - 90.0) < 1e-6 for v in macro_ys), "GPU compute activity % not plotted"
+    assert "GPU Compute" in "\n".join(captured_all_texts["fig-timeline-micro-boltz2"])
     plt.close("all")

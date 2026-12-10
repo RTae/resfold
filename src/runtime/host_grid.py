@@ -59,6 +59,7 @@ import ctypes
 import ctypes.util
 import math
 import os
+import threading
 import time
 import weakref
 from collections.abc import Iterable, Iterator
@@ -78,8 +79,8 @@ from src.runtime.constants import (
 from src.runtime.offload_events import band_position, get_recorder
 
 __all__ = ["AXES", "LAYOUTS", "BandRing", "BlockRing", "HostGrid", "HostSlabs", "HostStack", "HostTensor",
-           "HostWhole", "Segment", "SlabRing", "SliceWriter", "band_bounds", "lockstep", "read_bands", "read_slabs",
-           "read_slices", "ring_buffers", "slice_buffers"]
+           "HostWhole", "Segment", "SlabRing", "SliceWriter", "active_pinned_bytes", "band_bounds", "lockstep",
+           "read_bands", "read_slabs", "read_slices", "ring_buffers", "slice_buffers"]
 
 AXES = ("rows", "columns")
 LAYOUTS = ("rows", "tiles")
@@ -87,6 +88,14 @@ HOST_REGISTER_PORTABLE = 1  # cudaHostRegisterPortable, the flag of torch/cuda/_
 _HOST_TO_DEVICE, _DEVICE_TO_HOST = 1, 2  # cudaMemcpyKind
 _MAX_PITCH = 2**31  # cudaDevAttrMaxPitch of current GPUs is 2**31 - 1, so a merged copy stays below it
 _CUDART = None
+_PINNED_LOCK = threading.Lock()
+_ACTIVE_PINNED_BYTES = 0
+
+
+def active_pinned_bytes() -> int:
+    """Return total bytes currently page-locked via :class:`HostTensor` in this process."""
+    with _PINNED_LOCK:
+        return int(_ACTIVE_PINNED_BYTES)
 
 
 @dataclass(frozen=True)
@@ -305,11 +314,17 @@ def _copy_segments(grid: HostTensor, segs, band: torch.Tensor, *, to_band: bool,
     return done
 
 
-def _unregister(data: torch.Tensor, streams: dict) -> int:
+def _unregister(data: torch.Tensor, streams: dict, nbytes: int = 0) -> int:
     """Wait for the grid's copies, then unlock its pages. A copy still in flight must not meet unlocked pages."""
+    global _ACTIVE_PINNED_BYTES
     for stream in streams.values():
         stream.synchronize()
-    return int(torch.cuda.cudart().cudaHostUnregister(data.data_ptr()))
+    try:
+        return int(torch.cuda.cudart().cudaHostUnregister(data.data_ptr()))
+    finally:
+        if nbytes > 0:
+            with _PINNED_LOCK:
+                _ACTIVE_PINNED_BYTES = max(0, _ACTIVE_PINNED_BYTES - int(nbytes))
 
 
 class HostTensor:
@@ -364,9 +379,12 @@ class HostTensor:
         if recorder is not None:
             recorder.page_lock(self.register_s)
         self.registered_bytes = self.nbytes
+        global _ACTIVE_PINNED_BYTES
+        with _PINNED_LOCK:
+            _ACTIVE_PINNED_BYTES += int(self.nbytes)
         # Unlock the pages before PyTorch frees them, also when the tensor is dropped without close(), for example
         # when an error unwinds the frames that hold it. The finalizer first waits for the copies.
-        self._finalizer = weakref.finalize(self, _unregister, self.data, self._streams)
+        self._finalizer = weakref.finalize(self, _unregister, self.data, self._streams, int(self.nbytes))
         self._finalizer.atexit = False
 
     def _wait_copies(self) -> None:
@@ -707,15 +725,16 @@ class BandRing:
     """
 
     def __init__(self, grid: HostGrid, axis: str, band_rows: int, device, *, write_back: bool = True,
-                 load: bool = True, buffers=None, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH):
+                 load: bool = True, buffers=None, prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
+                 record_compute: bool = True):
         if axis not in AXES:
             raise ValueError(f"axis must be one of {AXES}, got {axis!r}")
         self.axis = axis
         self._setup(grid, lambda: band_bounds(grid.n, band_rows), device, write_back=write_back, load=load,
-                    buffers=buffers, prefetch_depth=prefetch_depth)
+                    buffers=buffers, prefetch_depth=prefetch_depth, record_compute=record_compute)
 
     def _setup(self, grid, items, device, *, write_back: bool, load: bool, buffers, prefetch_depth: int,
-               load_stream=None) -> None:
+               load_stream=None, record_compute: bool = True) -> None:
         """The ring of ``items()``, a list of the copies' keys, through ``grid``, a :class:`HostTensor`. A subclass
         names a copy's shape and its two copies by its key (:meth:`_shape`, :meth:`_copy_in` and :meth:`_copy_out`).
         ``load_stream`` is the stream of the loads, by default the grid's own."""
@@ -727,6 +746,7 @@ class BandRing:
         if device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         self.grid, self.device, self.write_back, self.load = grid, device, write_back, load
+        self._record_compute = bool(record_compute)
         count = ring_buffers(write_back, prefetch_depth)
         self.prefetch_depth = prefetch_depth
         self.bounds = [tuple(item) for item in items()]
@@ -792,14 +812,23 @@ class BandRing:
                 slot = k % count
                 if recorder is None:
                     current.wait_event(loaded[slot])
+                    band = self._view(slot, item)
+                    yield (*item, band)
+                    computed = torch.cuda.Event()
+                    computed.record(current)
                 else:  # the compute stream's wait for the band: events before and after it
                     before = recorder.event(current)
                     current.wait_event(loaded[slot])
-                    recorder.stall(ring_kind, band_position(k, len(bounds)), before, recorder.event(current))
-                band = self._view(slot, item)
-                yield (*item, band)
-                computed = torch.cuda.Event()
-                computed.record(current)
+                    after_wait = recorder.event(current)
+                    recorder.stall(ring_kind, band_position(k, len(bounds)), before, after_wait)
+                    band = self._view(slot, item)
+                    yield (*item, band)
+                    if self._record_compute:
+                        computed = recorder.event(current)
+                        recorder.compute("band", after_wait, computed)
+                    else:
+                        computed = torch.cuda.Event()
+                        computed.record(current)
                 if self.write_back:
                     free[slot] = self._copy_out(item, band, (computed,))
                 else:
@@ -828,9 +857,9 @@ class BlockRing(BandRing):
     """
 
     def __init__(self, grid: HostGrid, blocks, device, *, write_back: bool = True, load: bool = True, buffers=None,
-                 prefetch_depth: int = DEFAULT_PREFETCH_DEPTH):
+                 prefetch_depth: int = DEFAULT_PREFETCH_DEPTH, record_compute: bool = True):
         self._setup(grid, lambda: blocks, device, write_back=write_back, load=load, buffers=buffers,
-                    prefetch_depth=prefetch_depth)
+                    prefetch_depth=prefetch_depth, record_compute=record_compute)
 
     def _shape(self, item) -> tuple[int, ...]:
         return self.grid.block_shape(*item)
@@ -853,10 +882,10 @@ class SlabRing(BandRing):
     """
 
     def __init__(self, slabs: HostSlabs, device, *, outgoing: bool, buffers=None, stream=None,
-                 prefetch_depth: int = DEFAULT_PREFETCH_DEPTH):
+                 prefetch_depth: int = DEFAULT_PREFETCH_DEPTH, record_compute: bool = False):
         self.outgoing = outgoing
         self._setup(slabs, lambda: slabs.bounds, device, write_back=False, load=True, buffers=buffers,
-                    prefetch_depth=prefetch_depth, load_stream=stream)
+                    prefetch_depth=prefetch_depth, load_stream=stream, record_compute=record_compute)
 
     def _shape(self, item) -> tuple[int, ...]:
         return self.grid.slab_shape(*item, outgoing=self.outgoing)
@@ -1228,13 +1257,17 @@ def read_slices(
             slot = k % count
             if recorder is None:
                 current.wait_event(loaded[slot])
+                yield first, stop, view(slot, first, stop)
+                computed = torch.cuda.Event()
+                computed.record(current)
             else:
                 before = recorder.event(current)
                 current.wait_event(loaded[slot])
-                recorder.stall("read_only", band_position(k, len(bounds)), before, recorder.event(current))
-            yield first, stop, view(slot, first, stop)
-            computed = torch.cuda.Event()
-            computed.record(current)
+                after_wait = recorder.event(current)
+                recorder.stall("read_only", band_position(k, len(bounds)), before, after_wait)
+                yield first, stop, view(slot, first, stop)
+                computed = recorder.event(current)
+                recorder.compute("slice", after_wait, computed)
             free[slot] = computed
     finally:
         if recorder is not None:

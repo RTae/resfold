@@ -1939,12 +1939,32 @@ class PackedLogitSession:
                 _wait_recorded(
                     recorder, compute_stream, band_position(blk_idx, len(self.cache.bases)), event=done
                 )
+                if recorder is not None:
+                    c_start = recorder.event(compute_stream)
                 yield PackedBlockBias(gpu_base, None)
-                used = torch.cuda.Event()
-                used.record(compute_stream)
+                if recorder is not None:
+                    used = recorder.event(compute_stream)
+                    recorder.compute("diffusion", c_start, used)
+                else:
+                    used = torch.cuda.Event()
+                    used.record(compute_stream)
                 gpu_free[cur] = used
         finally:
             _wait_recorded(recorder, compute_stream, "end", stream=load_stream)
+
+    def _iter_recorded_static_blocks(self) -> Iterator[PackedBlockBias]:
+        blocks: Sequence[PackedBlockBias] | Iterator[PackedBlockBias] = (
+            self._static_blocks if self._static_blocks else (PackedBlockBias(base, None) for base in self.cache.bases)
+        )
+        recorder = get_recorder()
+        if recorder is None or self.cache.device.type != "cuda" or _capturing():
+            yield from blocks
+            return
+        compute_stream = torch.cuda.current_stream(self.cache.device)
+        for blk in blocks:
+            c_start = recorder.event(compute_stream)
+            yield blk
+            recorder.compute("diffusion", c_start, recorder.event(compute_stream))
 
     def blocks_for_step(self, sigma: float | torch.Tensor, *, slot: int = 0) -> Iterator[PackedBlockBias]:
         """Return an iterator yielding one :class:`PackedBlockBias` per transformer block for this step."""
@@ -1955,6 +1975,8 @@ class PackedLogitSession:
         if self.cache.fmt == "int4":
             self._steps_total += 1
             if not self.cache.bases_on_host:
+                if self.cache.device.type == "cuda" and get_recorder() is not None and not _capturing():
+                    return self._iter_recorded_static_blocks()
                 return iter(self._static_blocks)
             return self._iter_host_base_only()
         return self._iter_u2max_blocks(sigma, slot=slot)
@@ -1970,8 +1992,7 @@ class PackedLogitSession:
             recorder.cpu_pack(time.perf_counter() - t_sel0)
         if tables is None:
             if not self.cache.bases_on_host:
-                for base in self.cache.bases:
-                    yield PackedBlockBias(base, None)
+                yield from self._iter_recorded_static_blocks()
             else:
                 yield from self._iter_host_base_only()
             return
@@ -1987,8 +2008,7 @@ class PackedLogitSession:
         k_3d = int(active_3d.numel())
         if k_3d == 0:
             if not self.cache.bases_on_host:
-                for base in self.cache.bases:
-                    yield PackedBlockBias(base, None)
+                yield from self._iter_recorded_static_blocks()
             else:
                 yield from self._iter_host_base_only()
             return
@@ -2033,8 +2053,7 @@ class PackedLogitSession:
 
         if not active_indices:
             if not self.cache.bases_on_host:
-                for base in self.cache.bases:
-                    yield PackedBlockBias(base, None)
+                yield from self._iter_recorded_static_blocks()
             else:
                 yield from self._iter_host_base_only()
             return
@@ -2195,8 +2214,15 @@ class PackedLogitSession:
                     cur_base = base
 
                 if active_pos >= len(active_indices) or blk_idx != active_indices[active_pos]:
+                    if recorder is not None:
+                        c_start = recorder.event(compute_stream)
                     yield PackedBlockBias(cur_base, None)
-                    if self.cache.bases_on_host:
+                    if recorder is not None:
+                        b_used = recorder.event(compute_stream)
+                        recorder.compute("diffusion", c_start, b_used)
+                        if self.cache.bases_on_host:
+                            base_gpu_free[b_cur] = b_used
+                    elif self.cache.bases_on_host:
                         b_used = torch.cuda.Event()
                         b_used.record(compute_stream)
                         base_gpu_free[b_cur] = b_used
@@ -2223,9 +2249,15 @@ class PackedLogitSession:
                     nt=nt,
                     head_to_res_slot=hmap,
                 )
+                if recorder is not None:
+                    c_start = recorder.event(compute_stream)
                 yield PackedBlockBias(cur_base, sp_gpu)
-                used = torch.cuda.Event()
-                used.record(compute_stream)
+                if recorder is not None:
+                    used = recorder.event(compute_stream)
+                    recorder.compute("diffusion", c_start, used)
+                else:
+                    used = torch.cuda.Event()
+                    used.record(compute_stream)
                 gpu_free[cur] = used
                 if self.cache.bases_on_host:
                     base_gpu_free[b_cur] = used

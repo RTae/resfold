@@ -390,3 +390,46 @@ def test_overhead_tracks_kernel_pack_unpack_and_cpu_staging():
     assert tl["kernels"][0]["start_s"] == pytest.approx(0.001)
     assert tl["kernels"][0]["end_s"] == pytest.approx(0.0055)
     assert tl["stalls"] == []
+    assert tl["computes"] == []
+
+    rec.phase("trunk")
+    rec.compute("band", _MsEvent(12.5), _MsEvent(19.5))
+    rec.phase("diffusion")
+    rec.compute("diffusion", _MsEvent(30.0), _MsEvent(45.0))
+    with pytest.raises(ValueError, match="a compute interval is one of"):
+        rec.compute("bogus", _MsEvent(0.0), _MsEvent(1.0))
+
+    tl2 = rec.timeline({"trunk": "trunk_mapped", "diffusion": "diff_mapped"})
+    assert len(tl2["computes"]) == 2
+    assert [(c["phase"], c["kind"]) for c in tl2["computes"]] == [
+        ("trunk_mapped", "band"),
+        ("diff_mapped", "diffusion"),
+    ]
+    assert tl2["computes"][0]["start_s"] == pytest.approx(0.0125)
+    assert tl2["computes"][0]["end_s"] == pytest.approx(0.0195)
+
+
+def test_band_ring_records_compute_spans_when_enabled_and_skips_when_disabled(gpu_path):
+    recorder = Recorder(FakeEvent)
+    set_recorder(recorder)
+    recorder.phase("trunk")
+    grid = hg.HostGrid(N, CHANNELS, torch.bfloat16, pin=False)
+    grid.copy_from_dense(torch.zeros(N, N, CHANNELS, dtype=torch.bfloat16))
+    buffers = [CudaBand(torch.zeros(32 * N * CHANNELS, dtype=torch.bfloat16)) for _ in range(3)]
+    for _, _, band in hg.BandRing(grid, "rows", 32, "cuda:0", write_back=True, buffers=buffers):
+        FakeEvent.clock[0] += 2.0
+        band.t.add_(1)
+    tl = recorder.timeline()
+    assert len(tl["computes"]) == 2
+    assert all(c["kind"] == "band" and c["end_s"] - c["start_s"] == pytest.approx(2e-3) for c in tl["computes"])
+
+    rec_off = Recorder(FakeEvent)
+    set_recorder(rec_off)
+    rec_off.phase("trunk")
+    for _, _, band in hg.BandRing(
+        grid, "rows", 32, "cuda:0", write_back=True, buffers=buffers, record_compute=False
+    ):
+        FakeEvent.clock[0] += 2.0
+        band.t.add_(1)
+    assert rec_off.timeline()["computes"] == []
+    grid.close()

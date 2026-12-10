@@ -278,7 +278,11 @@ class ResidualPairStream(BandStream):
                         backend=self._kernel_backend,
                     )
                     self.gpu_hi_only_read_bands += 1
+                    if rec_hi is not None:
+                        c_start = rec_hi.event(cur_hi)
                     yield (*item, work)
+                    if rec_hi is not None:
+                        rec_hi.compute("band", c_start, rec_hi.event(cur_hi))
                 return
 
             if self.device.type == "cuda":
@@ -301,6 +305,7 @@ class ResidualPairStream(BandStream):
                         load=True,
                         buffers=hi_bufs,
                         prefetch_depth=self.prefetch_depth,
+                        record_compute=False,
                     )
                     if axis is not None
                     else BlockRing(
@@ -311,6 +316,7 @@ class ResidualPairStream(BandStream):
                         load=True,
                         buffers=hi_bufs,
                         prefetch_depth=self.prefetch_depth,
+                        record_compute=False,
                     )
                 )
                 hi_iter = iter(hi_ring)
@@ -329,7 +335,11 @@ class ResidualPairStream(BandStream):
                         )
                         self.gpu_hi_only_read_bands += 1
                         self.host_hi_h2d_bands += 1
+                        if rec_hi is not None:
+                            c_start = rec_hi.event(cur_hi)
                         yield (*item_parts, work)
+                        if rec_hi is not None:
+                            rec_hi.compute("band", c_start, rec_hi.event(cur_hi))
                 finally:
                     hi_iter.close()
                 return
@@ -367,6 +377,7 @@ class ResidualPairStream(BandStream):
                     load=load,
                     buffers=lo_bufs,
                     prefetch_depth=self.prefetch_depth,
+                    record_compute=False,
                 )
                 if axis is not None
                 else BlockRing(
@@ -377,6 +388,7 @@ class ResidualPairStream(BandStream):
                     load=load,
                     buffers=lo_bufs,
                     prefetch_depth=self.prefetch_depth,
+                    record_compute=False,
                 )
             )
             if self.hi_grid is None:
@@ -399,7 +411,11 @@ class ResidualPairStream(BandStream):
                                 backend=self._kernel_backend,
                             )
                             self.pcie_h2d_bands += 1
+                        if rec is not None:
+                            c_start = rec.event(cur)
                         yield (*item, work)
+                        if rec is not None:
+                            rec.compute("band", c_start, rec.event(cur))
                         if write_back:
                             _run_recorded_kernel(
                                 rec,
@@ -434,6 +450,7 @@ class ResidualPairStream(BandStream):
                     load=load,
                     buffers=hi_bufs,
                     prefetch_depth=self.prefetch_depth,
+                    record_compute=False,
                 )
                 if axis is not None
                 else BlockRing(
@@ -444,6 +461,7 @@ class ResidualPairStream(BandStream):
                     load=load,
                     buffers=hi_bufs,
                     prefetch_depth=self.prefetch_depth,
+                    record_compute=False,
                 )
             )
             hi_iter = iter(hi_ring)
@@ -468,7 +486,11 @@ class ResidualPairStream(BandStream):
                         )
                         self.pcie_h2d_bands += 1
                         self.host_hi_h2d_bands += 1
+                    if rec is not None:
+                        c_start = rec.event(cur)
                     yield (*item, work)
+                    if rec is not None:
+                        rec.compute("band", c_start, rec.event(cur))
                     if write_back:
                         _run_recorded_kernel(
                             rec,

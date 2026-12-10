@@ -31,12 +31,13 @@ from collections import defaultdict
 
 import torch
 
-__all__ = ["BANDS", "COPY_ITEMS", "COPY_KINDS", "KERNEL_KINDS", "RING_KINDS", "Recorder", "band_position", "get_recorder",
-           "set_recorder", "union_seconds"]
+__all__ = ["BANDS", "COMPUTE_KINDS", "COPY_ITEMS", "COPY_KINDS", "KERNEL_KINDS", "RING_KINDS", "Recorder",
+           "band_position", "get_recorder", "set_recorder", "union_seconds"]
 
 COPY_KINDS = ("load", "store")
 COPY_ITEMS = ("band", "tile", "slab", "slice")
 KERNEL_KINDS = ("pack", "unpack", "unpack_hi")
+COMPUTE_KINDS = ("band", "diffusion", "slice")
 RING_KINDS = ("read_only", "update")
 BANDS = ("first", "inner", "last")
 RING_END = "end"
@@ -88,6 +89,7 @@ class Recorder:
         self._copies: list[tuple] = []
         self._stalls: list[tuple] = []
         self._kernels: list[tuple] = []
+        self._computes: list[tuple] = []
         self._host = defaultdict(float)
 
     def event(self, stream=None):
@@ -144,6 +146,12 @@ class Recorder:
         if kind not in KERNEL_KINDS:
             raise ValueError(f"a kernel is one of {KERNEL_KINDS}, not {kind!r}")
         self._kernels.append((self._phase_of_now(), kind, start, end))
+
+    def compute(self, kind: str, start, end) -> None:
+        """Record a stream-timed GPU compute interval for the current phase."""
+        if kind not in COMPUTE_KINDS:
+            raise ValueError(f"a compute interval is one of {COMPUTE_KINDS}, not {kind!r}")
+        self._computes.append((self._phase_of_now(), kind, start, end))
 
     def _seconds(self, event) -> float:
         return self.origin.elapsed_time(event) / 1e3
@@ -237,13 +245,13 @@ class Recorder:
         return out
 
     def timeline(self, phase_map: dict[str, str] | None = None) -> dict:
-        """Return raw ``(start_s, end_s)`` spans for copies, kernels, and stalls relative to ``origin``.
+        """Return raw ``(start_s, end_s)`` spans for copies, kernels, stalls, and computes relative to ``origin``.
 
         Call after device synchronization. ``phase_map``, when given, renames recorded segment keys
         (such as ``"seg_0" -> "trunk"``).
         """
         if self.origin is None:
-            return {"copies": [], "kernels": [], "stalls": []}
+            return {"copies": [], "kernels": [], "stalls": [], "computes": []}
 
         def _map(phase: str) -> str:
             return phase_map.get(phase, phase) if phase_map is not None else phase
@@ -278,4 +286,13 @@ class Recorder:
             }
             for phase, ring, band, start, end in self._stalls
         ]
-        return {"copies": copies, "kernels": kernels, "stalls": stalls}
+        computes = [
+            {
+                "phase": _map(phase),
+                "kind": kind,
+                "start_s": self._seconds(start),
+                "end_s": self._seconds(end),
+            }
+            for phase, kind, start, end in self._computes
+        ]
+        return {"copies": copies, "kernels": kernels, "stalls": stalls, "computes": computes}
