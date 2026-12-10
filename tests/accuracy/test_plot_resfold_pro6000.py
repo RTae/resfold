@@ -122,6 +122,7 @@ def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, mon
         xs: list[float] = []
         for ax in fig.axes:
             texts.extend(t.get_text() for t in ax.texts)
+            texts.extend(t.get_text() for t in ax.get_xticklabels())
             texts.extend(t.get_text() for t in ax.get_yticklabels())
             for col in ax.collections:
                 offs = col.get_offsets()
@@ -150,9 +151,15 @@ def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, mon
     assert rc == 0
     stdout = capsys.readouterr().out
 
-    # Every figure has only title + subtitle in fig.texts (no bottom explanatory footers).
+    # Every figure has only title + subtitle in fig.texts (no bottom explanatory footers) and drops 2k/4k labels.
     for stem in pr.STEMS:
         assert len(captured_fig_texts[stem]) == 2, f"unexpected footer text in {stem}: {captured_fig_texts[stem]}"
+        joined = "\n".join(captured_texts[stem])
+        assert "2k" not in joined and "4k" not in joined, f"unexpected 2k/4k label in {stem}: {joined}"
+        assert "n=5" not in joined and "n=25" not in joined, f"unexpected n= label in {stem}: {joined}"
+    assert "30GD\n(N=2,248)" in captured_texts["fig-resfold-pro6000-e2e-time"]
+    assert "10FD\n(N=3,802)" in captured_texts["fig-resfold-pro6000-e2e-time"]
+    assert "8QK8 (N=495)" in captured_texts["fig-resfold-pro6000-accuracy-external"]
 
     assert "10.00" in captured_texts["fig-resfold-pro6000-memory-diffusion"]
     assert "30.00" in captured_texts["fig-resfold-pro6000-memory-diffusion"]

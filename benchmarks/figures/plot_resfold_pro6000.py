@@ -140,17 +140,17 @@ BASELINE_STYLE: dict[str, dict[str, Any]] = {
 }
 
 TARGETS_2K4K: tuple[tuple[str, str], ...] = (
-    ("2k_30gd", "2k_30gd\n(2,248)"),
-    ("4k_10fd", "4k_10fd\n(3,802)"),
+    ("2k_30gd", "30GD\n(N=2,248)"),
+    ("4k_10fd", "10FD\n(N=3,802)"),
 )
 
 EXTERNAL_TARGETS: tuple[tuple[str, str], ...] = (
-    ("n495_8qk8", "8QK8 (495)"),
-    ("n944_8qvc", "8QVC (944)"),
-    ("n1464_8h6q", "8H6Q (1,464)"),
-    ("n1596_8uxt", "8UXT (1,596)"),
-    ("n2624_9h1g", "9H1G (2,624)"),
-    ("n4592_8fef", "8FEF (4,592)"),
+    ("n495_8qk8", "8QK8 (N=495)"),
+    ("n944_8qvc", "8QVC (N=944)"),
+    ("n1464_8h6q", "8H6Q (N=1,464)"),
+    ("n1596_8uxt", "8UXT (N=1,596)"),
+    ("n2624_9h1g", "9H1G (N=2,624)"),
+    ("n4592_8fef", "8FEF (N=4,592)"),
 )
 
 ACC_METRICS: tuple[tuple[str, str, bool, str], ...] = (
@@ -511,7 +511,7 @@ def _draw_grouped_bars_panel(
         ax.axvline(mid, color=fs.PALETTE["neutral"], ls="--", lw=1.4, zorder=1)
 
     ax.set_xticks(x)
-    ax.set_xticklabels(groups, fontsize=12.4)
+    ax.set_xticklabels(groups, fontsize=11.0 if n_groups >= 4 else 12.2)
     ax.set_xlim(-0.52, n_groups - 0.48)
     ax.set_ylim(0.0, ymax)
     ax.set_ylabel(ylabel, fontsize=13.6)
@@ -606,7 +606,7 @@ def _draw_memory_trunk(
         ylabel="Trunk peak allocated VRAM (GiB)",
         fmt="{:.2f}",
         phase_label="Trunk phase",
-        subtitle=f"RTX PRO 6000 ({usable:.1f} GiB) · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe · peak allocated VRAM",
+        subtitle=f"RTX PRO 6000 ({usable:.1f} GiB) · 1 GPU, seed=1, 5x200 steps, CuTe · peak allocated VRAM",
         share_y=True,
     )
 
@@ -626,7 +626,7 @@ def _draw_memory_diffusion(
         ylabel="Diffusion peak allocated VRAM (GiB)",
         fmt="{:.2f}",
         phase_label="Diffusion phase",
-        subtitle=f"RTX PRO 6000 ({usable:.1f} GiB) · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe · peak allocated VRAM",
+        subtitle=f"RTX PRO 6000 ({usable:.1f} GiB) · 1 GPU, seed=1, 5x200 steps, CuTe · peak allocated VRAM",
         share_y=True,
     )
 
@@ -645,7 +645,7 @@ def _draw_time_trunk(
         ylabel="Trunk compute time (s)",
         fmt="{:.1f}",
         phase_label="Trunk phase",
-        subtitle="RTX PRO 6000 · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe · cold wall time",
+        subtitle="RTX PRO 6000 · 1 GPU, seed=1, 5x200 steps, CuTe · cold wall time",
         share_y=True,
     )
 
@@ -664,7 +664,7 @@ def _draw_time_diffusion(
         ylabel="Diffusion compute time (s)",
         fmt="{:.1f}",
         phase_label="Diffusion phase",
-        subtitle="RTX PRO 6000 · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe · cold wall time",
+        subtitle="RTX PRO 6000 · 1 GPU, seed=1, 5x200 steps, CuTe · cold wall time",
         share_y=False,
     )
 
@@ -681,7 +681,7 @@ def _draw_e2e_memory(
     fs.header(
         fig,
         TITLES[stem],
-        f"RTX PRO 6000 ({usable:.1f} GiB) · 1 GPU, 2k & 4k, 5x200 steps · PyTorch allocated (*AF3: XLA in-use)",
+        f"RTX PRO 6000 ({usable:.1f} GiB) · 1 GPU, 5x200 steps · PyTorch allocated (*AF3: XLA in-use)",
     )
 
     handles = [
@@ -773,7 +773,7 @@ def _draw_e2e_time(
     fs.header(
         fig,
         TITLES[stem],
-        "RTX PRO 6000 · 1 GPU, 2k & 4k, 5x200 steps · cold wall time",
+        "RTX PRO 6000 · 1 GPU, 5x200 steps · cold wall time",
     )
 
     handles = [
@@ -862,7 +862,7 @@ def _draw_pcie_trunk(
     fs.header(
         fig,
         TITLES[stem],
-        "RTX PRO 6000 (PCIe Gen5) · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe",
+        "RTX PRO 6000 (PCIe Gen5) · 1 GPU, seed=1, 5x200 steps, CuTe",
     )
 
     fig.legend(
@@ -877,10 +877,10 @@ def _draw_pcie_trunk(
     fig.subplots_adjust(left=0.064, right=0.988, top=0.715, bottom=0.115, wspace=0.17)
 
     group_specs = (
-        ("af3", "2k_30gd", "AF3\n2k"),
-        ("af3", "4k_10fd", "AF3\n4k"),
-        ("boltz2", "2k_30gd", "Boltz-2\n2k"),
-        ("boltz2", "4k_10fd", "Boltz-2\n4k"),
+        ("af3", "2k_30gd", "AF3 · 30GD\n(N=2,248)"),
+        ("af3", "4k_10fd", "AF3 · 10FD\n(N=3,802)"),
+        ("boltz2", "2k_30gd", "Boltz-2 · 30GD\n(N=2,248)"),
+        ("boltz2", "4k_10fd", "Boltz-2 · 10FD\n(N=3,802)"),
     )
     groups = [g[2] for g in group_specs]
 
@@ -938,7 +938,7 @@ def _draw_pcie_diffusion(
     fs.header(
         fig,
         TITLES[stem],
-        "RTX PRO 6000 (PCIe Gen5) · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe",
+        "RTX PRO 6000 (PCIe Gen5) · 1 GPU, seed=1, 5x200 steps, CuTe",
     )
 
     fig.legend(
@@ -953,10 +953,10 @@ def _draw_pcie_diffusion(
     fig.subplots_adjust(left=0.064, right=0.988, top=0.715, bottom=0.115, wspace=0.17)
 
     group_specs = (
-        ("af3", "2k_30gd", "AF3\n2k"),
-        ("af3", "4k_10fd", "AF3\n4k"),
-        ("boltz2", "2k_30gd", "Boltz-2\n2k"),
-        ("boltz2", "4k_10fd", "Boltz-2\n4k"),
+        ("af3", "2k_30gd", "AF3 · 30GD\n(N=2,248)"),
+        ("af3", "4k_10fd", "AF3 · 10FD\n(N=3,802)"),
+        ("boltz2", "2k_30gd", "Boltz-2 · 30GD\n(N=2,248)"),
+        ("boltz2", "4k_10fd", "Boltz-2 · 10FD\n(N=3,802)"),
     )
     groups = [g[2] for g in group_specs]
 
@@ -1071,13 +1071,13 @@ def _draw_accuracy_internal_model(
     fs.header(
         fig,
         TITLES[stem],
-        f"RTX PRO 6000 · {m_title}, 2k & 4k, 5 seeds, 5x200 steps · USalign + CCP4",
+        f"RTX PRO 6000 · {m_title}, 5 seeds, 5x200 steps · USalign + CCP4",
     )
 
     legend_handles = [
         Line2D([0], [0], marker="D", color=fs.PALETTE["gray"], markerfacecolor="white", markeredgecolor=fs.PALETTE["gray"], markeredgewidth=1.8, lw=1.8, markersize=8, label="Baseline / BF16 offload control"),
         Line2D([0], [0], marker="s", color=fs.PALETTE["blue_main"], markerfacecolor=fs.PALETTE["blue_main"], markeredgecolor="black", markeredgewidth=0.9, lw=2.0, markersize=8, label="ResFold compressed (shaded band)"),
-        Line2D([0], [0], color="black", lw=1.6, marker="|", markersize=9, label="Whiskers: n=5 [min, max]"),
+        Line2D([0], [0], color="black", lw=1.6, marker="|", markersize=9, label="Whiskers: 5 seeds [min, max]"),
     ]
     if model == "boltz2":
         legend_handles.append(
@@ -1176,7 +1176,7 @@ def _draw_accuracy_internal_model(
                 ax.text(
                     -0.02,
                     1.175,
-                    f"({chr(ord('a') + t_idx)}) {row_tag} — n=5",
+                    f"({chr(ord('a') + t_idx)}) {row_tag}",
                     transform=ax.transAxes,
                     ha="left",
                     va="bottom",
@@ -1212,12 +1212,12 @@ def _draw_accuracy_external(
     row2_handles = [
         Line2D([0], [0], marker="*", linestyle="None", markerfacecolor=fs.PROGRAM["official AF3"], markeredgecolor="black", markeredgewidth=0.8, markersize=11.0, label="FoldBench AF3* (OST)"),
         Line2D([0], [0], marker="*", linestyle="None", markerfacecolor=fs.PROGRAM["native Boltz-2"], markeredgecolor="black", markeredgewidth=0.8, markersize=11.0, label="FoldBench Boltz-1* (OST)"),
-        Line2D([0], [0], marker="^", color=fs.PROGRAM["native OpenFold3"], markerfacecolor=fs.PROGRAM["native OpenFold3"], markeredgecolor="black", markeredgewidth=0.8, lw=1.6, markersize=7.2, label="OF3-v20* (OST, n=25)"),
+        Line2D([0], [0], marker="^", color=fs.PROGRAM["native OpenFold3"], markerfacecolor=fs.PROGRAM["native OpenFold3"], markeredgecolor="black", markeredgewidth=0.8, lw=1.6, markersize=7.2, label="OF3-v20* (OST, 25 samples)"),
         Line2D([0], [0], marker="P", linestyle="None", markerfacecolor=fs.PALETTE["violet"], markeredgecolor="black", markeredgewidth=0.8, markersize=8.5, label="CASP15 top* (~TM)"),
     ]
     handles = [h for pair in zip(row1_handles, row2_handles) for h in pair]
     fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.535, 0.896), ncol=4, frameon=False, fontsize=10.4, columnspacing=1.35, labelspacing=0.45)
-    fig.subplots_adjust(left=0.115, right=0.988, top=0.768, bottom=0.058, wspace=0.16, hspace=0.44)
+    fig.subplots_adjust(left=0.128, right=0.988, top=0.768, bottom=0.058, wspace=0.16, hspace=0.44)
 
     n_tgts = len(EXTERNAL_TARGETS)
     y_base = np.arange(n_tgts, dtype=float)
@@ -1412,7 +1412,7 @@ def _draw_accuracy_external(
                 ax.text(
                     -0.02,
                     1.18,
-                    f"({chr(ord('a') + m_row)}) {m_name} — External Batch A (n=5 vs. published refs*)",
+                    f"({chr(ord('a') + m_row)}) {m_name} — External Batch A (5 seeds vs. published refs*)",
                     transform=ax.transAxes,
                     ha="left",
                     va="bottom",
