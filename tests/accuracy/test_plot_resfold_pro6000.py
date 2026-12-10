@@ -65,9 +65,7 @@ def test_plot_resfold_pro6000_writes_eleven_png_and_header_free_pdf(tmp_path, ca
         if pdftotext:
             txt = subprocess.run([pdftotext, str(pdf), "-"], capture_output=True, text=True, check=True).stdout
             assert pr.TITLES[stem] not in txt, f"header leaked into {pdf}"
-            assert "never form a ratio to PyTorch" not in txt, f"footnote leaked into {pdf}"
-            assert "Higher is better for" not in txt, f"footnote leaked into {pdf}"
-            assert "separate scorer" not in txt, f"external footnote leaked into {pdf}"
+            assert "RTX PRO 6000" not in txt, f"subtitle leaked into {pdf}"
 
 
 def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, monkeypatch):
@@ -110,14 +108,29 @@ def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, mon
     p_off.write_text(json.dumps(off_doc), encoding="utf-8")
     p_ext.write_text(json.dumps(ext_doc), encoding="utf-8")
 
-    captured: dict[str, list[str]] = {}
+    captured_texts: dict[str, list[str]] = {}
+    captured_fig_texts: dict[str, list[str]] = {}
+    captured_xs: dict[str, list[float]] = {}
     orig_save = pr.fs.save
 
     def _spy(fig, out_dir, stem):
-        texts = [t.get_text() for t in fig.texts]
+        fig_txts = [t.get_text() for t in fig.texts]
+        captured_fig_texts[stem] = fig_txts
+        texts = list(fig_txts)
+        for leg in fig.legends:
+            texts.extend(t.get_text() for t in leg.get_texts())
+        xs: list[float] = []
         for ax in fig.axes:
             texts.extend(t.get_text() for t in ax.texts)
-        captured[stem] = texts
+            texts.extend(t.get_text() for t in ax.get_yticklabels())
+            for col in ax.collections:
+                offs = col.get_offsets()
+                if len(offs):
+                    xs.extend(float(pt[0]) for pt in offs)
+            for line in ax.lines:
+                xs.extend(float(v) for v in line.get_xdata())
+        captured_texts[stem] = texts
+        captured_xs[stem] = xs
         return orig_save(fig, out_dir, stem)
 
     monkeypatch.setattr(pr.fs, "save", _spy)
@@ -135,18 +148,27 @@ def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, mon
         ]
     )
     assert rc == 0
-    _ = capsys.readouterr()
+    stdout = capsys.readouterr().out
 
-    assert "3.00x (Boltz-2)" in "\n".join(captured["fig-resfold-pro6000-memory-diffusion"])
-    assert "4.00x (4k)" in "\n".join(captured["fig-resfold-pro6000-time-diffusion"])
-    assert "650.0 s" in "\n".join(captured["fig-resfold-pro6000-e2e-time"])
-    assert "4.00x (Boltz-2)" in "\n".join(captured["fig-resfold-pro6000-pcie-trunk"])
-    assert "42.5 s (Boltz-2 4k)" in "\n".join(captured["fig-resfold-pro6000-pcie-diffusion"])
-    assert "NVIDIA BioNeMo Boltz-2" in "\n".join(captured["fig-resfold-pro6000-e2e-memory"])
-    assert "NVIDIA BioNeMo Boltz-2" in "\n".join(captured["fig-resfold-pro6000-e2e-time"])
-    assert "NVIDIA BioNeMo Boltz-2" in "\n".join(captured["fig-resfold-pro6000-accuracy-internal-boltz2"])
-    ext_txt = "\n".join(captured["fig-resfold-pro6000-accuracy-external"])
-    assert "+0.0500 (AF3)" in ext_txt
-    assert "0.9123" in ext_txt
+    # Every figure has only title + subtitle in fig.texts (no bottom explanatory footers).
+    for stem in pr.STEMS:
+        assert len(captured_fig_texts[stem]) == 2, f"unexpected footer text in {stem}: {captured_fig_texts[stem]}"
+
+    assert "10.00" in captured_texts["fig-resfold-pro6000-memory-diffusion"]
+    assert "30.00" in captured_texts["fig-resfold-pro6000-memory-diffusion"]
+    assert "150.0" in captured_texts["fig-resfold-pro6000-time-diffusion"]
+    assert "600.0" in captured_texts["fig-resfold-pro6000-time-diffusion"]
+    assert "650" in captured_texts["fig-resfold-pro6000-e2e-time"]
+    assert "3.0" in captured_texts["fig-resfold-pro6000-pcie-trunk"]
+    assert "12.0" in captured_texts["fig-resfold-pro6000-pcie-trunk"]
+    assert "42.5" in captured_texts["fig-resfold-pro6000-pcie-diffusion"]
+    assert "NVIDIA BioNeMo Boltz-2" in "\n".join(captured_texts["fig-resfold-pro6000-e2e-memory"])
+    assert "NVIDIA BioNeMo Boltz-2" in "\n".join(captured_texts["fig-resfold-pro6000-e2e-time"])
+    assert "NVIDIA BioNeMo Boltz-2" in "\n".join(captured_texts["fig-resfold-pro6000-accuracy-internal-boltz2"])
+    ext_txt = "\n".join(captured_texts["fig-resfold-pro6000-accuracy-external"])
     assert "DockQ 0.77" in ext_txt
-    assert "~0.91 TM" in ext_txt
+    ext_xs = captured_xs["fig-resfold-pro6000-accuracy-external"]
+    assert any(abs(v - 0.85) < 1e-6 for v in ext_xs), "perturbed AF3 INT4+INT4 TM not plotted"
+    assert any(abs(v - 0.9123) < 1e-6 for v in ext_xs), "perturbed 8UXT AF3 ref not plotted"
+    assert any(abs(v - 0.91) < 1e-6 for v in ext_xs), "perturbed 8FEF CASP15 ref not plotted"
+    assert "0.9123" in stdout and "CASP15_top(tm~0.91" in stdout

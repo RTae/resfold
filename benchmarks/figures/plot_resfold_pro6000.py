@@ -64,17 +64,17 @@ STEMS: tuple[str, ...] = (
 )
 
 TITLES: dict[str, str] = {
-    "fig-resfold-pro6000-memory-trunk": "ResFold trunk peak GPU memory (2k and 4k)",
-    "fig-resfold-pro6000-memory-diffusion": "ResFold diffusion peak GPU memory (2k and 4k)",
-    "fig-resfold-pro6000-time-trunk": "ResFold trunk compute time (2k and 4k)",
-    "fig-resfold-pro6000-time-diffusion": "ResFold diffusion compute time (2k and 4k)",
-    "fig-resfold-pro6000-e2e-memory": "End-to-end peak GPU memory vs. official baselines (2k and 4k)",
-    "fig-resfold-pro6000-e2e-time": "End-to-end cold runtime vs. official baselines (2k and 4k)",
-    "fig-resfold-pro6000-pcie-trunk": "ResFold trunk host-GPU PCIe traffic and exposed wait (2k and 4k)",
-    "fig-resfold-pro6000-pcie-diffusion": "ResFold diffusion host-GPU PCIe traffic and exposed wait (2k and 4k)",
-    "fig-resfold-pro6000-accuracy-internal-af3": "AlphaFold 3 internal accuracy and covalent geometry vs. official AF3 (n=5)",
-    "fig-resfold-pro6000-accuracy-internal-boltz2": "Boltz-2 internal accuracy and covalent geometry vs. native and NVIDIA BioNeMo Boltz-2 (n=5)",
-    "fig-resfold-pro6000-accuracy-external": "External FoldBench and CASP accuracy vs. published references (n=5)",
+    "fig-resfold-pro6000-memory-trunk": "Trunk Peak GPU Memory",
+    "fig-resfold-pro6000-memory-diffusion": "Diffusion Peak GPU Memory",
+    "fig-resfold-pro6000-time-trunk": "Trunk Compute Runtime",
+    "fig-resfold-pro6000-time-diffusion": "Diffusion Compute Runtime",
+    "fig-resfold-pro6000-e2e-memory": "End-to-End Peak Memory between Official Baselines and Our Work",
+    "fig-resfold-pro6000-e2e-time": "End-to-End Runtime between Official Baselines and Our Work",
+    "fig-resfold-pro6000-pcie-trunk": "Trunk Host-GPU PCIe Traffic and Wait",
+    "fig-resfold-pro6000-pcie-diffusion": "Diffusion Host-GPU PCIe Traffic and Wait",
+    "fig-resfold-pro6000-accuracy-internal-af3": "AlphaFold 3 Accuracy between Official AF3 and Our Work",
+    "fig-resfold-pro6000-accuracy-internal-boltz2": "Boltz-2 Accuracy between Official Baselines and Our Work",
+    "fig-resfold-pro6000-accuracy-external": "External Benchmark Accuracy between Published References and Our Work",
 }
 
 # Fixed ResFold palette from figstyle.PALETTE (blues/teal/greens for ResFold, gray for BF16 offload control).
@@ -539,28 +539,21 @@ def _draw_phase_metric(
     ylabel: str,
     fmt: str,
     phase_label: str,
-    note_line_1: str,
-    note_line_2: str,
+    subtitle: str,
     share_y: bool = True,
 ) -> list[Path]:
-    usable = float(rf_doc["provenance"]["hardware"]["usable_vram_gib"])
-    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(15.4, 6.8), sharey=share_y)
-    fs.header(
-        fig,
-        TITLES[stem],
-        f"fuse3 RTX PRO 6000 ({usable:.1f} GiB usable) · isolated single-GPU (seed=1, 5x200 steps, CuTe) · {phase_label}",
-    )
-    fs.footnote(fig, note_line_1, note_line_2)
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(15.4, 6.2), sharey=share_y)
+    fs.header(fig, TITLES[stem], subtitle)
     fig.legend(
         handles=_six_arm_handles(),
         loc="upper center",
-        bbox_to_anchor=(0.52, 0.885),
+        bbox_to_anchor=(0.52, 0.875),
         ncol=3,
         frameon=False,
         fontsize=11.6,
         columnspacing=1.8,
     )
-    fig.subplots_adjust(left=0.072, right=0.985, top=0.725, bottom=0.195, wspace=0.14 if share_y else 0.18)
+    fig.subplots_adjust(left=0.072, right=0.985, top=0.715, bottom=0.115, wspace=0.14 if share_y else 0.18)
 
     groups = [lbl for _, lbl in TARGETS_2K4K]
     all_vals = [
@@ -603,16 +596,7 @@ def _draw_memory_trunk(
     rf: dict[tuple[str, str, str, str], list[dict[str, Any]]],
     out_dir: Path,
 ) -> list[Path]:
-    af3_4k_ctrl = float(rf[("stagea1_s1", "af3", "4k_10fd", "control_bf16")][0]["trunk_peak_allocated_gib"])
-    af3_4k_i4 = float(rf[("stagea1_s1", "af3", "4k_10fd", "resfold_int4_int4")][0]["trunk_peak_allocated_gib"])
-    b2_4k_ctrl = float(rf[("stagea1_s1", "boltz2", "4k_10fd", "control_bf16")][0]["trunk_peak_allocated_gib"])
-    b2_4k_i4 = float(rf[("stagea1_s1", "boltz2", "4k_10fd", "resfold_int4_int4")][0]["trunk_peak_allocated_gib"])
-    pcie_cuts = [
-        _trunk_pcie_tib(rf[("stagea1_s1", m, "4k_10fd", "control_bf16")][0])
-        / _trunk_pcie_tib(rf[("stagea1_s1", m, "4k_10fd", arm)][0])
-        for m in ("af3", "boltz2")
-        for arm in ("resfold_int4_int4", "resfold_mxfp8_int4")
-    ]
+    usable = float(rf_doc["provenance"]["hardware"]["usable_vram_gib"])
     return _draw_phase_metric(
         rf_doc,
         rf,
@@ -622,11 +606,7 @@ def _draw_memory_trunk(
         ylabel="Trunk peak allocated VRAM (GiB)",
         fmt="{:.2f}",
         phase_label="Trunk phase",
-        note_line_1="Primary counter: PyTorch torch.cuda.max_memory_allocated during trunk Pairformer recycles (bold = lowest per group).",
-        note_line_2=(
-            f"ResFold keeps compact quantized Z_hi on GPU (+{af3_4k_i4 - af3_4k_ctrl:.2f} GiB AF3, "
-            f"+{b2_4k_i4 - b2_4k_ctrl:.2f} GiB Boltz-2 at 4k INT4) to cut trunk PCIe traffic {min(pcie_cuts):.2f}x to {max(pcie_cuts):.2f}x."
-        ),
+        subtitle=f"RTX PRO 6000 ({usable:.1f} GiB) · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe · peak allocated VRAM",
         share_y=True,
     )
 
@@ -636,12 +616,7 @@ def _draw_memory_diffusion(
     rf: dict[tuple[str, str, str, str], list[dict[str, Any]]],
     out_dir: Path,
 ) -> list[Path]:
-    af3_cut = float(rf[("stagea1_s1", "af3", "4k_10fd", "control_bf16")][0]["diffusion_peak_allocated_gib"]) / float(
-        rf[("stagea1_s1", "af3", "4k_10fd", "resfold_int4_u2_only")][0]["diffusion_peak_allocated_gib"]
-    )
-    b2_cut = float(rf[("stagea1_s1", "boltz2", "4k_10fd", "control_bf16")][0]["diffusion_peak_allocated_gib"]) / float(
-        rf[("stagea1_s1", "boltz2", "4k_10fd", "resfold_int4_u2_only")][0]["diffusion_peak_allocated_gib"]
-    )
+    usable = float(rf_doc["provenance"]["hardware"]["usable_vram_gib"])
     return _draw_phase_metric(
         rf_doc,
         rf,
@@ -651,8 +626,7 @@ def _draw_memory_diffusion(
         ylabel="Diffusion peak allocated VRAM (GiB)",
         fmt="{:.2f}",
         phase_label="Diffusion phase",
-        note_line_1="Primary counter: PyTorch torch.cuda.max_memory_allocated during 5x200 diffusion denoising (bold = lowest per group).",
-        note_line_2=f"At 4k_10fd, packed diffusion logits cut peak diffusion VRAM up to {af3_cut:.2f}x (AF3) and {b2_cut:.2f}x (Boltz-2) below BF16 offload.",
+        subtitle=f"RTX PRO 6000 ({usable:.1f} GiB) · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe · peak allocated VRAM",
         share_y=True,
     )
 
@@ -662,12 +636,6 @@ def _draw_time_trunk(
     rf: dict[tuple[str, str, str, str], list[dict[str, Any]]],
     out_dir: Path,
 ) -> list[Path]:
-    af3_2k = float(rf[("stagea1_s1", "af3", "2k_30gd", "control_bf16")][0]["trunk_s"]) / float(
-        rf[("stagea1_s1", "af3", "2k_30gd", "resfold_mxfp8_int4")][0]["trunk_s"]
-    )
-    b2_2k = float(rf[("stagea1_s1", "boltz2", "2k_30gd", "control_bf16")][0]["trunk_s"]) / float(
-        rf[("stagea1_s1", "boltz2", "2k_30gd", "resfold_mxfp8_int4")][0]["trunk_s"]
-    )
     return _draw_phase_metric(
         rf_doc,
         rf,
@@ -677,8 +645,7 @@ def _draw_time_trunk(
         ylabel="Trunk compute time (s)",
         fmt="{:.1f}",
         phase_label="Trunk phase",
-        note_line_1="Isolated single-GPU cold trunk wall time paired inside one job per model (bold = fastest per group; lower is better).",
-        note_line_2=f"At 2k_30gd, MXFP8 + INT4 runs trunk {af3_2k:.2f}x (AF3) and {b2_2k:.2f}x (Boltz-2) as fast as BF16 offload by cutting PCIe stalls.",
+        subtitle="RTX PRO 6000 · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe · cold wall time",
         share_y=True,
     )
 
@@ -688,12 +655,6 @@ def _draw_time_diffusion(
     rf: dict[tuple[str, str, str, str], list[dict[str, Any]]],
     out_dir: Path,
 ) -> list[Path]:
-    b2_2k = float(rf[("stagea1_s1", "boltz2", "2k_30gd", "control_bf16")][0]["diffusion_s"]) / float(
-        rf[("stagea1_s1", "boltz2", "2k_30gd", "resfold_int4_int4")][0]["diffusion_s"]
-    )
-    b2_4k = float(rf[("stagea1_s1", "boltz2", "4k_10fd", "control_bf16")][0]["diffusion_s"]) / float(
-        rf[("stagea1_s1", "boltz2", "4k_10fd", "resfold_mxfp8_int4")][0]["diffusion_s"]
-    )
     return _draw_phase_metric(
         rf_doc,
         rf,
@@ -703,8 +664,7 @@ def _draw_time_diffusion(
         ylabel="Diffusion compute time (s)",
         fmt="{:.1f}",
         phase_label="Diffusion phase",
-        note_line_1="Isolated single-GPU cold diffusion wall time (5x200 steps) paired inside one job per model (bold = fastest per group).",
-        note_line_2=f"Fused packed diffusion runs Boltz-2 diffusion {b2_2k:.2f}x (2k) and {b2_4k:.2f}x (4k) as fast as BF16 offload while matching AF3 speed.",
+        subtitle="RTX PRO 6000 · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe · cold wall time",
         share_y=False,
     )
 
@@ -717,20 +677,11 @@ def _draw_e2e_memory(
 ) -> list[Path]:
     stem = "fig-resfold-pro6000-e2e-memory"
     usable = float(rf_doc["provenance"]["hardware"]["usable_vram_gib"])
-    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(16.6, 7.2))
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(16.6, 6.5))
     fs.header(
         fig,
         TITLES[stem],
-        f"fuse3 RTX PRO 6000 ({usable:.1f} GiB usable) · 2k_30gd & 4k_10fd · 5x200 steps · ResFold (CuTe) vs. official baselines",
-    )
-    b2_2k_nat = off[("2k_30gd", "boltz2")]["peak_allocated_gib"]["median"]
-    b2_2k_rf = float(rf[("stagea1_s1", "boltz2", "2k_30gd", "resfold_int4_int4")][0]["peak_allocated_gib"])
-    b2_4k_bio = off[("4k_10fd", "bioir_boltz2")]["peak_allocated_gib"]["median"]
-    b2_4k_rf = float(rf[("stagea1_s1", "boltz2", "4k_10fd", "resfold_int4_int4")][0]["peak_allocated_gib"])
-    fs.footnote(
-        fig,
-        "*Official AF3 reports XLA peak_bytes_in_use (hatched, separate allocator counter; never form a ratio to PyTorch). All other bars report PyTorch peak allocated GiB.",
-        f"On Boltz-2, INT4 + INT4 uses {b2_2k_nat / b2_2k_rf:.2f}x less PyTorch VRAM than Native Boltz-2 at 2k (Native OOMs 5/5 at 4k) and {b2_4k_bio / b2_4k_rf:.2f}x less than NVIDIA BioNeMo Boltz-2 at 4k.",
+        f"RTX PRO 6000 ({usable:.1f} GiB) · 1 GPU, 2k & 4k, 5x200 steps · PyTorch allocated (*AF3: XLA in-use)",
     )
 
     handles = [
@@ -740,8 +691,8 @@ def _draw_e2e_memory(
         *_six_arm_handles(prefix="Our"),
         Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=9.5, label="GPU OOM (5/5)"),
     ]
-    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.51, 0.870), ncol=5, frameon=False, fontsize=9.3, columnspacing=0.75)
-    fig.subplots_adjust(left=0.064, right=0.988, top=0.710, bottom=0.195, wspace=0.16)
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.51, 0.862), ncol=5, frameon=False, fontsize=9.3, columnspacing=0.75)
+    fig.subplots_adjust(left=0.064, right=0.988, top=0.700, bottom=0.115, wspace=0.16)
 
     groups = [lbl for _, lbl in TARGETS_2K4K]
 
@@ -818,21 +769,11 @@ def _draw_e2e_time(
     out_dir: Path,
 ) -> list[Path]:
     stem = "fig-resfold-pro6000-e2e-time"
-    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(16.6, 7.2))
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(16.6, 6.5))
     fs.header(
         fig,
         TITLES[stem],
-        "fuse3 RTX PRO 6000 · 2k_30gd & 4k_10fd · isolated single-GPU cold wall time (5x200 steps)",
-    )
-    af3_4k_off = off[("4k_10fd", "af3")]["cold_s"]["median"]
-    af3_4k_rf = float(rf[("stagea1_s1", "af3", "4k_10fd", "resfold_mxfp8_int4")][0]["cold_s"])
-    b2_2k_nat = off[("2k_30gd", "boltz2")]["cold_s"]["median"]
-    b2_2k_rf = float(rf[("stagea1_s1", "boltz2", "2k_30gd", "resfold_mxfp8_int4")][0]["cold_s"])
-    b2_4k_bio_bond = int(round(off[("4k_10fd", "bioir_boltz2")]["bond_outliers_top"]["median"]))
-    fs.footnote(
-        fig,
-        "Official baselines report n=5 cold medians from separate isolated runs (absolute cold seconds shown; no cross-job speedup ratios across programs).",
-        f"ResFold MXFP8 + INT4 finishes AF3 4k in {af3_4k_rf:.1f} s (vs. {af3_4k_off:.1f} s Official AF3) and Boltz-2 2k in {b2_2k_rf:.1f} s (vs. {b2_2k_nat:.1f} s Native). NVIDIA BioNeMo Boltz-2 trades {b2_4k_bio_bond} bond outliers at 4k for speed.",
+        "RTX PRO 6000 · 1 GPU, 2k & 4k, 5x200 steps · cold wall time",
     )
 
     handles = [
@@ -842,8 +783,8 @@ def _draw_e2e_time(
         *_six_arm_handles(prefix="Our"),
         Line2D([0], [0], marker="X", linestyle="None", color=fs.PALETTE["red_strong"], markersize=9.5, label="GPU OOM (5/5)"),
     ]
-    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.51, 0.870), ncol=5, frameon=False, fontsize=9.3, columnspacing=0.75)
-    fig.subplots_adjust(left=0.064, right=0.988, top=0.710, bottom=0.195, wspace=0.18)
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.51, 0.862), ncol=5, frameon=False, fontsize=9.3, columnspacing=0.75)
+    fig.subplots_adjust(left=0.064, right=0.988, top=0.700, bottom=0.115, wspace=0.18)
 
     groups = [lbl for _, lbl in TARGETS_2K4K]
 
@@ -917,36 +858,23 @@ def _draw_pcie_trunk(
     out_dir: Path,
 ) -> list[Path]:
     stem = "fig-resfold-pro6000-pcie-trunk"
-    fig, (ax_vol, ax_wait) = plt.subplots(1, 2, figsize=(16.8, 6.9))
+    fig, (ax_vol, ax_wait) = plt.subplots(1, 2, figsize=(16.8, 6.3))
     fs.header(
         fig,
         TITLES[stem],
-        "fuse3 RTX PRO 6000 (PCIe Gen5) · isolated single-GPU (seed=1, 5x200 steps, CuTe) · Trunk phase",
-    )
-    af3_4k_cut = _trunk_pcie_tib(rf[("stagea1_s1", "af3", "4k_10fd", "control_bf16")][0]) / _trunk_pcie_tib(
-        rf[("stagea1_s1", "af3", "4k_10fd", "resfold_mxfp8_int4")][0]
-    )
-    b2_4k_cut = _trunk_pcie_tib(rf[("stagea1_s1", "boltz2", "4k_10fd", "control_bf16")][0]) / _trunk_pcie_tib(
-        rf[("stagea1_s1", "boltz2", "4k_10fd", "resfold_mxfp8_int4")][0]
-    )
-    af3_w_c = float(rf[("stagea1_s1", "af3", "4k_10fd", "control_bf16")][0]["trunk_comm_wait_s"])
-    af3_w_m = float(rf[("stagea1_s1", "af3", "4k_10fd", "resfold_mxfp8_int4")][0]["trunk_comm_wait_s"])
-    fs.footnote(
-        fig,
-        "Trunk PCIe traffic = trunk_comm_h2d_gib + comm_d2h_gib (TiB); exposed wait = trunk_comm_wait_s (bold = lowest per group).",
-        f"At 4k_10fd, MXFP8 + INT4 cuts trunk PCIe traffic {af3_4k_cut:.2f}x (AF3) and {b2_4k_cut:.2f}x (Boltz-2), dropping AF3 trunk wait from {af3_w_c:.1f} s to {af3_w_m:.1f} s.",
+        "RTX PRO 6000 (PCIe Gen5) · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe",
     )
 
     fig.legend(
         handles=_six_arm_handles(),
         loc="upper center",
-        bbox_to_anchor=(0.52, 0.885),
+        bbox_to_anchor=(0.52, 0.875),
         ncol=3,
         frameon=False,
         fontsize=11.4,
         columnspacing=1.8,
     )
-    fig.subplots_adjust(left=0.064, right=0.988, top=0.725, bottom=0.195, wspace=0.17)
+    fig.subplots_adjust(left=0.064, right=0.988, top=0.715, bottom=0.115, wspace=0.17)
 
     group_specs = (
         ("af3", "2k_30gd", "AF3\n2k"),
@@ -1006,30 +934,23 @@ def _draw_pcie_diffusion(
     out_dir: Path,
 ) -> list[Path]:
     stem = "fig-resfold-pro6000-pcie-diffusion"
-    fig, (ax_vol, ax_wait) = plt.subplots(1, 2, figsize=(16.8, 6.9))
+    fig, (ax_vol, ax_wait) = plt.subplots(1, 2, figsize=(16.8, 6.3))
     fs.header(
         fig,
         TITLES[stem],
-        "fuse3 RTX PRO 6000 (PCIe Gen5) · isolated single-GPU (seed=1, 5x200 steps, CuTe) · Diffusion phase",
-    )
-    af3_4k_hm_w = float(rf[("stagea1_s1", "af3", "4k_10fd", "resfold_mxfp8_head_mixed")][0]["diffusion_comm_wait_s"])
-    b2_4k_hm_w = float(rf[("stagea1_s1", "boltz2", "4k_10fd", "resfold_mxfp8_head_mixed")][0]["diffusion_comm_wait_s"])
-    fs.footnote(
-        fig,
-        "Diffusion H2D volume (GiB) and exposed diffusion wait (s). Fixed metadata/activation H2D causes ~0.0 s wait for zero-host modes (BF16, INT4, 2-bit).",
-        f"Sparse 3D host-tile streaming in head-mixed adds {af3_4k_hm_w:.1f} s (AF3 4k) and {b2_4k_hm_w:.1f} s (Boltz-2 4k) exposed wait, while INT4 and 2-bit keep 0.0 s wait.",
+        "RTX PRO 6000 (PCIe Gen5) · 1 GPU, 2k & 4k, seed=1, 5x200 steps, CuTe",
     )
 
     fig.legend(
         handles=_six_arm_handles(),
         loc="upper center",
-        bbox_to_anchor=(0.52, 0.885),
+        bbox_to_anchor=(0.52, 0.875),
         ncol=3,
         frameon=False,
         fontsize=11.4,
         columnspacing=1.8,
     )
-    fig.subplots_adjust(left=0.064, right=0.988, top=0.725, bottom=0.195, wspace=0.17)
+    fig.subplots_adjust(left=0.064, right=0.988, top=0.715, bottom=0.115, wspace=0.17)
 
     group_specs = (
         ("af3", "2k_30gd", "AF3\n2k"),
@@ -1146,29 +1067,11 @@ def _draw_accuracy_internal_model(
 
     n_rows = len(row_specs)
     n_base = len(base_keys) + 1  # official/native/bioir + BF16 offload
-    fig, axes = plt.subplots(2, 6, figsize=(18.6, 8.6), sharey=True)
+    fig, axes = plt.subplots(2, 6, figsize=(18.6, 8.0), sharey=True)
     fs.header(
         fig,
         TITLES[stem],
-        f"fuse3 RTX PRO 6000 · {m_title} · 2k_30gd (top) & 4k_10fd (bottom), n=5 seeds · USalign + CCP4 MonLib",
-    )
-    if model == "af3":
-        f2 = "ResFold INT4 + INT4 and INT4 + 2-bit track Official AF3 and BF16 offload across TM-score, CA lDDT, RMSD, and 0 median bond outliers."
-    else:
-        b2_2k_cut = off[("2k_30gd", "bioir_boltz2")]["bond_outliers_top"]["median"] / _rows_stat(
-            rf[("stagea1_s5", "boltz2", "2k_30gd", "resfold_int4_int4")], "bond_outliers_top"
-        )["median"]
-        b2_4k_cut = off[("4k_10fd", "bioir_boltz2")]["bond_outliers_top"]["median"] / _rows_stat(
-            rf[("stagea1_s5", "boltz2", "4k_10fd", "resfold_int4_int4")], "bond_outliers_top"
-        )["median"]
-        f2 = (
-            f"Native Boltz-2 hits OOM (5/5) at 4k_10fd; ResFold INT4 + INT4 matches BF16 offload accuracy while cutting "
-            f"bond outliers {min(b2_2k_cut, b2_4k_cut):.1f}x to {max(b2_2k_cut, b2_4k_cut):.1f}x below NVIDIA BioNeMo Boltz-2."
-        )
-    fs.footnote(
-        fig,
-        "Markers show n=5 seed medians and horizontal bars show [min, max] range. Higher is better for ↑; lower is better for ↓.",
-        f2,
+        f"RTX PRO 6000 · {m_title}, 2k & 4k, 5 seeds, 5x200 steps · USalign + CCP4",
     )
 
     legend_handles = [
@@ -1180,8 +1083,8 @@ def _draw_accuracy_internal_model(
         legend_handles.append(
             Line2D([0], [0], marker="o", color=BASELINE_STYLE["bioir_boltz2"]["color"], markerfacecolor=BASELINE_STYLE["bioir_boltz2"]["color"], markeredgecolor="black", lw=1.8, markersize=8, label="Native / NVIDIA BioNeMo Boltz-2")
         )
-    fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.54, 0.888), ncol=len(legend_handles), frameon=False, fontsize=10.6 if model == "boltz2" else 11.0, columnspacing=1.35)
-    fig.subplots_adjust(left=0.178 if model == "boltz2" else 0.145, right=0.988, top=0.765, bottom=0.140, wspace=0.16, hspace=0.48)
+    fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.54, 0.882), ncol=len(legend_handles), frameon=False, fontsize=10.6 if model == "boltz2" else 11.0, columnspacing=1.35)
+    fig.subplots_adjust(left=0.178 if model == "boltz2" else 0.145, right=0.988, top=0.755, bottom=0.072, wspace=0.16, hspace=0.48)
 
     y_pos = np.arange(n_rows, dtype=float)
     rf_band_lo = n_base - 0.50
@@ -1292,36 +1195,11 @@ def _draw_accuracy_external(
 ) -> list[Path]:
     stem = "fig-resfold-pro6000-accuracy-external"
     ext_targets = ext_refs.get("targets", {})
-    fig, axes = plt.subplots(2, 6, figsize=(19.2, 10.8), sharey=True)
+    fig, axes = plt.subplots(2, 6, figsize=(19.2, 10.1), sharey=True)
     fs.header(
         fig,
         TITLES[stem],
-        "fuse3 RTX PRO 6000 · 6 unseen FoldBench & CASP targets (495 to 4,592 tokens), n=5 seeds · USalign + CCP4 vs. published OpenStructure/CASP*",
-    )
-    af3_dtms = [
-        float(r["tm_score"]) - float(ctrl["tm_score"])
-        for t_key, _ in EXTERNAL_TARGETS
-        for r in rf[("ext_batcha", "af3", t_key, "resfold_int4_int4")]
-        for ctrl in rf[("ext_batcha", "af3", t_key, "control_bf16")]
-        if int(r["seed"]) == int(ctrl["seed"])
-    ]
-    b2_dtms = [
-        float(r["tm_score"]) - float(ctrl["tm_score"])
-        for t_key, _ in EXTERNAL_TARGETS
-        for r in rf[("ext_batcha", "boltz2", t_key, "resfold_int4_int4")]
-        for ctrl in rf[("ext_batcha", "boltz2", t_key, "control_bf16")]
-        if int(r["seed"]) == int(ctrl["seed"])
-    ]
-    uxt_ref = ext_targets["n1596_8uxt"]["foldbench_paper"]
-    fef_ref = ext_targets["n4592_8fef"]["casp15_top"]
-    fs.footnote(
-        fig,
-        "Our modes (USalign TM, CA lDDT, CCP4) show n=5 medians & [min, max]. *Published FoldBench/OF3-v20 refs use OpenStructure (OST TM, all-atom OST lDDT; separate scorer).",
-        (
-            f"Across 30 pairs/model, Our (INT4 + INT4) holds {statistics.median(af3_dtms):+.4f} (AF3) and {statistics.median(b2_dtms):+.4f} (Boltz-2) median dTM. "
-            f"8UXT tracks FoldBench AF3* ({uxt_ref['af3']['ost_tm']:.4f}) & Boltz-1* ({uxt_ref['boltz1']['ost_tm']:.4f} OST TM); "
-            f"8FEF sits below CASP15 top* (~{fef_ref['complex_tm_approx']:.2f} TM, QS {fef_ref['qs_score_min']:.2f}-{fef_ref['qs_score_max']:.2f}) across all modes."
-        ),
+        "RTX PRO 6000 · 6 FoldBench & CASP targets, 5 seeds, 5x200 steps · USalign + CCP4 (*refs: OST/CASP)",
     )
 
     # Interleave row 1 (Our runs) and row 2 (Published external refs*) because matplotlib fills ncol=4 column-wise.
@@ -1338,8 +1216,8 @@ def _draw_accuracy_external(
         Line2D([0], [0], marker="P", linestyle="None", markerfacecolor=fs.PALETTE["violet"], markeredgecolor="black", markeredgewidth=0.8, markersize=8.5, label="CASP15 top* (~TM)"),
     ]
     handles = [h for pair in zip(row1_handles, row2_handles) for h in pair]
-    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.535, 0.900), ncol=4, frameon=False, fontsize=10.4, columnspacing=1.35, labelspacing=0.45)
-    fig.subplots_adjust(left=0.115, right=0.988, top=0.775, bottom=0.115, wspace=0.16, hspace=0.44)
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.535, 0.896), ncol=4, frameon=False, fontsize=10.4, columnspacing=1.35, labelspacing=0.45)
+    fig.subplots_adjust(left=0.115, right=0.988, top=0.768, bottom=0.058, wspace=0.16, hspace=0.44)
 
     n_tgts = len(EXTERNAL_TARGETS)
     y_base = np.arange(n_tgts, dtype=float)
