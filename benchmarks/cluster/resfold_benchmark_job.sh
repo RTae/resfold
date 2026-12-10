@@ -14,7 +14,7 @@
 #
 # 3) Chained 0-GPU CPU score + plot stage (bioir-0.2.2 + CCP4 monlib on fuse1 after fold completes):
 #   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse \
-#     'sbatch -p Star --nodelist=fuse1 --cpus-per-task=16 --mem=64G --dependency=afterok:<FOLD_JOB_ID> -t 00:45:00 -J resfold-bench-score -o /mnt/fuse4_data/tae/measure/logs/resfold-bench-score-%j.log --export=ALL,BENCH_STAGE=score,BENCH_PLOT=1,PY=/mnt/fuse4_data/tae/venvs/bench_v2/bioir-0.2.2/bin/python,BENCH_MONLIB=/mnt/fuse4_data/tae/data/ccp4_monlib,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-bench-af3-pro6000 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
+#     'sbatch -p Star --nodelist=fuse1 --cpus-per-task=16 --mem=64G --dependency=afterok:<FOLD_JOB_ID> -t 01:00:00 -J resfold-bench-score -o /mnt/fuse4_data/tae/measure/logs/resfold-bench-score-%j.log --export=ALL,BENCH_STAGE=score,BENCH_SCORE_WORKERS=8,BENCH_PLOT=1,PY=/mnt/fuse4_data/tae/venvs/bench_v2/bioir-0.2.2/bin/python,BENCH_MONLIB=/mnt/fuse4_data/tae/data/ccp4_monlib,BENCH_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/resfold-bench-af3-pro6000 /home/tae/resfold/benchmarks/cluster/resfold_benchmark_job.sh'
 
 set -euo pipefail
 
@@ -66,6 +66,7 @@ BENCH_TRIMUL_BAND="${BENCH_TRIMUL_BAND:-256}"
 BENCH_CELL_TIMEOUT_S="${BENCH_CELL_TIMEOUT_S:-7200}"
 BENCH_RESUME="${BENCH_RESUME:-1}"
 BENCH_USALIGN="${BENCH_USALIGN:-$SF_DATA/tools/USalign/USalign}"
+BENCH_SCORE_WORKERS="${BENCH_SCORE_WORKERS:-1}"
 BENCH_PLOT="${BENCH_PLOT:-1}"
 BENCH_MIN_FREE_RAM_GIB="${BENCH_MIN_FREE_RAM_GIB:-0}"
 
@@ -124,6 +125,7 @@ if [[ "$BENCH_STAGE" != "plot" ]]; then
     --backend "$BENCH_BACKEND"
     --cell-timeout-s "$BENCH_CELL_TIMEOUT_S"
     --usalign "$BENCH_USALIGN"
+    --score-workers "$BENCH_SCORE_WORKERS"
     --out "$OUT_DIR"
   )
   if [[ "$BENCH_STAGE" == score ]]; then
@@ -145,6 +147,7 @@ if [[ "$BENCH_STAGE" != "plot" ]]; then
   [[ "${BENCH_STOP_AFTER_OOM:-0}" != "1" ]] || ARGS+=(--stop-after-oom)
   [[ "${BENCH_WRITE_STRUCTURES:-1}" != "0" ]] || ARGS+=(--no-write-structures)
   [[ "${BENCH_NO_COMM_EVENTS:-0}" != "1" ]] || ARGS+=(--no-comm-events)
+  [[ "${BENCH_NO_SCORE_CACHE:-0}" != "1" ]] || ARGS+=(--no-score-cache)
   [[ "${BENCH_TRACE_TIMELINE:-0}" != "1" ]] || ARGS+=(--trace-timeline)
   [[ -z "${BENCH_TRACE_INTERVAL_S:-}" ]] || ARGS+=(--trace-interval-s "$BENCH_TRACE_INTERVAL_S")
 

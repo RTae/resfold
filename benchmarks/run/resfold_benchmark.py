@@ -39,7 +39,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from benchmarks.run import resfold_e2e as e2e_driver  # noqa: E402
-from benchmarks.run import timeline_trace  # noqa: E402
+from benchmarks.run import score_cells, timeline_trace  # noqa: E402
 from src.models.af3.model import Model as AF3Model  # noqa: E402
 from src.models.af3.model import PrecisionPolicy as AF3PrecisionPolicy  # noqa: E402
 from src.models.af3.model import resfold_fold as af3_resfold_fold  # noqa: E402
@@ -1952,13 +1952,15 @@ def _score_and_aggregate(
     usalign_bin: str,
     monlib_dir: Path | None,
     ceilings: Mapping[str, Any] | None = None,
+    score_workers: int = 1,
+    use_score_cache: bool = True,
 ) -> dict[str, Any]:
-    from tools.official_baseline import score_baseline
+    if int(score_workers) < 1:
+        raise ValueError(f"score_workers must be >= 1, got {score_workers}")
 
     usalign_available = bool(usalign_bin) and Path(usalign_bin).is_file()
-    rows: list[dict[str, Any]] = []
-    record_cache: dict[tuple[str, str, str, int], dict[str, Any]] = {}
-    coord_cache: dict[tuple[str, str, str, int], np.ndarray] = {}
+    cell_entries: list[dict[str, Any]] = []
+    score_tasks: list[dict[str, Any]] = []
 
     for model in models:
         for arm in arms:
@@ -1972,140 +1974,163 @@ def _score_and_aggregate(
                     rec = json.loads(rec_path.read_text(encoding="utf-8")) if rec_path.is_file() else {}
                     st = json.loads(st_path.read_text(encoding="utf-8")) if st_path.is_file() else {}
                     status = str(rec.get("status") or st.get("status") or "error")
-                    timing = rec.get("timing") or {}
-                    p_sec = rec.get("phase_seconds") or {}
-                    mem = rec.get("memory") or {}
-                    p_mem = rec.get("phase_memory") or {}
-                    wl = rec.get("workload") or {}
-                    comm = rec.get("communication") or {}
-                    c_ph = comm.get("by_phase") or {}
-                    c_tr = c_ph.get("trunk") or {}
-                    c_df = c_ph.get("diffusion") or {}
-                    diff_tel = rec.get("diffusion_telemetry") or {}
-                    active_tile_frac = comm.get("diffusion_active_tile_frac")
-                    if active_tile_frac is None and diff_tel.get("mean_active_tile_frac") is not None:
-                        active_tile_frac = float(diff_tel["mean_active_tile_frac"])
-
-                    acc_info: dict[str, Any] = {
-                        "tm_score": None,
-                        "rmsd": None,
-                        "lddt": None,
-                        "lddt_matched_residues": None,
-                        "lddt_reference_residues": None,
-                        "geometry_status": "not_requested",
-                        "clashes_top": None,
-                        "bond_outliers_top": None,
-                        "angle_outliers_top": None,
-                    }
-                    struct_root_str = (rec.get("structures") or {}).get("structure_root")
-                    if status == "fit" and struct_root_str:
-                        sroot = Path(struct_root_str)
-                        ref_path = case.reference_cif or (Path(rec["reference_cif"]) if rec.get("reference_cif") else None)
-                        top_sample = int((rec.get("structures") or {}).get("top_sample") or 0)
-                        if ref_path is not None and ref_path.is_file() and usalign_available:
-                            try:
-                                top_m, _ = score_baseline._score_tm_lddt(
-                                    sroot, int(seed), ref_path, usalign_bin, "align", "label", 0.05, all_samples=False
-                                )
-                                tm_v = float(top_m["tm_score"])
-                                rmsd_v = float(top_m["rmsd"])
-                                lddt_v = float(top_m["lddt"])
-                                acc_info["tm_score"] = None if math.isnan(tm_v) else round(tm_v, 5)
-                                acc_info["rmsd"] = None if math.isnan(rmsd_v) else round(rmsd_v, 4)
-                                acc_info["lddt"] = None if math.isnan(lddt_v) else round(lddt_v, 5)
-                                acc_info["lddt_matched_residues"] = int(top_m["lddt_matched_residues"])
-                                acc_info["lddt_reference_residues"] = int(top_m["lddt_reference_residues"])
-                                top_sample = int(top_m["sample"])
-                            except (Exception, SystemExit) as exc:
-                                print(
-                                    f"warning: TM/lDDT scoring failed for {model}/{arm}/{case.name}/seed-{seed}: {exc}",
-                                    file=sys.stderr,
-                                )
-                                acc_info["tm_lddt_error"] = str(exc)
-                        try:
-                            geom = score_baseline._score_geometry_for_seed(sroot, int(seed), top_sample, monlib_dir)
-                            acc_info["geometry_status"] = geom.get("geometry_status")
-                            acc_info["clashes_top"] = geom.get("clashes_top")
-                            acc_info["bond_outliers_top"] = geom.get("bond_outliers_top")
-                            acc_info["angle_outliers_top"] = geom.get("angle_outliers_top")
-                        except (Exception, SystemExit) as exc:
-                            print(
-                                f"warning: geometry scoring failed for {model}/{arm}/{case.name}/seed-{seed}: {exc}",
-                                file=sys.stderr,
-                            )
-                            acc_info["geometry_status"] = "error"
-                            acc_info["geometry_error"] = str(exc)
-
-                    tc_path = cell_dir / "top_coords.npz"
-                    if status == "fit" and tc_path.is_file():
-                        with np.load(tc_path) as arr:
-                            coord_cache[(model, arm, case.name, int(seed))] = np.asarray(arr["coords"], dtype=np.float32)
-
-                    row: dict[str, Any] = {
+                    cell_key = (model, arm, case.name, int(seed))
+                    cell_entries.append({
+                        "cell_key": cell_key,
                         "model": model,
                         "arm": arm,
-                        "backend": rec.get("backend"),
-                        "case": case.name,
-                        "pdb_id": case.pdb_id or rec.get("pdb_id"),
-                        "tokens": int(rec.get("tokens") or st.get("tokens") or case.tokens),
+                        "case": case,
                         "seed": int(seed),
-        "rng_device": "cpu",
+                        "cell_dir": cell_dir,
+                        "rec_path": rec_path,
+                        "rec": rec,
+                        "st": st,
                         "status": status,
-                        "failure_class": rec.get("failure_class") or st.get("failure_class"),
-                        "first_error_line": rec.get("first_error_line") or st.get("first_error_line"),
-                        "gpu_name": rec.get("gpu_name") or st.get("gpu_name"),
-                        "gpu_total_gib": rec.get("gpu_total_gib"),
-                        "allocator": rec.get("allocator"),
-                        "memory_counter": rec.get("memory_counter"),
-                        "recycles": wl.get("recycles"),
-                        "steps": wl.get("steps"),
-                        "samples": wl.get("samples"),
-                        "warmup": wl.get("warmup"),
-                        "repeats": wl.get("repeats"),
-                        "cold_s": timing.get("cold_s"),
-                        "warm_median_s": timing.get("warm_median_s"),
-                        "warm_spread_pct": timing.get("warm_spread_pct"),
-                        "trunk_s": p_sec.get("trunk"),
-                        "diffusion_s": p_sec.get("diffusion"),
-                        "heads_s": p_sec.get("heads"),
-                        "peak_allocated_gib": mem.get("peak_allocated_gib"),
-                        "peak_reserved_gib": mem.get("peak_reserved_gib"),
-                        "trunk_peak_allocated_gib": (p_mem.get("trunk") or {}).get("peak_allocated_gib"),
-                        "diffusion_peak_allocated_gib": (p_mem.get("diffusion") or {}).get("peak_allocated_gib"),
-                        "heads_peak_allocated_gib": (p_mem.get("heads") or {}).get("peak_allocated_gib"),
-                        "host_peak_rss_gib": rec.get("host_peak_rss_gib"),
-                        "memory_plan": rec.get("memory_plan"),
-                        "resfold_commit": rec.get("resfold_commit"),
-                        "record_path": str(rec_path),
-                        **acc_info,
-                        "speedup_vs_control": None,
-                        "trunk_speedup_vs_control": None,
-                        "diffusion_speedup_vs_control": None,
-                        "tm_delta_vs_control": None,
-                        "lddt_delta_vs_control": None,
-                        "coord_rmsd_vs_control": None,
-                        "coord_max_abs_vs_control": None,
-                        "comm_h2d_gib": comm.get("h2d_gib"),
-                        "comm_d2h_gib": comm.get("d2h_gib"),
-                        "comm_total_gib": comm.get("total_gib"),
-                        "comm_h2d_gib_per_s": comm.get("h2d_gib_per_s"),
-                        "comm_d2h_gib_per_s": comm.get("d2h_gib_per_s"),
-                        "comm_copy_s": comm.get("copy_s"),
-                        "comm_stall_s": comm.get("stall_s"),
-                        "comm_exposed_wait_s": comm.get("exposed_wait_s"),
-                        "comm_wait_pct": comm.get("wait_pct_of_wall"),
-                        "comm_overlap_pct": comm.get("overlap_pct"),
-                        "comm_quant_s": comm.get("quant_s"),
-                        "comm_cpu_pack_s": comm.get("cpu_pack_s"),
-                        "trunk_comm_h2d_gib": c_tr.get("h2d_gib"),
-                        "trunk_comm_wait_s": c_tr.get("exposed_wait_s"),
-                        "diffusion_comm_h2d_gib": c_df.get("h2d_gib"),
-                        "diffusion_comm_wait_s": c_df.get("exposed_wait_s"),
-                        "diffusion_active_tile_frac": active_tile_frac,
-                        "comm_traffic_reduction_vs_control": None,
-                    }
-                    rows.append(row)
-                    record_cache[(model, arm, case.name, int(seed))] = row
+                    })
+                    struct_root_str = (rec.get("structures") or {}).get("structure_root")
+                    if status == "fit" and struct_root_str:
+                        ref_path = case.reference_cif or (
+                            Path(rec["reference_cif"]) if rec.get("reference_cif") else None
+                        )
+                        top_sample = int((rec.get("structures") or {}).get("top_sample") or 0)
+                        score_tasks.append({
+                            "cell_key": cell_key,
+                            "cell_dir": str(cell_dir),
+                            "structure_root": str(struct_root_str),
+                            "seed": int(seed),
+                            "top_sample": top_sample,
+                            "reference_cif": None if ref_path is None else str(ref_path),
+                            "usalign_bin": str(usalign_bin),
+                            "usalign_available": usalign_available,
+                            "monlib_dir": None if monlib_dir is None else str(monlib_dir),
+                            "use_score_cache": bool(use_score_cache),
+                        })
+
+    def _log_progress(done: int, total: int, res: dict[str, Any]) -> None:
+        m, a, cname, s = res["cell_key"]
+        acc = res["acc_info"]
+        tm_s = "—" if acc.get("tm_score") is None else f"{float(acc['tm_score']):.4f}"
+        geom_s = str(acc.get("geometry_status") or "—")
+        tag = "cached" if res.get("cached") else f"{float(res.get('elapsed_s') or 0.0):.1f}s"
+        print(
+            f"[score] {done}/{total} {m}/{a}/{cname}/seed-{s} ({tag}, tm={tm_s}, geom={geom_s})",
+            flush=True,
+        )
+
+    scored_by_key = score_cells.score_cells_batch(
+        score_tasks,
+        score_workers=int(score_workers),
+        on_complete=_log_progress if len(score_tasks) > 0 else None,
+    )
+
+    rows: list[dict[str, Any]] = []
+    record_cache: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    coord_cache: dict[tuple[str, str, str, int], np.ndarray] = {}
+
+    for entry in cell_entries:
+        model = entry["model"]
+        arm = entry["arm"]
+        case = entry["case"]
+        seed = entry["seed"]
+        cell_dir = entry["cell_dir"]
+        rec_path = entry["rec_path"]
+        rec = entry["rec"]
+        st = entry["st"]
+        status = entry["status"]
+        cell_key = entry["cell_key"]
+
+        timing = rec.get("timing") or {}
+        p_sec = rec.get("phase_seconds") or {}
+        mem = rec.get("memory") or {}
+        p_mem = rec.get("phase_memory") or {}
+        wl = rec.get("workload") or {}
+        comm = rec.get("communication") or {}
+        c_ph = comm.get("by_phase") or {}
+        c_tr = c_ph.get("trunk") or {}
+        c_df = c_ph.get("diffusion") or {}
+        diff_tel = rec.get("diffusion_telemetry") or {}
+        active_tile_frac = comm.get("diffusion_active_tile_frac")
+        if active_tile_frac is None and diff_tel.get("mean_active_tile_frac") is not None:
+            active_tile_frac = float(diff_tel["mean_active_tile_frac"])
+
+        scored = scored_by_key.get(cell_key)
+        if scored is not None:
+            for warn in scored.get("warnings") or ():
+                print(warn, file=sys.stderr)
+            acc_info = dict(scored["acc_info"])
+        else:
+            acc_info = score_cells.default_acc_info()
+
+        tc_path = cell_dir / "top_coords.npz"
+        if status == "fit" and tc_path.is_file():
+            with np.load(tc_path) as arr:
+                coord_cache[(model, arm, case.name, int(seed))] = np.asarray(arr["coords"], dtype=np.float32)
+
+        row: dict[str, Any] = {
+            "model": model,
+            "arm": arm,
+            "backend": rec.get("backend"),
+            "case": case.name,
+            "pdb_id": case.pdb_id or rec.get("pdb_id"),
+            "tokens": int(rec.get("tokens") or st.get("tokens") or case.tokens),
+            "seed": int(seed),
+            "rng_device": "cpu",
+            "status": status,
+            "failure_class": rec.get("failure_class") or st.get("failure_class"),
+            "first_error_line": rec.get("first_error_line") or st.get("first_error_line"),
+            "gpu_name": rec.get("gpu_name") or st.get("gpu_name"),
+            "gpu_total_gib": rec.get("gpu_total_gib"),
+            "allocator": rec.get("allocator"),
+            "memory_counter": rec.get("memory_counter"),
+            "recycles": wl.get("recycles"),
+            "steps": wl.get("steps"),
+            "samples": wl.get("samples"),
+            "warmup": wl.get("warmup"),
+            "repeats": wl.get("repeats"),
+            "cold_s": timing.get("cold_s"),
+            "warm_median_s": timing.get("warm_median_s"),
+            "warm_spread_pct": timing.get("warm_spread_pct"),
+            "trunk_s": p_sec.get("trunk"),
+            "diffusion_s": p_sec.get("diffusion"),
+            "heads_s": p_sec.get("heads"),
+            "peak_allocated_gib": mem.get("peak_allocated_gib"),
+            "peak_reserved_gib": mem.get("peak_reserved_gib"),
+            "trunk_peak_allocated_gib": (p_mem.get("trunk") or {}).get("peak_allocated_gib"),
+            "diffusion_peak_allocated_gib": (p_mem.get("diffusion") or {}).get("peak_allocated_gib"),
+            "heads_peak_allocated_gib": (p_mem.get("heads") or {}).get("peak_allocated_gib"),
+            "host_peak_rss_gib": rec.get("host_peak_rss_gib"),
+            "memory_plan": rec.get("memory_plan"),
+            "resfold_commit": rec.get("resfold_commit"),
+            "record_path": str(rec_path),
+            **acc_info,
+            "speedup_vs_control": None,
+            "trunk_speedup_vs_control": None,
+            "diffusion_speedup_vs_control": None,
+            "tm_delta_vs_control": None,
+            "lddt_delta_vs_control": None,
+            "coord_rmsd_vs_control": None,
+            "coord_max_abs_vs_control": None,
+            "comm_h2d_gib": comm.get("h2d_gib"),
+            "comm_d2h_gib": comm.get("d2h_gib"),
+            "comm_total_gib": comm.get("total_gib"),
+            "comm_h2d_gib_per_s": comm.get("h2d_gib_per_s"),
+            "comm_d2h_gib_per_s": comm.get("d2h_gib_per_s"),
+            "comm_copy_s": comm.get("copy_s"),
+            "comm_stall_s": comm.get("stall_s"),
+            "comm_exposed_wait_s": comm.get("exposed_wait_s"),
+            "comm_wait_pct": comm.get("wait_pct_of_wall"),
+            "comm_overlap_pct": comm.get("overlap_pct"),
+            "comm_quant_s": comm.get("quant_s"),
+            "comm_cpu_pack_s": comm.get("cpu_pack_s"),
+            "trunk_comm_h2d_gib": c_tr.get("h2d_gib"),
+            "trunk_comm_wait_s": c_tr.get("exposed_wait_s"),
+            "diffusion_comm_h2d_gib": c_df.get("h2d_gib"),
+            "diffusion_comm_wait_s": c_df.get("exposed_wait_s"),
+            "diffusion_active_tile_frac": active_tile_frac,
+            "comm_traffic_reduction_vs_control": None,
+        }
+        rows.append(row)
+        record_cache[(model, arm, case.name, int(seed))] = row
 
     # Paired comparison against control_bf16 on the exact same (model, case, seed, gpu_name) and matching timing scope.
     for row in rows:
@@ -2358,6 +2383,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--usalign", type=str, default=DEFAULT_USALIGN, help="Path to USalign executable")
     p.add_argument("--monlib", type=Path, default=None, help="Optional CCP4 monomer library for geometry checks")
+    p.add_argument(
+        "--score-workers",
+        type=int,
+        default=1,
+        help="Parallel CPU worker processes for structure and geometry scoring",
+    )
+    p.add_argument(
+        "--no-score-cache",
+        action="store_true",
+        help="Ignore existing per-cell score_cache.json and recompute scores",
+    )
     p.add_argument("--out", type=Path, default=None, help="Output directory root")
     p.add_argument("--dry-run", action="store_true", help="Print planned cases and paths without running")
     # Internal isolated subprocess worker flags
@@ -2402,6 +2438,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.repeats < 1:
         parser.error("--repeats must be >= 1")
+    if args.score_workers < 1:
+        parser.error("--score-workers must be >= 1")
     if not args.warmup and args.repeats > 1:
         parser.error("--repeats > 1 requires --warmup 1 (cold timing runs once)")
 
@@ -2473,6 +2511,8 @@ def main(argv: list[str] | None = None) -> int:
             usalign_bin=args.usalign,
             monlib_dir=args.monlib,
             ceilings=ceilings or None,
+            score_workers=args.score_workers,
+            use_score_cache=not args.no_score_cache,
         )
         print(
             f"resfold bench summary: {len(payload['rows'])} cell(s) -> {args.out / 'summary' / 'benchmark_summary.json'}"

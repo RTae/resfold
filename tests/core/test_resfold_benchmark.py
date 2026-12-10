@@ -869,3 +869,290 @@ def test_write_predicted_structures_nucleic_and_nonpolymer_metadata(tmp_path):
     of3_groups, of3_comps, _ = _read_cols(Path(of3_info["sample_cifs"][0]))
     assert of3_comps == ["ALA", "A", "G", "C", "U", "N", "DA", "DG", "DC", "DT", "DN", "UNK"]
     assert of3_groups == ["ATOM"] * 11 + ["HETATM"]
+
+
+def _write_minimal_ca_cif(path: Path, offset_z: float = 0.0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "data_test",
+        "#",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_entity_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.pdbx_PDB_ins_code",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_comp_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.pdbx_PDB_model_num",
+    ]
+    for i, comp in enumerate(("ALA", "GLY", "VAL", "LEU"), start=1):
+        x = i * 3.8
+        y = (i % 2) * 1.5
+        z = offset_z + i * 0.2
+        lines.append(
+            f"ATOM {i} C CA . {comp} A 1 {i} ? {x:.3f} {y:.3f} {z:.3f} 1.00 90.00 {i} {comp} A 1"
+        )
+    lines.append("#")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _make_score_fixture_tree(root: Path, ref_cif: Path) -> list[bench.CaseSpec]:
+    case = bench.CaseSpec(
+        name="2k_test",
+        pdb_id="TEST",
+        tokens=4,
+        case_dir=None,
+        fold_input=None,
+        reference_cif=ref_cif,
+        af3_batch=None,
+        boltz2_batch=None,
+        openfold3_batch=None,
+    )
+    arms = ("control_bf16", "resfold_int4_u2_only")
+    for arm in arms:
+        for seed in (1, 2):
+            cdir = root / "af3" / arm / case.name / f"seed-{seed}"
+            sroot = cdir / "structures" / case.name
+            sroot.mkdir(parents=True, exist_ok=True)
+            (sroot / f"{case.name}_ranking_scores.csv").write_text(
+                f"seed,sample,ranking_score\n{seed},0,0.95\n",
+                encoding="utf-8",
+            )
+            offset = 0.0 if arm == "control_bf16" else 0.1 * seed
+            cif_path = sroot / f"seed-{seed}_sample-0" / f"{case.name}_seed-{seed}_sample-0_model.cif"
+            _write_minimal_ca_cif(cif_path, offset_z=offset)
+            (cdir / "record.json").write_text(
+                json.dumps({
+                    "status": "fit",
+                    "model": "af3",
+                    "arm": arm,
+                    "backend": "torch",
+                    "case": case.name,
+                    "pdb_id": case.pdb_id,
+                    "tokens": 4,
+                    "seed": seed,
+                    "gpu_name": "Test GPU",
+                    "timing": {"cold_s": 10.0, "warm_median_s": None, "warm_spread_pct": None},
+                    "phase_seconds": {"trunk": 6.0, "diffusion": 3.0, "heads": 1.0},
+                    "memory": {"peak_allocated_gib": 1.0, "peak_reserved_gib": 1.2},
+                    "phase_memory": {},
+                    "workload": {"recycles": 1, "steps": 2, "samples": 1, "warmup": 0, "repeats": 1},
+                    "structures": {"structure_root": str(sroot), "top_sample": 0},
+                }),
+                encoding="utf-8",
+            )
+            (cdir / "status.json").write_text(json.dumps({"status": "fit"}), encoding="utf-8")
+    return [case]
+
+
+def test_parallel_scoring_matches_serial_and_enforces_cache_rules(tmp_path):
+    from benchmarks.run import score_cells
+
+    ref_cif = tmp_path / "ref.cif"
+    _write_minimal_ca_cif(ref_cif, offset_z=0.0)
+    call_log = tmp_path / "usalign_calls.log"
+    fail_marker = tmp_path / "fail_seed2.flag"
+
+    fake_usalign = tmp_path / "fake_usalign.sh"
+    fake_usalign.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$1" >> "{call_log}"\n'
+        f'if [ -f "{fail_marker}" ]; then\n'
+        '  case "$1" in *resfold_int4_u2_only*seed-2*) echo "simulated crash" >&2; exit 2 ;; esac\n'
+        "fi\n"
+        'case "$1" in\n'
+        '  *control_bf16*seed-1*) sleep 0.20; tm="0.91000"; rmsd="0.4100" ;;\n'
+        '  *control_bf16*seed-2*) sleep 0.12; tm="0.92000"; rmsd="0.3900" ;;\n'
+        '  *resfold_int4_u2_only*seed-1*) sleep 0.05; tm="0.90500"; rmsd="0.4500" ;;\n'
+        '  *) tm="0.91500"; rmsd="0.4200" ;;\n'
+        "esac\n"
+        'printf "#PDBchain1\\tPDBchain2\\tTM1\\tTM2\\tRMSD\\tID1\\tID2\\tIDali\\tL1\\tL2\\tLali\\n"\n'
+        'printf "%s:A\\t%s:A\\t%s\\t%s\\t%s\\t1.000\\t1.000\\t1.000\\t4\\t4\\t4\\n" "$1" "$2" "$tm" "$tm" "$rmsd"\n',
+        encoding="utf-8",
+    )
+    fake_usalign.chmod(0o755)
+
+    out_seq = tmp_path / "out_seq"
+    out_par = tmp_path / "out_par"
+    cases_seq = _make_score_fixture_tree(out_seq, ref_cif)
+    cases_par = _make_score_fixture_tree(out_par, ref_cif)
+    arms = ["control_bf16", "resfold_int4_u2_only"]
+
+    payload_seq = bench._score_and_aggregate(
+        out_dir=out_seq,
+        models=["af3"],
+        arms=arms,
+        cases=cases_seq,
+        seeds=[1, 2],
+        usalign_bin=str(fake_usalign),
+        monlib_dir=None,
+        score_workers=1,
+        use_score_cache=False,
+    )
+    assert len(call_log.read_text(encoding="utf-8").splitlines()) == 4
+
+    call_log.unlink()
+    payload_par = bench._score_and_aggregate(
+        out_dir=out_par,
+        models=["af3"],
+        arms=arms,
+        cases=cases_par,
+        seeds=[1, 2],
+        usalign_bin=str(fake_usalign),
+        monlib_dir=None,
+        score_workers=4,
+        use_score_cache=True,
+    )
+    assert len(call_log.read_text(encoding="utf-8").splitlines()) == 4
+
+    # 1) Exact canonical order and identical scored + paired values between workers=1 and workers=4.
+    def _strip_root(rows: list[dict]) -> list[dict]:
+        return [{k: v for k, v in r.items() if k != "record_path"} for r in rows]
+
+    assert _strip_root(payload_par["rows"]) == _strip_root(payload_seq["rows"])
+    assert [(r["arm"], r["seed"], r["tm_score"]) for r in payload_par["rows"]] == [
+        ("control_bf16", 1, 0.91),
+        ("control_bf16", 2, 0.92),
+        ("resfold_int4_u2_only", 1, 0.905),
+        ("resfold_int4_u2_only", 2, 0.915),
+    ]
+    csv_seq = (out_seq / "summary" / "benchmark_summary.csv").read_text(encoding="utf-8").replace(str(out_seq), "<ROOT>")
+    csv_par = (out_par / "summary" / "benchmark_summary.csv").read_text(encoding="utf-8").replace(str(out_par), "<ROOT>")
+    assert csv_par == csv_seq
+
+    # 2) Cache hit: second run with unchanged inputs invokes USalign 0 times and keeps CSV byte-identical.
+    call_log.write_text("", encoding="utf-8")
+    csv_before = (out_par / "summary" / "benchmark_summary.csv").read_bytes()
+    bench._score_and_aggregate(
+        out_dir=out_par,
+        models=["af3"],
+        arms=arms,
+        cases=cases_par,
+        seeds=[1, 2],
+        usalign_bin=str(fake_usalign),
+        monlib_dir=None,
+        score_workers=4,
+        use_score_cache=True,
+    )
+    assert call_log.read_text(encoding="utf-8").splitlines() == []
+    assert (out_par / "summary" / "benchmark_summary.csv").read_bytes() == csv_before
+
+    # 3) Modifying one cell's CIF invalidates only that cell's cache.
+    mutated_cif = (
+        out_par / "af3" / "resfold_int4_u2_only" / "2k_test" / "seed-1"
+        / "structures" / "2k_test" / "seed-1_sample-0" / "2k_test_seed-1_sample-0_model.cif"
+    )
+    _write_minimal_ca_cif(mutated_cif, offset_z=0.33)
+    mutated_cif.write_text(mutated_cif.read_text(encoding="utf-8") + "# touched\n", encoding="utf-8")
+    call_log.write_text("", encoding="utf-8")
+    bench._score_and_aggregate(
+        out_dir=out_par,
+        models=["af3"],
+        arms=arms,
+        cases=cases_par,
+        seeds=[1, 2],
+        usalign_bin=str(fake_usalign),
+        monlib_dir=None,
+        score_workers=4,
+        use_score_cache=True,
+    )
+    rescored_calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert len(rescored_calls) == 1 and "resfold_int4_u2_only" in rescored_calls[0] and "seed-1" in rescored_calls[0]
+
+    # 4) Poisoned / boolean / errored / mismatched-monlib caches are rejected, never reused.
+    c1_cache = out_par / "af3" / "control_bf16" / "2k_test" / "seed-1" / score_cells.SCORE_CACHE_FILENAME
+    orig_doc = json.loads(c1_cache.read_text(encoding="utf-8"))
+    for bad_acc in (
+        {**orig_doc["acc_info"], "tm_score": True},
+        {**orig_doc["acc_info"], "tm_lddt_error": "prior error"},
+        {**orig_doc["acc_info"], "geometry_status": "error"},
+    ):
+        assert score_cells.is_cacheable_score_result(bad_acc, expect_tm_lddt=True, expect_geometry=False) is False
+    c1_cache.write_text(json.dumps({**orig_doc, "acc_info": {**orig_doc["acc_info"], "tm_score": True}}))
+    call_log.write_text("", encoding="utf-8")
+    bench._score_and_aggregate(
+        out_dir=out_par,
+        models=["af3"],
+        arms=arms,
+        cases=cases_par,
+        seeds=[1, 2],
+        usalign_bin=str(fake_usalign),
+        monlib_dir=None,
+        score_workers=2,
+        use_score_cache=True,
+    )
+    assert len(call_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Passing a monlib_dir invalidates caches built with monlib_dir=None.
+    fake_monlib = tmp_path / "monlib"
+    fake_monlib.mkdir()
+    assert (
+        score_cells.load_valid_score_cache(
+            c1_cache,
+            orig_doc["identity"],
+            expect_tm_lddt=True,
+            expect_geometry=True,
+        )
+        is None
+    )
+
+    # 5) use_score_cache=False (--no-score-cache) forces full recomputation of all 4 cells.
+    call_log.write_text("", encoding="utf-8")
+    bench._score_and_aggregate(
+        out_dir=out_par,
+        models=["af3"],
+        arms=arms,
+        cases=cases_par,
+        seeds=[1, 2],
+        usalign_bin=str(fake_usalign),
+        monlib_dir=None,
+        score_workers=4,
+        use_score_cache=False,
+    )
+    assert len(call_log.read_text(encoding="utf-8").splitlines()) == 4
+
+    # 6) Partial failure under parallel workers records the error honestly without writing bad cache or dropping rows.
+    out_fail = tmp_path / "out_fail"
+    cases_fail = _make_score_fixture_tree(out_fail, ref_cif)
+    fail_marker.write_text("1", encoding="utf-8")
+    payload_fail = bench._score_and_aggregate(
+        out_dir=out_fail,
+        models=["af3"],
+        arms=arms,
+        cases=cases_fail,
+        seeds=[1, 2],
+        usalign_bin=str(fake_usalign),
+        monlib_dir=None,
+        score_workers=4,
+        use_score_cache=True,
+    )
+    assert len(payload_fail["rows"]) == 4
+    by_key = {(r["arm"], r["seed"]): r for r in payload_fail["rows"]}
+    assert "tm_lddt_error" in by_key[("resfold_int4_u2_only", 2)]
+    assert by_key[("resfold_int4_u2_only", 2)]["tm_score"] is None
+    assert not (
+        out_fail / "af3" / "resfold_int4_u2_only" / "2k_test" / "seed-2" / score_cells.SCORE_CACHE_FILENAME
+    ).exists()
+    assert by_key[("control_bf16", 1)]["tm_score"] == 0.91
+    assert (
+        out_fail / "af3" / "control_bf16" / "2k_test" / "seed-1" / score_cells.SCORE_CACHE_FILENAME
+    ).is_file()
+
+    # 7) CLI rejects --score-workers < 1.
+    with pytest.raises(SystemExit):
+        bench.main([
+            "--synthetic", "--tokens", "16", "--models", "af3", "--arms", "control_bf16",
+            "--score-workers", "0", "--dry-run", "--out", str(tmp_path / "bad_workers"),
+        ])
