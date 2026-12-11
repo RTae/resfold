@@ -62,9 +62,13 @@ from benchmarks.accuracy.gate60b_hadamard_trimul_and_exact_triattn_probe import 
 )
 from benchmarks.accuracy.gate66_channel_rotation_z_probe import (  # noqa: E402
     apply_channel_rotation,
+    quantize_pair_arm,
     randomized_hadamard,
 )
-from benchmarks.accuracy.gate67_geodec_discovery_probe import _boltz2_contact_mass  # noqa: E402
+from benchmarks.accuracy.gate67_geodec_discovery_probe import (  # noqa: E402
+    _boltz2_contact_mass,
+    quantize_diag_excised_2d,
+)
 from benchmarks.accuracy.gate68_diag_compute_and_chain_probe import (  # noqa: E402
     _score_contact_jaccard,
     _score_pair_by_category,
@@ -131,6 +135,11 @@ class Gate70Arm:
     adaptive_prec: bool = False
     early_stop: bool = False
     is_positive_control: bool = False
+    # Optional per-sublayer streamed pair-grid storage emulation (4b GPU + {0b, 4b, 8b} host):
+    #   "de0_t16_i4_i4lo"   -> DiagExcised-2D 4b GPU + 4b host (128.5 B/pair, zero Hadamard)
+    #   "int4_i8lo_full"    -> shipping ResFold 4b GPU + 8b host (208 B/pair)
+    #   "closed_loop_de4b4b"-> role-aware per-sublayer 4b_0lo / fp8_0lo / de0_t16_i4_i4lo
+    sublayer_z_fmt: str | None = None
 
 
 L3_GATE70_ARMS: dict[str, Gate70Arm] = {
@@ -202,6 +211,49 @@ L3_GATE70_ARMS: dict[str, Gate70Arm] = {
         triattn_r32_qk=True,
         triattn_width=4,
     ),
+    # Per-sublayer 4-bit GPU + {0b, 4b, 8b} host pair-memory arms composed with DiagExcised compute
+    "z_de4b4b_bf16_compute": Gate70Arm(
+        "z_de4b4b_bf16_compute",
+        sublayer_z_fmt="de0_t16_i4_i4lo",
+    ),
+    "z_de4b4b_diag_compute_fp8": Gate70Arm(
+        "z_de4b4b_diag_compute_fp8",
+        trimul_fmt="int8_1x64",
+        trimul_width=1,
+        triattn_fmt="fp8s",
+        triattn_r32_qk=True,
+        triattn_width=4,
+        sublayer_z_fmt="de0_t16_i4_i4lo",
+    ),
+    "z_i4i8_diag_compute_fp8": Gate70Arm(
+        "z_i4i8_diag_compute_fp8",
+        trimul_fmt="int8_1x64",
+        trimul_width=1,
+        triattn_fmt="fp8s",
+        triattn_r32_qk=True,
+        triattn_width=4,
+        sublayer_z_fmt="int4_i8lo_full",
+    ),
+    "z_de4b4b_diag_compute_int8": Gate70Arm(
+        "z_de4b4b_diag_compute_int8",
+        trimul_fmt="int8_1x64",
+        trimul_width=1,
+        triattn_fmt="int8",
+        triattn_r32_qk=False,
+        triattn_width=4,
+        sublayer_z_fmt="de0_t16_i4_i4lo",
+    ),
+    "full_resfold_de4b4b_cl_fp8": Gate70Arm(
+        "full_resfold_de4b4b_cl_fp8",
+        trimul_fmt="int8_1x64",
+        trimul_width=1,
+        triattn_fmt="fp8s",
+        triattn_r32_qk=True,
+        triattn_width=4,
+        adaptive_prec=True,
+        early_stop=True,
+        sublayer_z_fmt="closed_loop_de4b4b",
+    ),
 }
 
 DEFAULT_GATE70_ARMS: tuple[str, ...] = (
@@ -211,6 +263,14 @@ DEFAULT_GATE70_ARMS: tuple[str, ...] = (
     "closed_loop_ctrl",
     "full_gate70_combo",
     "pos_ctrl_nvfp4_no_diag",
+)
+
+SUBLAYER_4B_GATE70_ARMS: tuple[str, ...] = (
+    "control_bf16",
+    "z_de4b4b_bf16_compute",
+    "z_de4b4b_diag_compute_fp8",
+    "z_i4i8_diag_compute_fp8",
+    "full_resfold_de4b4b_cl_fp8",
 )
 
 
@@ -942,11 +1002,11 @@ class ClosedLoopController:
         return trigger_stop
 
     def on_stack_exit(
-        self, out_p: torch.Tensor, seq_mask: torch.Tensor | None
+        self, out_p: torch.Tensor, seq_mask: torch.Tensor | None, *, skip_quant: bool = False
     ) -> tuple[torch.Tensor, bool]:
         """Quantize exiting pair (when ``adaptive_prec``), update controller, and return ``(out_p, should_stop)``."""
         assert self.v_idx is not None and self.chain_indices is not None and self.tier_mat is not None
-        if self.adaptive_prec:
+        if self.adaptive_prec and not skip_quant:
             out_p = apply_closed_loop_precision_chunked(
                 out_p, self.v_idx, self.chain_indices, self.tier_mat, chunk_rows=self.chunk_rows, inplace=True
             )
@@ -1011,6 +1071,56 @@ class ClosedLoopController:
         }
 
 
+# ------------------------------------------------------------------ Per-Sublayer 4-bit GPU + {0b, 4b, 8b} Host Z Storage
+
+
+def quantize_sublayer_pair_inplace(
+    act: torch.Tensor,
+    pair_mask: torch.Tensor,
+    *,
+    fmt: str,
+    controller: ClosedLoopController | None = None,
+    chunk_rows: int = DEFAULT_CHUNK_ROWS,
+) -> torch.Tensor:
+    """In-place row-chunked pair-grid quantization simulating 4b GPU + {0b, 4b, 8b} host residency per sublayer."""
+    n = int(act.shape[0])
+    if fmt == "closed_loop_de4b4b":
+        if controller is None or controller.v_idx is None or controller.chain_indices is None or controller.tier_mat is None:
+            raise RuntimeError("closed_loop_de4b4b requires an initialized ClosedLoopController")
+        return apply_closed_loop_precision_chunked(
+            act,
+            controller.v_idx,
+            controller.chain_indices,
+            controller.tier_mat,
+            chunk_rows=chunk_rows,
+            inplace=True,
+        )
+
+    pm_bool = pair_mask > 0.5
+    if fmt == "de0_t16_i4_i4lo":
+        step = max(16, (int(chunk_rows) // 16) * 16)
+        for r0 in range(0, n, step):
+            r1 = min(r0 + step, n)
+            q_chunk = quantize_diag_excised_2d(
+                act[r0:r1], "de0_t16_i4_i4lo", row_offset=r0, valid_mask=pm_bool[r0:r1]
+            ).to(act.dtype)
+            act[r0:r1].copy_(q_chunk)
+            del q_chunk
+        return act
+
+    if fmt == "int4_i8lo_full":
+        step = max(1, int(chunk_rows))
+        for r0 in range(0, n, step):
+            r1 = min(r0 + step, n)
+            q_chunk = quantize_pair_arm(act[r0:r1], "int4_i8lo_full").to(act.dtype)
+            q_chunk.mul_(pm_bool[r0:r1].unsqueeze(-1).to(act.dtype))
+            act[r0:r1].copy_(q_chunk)
+            del q_chunk
+        return act
+
+    raise ValueError(f"unsupported sublayer_z_fmt {fmt!r}")
+
+
 # ------------------------------------------------------------------ Context Manager Patching src.stacks.gpu
 
 
@@ -1022,15 +1132,18 @@ def patch_gate70_trunk(
     controller: ClosedLoopController | None = None,
     boltz2_early_stop: bool = False,
     min_blocks: int = MAIN_TRUNK_MIN_BLOCKS,
+    chunk_rows: int = DEFAULT_CHUNK_ROWS,
 ):
     """Patch ``src.stacks.gpu`` (and ``boltz2.trunk.trunk`` when early stop is active) without editing ``src/``."""
     need_ops = (arm.trimul_fmt is not None) or (arm.triattn_fmt is not None)
+    need_z = arm.sublayer_z_fmt is not None
     need_ctrl = (arm.adaptive_prec or arm.early_stop) and (controller is not None)
-    if not (need_ops or need_ctrl):
+    if not (need_ops or need_z or need_ctrl):
         yield
         return
 
     orig_pf_stack = trunk_gpu.pairformer_stack
+    orig_pair_updates = trunk_gpu.pair_updates
     orig_tm = trunk_gpu.triangle_multiplication
     orig_ta = trunk_gpu.triangle_attention
     orig_b2_trunk = boltz2_trunk.trunk
@@ -1077,6 +1190,31 @@ def patch_gate70_trunk(
         counts["triattn_passthrough"] = counts.get("triattn_passthrough", 0) + 1
         return orig_ta(w, act, pair_mask, transpose=transpose, policy=policy, conventions=conventions)
 
+    def patched_pair_updates(w, act, pair_mask, policy: FastPolicy, conventions) -> None:
+        if not (in_main_trunk[0] and arm.sublayer_z_fmt is not None):
+            orig_pair_updates(w, act, pair_mask, policy, conventions)
+            return
+        z_fmt = arm.sublayer_z_fmt
+        trunk_gpu.triangle_multiplication(
+            w.triangle_multiplication_outgoing, act, pair_mask, outgoing=True, policy=policy, conventions=conventions
+        )
+        quantize_sublayer_pair_inplace(act, pair_mask, fmt=z_fmt, controller=controller, chunk_rows=chunk_rows)
+        trunk_gpu.triangle_multiplication(
+            w.triangle_multiplication_incoming, act, pair_mask, outgoing=False, policy=policy, conventions=conventions
+        )
+        quantize_sublayer_pair_inplace(act, pair_mask, fmt=z_fmt, controller=controller, chunk_rows=chunk_rows)
+        trunk_gpu.triangle_attention(
+            w.triangle_attention_starting, act, pair_mask, transpose=False, policy=policy, conventions=conventions
+        )
+        quantize_sublayer_pair_inplace(act, pair_mask, fmt=z_fmt, controller=controller, chunk_rows=chunk_rows)
+        trunk_gpu.triangle_attention(
+            w.triangle_attention_ending, act, pair_mask, transpose=True, policy=policy, conventions=conventions
+        )
+        quantize_sublayer_pair_inplace(act, pair_mask, fmt=z_fmt, controller=controller, chunk_rows=chunk_rows)
+        trunk_gpu.transition(w.pair_transition, act, policy, conventions)
+        quantize_sublayer_pair_inplace(act, pair_mask, fmt=z_fmt, controller=controller, chunk_rows=chunk_rows)
+        counts["sublayer_z_quant_calls"] = counts.get("sublayer_z_quant_calls", 0) + 5
+
     @torch.no_grad()
     def wrapped_pf_stack(
         blocks,
@@ -1109,6 +1247,16 @@ def patch_gate70_trunk(
             if need_ctrl and controller is not None
             else pair
         )
+        if need_z and arm.sublayer_z_fmt != "closed_loop_de4b4b":
+            pair_in = trunk_gpu.working_copy(pair_in, policy.dtype, inplace=inplace)
+            quantize_sublayer_pair_inplace(
+                pair_in, pair_mask, fmt=str(arm.sublayer_z_fmt), controller=controller, chunk_rows=chunk_rows
+            )
+            counts["sublayer_z_quant_calls"] = counts.get("sublayer_z_quant_calls", 0) + 1
+            stack_inplace = True
+        else:
+            stack_inplace = inplace
+
         in_main_trunk[0] = True
         try:
             out_p, out_s = orig_pf_stack(
@@ -1119,7 +1267,7 @@ def patch_gate70_trunk(
                 seq_mask,
                 policy=policy,
                 conventions=conventions,
-                inplace=inplace,
+                inplace=stack_inplace,
                 extra_logit_bias=extra_logit_bias,
             )
         finally:
@@ -1129,7 +1277,9 @@ def patch_gate70_trunk(
         counts["pf_blocks"] = counts.get("pf_blocks", 0) + len(blocks)
 
         if need_ctrl and controller is not None:
-            out_p, should_stop = controller.on_stack_exit(out_p, seq_mask)
+            out_p, should_stop = controller.on_stack_exit(
+                out_p, seq_mask, skip_quant=(arm.sublayer_z_fmt == "closed_loop_de4b4b")
+            )
             if should_stop and boltz2_early_stop:
                 raise _EarlyStopBoltz2(out_s, out_p)
         return out_p, out_s
@@ -1142,6 +1292,8 @@ def patch_gate70_trunk(
             return exc.single[None].float(), exc.pair[None].float()
 
     trunk_gpu.pairformer_stack = wrapped_pf_stack
+    if need_z:
+        trunk_gpu.pair_updates = patched_pair_updates
     if arm.trimul_fmt is not None:
         trunk_gpu.triangle_multiplication = patched_tm
     if arm.triattn_fmt is not None:
@@ -1152,6 +1304,7 @@ def patch_gate70_trunk(
         yield
     finally:
         trunk_gpu.pairformer_stack = orig_pf_stack
+        trunk_gpu.pair_updates = orig_pair_updates
         trunk_gpu.triangle_multiplication = orig_tm
         trunk_gpu.triangle_attention = orig_ta
         boltz2_trunk.trunk = orig_b2_trunk
@@ -1177,6 +1330,7 @@ def _execute_cell_forward(
         "pf_bypassed_small": 0,
         "trimul_diag_calls": 0,
         "triattn_diag_calls": 0,
+        "sublayer_z_quant_calls": 0,
     }
     total_passes = int(args.recycles) + 1
     asym_full = batch["asym_id"].reshape(-1).detach().cpu() if "asym_id" in batch else None
@@ -1221,7 +1375,11 @@ def _execute_cell_forward(
     tracker.start_run()
 
     with patch_gate70_trunk(
-        arm, counts, controller=controller, boltz2_early_stop=(model_name == "boltz2")
+        arm,
+        counts,
+        controller=controller,
+        boltz2_early_stop=(model_name == "boltz2"),
+        chunk_rows=int(args.chunk_rows),
     ):
         if model_name == "af3":
             assert af3_model is not None
@@ -1300,6 +1458,8 @@ def _execute_cell_forward(
         raise RuntimeError(f"{arm.name}: expected DiagExcised TriMul invocations, got 0 ({counts})")
     if arm.triattn_fmt is not None and counts["triattn_diag_calls"] == 0:
         raise RuntimeError(f"{arm.name}: expected DiagExcised TriAttn invocations, got 0 ({counts})")
+    if arm.sublayer_z_fmt is not None and counts["sublayer_z_quant_calls"] == 0:
+        raise RuntimeError(f"{arm.name}: expected per-sublayer Z quantization invocations, got 0 ({counts})")
     if (arm.adaptive_prec or arm.early_stop) and counts["pf_calls"] == 0:
         raise RuntimeError(f"{arm.name}: expected closed-loop Pairformer passes, got 0 ({counts})")
 
@@ -1320,7 +1480,7 @@ def _execute_cell_forward(
 
 
 def _config_sig(args, model_name: str, arm: Gate70Arm, case_name: str, tokens: int, seed: int) -> dict[str, Any]:
-    return {
+    sig: dict[str, Any] = {
         "gate": "gate70_l3",
         "model": model_name,
         "arm": arm.name,
@@ -1347,6 +1507,9 @@ def _config_sig(args, model_name: str, arm: Gate70Arm, case_name: str, tokens: i
         "chunk_rows": int(args.chunk_rows),
         "emulated_precision_only": True,
     }
+    if arm.sublayer_z_fmt is not None:
+        sig["sublayer_z_fmt"] = arm.sublayer_z_fmt
+    return sig
 
 
 def _run_worker(args) -> int:

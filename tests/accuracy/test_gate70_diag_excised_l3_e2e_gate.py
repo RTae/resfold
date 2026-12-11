@@ -495,3 +495,72 @@ def test_evaluate_gate70_verdict_requires_candidates_and_positive_control_guard(
     v_wg = g70.evaluate_gate70_verdict(rows_weak_guard)
     assert v_wg["go"] is False
     assert v_wg["positive_control_guard_ok"] is False
+
+
+@pytest.mark.parametrize(
+    ("arm_name", "expected_z_calls", "expected_op_calls"),
+    [
+        ("z_de4b4b_bf16_compute", 6, 0),
+        ("z_de4b4b_diag_compute_fp8", 6, 2),
+        ("z_i4i8_diag_compute_fp8", 6, 2),
+        ("z_de4b4b_diag_compute_int8", 6, 2),
+        ("full_resfold_de4b4b_cl_fp8", 5, 2),
+    ],
+)
+def test_sublayer_4b_gpu_4b_or_8b_host_arms_compose_with_diag_compute(
+    arm_name: str, expected_z_calls: int, expected_op_calls: int
+) -> None:
+    """Per-sublayer 4b GPU + {0b, 4b, 8b} host Z storage composes cleanly with DiagExcised compute and restores hooks."""
+    blk = _make_d32_block(seed=404)
+    torch.manual_seed(13)
+    n = 32
+    pair = torch.randn(n, n, 128, dtype=torch.bfloat16)
+    pair[torch.arange(n), torch.arange(n)] *= 20.0
+    single = torch.randn(n, 32, dtype=torch.bfloat16)
+    pm = torch.ones(n, n, dtype=torch.bool)
+    pm[28:, :] = False
+    pm[:, 28:] = False
+    sm = torch.ones(n, dtype=torch.bool)
+    sm[28:] = False
+    policy = FastPolicy(backend="torch", dtype=torch.bfloat16, band_rows=16, trimul_band_rows=16)
+    conv = _conventions(af3=True)
+
+    arm = g70.L3_GATE70_ARMS[arm_name]
+    ctrl = None
+    if arm.adaptive_prec or arm.early_stop:
+        asym = torch.cat([torch.zeros(14, dtype=torch.long), torch.ones(14, dtype=torch.long), torch.zeros(4, dtype=torch.long)])
+        ctrl = g70.ClosedLoopController(
+            adaptive_prec=arm.adaptive_prec,
+            early_stop=arm.early_stop,
+            total_passes=4,
+            asym_full=asym,
+            contact_fn=lambda _p, _sm, v: torch.full((int(v.numel()), int(v.numel())), 0.5),
+            chunk_rows=16,
+        )
+
+    orig_pu = trunk_gpu.pair_updates
+    pair_before = pair.clone()
+    counts: dict[str, int] = {}
+    with g70.patch_gate70_trunk(arm, counts, controller=ctrl, min_blocks=1, chunk_rows=16):
+        assert trunk_gpu.pair_updates is not orig_pu
+        out_p, out_s = trunk_gpu.pairformer_stack(
+            [blk], pair, single.clone(), pm, sm, policy=policy, conventions=conv, inplace=False
+        )
+    assert trunk_gpu.pair_updates is orig_pu
+    assert torch.equal(pair, pair_before)  # inplace=False must not mutate caller tensor
+    assert out_p.isfinite().all() and out_s is not None and out_s.isfinite().all()
+    assert counts["sublayer_z_quant_calls"] == expected_z_calls
+    assert counts.get("trimul_diag_calls", 0) == expected_op_calls
+    assert counts.get("triattn_diag_calls", 0) == expected_op_calls
+    # Padded entries remain strictly zero after sublayer quantization (for fixed 4b+4b / 4b+8b masks).
+    if arm.sublayer_z_fmt in ("de0_t16_i4_i4lo", "int4_i8lo_full"):
+        assert float(out_p[28:, :].abs().max().item()) == 0.0
+        assert float(out_p[:, 28:].abs().max().item()) == 0.0
+
+
+def test_config_sig_preserves_backward_compatibility_for_running_arms(tmp_path: Path) -> None:
+    args = g70.build_parser().parse_args(["--out", str(tmp_path), "--recycles", "10", "--steps", "200", "--samples", "5"])
+    sig_base = g70._config_sig(args, "af3", g70.L3_GATE70_ARMS["diag_compute_fp8"], "2k_30gd", 2248, 1)
+    sig_4b4b = g70._config_sig(args, "af3", g70.L3_GATE70_ARMS["z_de4b4b_diag_compute_fp8"], "2k_30gd", 2248, 1)
+    assert "sublayer_z_fmt" not in sig_base
+    assert sig_4b4b["sublayer_z_fmt"] == "de0_t16_i4_i4lo"
