@@ -927,13 +927,12 @@ def run_model_probe(
         else None
     )
 
-    n_blocks = int(config.num_pairformer_blocks) if model_name == "af3" else int(config.pairformer_num_blocks)
-    block_set = _sampled_blocks(n_blocks)
     orig_pf_stack = trunk_gpu.pairformer_stack
     triattn_cells: list[dict[str, Any]] = []
 
     base_state: dict[str, Any] = {
         "pass_idx": -1,
+        "n_blocks": 48 if model_name == "af3" else 64,
         "v_idx": None,
         "chain_indices": None,
         "chain_lengths": None,
@@ -996,6 +995,7 @@ def run_model_probe(
                 policy=policy, conventions=conventions, inplace=inplace, extra_logit_bias=extra_logit_bias,
             )
         base_state["pass_idx"] += 1
+        base_state["n_blocks"] = len(blocks)
         p_idx = int(base_state["pass_idx"])
         n = int(pair.shape[0])
         valid_tok = (
@@ -1018,6 +1018,7 @@ def run_model_probe(
             base_state["chain_lengths"] = c_len
 
         if run_triattn_fp8 and p_idx == target_probe_pass:
+            sampled = _sampled_blocks(len(blocks))
             act = trunk_gpu.working_copy(pair, policy.dtype, inplace=inplace)
             s_act = (
                 trunk_gpu.working_copy(single, policy.single_track_dtype, inplace=False)
@@ -1025,7 +1026,7 @@ def run_model_probe(
                 else None
             )
             for b_idx, blk in enumerate(blocks):
-                if b_idx in block_set:
+                if b_idx in sampled:
                     pw = blk.pair
                     for transpose, ta_w in (
                         (False, pw.triangle_attention_starting),
@@ -1132,7 +1133,7 @@ def run_model_probe(
         base_state["pass_snapshots"].clear()
 
         if len(c_idx) >= 2:
-            half_blk = n_blocks // 2
+            half_blk = int(base_state["n_blocks"]) // 2
             cf_arms = (
                 (
                     "delta_skip_intra_tau08",
