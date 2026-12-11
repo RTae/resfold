@@ -1234,26 +1234,13 @@ def _draw_accuracy_internal_model(
     n_rows = len(row_specs)
     n_base = len(base_keys)  # official/native/bioir baselines above Our rows
     n_tgts = len(TARGETS_INTERNAL)
-    fig, axes = plt.subplots(n_tgts, 6, figsize=(18.6, 10.9), sharey=True)
+    fig, axes = plt.subplots(n_tgts, 6, figsize=(18.6, 10.3), sharey=True)
     fs.header(
         fig,
         TITLES[stem],
-        f"RTX PRO 6000 · {m_title}, 5 seeds, 5x200 steps · USalign + CCP4",
+        f"RTX PRO 6000 · {m_title}, 5 seeds (median [min, max]), 5x200 steps · USalign + CCP4",
     )
-
-    if model == "af3":
-        legend_handles = [
-            Line2D([0], [0], marker="D", color=fs.PALETTE["gray"], markerfacecolor="white", markeredgecolor=fs.PALETTE["gray"], markeredgewidth=1.8, lw=1.8, markersize=8, label="Official AF3 / Our (BF16 offload)"),
-            Line2D([0], [0], color="black", lw=1.6, marker="|", markersize=9, label="Whiskers: 5 seeds [min, max]"),
-        ]
-    else:
-        legend_handles = [
-            Line2D([0], [0], marker="o", color=BASELINE_STYLE["bioir_boltz2"]["color"], markerfacecolor=BASELINE_STYLE["bioir_boltz2"]["color"], markeredgecolor="black", lw=1.8, markersize=8, label="Native / NVIDIA BioNeMo Boltz-2"),
-            Line2D([0], [0], marker="D", color=fs.PALETTE["gray"], markerfacecolor="white", markeredgecolor=fs.PALETTE["gray"], markeredgewidth=1.8, lw=1.8, markersize=8, label="Our (BF16 offload)"),
-            Line2D([0], [0], color="black", lw=1.6, marker="|", markersize=9, label="Whiskers: 5 seeds [min, max]"),
-        ]
-    fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.54, 0.905), ncol=len(legend_handles), frameon=False, fontsize=10.8, columnspacing=1.5)
-    fig.subplots_adjust(left=0.178 if model == "boltz2" else 0.145, right=0.988, top=0.810, bottom=0.052, wspace=0.16, hspace=0.52)
+    fig.subplots_adjust(left=0.178 if model == "boltz2" else 0.145, right=0.988, top=0.842, bottom=0.055, wspace=0.16, hspace=0.52)
 
     y_pos = np.arange(n_rows, dtype=float)
 

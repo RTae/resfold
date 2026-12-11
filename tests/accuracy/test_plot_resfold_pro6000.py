@@ -135,6 +135,7 @@ def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, mon
 
     captured_texts: dict[str, list[str]] = {}
     captured_fig_texts: dict[str, list[str]] = {}
+    captured_fig_legend_counts: dict[str, int] = {}
     captured_ax_text_weights: dict[str, list[tuple[str, str]]] = {}
     captured_xs: dict[str, list[float]] = {}
     orig_save = pr.fs.save
@@ -142,6 +143,7 @@ def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, mon
     def _spy(fig, out_dir, stem):
         fig_txts = [t.get_text() for t in fig.texts]
         captured_fig_texts[stem] = fig_txts
+        captured_fig_legend_counts[stem] = len(fig.legends)
         texts = list(fig_txts)
         ax_weights: list[tuple[str, str]] = []
         for leg in fig.legends:
@@ -199,6 +201,8 @@ def test_plot_resfold_pro6000_recomputes_metrics_from_data(tmp_path, capsys, mon
         "fig-resfold-pro6000-accuracy-internal-boltz2",
     ):
         assert "Our (INT4 + UINT2)" in "\n".join(captured_texts[stem]), f"missing Our (INT4 + UINT2) label in {stem}"
+    assert captured_fig_legend_counts["fig-resfold-pro6000-accuracy-internal-af3"] == 0
+    assert captured_fig_legend_counts["fig-resfold-pro6000-accuracy-internal-boltz2"] == 0
     for stem in (
         "fig-resfold-pro6000-memory-diffusion",
         "fig-resfold-pro6000-e2e-time",
