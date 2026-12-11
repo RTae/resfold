@@ -31,6 +31,7 @@ if __name__ == "__main__" and not any(name in os.environ for name in VARIABLES):
     os.environ[VARIABLES[0]] = SCRIPT_DEFAULT
 
 import argparse  # noqa: E402
+import contextlib  # noqa: E402
 import gc  # noqa: E402
 import inspect  # noqa: E402
 import json  # noqa: E402
@@ -889,34 +890,46 @@ def run_model_probe(
         torch.cuda.reset_peak_memory_stats(device)
     t0 = time.perf_counter()
 
-    case_spec = bench_driver._resolve_case_spec(case_dir, model_name)
-    weights = bench_driver._resolve_weights(model_name, weights_path)
+    case_spec = bench_driver.discover_cases(prepared_dir=case_dir.parent, cases_filter=(case_dir.name,))[0]
+    wpath = weights_path if weights_path is not None else e2e_driver._resolve_weights_path(model_name, None)
+    if wpath is None:
+        raise FileNotFoundError(f"missing weights env var for {model_name}")
     default_rec = DEFAULT_AF3_RECYCLES if model_name == "af3" else DEFAULT_BOLTZ2_RECYCLES
     recycles = default_rec if num_recycles is None else int(num_recycles)
-    target_probe_pass = min(int(probe_recycle), recycles)
+    target_probe_pass = min(max(0, int(probe_recycle)), recycles)
 
-    af3_model = None
-    if model_name == "af3":
-        batch = e2e_driver._load_af3_batch(case_spec, device)
-        af3_model = AF3Model.from_pretrained(weights, device=device)
-        params = af3_model.params
-        config = af3_model.config
-        n_tokens = int(batch["token_index"].shape[0])
-        n_blocks = int(config.num_pairformer_blocks)
-        asym_id = batch["asym_id"]
-    elif model_name == "boltz2":
-        batch = e2e_driver._load_boltz2_batch(case_spec, device)
-        params = boltz2_model.load_weights(weights, device=device)
-        config = boltz2_model.Boltz2Config()
-        n_tokens = int(batch["token_pad_mask"].shape[1])
-        n_blocks = int(config.pairformer_num_blocks)
-        asym_id = batch["asym_id"][0] if batch["asym_id"].ndim == 2 else batch["asym_id"]
-    else:
-        raise ValueError(f"Unsupported model {model_name!r}")
+    args_ns = argparse.Namespace(
+        model=model_name, release="preview2", seed=seed, weights=weights_path,
+        band_rows=64, trimul_band=256, backend=backend,
+    )
+    params, config = e2e_driver._load_model_params(args_ns, device, wpath)
+    bpath = case_spec.batch_for(model_name)
+    if bpath is None or not bpath.is_file():
+        raise FileNotFoundError(f"missing {model_name} batch in {case_dir}: {bpath}")
+    batch, n_tokens, _ = e2e_driver._load_batch_from_path(model_name, bpath, device)
+    asym_full = batch["asym_id"].reshape(-1).detach().cpu() if "asym_id" in batch else None
 
+    policy = FastPolicy(backend=backend, band_rows=64, trimul_band_rows=256)
+    af3_model = (
+        AF3Model(params, config, AF3PrecisionPolicy("official"), fast_policy=policy, offload_whole_trunk=False)
+        if model_name == "af3"
+        else None
+    )
+    af3_gathers = af3_model.atom_gathers(batch) if af3_model is not None else None
+    b2_prec = (
+        boltz2_model.Boltz2Precision("native", backend=backend, band_rows=64, trimul_band_rows=256)
+        if model_name == "boltz2"
+        else None
+    )
+    b2_msa_idx = (
+        boltz2_model.msa_indices_for_passes(batch, recycles + 1, generator=torch.Generator("cpu").manual_seed(seed))
+        if model_name == "boltz2"
+        else None
+    )
+
+    n_blocks = int(config.num_pairformer_blocks) if model_name == "af3" else int(config.pairformer_num_blocks)
     block_set = _sampled_blocks(n_blocks)
     orig_pf_stack = trunk_gpu.pairformer_stack
-    orig_pf_iter = trunk_gpu._pairformer_iteration
     triattn_cells: list[dict[str, Any]] = []
 
     base_state: dict[str, Any] = {
@@ -942,45 +955,38 @@ def run_model_probe(
     batch_ref = [batch]
     config_ref = [config]
 
-    def _compute_contact_valid(pair_full: torch.Tensor, seq_mask: torch.Tensor, v_idx: torch.Tensor) -> torch.Tensor:
+    def _compute_contact_valid(pair_t: torch.Tensor, seq_mask_t: torch.Tensor | None, v_idx: torch.Tensor) -> torch.Tensor:
         if model_name == "af3":
-            d_logits = af3_heads.distogram_logits(af3_ref[0].params.sub("heads"), pair_full)
-            probs = torch.softmax(d_logits.float(), dim=-1)
-            p_lt8 = probs[..., :19].sum(dim=-1)
-            del d_logits, probs
-        else:
-            p_lt8 = _boltz2_contact_mass(params_ref[0].sub("distogram_module"), pair_full)
-        return p_lt8[v_idx][:, v_idx].detach().cpu()
+            sm = seq_mask_t if seq_mask_t is not None else pair_t.new_ones(pair_t.shape[0])
+            dg = af3_heads.distogram_head(af3_ref[0].distogram_scope, pair_t, sm, band_rows=64)
+            return dg["contact_probs"][v_idx][:, v_idx].detach().cpu().float()
+        cm = _boltz2_contact_mass(params_ref[0], pair_t, band_rows=64)
+        return cm[v_idx][:, v_idx].detach().cpu().float()
 
     def _run_trunk_once(pf_wrapper_fn) -> None:
-        torch.manual_seed(seed)
-        if device.type == "cuda":
-            torch.cuda.manual_seed_all(seed)
-        with _patched_attrs((trunk_gpu, "pairformer_stack", pf_wrapper_fn)):
+        with _patched_attrs([(trunk_gpu, "pairformer_stack", pf_wrapper_fn)]), contextlib.suppress(_StopAfterTrunkRecycles):
             if model_name == "af3":
                 af3_ref[0].run_trunk(
                     batch_ref[0],
                     num_recycles=recycles,
-                    precision=AF3PrecisionPolicy(dtype=torch.bfloat16, backend=backend),
-                    generator=torch.Generator(device=device).manual_seed(seed),
+                    generator=torch.Generator("cpu").manual_seed(seed),
+                    gathers=af3_gathers,
                 )
             else:
-                try:
-                    boltz2_model.forward(
-                        params_ref[0],
-                        batch_ref[0],
-                        config_ref[0],
-                        recycling_steps=recycles,
-                        diffusion_samples=1,
-                        diffusion_steps=1,
-                        policy=FastPolicy(dtype=torch.bfloat16, backend=backend),
-                        diffusion_policy=boltz2_dm.DiffusionPolicy(dtype=torch.bfloat16, backend=backend),
-                        offload=_boltz2_probe_offload(n_tokens),
-                        generator=torch.Generator(device=device).manual_seed(seed),
-                        skip_confidence=True,
-                    )
-                except _StopAfterTrunkRecycles:
-                    pass
+                draws = boltz2_dm.SamplerDraws(generator=torch.Generator("cpu").manual_seed(seed + 1))
+                boltz2_model.fold(
+                    params_ref[0],
+                    batch_ref[0],
+                    recycling_steps=recycles,
+                    sampling_steps=2,
+                    samples=1,
+                    msa_indices=b2_msa_idx,
+                    draws=draws,
+                    mode="recompute",
+                    precision=b2_prec,
+                    config=config_ref[0],
+                    offload=_boltz2_probe_offload(),
+                )
 
     @torch.no_grad()
     def baseline_pf_wrapper(blocks, pair, single, pair_mask, seq_mask, *, policy, conventions, inplace=False, extra_logit_bias=None):
@@ -991,54 +997,59 @@ def run_model_probe(
             )
         base_state["pass_idx"] += 1
         p_idx = int(base_state["pass_idx"])
+        n = int(pair.shape[0])
+        valid_tok = (
+            (seq_mask.reshape(-1) > 0.5)
+            if (seq_mask is not None and seq_mask.numel() == n)
+            else (pair_mask.diagonal() > 0.5)
+        )
+        v_idx = valid_tok.nonzero(as_tuple=False).squeeze(-1)
+        n_v = int(v_idx.numel())
+        base_state["v_idx"] = v_idx
 
-        if base_state["v_idx"] is None:
-            v_idx = torch.nonzero(pair_mask.diagonal() > 0.5, as_tuple=False).squeeze(-1).contiguous()
-            base_state["v_idx"] = v_idx
-            c_idx, c_len = build_chain_info(asym_id[v_idx])
+        if base_state["chain_indices"] is None:
+            asym_v = (
+                asym_full[v_idx.cpu()]
+                if (asym_full is not None and int(asym_full.numel()) >= n)
+                else torch.zeros(n_v, dtype=torch.long)
+            )
+            c_idx, c_len = build_chain_info(asym_v)
             base_state["chain_indices"] = c_idx
             base_state["chain_lengths"] = c_len
-        v_idx = base_state["v_idx"]
-        n_v = int(v_idx.numel())
 
         if run_triattn_fp8 and p_idx == target_probe_pass:
-            blk_counter = [0]
-
-            def hooked_iter(w_blk, act, pm, s_act, sm, pol, conv, ex_bias=None):
-                b = blk_counter[0]
-                blk_counter[0] += 1
-                if b in block_set:
-                    act_work = act.clone()
-                    trunk_gpu.triangle_multiplication(w_blk.pair.triangle_multiplication_outgoing, act_work, pm, pol, conv, outgoing=True)
-                    trunk_gpu.triangle_multiplication(w_blk.pair.triangle_multiplication_incoming, act_work, pm, pol, conv, outgoing=False)
+            act = trunk_gpu.working_copy(pair, policy.dtype, inplace=inplace)
+            s_act = (
+                trunk_gpu.working_copy(single, policy.single_track_dtype, inplace=False)
+                if single is not None
+                else None
+            )
+            for b_idx, blk in enumerate(blocks):
+                if b_idx in block_set:
+                    pw = blk.pair
                     for transpose, ta_w in (
-                        (False, w_blk.pair.triangle_attention_starting),
-                        (True, w_blk.pair.triangle_attention_ending),
+                        (False, pw.triangle_attention_starting),
+                        (True, pw.triangle_attention_ending),
                     ):
                         cell = evaluate_triattn_fp8_rescue(
-                            act_work,
-                            pm,
+                            act,
+                            pair_mask,
                             ta_w,
                             transpose=transpose,
-                            fast_variance=conv.triangle_attention_fast_variance,
-                            bias_from_untransposed=conv.bias_from_untransposed,
-                            key_mask_swapped=conv.key_mask_swapped,
-                            mask_mode=conv.triangle_mask_mode,
+                            fast_variance=conventions.triangle_attention_fast_variance,
+                            bias_from_untransposed=conventions.bias_from_untransposed,
+                            key_mask_swapped=conventions.key_mask_swapped,
+                            mask_mode=conventions.triangle_mask_mode,
                             widths=DEFAULT_FP8_BAND_WIDTHS,
                             sample_rows=triattn_rows,
-                            seed=seed + b * 17 + (1 if transpose else 0),
+                            seed=seed + b_idx * 47 + (1 if transpose else 0),
                         )
-                        cell["block"] = b
+                        cell["block"] = b_idx
                         triattn_cells.append(cell)
-                        trunk_gpu.triangle_attention(ta_w, act_work, pm, pol, conv, transpose=transpose)
-                    del act_work
-                return orig_pf_iter(w_blk, act, pm, s_act, sm, pol, conv, ex_bias)
-
-            with _patched_attrs((trunk_gpu, "_pairformer_iteration", hooked_iter)):
-                out_p, out_s = orig_pf_stack(
-                    blocks, pair, single, pair_mask, seq_mask,
-                    policy=policy, conventions=conventions, inplace=inplace, extra_logit_bias=extra_logit_bias,
+                act, s_act = trunk_gpu._pairformer_iteration(
+                    blk, act, pair_mask, s_act, seq_mask, policy, conventions, extra_logit_bias,
                 )
+            out_p, out_s = act, s_act
             if not run_closed_loop:
                 base_state["final_pair_v"] = out_p[v_idx][:, v_idx].detach().cpu()
                 raise _StopAfterTrunkRecycles()
