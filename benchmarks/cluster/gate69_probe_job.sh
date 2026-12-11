@@ -30,6 +30,13 @@ G69_PROBE_RECYCLE="${G69_PROBE_RECYCLE:-1}"
 G69_TRIATTN_ROWS="${G69_TRIATTN_ROWS:-24}"
 G69_RUN_4K="${G69_RUN_4K:-0}"
 G69_SKIP_RATE="${G69_SKIP_RATE:-0}"
+G69_SKIP_2K="${G69_SKIP_2K:-0}"
+G69_SKIP_REFUTED_FREEZE="${G69_SKIP_REFUTED_FREEZE:-0}"
+
+EXTRA_ARGS=()
+if [[ "$G69_SKIP_REFUTED_FREEZE" == "1" ]]; then
+  EXTRA_ARGS+=(--skip-refuted-freeze)
+fi
 
 echo "=== ResFold Gate 69 SM120 Rate + TriAttn FP8 + Fixed Closed-Loop Probe ($RUN_TAG) ==="
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  Job: ${SLURM_JOB_ID:-local}"
@@ -37,7 +44,7 @@ echo "Commit: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknow
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name,pci.bus_id,memory.total,driver_version --format=csv,noheader
 fi
-echo "Models: $G69_MODELS  Case: $G69_CASE_DIR  Run4K: $G69_RUN_4K  SkipRate: $G69_SKIP_RATE  Backend: $BACKEND  Out: $OUT_DIR"
+echo "Models: $G69_MODELS  Case: $G69_CASE_DIR  Run4K: $G69_RUN_4K  SkipRate: $G69_SKIP_RATE  Skip2K: $G69_SKIP_2K  SkipFreeze: $G69_SKIP_REFUTED_FREEZE  Backend: $BACKEND  Out: $OUT_DIR"
 
 if [[ "$G69_SKIP_RATE" != "1" ]]; then
   echo "=== Part 1: Hardware Precision Rate Probe (cuBLAS + Triton + CuTe audit) ==="
@@ -47,17 +54,20 @@ if [[ "$G69_SKIP_RATE" != "1" ]]; then
     --out-dir "$OUT_DIR"
 fi
 
-echo "=== Part 2 + 3: 2k_30gd ($G69_MODELS) ==="
-"$PY" -u "$REPO/benchmarks/accuracy/gate69_sm120_rate_and_closed_loop_probe.py" \
-  --part model \
-  --models "$G69_MODELS" \
-  --case-dir "$G69_CASE_DIR" \
-  --backend "$BACKEND" \
-  --device cuda \
-  --out-dir "$OUT_DIR" \
-  --seed "$G69_SEED" \
-  --probe-recycle "$G69_PROBE_RECYCLE" \
-  --triattn-rows "$G69_TRIATTN_ROWS"
+if [[ "$G69_SKIP_2K" != "1" ]]; then
+  echo "=== Part 2 + 3: 2k_30gd ($G69_MODELS) ==="
+  "$PY" -u "$REPO/benchmarks/accuracy/gate69_sm120_rate_and_closed_loop_probe.py" \
+    --part model \
+    --models "$G69_MODELS" \
+    --case-dir "$G69_CASE_DIR" \
+    --backend "$BACKEND" \
+    --device cuda \
+    --out-dir "$OUT_DIR" \
+    --seed "$G69_SEED" \
+    --probe-recycle "$G69_PROBE_RECYCLE" \
+    --triattn-rows "$G69_TRIATTN_ROWS" \
+    "${EXTRA_ARGS[@]}"
+fi
 
 if [[ "$G69_RUN_4K" == "1" ]]; then
   echo "=== Part 2 + 3: 4k_10fd follow-up ($G69_CASE_4K_DIR, af3) ==="
@@ -70,7 +80,8 @@ if [[ "$G69_RUN_4K" == "1" ]]; then
     --out-dir "$OUT_DIR" \
     --seed "$G69_SEED" \
     --probe-recycle "$G69_PROBE_RECYCLE" \
-    --triattn-rows "$G69_TRIATTN_ROWS"
+    --triattn-rows "$G69_TRIATTN_ROWS" \
+    "${EXTRA_ARGS[@]}"
 fi
 
 echo "=== Completed Gate 69 Probe ($OUT_DIR) ==="

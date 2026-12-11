@@ -73,11 +73,11 @@ from benchmarks.accuracy.gate67_geodec_discovery_probe import (  # noqa: E402
     DEFAULT_BOLTZ2_RECYCLES,
     _boltz2_contact_mass,
     _StopAfterTrunkRecycles,
+    quantize_diag_excised_2d,
 )
 from benchmarks.accuracy.gate68_diag_compute_and_chain_probe import (  # noqa: E402
     DEFAULT_TRIATTN_ROWS,
     _aggregate_triattn,
-    _apply_closed_loop_precision_to_grid,
     _build_frozen_token_mask,
     _score_contact_jaccard,
     _score_pair_by_category,
@@ -735,6 +735,63 @@ def evaluate_triattn_fp8_rescue(
 # ------------------------------------------------------------------ Part 3: Fixed Closed-Loop Chain Control
 
 
+def apply_closed_loop_precision_chunked(
+    pair_gpu: torch.Tensor,
+    v_idx: torch.Tensor,
+    chain_indices: Sequence[torch.Tensor],
+    tier_mat: torch.Tensor,
+    *,
+    chunk_rows: int = 128,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Row-chunked bit-exact version of Gate 68's ``_apply_closed_loop_precision_to_grid``.
+
+    Processes ``chunk_rows`` (multiple of 16 for ``de0_t16_*`` tile alignment) valid rows at a time so
+    three simultaneous full ``N x N x C`` FP32 quantization buffers are never materialized on GPU.
+    """
+    if chunk_rows <= 0 or (chunk_rows % 16) != 0:
+        raise ValueError(f"chunk_rows must be a positive multiple of 16, got {chunk_rows}")
+    n_v = int(v_idx.numel())
+    tier_arms = {0: "de0_t16_i4_0lo", 1: "de0_t16_fp8_0lo", 2: "de0_t16_i4_i4lo"}
+    used_tiers = set(int(x) for x in torch.unique(tier_mat).tolist())
+    out_full = pair_gpu if inplace else pair_gpu.clone()
+    if n_v == 0:
+        return out_full
+
+    tmap: torch.Tensor | None = None
+    if len(used_tiers) > 1:
+        tmap = torch.full((n_v, n_v), 2, device=pair_gpu.device, dtype=torch.int8)
+        m = len(chain_indices)
+        for i in range(m):
+            ii = chain_indices[i].to(device=pair_gpu.device)
+            for j in range(m):
+                jj = chain_indices[j].to(device=pair_gpu.device)
+                tmap[ii[:, None], jj[None, :]] = int(tier_mat[i, j].item())
+
+    only_tier = next(iter(used_tiers)) if len(used_tiers) == 1 else None
+    for r0 in range(0, n_v, chunk_rows):
+        r1 = min(n_v, r0 + chunk_rows)
+        rows_i = v_idx[r0:r1]
+        z_chunk = pair_gpu[rows_i][:, v_idx]
+        if only_tier is not None:
+            out_chunk = quantize_diag_excised_2d(z_chunk, tier_arms[only_tier], row_offset=r0).to(z_chunk.dtype)
+        else:
+            assert tmap is not None
+            t_chunk = tmap[r0:r1]
+            out_chunk = z_chunk.clone()
+            chunk_tiers = set(int(x) for x in torch.unique(t_chunk).tolist())
+            for t_id in chunk_tiers:
+                q_chunk = quantize_diag_excised_2d(z_chunk, tier_arms[t_id], row_offset=r0).to(z_chunk.dtype)
+                out_chunk = torch.where((t_chunk == t_id).unsqueeze(-1), q_chunk, out_chunk)
+                del q_chunk
+        out_full[rows_i[:, None], v_idx[None, :]] = out_chunk
+        del z_chunk, out_chunk
+
+    if tmap is not None:
+        del tmap
+    return out_full
+
+
 def choose_role_aware_tiers(
     deltas: torch.Tensor,
     prev_deltas: torch.Tensor | None,
@@ -885,6 +942,7 @@ def run_model_probe(
     triattn_rows: int,
     run_triattn_fp8: bool,
     run_closed_loop: bool,
+    skip_refuted_freeze: bool = False,
 ) -> dict[str, Any]:
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -1134,7 +1192,7 @@ def run_model_probe(
 
         if len(c_idx) >= 2:
             half_blk = int(base_state["n_blocks"]) // 2
-            cf_arms = (
+            all_cf_arms = (
                 (
                     "delta_skip_intra_tau08",
                     {"freeze_intra_tau": 0.08, "freeze_distant_p": None, "skip_start_block": 0, "restore_prev_at_end": True, "adaptive_prec": False},
@@ -1152,6 +1210,7 @@ def run_model_probe(
                     {"freeze_intra_tau": None, "freeze_distant_p": None, "skip_start_block": 0, "restore_prev_at_end": False, "adaptive_prec": True},
                 ),
             )
+            cf_arms = tuple(a for a in all_cf_arms if a[1]["adaptive_prec"]) if skip_refuted_freeze else all_cf_arms
             m_chains = len(c_idx)
             block_areas = torch.tensor(
                 [[c_len[i] * c_len[j] for j in range(m_chains)] for i in range(m_chains)], dtype=torch.float32
@@ -1191,7 +1250,7 @@ def run_model_probe(
                         tmat = _st["tier_mat"]
                         for t_id in (0, 1, 2):
                             _st["tier_area_sums"][t_id] += float(block_areas[tmat == t_id].sum().item())
-                        pair_in_pass = _apply_closed_loop_precision_to_grid(pair, v_idx_ref, c_idx, tmat)
+                        pair_in_pass = apply_closed_loop_precision_chunked(pair, v_idx_ref, c_idx, tmat, inplace=False)
 
                     frozen = _st["frozen_blocks"]
                     if bool(frozen.any()) and _st["prev_pair_v"] is not None:
@@ -1224,7 +1283,7 @@ def run_model_probe(
                         )
 
                     if _cfg["adaptive_prec"]:
-                        out_p = _apply_closed_loop_precision_to_grid(out_p, v_idx_ref, c_idx, _st["tier_mat"])
+                        out_p = apply_closed_loop_precision_chunked(out_p, v_idx_ref, c_idx, _st["tier_mat"], inplace=True)
 
                     cur_p_v = out_p[v_idx_ref][:, v_idx_ref].detach().cpu()
                     cur_s_v = out_s[v_idx_ref].detach().cpu() if out_s is not None else None
@@ -1354,6 +1413,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--triattn-rows", type=int, default=DEFAULT_TRIATTN_ROWS)
     p.add_argument("--rate-warmup", type=int, default=5)
     p.add_argument("--rate-repeats", type=int, default=15)
+    p.add_argument("--skip-refuted-freeze", action="store_true")
     return p.parse_args(argv)
 
 
@@ -1405,6 +1465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             triattn_rows=args.triattn_rows,
             run_triattn_fp8=run_ta,
             run_closed_loop=run_cl,
+            skip_refuted_freeze=bool(args.skip_refuted_freeze),
         )
         results[model_name] = res
         tas = res["triattn_fp8_summary"]

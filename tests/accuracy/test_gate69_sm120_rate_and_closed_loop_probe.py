@@ -7,6 +7,7 @@ import torch
 from benchmarks.accuracy import gate69_sm120_rate_and_closed_loop_probe as g69
 from benchmarks.accuracy.gate60_trunk_mantissa_compaction_probe import quant_mxfp8
 from benchmarks.accuracy.gate66_channel_rotation_z_probe import apply_channel_rotation, randomized_hadamard
+from benchmarks.accuracy.gate68_diag_compute_and_chain_probe import _apply_closed_loop_precision_to_grid
 from src.ops.weights import TriangleAttentionWeights
 from src.runtime.policy import FastPolicy
 from src.stacks import gpu as trunk_gpu
@@ -231,3 +232,33 @@ def test_evaluate_gate69_verdict_excludes_vacuous_zero_saved_arm():
     v = g69.evaluate_gate69_verdict(models)
     assert v["af3"]["triattn_fp8_winners_ge80pct"] == ["qk_fp8s_r32_w4"]
     assert v["af3"]["closed_loop_safe_nonvacuous_arms"] == ["real_adaptive"]
+
+
+def test_apply_closed_loop_precision_chunked_bit_identical_to_gate68():
+    torch.manual_seed(13)
+    # Use non-multiple-of-16 valid count (37 inside padded 42) and all 3 tiers active simultaneously.
+    n_full, n_v, c_dim = 42, 37, 32
+    pair = torch.randn(n_full, n_full, c_dim, dtype=torch.bfloat16)
+    idx = torch.arange(n_full)
+    pair[idx, idx] += 10.0
+    v_idx = torch.arange(n_v)
+    chain_indices = [torch.arange(0, 12), torch.arange(12, 25), torch.arange(25, 37)]
+    tier_mat = torch.tensor(
+        [
+            [2, 1, 0],
+            [1, 2, 0],
+            [0, 0, 1],
+        ],
+        dtype=torch.int8,
+    )
+    ref = _apply_closed_loop_precision_to_grid(pair, v_idx, chain_indices, tier_mat)
+    got_oop = g69.apply_closed_loop_precision_chunked(pair, v_idx, chain_indices, tier_mat, chunk_rows=16, inplace=False)
+    assert torch.equal(got_oop, ref)
+    pair_copy = pair.clone()
+    got_ip = g69.apply_closed_loop_precision_chunked(pair_copy, v_idx, chain_indices, tier_mat, chunk_rows=16, inplace=True)
+    assert got_ip is pair_copy
+    assert torch.equal(got_ip, ref)
+    # Padding rows/cols untouched
+    assert torch.equal(got_oop[n_v:, :], pair[n_v:, :])
+    assert torch.equal(got_oop[:, n_v:], pair[:, n_v:])
+
