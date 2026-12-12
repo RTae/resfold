@@ -659,3 +659,35 @@ def test_direct_cxx_fallback_invoked_when_ninja_absent(monkeypatch: pytest.Monke
     assert "-shared" in cmd and "-fPIC" in cmd and "-std=c++20" in cmd and "-lcublasLt" in cmd and "-ltorch_python" in cmd
     assert any(tok.startswith("-D_GLIBCXX_USE_CXX11_ABI=") for tok in cmd)
     assert (tmp_path / "resfold_gate71_cublaslt_fp4.cpp").is_file()
+
+
+def test_verify_cublaslt_mode_uses_tensor_nbytes_property(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_verify_cublaslt_mode passes workspace.nbytes (int property, not callable) and checks exact parity."""
+    seen_ws: list[int] = []
+
+    class _FakeExt:
+        def create_plan(self, mode, m, n, k, out_dt, sa, sb, ws_bytes):
+            seen_ws.append(ws_bytes)
+            return 7
+
+        def run_plan(self, plan_id, lt_a, lt_b, d_out, workspace):
+            assert plan_id == 7
+            # Detect asymmetric rows (bottom half 0x44 = 2.0) vs all-ones (0x22 = 1.0)
+            m, n = d_out.shape
+            k = 256
+            if int(lt_b.view(m, k // 2)[-1, 0].item()) == 0x44:
+                d_out[: m // 2, :].fill_(float(k))
+                d_out[m // 2 :, :].fill_(float(2 * k))
+            else:
+                d_out.fill_(float(k))
+
+        def destroy_plan(self, plan_id):
+            assert plan_id == 7
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
+    ws = torch.empty(1024, dtype=torch.uint8)
+    rec = g71._verify_cublaslt_mode(_FakeExt(), "mxfp4", torch.device("cpu"), ws)
+    assert seen_ws == [1024]
+    assert rec["numeric_verified"] is True
+    assert rec["max_abs_err"] == 0.0
+    assert rec["status"] == "verified"

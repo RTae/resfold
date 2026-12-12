@@ -2409,7 +2409,7 @@ def _verify_cublaslt_mode(
             lt_a, lt_b, sa, sb, d_out = _allocate_cublaslt_operands(
                 mode, m, n, k, out_dt, device, fill_known_ones=True
             )
-            plan_id = int(ext.create_plan(mode, m, n, k, out_dt, sa, sb, int(workspace.nbytes())))
+            plan_id = int(ext.create_plan(mode, m, n, k, out_dt, sa, sb, int(workspace.nbytes)))
             ext.run_plan(plan_id, lt_a, lt_b, d_out, workspace)
             torch.cuda.synchronize(device)
             err_ones = float((d_out.float() - float(k)).abs().max().item())
@@ -2670,7 +2670,7 @@ def run_sm120_fp4_rate_probe(
                     lt_a, lt_b, sa, sb, d_out = _allocate_cublaslt_operands(
                         mode, m, n, k, out_dt, device, fill_known_ones=False
                     )
-                    pid = int(ext.create_plan(mode, m, n, k, out_dt, sa, sb, int(workspace.nbytes())))
+                    pid = int(ext.create_plan(mode, m, n, k, out_dt, sa, sb, int(workspace.nbytes)))
                     plan_ids.append(pid)
                     ext.run_plan(pid, lt_a, lt_b, d_out, workspace)
                     torch.cuda.synchronize(device)
