@@ -656,6 +656,6 @@ def test_direct_cxx_fallback_invoked_when_ninja_absent(monkeypatch: pytest.Monke
     assert hasattr(ext, "probe_capabilities")
     assert len(captured_cmds) == 1
     cmd = captured_cmds[0]
-    assert "-shared" in cmd and "-fPIC" in cmd and "-lcublasLt" in cmd and "-ltorch_python" in cmd
+    assert "-shared" in cmd and "-fPIC" in cmd and "-std=c++20" in cmd and "-lcublasLt" in cmd and "-ltorch_python" in cmd
     assert any(tok.startswith("-D_GLIBCXX_USE_CXX11_ABI=") for tok in cmd)
     assert (tmp_path / "resfold_gate71_cublaslt_fp4.cpp").is_file()

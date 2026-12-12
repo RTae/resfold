@@ -45,6 +45,7 @@ import subprocess  # noqa: E402
 import sysconfig  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
+import traceback  # noqa: E402
 from collections.abc import Callable, Mapping, Sequence  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from functools import lru_cache  # noqa: E402
@@ -279,15 +280,17 @@ def _get_triton_fp4_kernels():
         return tl.where((frac > 0.5) | ((frac == 0.5) & is_odd), f + 1.0, f)
 
     @triton.jit
-    def _t_ue8m0_ceil_pow2(amax):
-        raw = tl.maximum(tl.div_rn(amax, tl.full((), 6.0, tl.float32)), 5.877471754111438e-39)
+    def _t_ue8m0_ceil_pow2(amax, BLOCK_M: tl.constexpr):
+        two_neg127 = tl.full([BLOCK_M], 5.877471754111438e-39, tl.float32)
+        two_neg126 = tl.full([BLOCK_M], 1.1754943508222875e-38, tl.float32)
+        raw = tl.maximum(tl.div_rn(amax, tl.full((), 6.0, tl.float32)), two_neg127)
         bits = raw.to(tl.int32, bitcast=True)
         exp_b = (bits >> 23) & 0xFF
         mant = bits & 0x7FFFFF
         has_m = (mant != 0).to(tl.int32)
         ue_b = tl.minimum(exp_b + has_m, 254)
         scale_norm = (ue_b << 23).to(tl.float32, bitcast=True)
-        scale_sub = tl.where(mant > 0x400000, 1.1754943508222875e-38, 5.877471754111438e-39)
+        scale_sub = tl.where(mant > 0x400000, two_neg126, two_neg127)
         return tl.where(amax > 0.0, tl.where(exp_b == 0, scale_sub, scale_norm), 1.0)
 
     @triton.jit(do_not_specialize=["M", "GROUPS_PER_CH"])
@@ -385,14 +388,14 @@ def _get_triton_fp4_kernels():
 
         x = tl.load(X_ptr + ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
         amax1 = tl.max(tl.abs(x), axis=1)
-        scale1 = _t_ue8m0_ceil_pow2(amax1)
+        scale1 = _t_ue8m0_ceil_pow2(amax1, BLOCK_M)
         q1 = _t_round_e2m1(tl.div_rn(x, scale1[:, None]), BLOCK_M, G) * scale1[:, None]
         hi = tl.where((amax1 > 0.0)[:, None], q1, 0.0)
 
         if TWO_LIMB:
             rem = x - hi
             amax2 = tl.max(tl.abs(rem), axis=1)
-            scale2 = _t_ue8m0_ceil_pow2(amax2)
+            scale2 = _t_ue8m0_ceil_pow2(amax2, BLOCK_M)
             q2 = _t_round_e2m1(tl.div_rn(rem, scale2[:, None]), BLOCK_M, G) * scale2[:, None]
             lo = tl.where((amax2 > 0.0)[:, None], q2, 0.0)
             tl.store(OUT_ptr + ptrs, (hi + lo).to(OUT_ptr.dtype.element_ty), mask=m_mask[:, None])
@@ -2235,7 +2238,7 @@ def _load_cublaslt_fp4_extension(build_dir: Path | None = None) -> tuple[Any, di
     syms = hdr_info["symbols"]
     extra_cflags = [
         "-O3",
-        "-std=c++17",
+        "-std=c++20",
         f"-DRF_HAS_CUDA_R_4F_E2M1={1 if syms['CUDA_R_4F_E2M1'] else 0}",
         f"-DRF_HAS_VEC16_UE4M3={1 if syms['CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3'] else 0}",
         f"-DRF_HAS_VEC32_UE8M0={1 if syms['CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0'] else 0}",
@@ -3137,6 +3140,7 @@ def _run_worker(args) -> int:
             },
         )
         print(f"GATE71_WORKER_FAILED [{status}] {model_name}/{arm.name}: {fline}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
         return 3 if fclass == "oom" else 1
 
 
