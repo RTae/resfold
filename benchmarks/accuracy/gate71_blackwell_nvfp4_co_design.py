@@ -35,31 +35,30 @@ if __name__ == "__main__" and not any(name in os.environ for name in VARIABLES):
 import argparse  # noqa: E402
 import contextlib  # noqa: E402
 import gc  # noqa: E402
+import importlib.util  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
 import socket  # noqa: E402
 import subprocess  # noqa: E402
+import sysconfig  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
 from collections.abc import Callable, Mapping, Sequence  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
+from functools import lru_cache  # noqa: E402
 from typing import Any  # noqa: E402
 
 import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
 
 from benchmarks.accuracy import gate70_diag_excised_l3_e2e_gate as gate70  # noqa: E402
 from benchmarks.accuracy.gate60_trunk_mantissa_compaction_probe import (  # noqa: E402
     E2M1_MAX,
+    E4M3_MAX,
     SUPPORTED_MODELS,
-    _apply_grouped_last,
-    quant_int8_sym,
-    quant_nvfp4,
-    round_e2m1,
-)
-from benchmarks.accuracy.gate60b_hadamard_trimul_and_exact_triattn_probe import (  # noqa: E402
-    quant_nvfp4_per_channel,
+    _round_e4m3,
 )
 from benchmarks.accuracy.gate66_channel_rotation_z_probe import (  # noqa: E402
     apply_channel_rotation,
@@ -125,22 +124,469 @@ TRIMUL_FMTS = ("int8_1x64", "nvfp4", "mxfp4", "nvfp4_2limb_3gemm")
 TRIATTN_FMTS = ("fp8s", "int8", "fp8_tile64", "nvfp4", "mxfp4", "nvfp4_2limb")
 
 
-# ------------------------------------------------------------------ A. New 4-bit / 2-limb Quantization & Compute Helpers
+# ------------------------------------------------------------------ A. Fast Sync-Free & Triton 4-Bit / 2-Limb Quantizers
+
+_TRITON_VERIFIED_DEVICES: set[str] = set()
+_TWO_POW_NEG9 = 2.0**-9
+_TWO_POW_NEG127 = 2.0**-127
+_TWO_POW_NEG126 = 2.0**-126
+
+
+def _round_e2m1_torch(x: torch.Tensor) -> torch.Tensor:
+    """Bit-identical scalar-broadcast E2M1 rounding without ``torch.full_like`` temporaries."""
+    xf = x.float()
+    ax = xf.abs()
+    q = torch.where(ax <= 5.0, 4.0, 6.0)
+    q = torch.where(ax < 3.5, 3.0, q)
+    q = torch.where(ax <= 2.5, 2.0, q)
+    q = torch.where(ax < 1.75, 1.5, q)
+    q = torch.where(ax <= 1.25, 1.0, q)
+    q = torch.where(ax < 0.75, 0.5, q)
+    q = torch.where(ax <= 0.25, 0.0, q)
+    return torch.where(xf < 0.0, -q, q).to(x.dtype)
+
+
+def _quant_nvfp4_torch(x: torch.Tensor, group_size: int = 16, valid: torch.Tensor | None = None) -> torch.Tensor:
+    """Sync-free NVFP4 (1x16 E4M3FN local scale + FP32 global scale), bit-identical to ``gate60.quant_nvfp4``."""
+    xf = x.float()
+    vm = valid.to(device=xf.device, dtype=torch.bool).expand_as(xf) if valid is not None else None
+    clean = torch.where(vm, xf, 0.0) if vm is not None else xf
+    if clean.numel() == 0:
+        return x.clone()
+
+    g_amax = clean.abs().amax()
+    g_scale = (g_amax / (E2M1_MAX * E4M3_MAX)).clamp_min(1e-30)
+
+    n = clean.shape[-1]
+    pad = (-n) % group_size
+    xp = F.pad(clean, (0, pad)) if pad else clean
+    grp = xp.unflatten(-1, (-1, group_size))
+    amax = grp.abs().amax(dim=-1, keepdim=True)
+    s_ideal = (amax / (E2M1_MAX * g_scale)).clamp(max=E4M3_MAX)
+    s_e4m3 = _round_e4m3(s_ideal).float().clamp_min(_TWO_POW_NEG9)
+    s_eff = torch.where(amax > 0.0, s_e4m3 * g_scale, 1.0)
+    dec = _round_e2m1_torch(grp / s_eff) * s_eff
+    dec = torch.where((amax > 0.0) & (g_amax > 0.0), dec, 0.0).flatten(-2)[..., :n]
+    if vm is not None:
+        dec = torch.where(vm, dec, xf)
+    return dec.to(x.dtype)
+
+
+def _quant_nvfp4_per_channel_torch(x: torch.Tensor, group_size: int = 16) -> torch.Tensor:
+    """Sync-free per-channel NVFP4, bit-identical to ``gate60b.quant_nvfp4_per_channel``."""
+    xf = x.float()
+    if xf.numel() == 0:
+        return x.clone()
+    c = xf.shape[0]
+    n = xf.shape[-1]
+    pad = (-n) % group_size
+    xp = F.pad(xf, (0, pad)) if pad else xf
+    reduce_dims = tuple(range(1, xp.ndim))
+    g_amax = xp.abs().amax(dim=reduce_dims, keepdim=True)
+    g_scale = (g_amax / (E2M1_MAX * E4M3_MAX)).clamp_min(1e-30)
+
+    grp = xp.unflatten(-1, (-1, group_size))
+    g_s = g_scale.view(c, *([1] * (grp.ndim - 1)))
+    g_a = g_amax.view(c, *([1] * (grp.ndim - 1)))
+    amax = grp.abs().amax(dim=-1, keepdim=True)
+    s_ideal = (amax / (E2M1_MAX * g_s)).clamp(max=E4M3_MAX)
+    s_e4m3 = _round_e4m3(s_ideal).float().clamp_min(_TWO_POW_NEG9)
+    s_eff = torch.where(amax > 0.0, s_e4m3 * g_s, 1.0)
+    dec = _round_e2m1_torch(grp / s_eff) * s_eff
+    out = torch.where((amax > 0.0) & (g_a > 0.0), dec, 0.0).flatten(-2)[..., :n]
+    return out.to(x.dtype)
+
+
+def _quant_mxfp4_torch(x: torch.Tensor, group_size: int = 32, valid: torch.Tensor | None = None) -> torch.Tensor:
+    """Sync-free OCP MXFP4 (E2M1 + UE8M0 power-of-two block scale along last dim)."""
+    xf = x.float()
+    vm = valid.to(device=xf.device, dtype=torch.bool).expand_as(xf) if valid is not None else None
+    clean = torch.where(vm, xf, 0.0) if vm is not None else xf
+    if clean.numel() == 0:
+        return x.clone()
+
+    n = clean.shape[-1]
+    pad = (-n) % group_size
+    xp = F.pad(clean, (0, pad)) if pad else clean
+    grp = xp.unflatten(-1, (-1, group_size))
+    amax = grp.abs().amax(dim=-1, keepdim=True)
+    raw = (amax / E2M1_MAX).clamp_min(_TWO_POW_NEG127)
+    exp = torch.clamp(torch.ceil(torch.log2(raw)), min=-127.0, max=127.0)
+    scale = torch.where(amax > 0.0, torch.pow(2.0, exp), 1.0)
+    dec = _round_e2m1_torch(grp / scale) * scale
+    dec = torch.where(amax > 0.0, dec, 0.0).flatten(-2)[..., :n]
+    if vm is not None:
+        dec = torch.where(vm, dec, xf)
+    return dec.to(x.dtype)
+
+
+def _quant_int8_sym_torch(x: torch.Tensor, group_size: int = 16, valid: torch.Tensor | None = None) -> torch.Tensor:
+    """Sync-free symmetric INT8 ([-127, 127]) with FP32 scale per ``group_size`` elements."""
+    xf = x.float()
+    vm = valid.to(device=xf.device, dtype=torch.bool).expand_as(xf) if valid is not None else None
+    clean = torch.where(vm, xf, 0.0) if vm is not None else xf
+    if clean.numel() == 0:
+        return x.clone()
+
+    n = clean.shape[-1]
+    pad = (-n) % group_size
+    xp = F.pad(clean, (0, pad)) if pad else clean
+    grp = xp.unflatten(-1, (-1, group_size))
+    amax = grp.abs().amax(dim=-1, keepdim=True)
+    scale = torch.where(amax > 0.0, amax / 127.0, 1.0).clamp_min(1e-30)
+    dec = torch.clamp(torch.round(grp / scale), -127.0, 127.0) * scale
+    dec = torch.where(amax > 0.0, dec, 0.0).flatten(-2)[..., :n]
+    if vm is not None:
+        dec = torch.where(vm, dec, xf)
+    return dec.to(x.dtype)
+
+
+def _triton_fp4_available() -> bool:
+    try:
+        import triton  # noqa: F401
+        import triton.language as tl  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+@lru_cache(maxsize=1)
+def _get_triton_fp4_kernels():
+    """Compile-cached register-only Triton kernels for NVFP4, 2-limb NVFP4, 4b+8b NVFP4+INT8, and MXFP4."""
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _t_round_e2m1(v, BLOCK_M: tl.constexpr, G: tl.constexpr):
+        ax = tl.abs(v)
+        q = tl.full([BLOCK_M, G], 6.0, tl.float32)
+        q = tl.where(ax <= 5.0, 4.0, q)
+        q = tl.where(ax < 3.5, 3.0, q)
+        q = tl.where(ax <= 2.5, 2.0, q)
+        q = tl.where(ax < 1.75, 1.5, q)
+        q = tl.where(ax <= 1.25, 1.0, q)
+        q = tl.where(ax < 0.75, 0.5, q)
+        q = tl.where(ax <= 0.25, 0.0, q)
+        return tl.where(v < 0.0, -q, q)
+
+    @triton.jit
+    def _t_round_even_sym(v, qmax: tl.constexpr):
+        xc = tl.minimum(tl.maximum(v, -qmax), qmax)
+        f = tl.floor(xc)
+        frac = xc - f
+        is_odd = (f.to(tl.int32) & 1) != 0
+        return tl.where((frac > 0.5) | ((frac == 0.5) & is_odd), f + 1.0, f)
+
+    @triton.jit
+    def _t_ue8m0_ceil_pow2(amax):
+        raw = tl.maximum(tl.div_rn(amax, tl.full((), 6.0, tl.float32)), 5.877471754111438e-39)
+        bits = raw.to(tl.int32, bitcast=True)
+        exp_b = (bits >> 23) & 0xFF
+        mant = bits & 0x7FFFFF
+        has_m = (mant != 0).to(tl.int32)
+        ue_b = tl.minimum(exp_b + has_m, 254)
+        scale_norm = (ue_b << 23).to(tl.float32, bitcast=True)
+        scale_sub = tl.where(mant > 0x400000, 1.1754943508222875e-38, 5.877471754111438e-39)
+        return tl.where(amax > 0.0, tl.where(exp_b == 0, scale_sub, scale_norm), 1.0)
+
+    @triton.jit(do_not_specialize=["M", "GROUPS_PER_CH"])
+    def _nvfp4_group_kernel(
+        X_ptr,
+        OUT_ptr,
+        REM_ptr,
+        ADD_ptr,
+        GAMAX_ptr,
+        M,
+        GROUPS_PER_CH,
+        PER_CHANNEL: tl.constexpr,
+        WRITE_REM: tl.constexpr,
+        HAS_ADD: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        G: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        m_offs = pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        g_offs = tl.arange(0, G).to(tl.int64)
+        m_mask = m_offs < M
+        ptrs = m_offs[:, None] * G + g_offs[None, :]
+
+        x = tl.load(X_ptr + ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+        if PER_CHANNEL:
+            ch = m_offs // GROUPS_PER_CH
+            g_amax = tl.load(GAMAX_ptr + ch, mask=m_mask, other=0.0).to(tl.float32)
+        else:
+            g_amax = tl.full([BLOCK_M], 0.0, tl.float32) + tl.load(GAMAX_ptr).to(tl.float32)
+
+        g_scale = tl.maximum(tl.div_rn(g_amax, tl.full((), 2688.0, tl.float32)), 1e-30)
+        amax = tl.max(tl.abs(x), axis=1)
+        s_ideal = tl.minimum(tl.div_rn(amax, tl.full((), 6.0, tl.float32) * g_scale), 448.0)
+        s_e4m3 = tl.maximum(s_ideal.to(tl.float8e4nv).to(tl.float32), 0.001953125)
+        s_eff = tl.where(amax > 0.0, s_e4m3 * g_scale, 1.0)
+        q = _t_round_e2m1(tl.div_rn(x, s_eff[:, None]), BLOCK_M, G) * s_eff[:, None]
+        hi = tl.where(((amax > 0.0) & (g_amax > 0.0))[:, None], q, 0.0)
+
+        if WRITE_REM:
+            tl.store(REM_ptr + ptrs, x - hi, mask=m_mask[:, None])
+        if HAS_ADD:
+            base = tl.load(ADD_ptr + ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+            tl.store(OUT_ptr + ptrs, (base + hi).to(OUT_ptr.dtype.element_ty), mask=m_mask[:, None])
+        else:
+            tl.store(OUT_ptr + ptrs, hi.to(OUT_ptr.dtype.element_ty), mask=m_mask[:, None])
+
+    @triton.jit(do_not_specialize=["M"])
+    def _nvfp4_4b8b_group_kernel(
+        X_ptr,
+        OUT_ptr,
+        GAMAX_ptr,
+        M,
+        BLOCK_M: tl.constexpr,
+        G: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        m_offs = pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        g_offs = tl.arange(0, G).to(tl.int64)
+        m_mask = m_offs < M
+        ptrs = m_offs[:, None] * G + g_offs[None, :]
+
+        x = tl.load(X_ptr + ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+        g_amax = tl.full([BLOCK_M], 0.0, tl.float32) + tl.load(GAMAX_ptr).to(tl.float32)
+        g_scale = tl.maximum(tl.div_rn(g_amax, tl.full((), 2688.0, tl.float32)), 1e-30)
+
+        amax_hi = tl.max(tl.abs(x), axis=1)
+        s_ideal = tl.minimum(tl.div_rn(amax_hi, tl.full((), 6.0, tl.float32) * g_scale), 448.0)
+        s_e4m3 = tl.maximum(s_ideal.to(tl.float8e4nv).to(tl.float32), 0.001953125)
+        s_eff = tl.where(amax_hi > 0.0, s_e4m3 * g_scale, 1.0)
+        q_hi = _t_round_e2m1(tl.div_rn(x, s_eff[:, None]), BLOCK_M, G) * s_eff[:, None]
+        hi = tl.where(((amax_hi > 0.0) & (g_amax > 0.0))[:, None], q_hi, 0.0)
+
+        rem = x - hi
+        amax_lo = tl.max(tl.abs(rem), axis=1)
+        s_lo = tl.maximum(tl.where(amax_lo > 0.0, tl.div_rn(amax_lo, tl.full((), 127.0, tl.float32)), 1.0), 1e-30)
+        q_lo = _t_round_even_sym(tl.div_rn(rem, s_lo[:, None]), 127.0) * s_lo[:, None]
+        lo = tl.where((amax_lo > 0.0)[:, None], q_lo, 0.0)
+
+        tl.store(OUT_ptr + ptrs, (hi + lo).to(OUT_ptr.dtype.element_ty), mask=m_mask[:, None])
+
+    @triton.jit(do_not_specialize=["M"])
+    def _mxfp4_group_kernel(
+        X_ptr,
+        OUT_ptr,
+        M,
+        TWO_LIMB: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        G: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        m_offs = pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        g_offs = tl.arange(0, G).to(tl.int64)
+        m_mask = m_offs < M
+        ptrs = m_offs[:, None] * G + g_offs[None, :]
+
+        x = tl.load(X_ptr + ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+        amax1 = tl.max(tl.abs(x), axis=1)
+        scale1 = _t_ue8m0_ceil_pow2(amax1)
+        q1 = _t_round_e2m1(tl.div_rn(x, scale1[:, None]), BLOCK_M, G) * scale1[:, None]
+        hi = tl.where((amax1 > 0.0)[:, None], q1, 0.0)
+
+        if TWO_LIMB:
+            rem = x - hi
+            amax2 = tl.max(tl.abs(rem), axis=1)
+            scale2 = _t_ue8m0_ceil_pow2(amax2)
+            q2 = _t_round_e2m1(tl.div_rn(rem, scale2[:, None]), BLOCK_M, G) * scale2[:, None]
+            lo = tl.where((amax2 > 0.0)[:, None], q2, 0.0)
+            tl.store(OUT_ptr + ptrs, (hi + lo).to(OUT_ptr.dtype.element_ty), mask=m_mask[:, None])
+        else:
+            tl.store(OUT_ptr + ptrs, hi.to(OUT_ptr.dtype.element_ty), mask=m_mask[:, None])
+
+    return _nvfp4_group_kernel, _nvfp4_4b8b_group_kernel, _mxfp4_group_kernel
+
+
+def _launch_triton_nvfp4_raw(
+    x_pad: torch.Tensor,
+    *,
+    group_size: int,
+    per_channel: bool,
+    out: torch.Tensor | None = None,
+    write_rem: bool = False,
+    add_base: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run ``_nvfp4_group_kernel`` on contiguous ``x_pad`` whose last dim is divisible by ``group_size``."""
+    import triton
+
+    nvfp4_k, _, _ = _get_triton_fp4_kernels()
+    m_groups = x_pad.numel() // group_size
+    if per_channel:
+        c = int(x_pad.shape[0])
+        groups_per_ch = m_groups // c
+        g_amax = x_pad.abs().amax(dim=tuple(range(1, x_pad.ndim))).float().contiguous()
+    else:
+        groups_per_ch = 1
+        g_amax = x_pad.abs().amax().reshape(1).float().contiguous()
+
+    dst = torch.empty_like(x_pad) if out is None else out
+    rem = torch.empty(x_pad.shape, device=x_pad.device, dtype=torch.float32) if write_rem else dst
+    add_t = add_base if add_base is not None else dst
+    block_m = 64 if group_size <= 16 else 32
+    grid = (triton.cdiv(m_groups, block_m),)
+    nvfp4_k[grid](
+        x_pad,
+        dst,
+        rem,
+        add_t,
+        g_amax,
+        m_groups,
+        groups_per_ch,
+        PER_CHANNEL=per_channel,
+        WRITE_REM=write_rem,
+        HAS_ADD=(add_base is not None),
+        BLOCK_M=block_m,
+        G=group_size,
+        num_warps=4,
+    )
+    return dst, (rem if write_rem else None)
+
+
+def _launch_triton_nvfp4_4b8b_raw(x_pad: torch.Tensor, *, group_size: int, out: torch.Tensor | None = None) -> torch.Tensor:
+    import triton
+
+    _, k48, _ = _get_triton_fp4_kernels()
+    m_groups = x_pad.numel() // group_size
+    g_amax = x_pad.abs().amax().reshape(1).float().contiguous()
+    dst = torch.empty_like(x_pad) if out is None else out
+    block_m = 64 if group_size <= 16 else 32
+    k48[(triton.cdiv(m_groups, block_m),)](
+        x_pad, dst, g_amax, m_groups, BLOCK_M=block_m, G=group_size, num_warps=4
+    )
+    return dst
+
+
+def _launch_triton_mxfp4_raw(
+    x_pad: torch.Tensor, *, group_size: int, two_limb: bool, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    import triton
+
+    _, _, kmx = _get_triton_fp4_kernels()
+    m_groups = x_pad.numel() // group_size
+    dst = torch.empty_like(x_pad) if out is None else out
+    block_m = 32 if group_size >= 32 else 64
+    kmx[(triton.cdiv(m_groups, block_m),)](
+        x_pad, dst, m_groups, TWO_LIMB=two_limb, BLOCK_M=block_m, G=group_size, num_warps=4
+    )
+    return dst
+
+
+def _ensure_triton_fp4_verified(device: torch.device) -> bool:
+    """Mandatory first-use CUDA parity check comparing fused Triton FP4/MXFP4 kernels against PyTorch reference."""
+    if device.type != "cuda" or not _triton_fp4_available():
+        return False
+    key = str(device)
+    if key in _TRITON_VERIFIED_DEVICES:
+        return True
+
+    gen = torch.Generator(device="cpu").manual_seed(71)
+    probe = torch.randn((4, 8, 64), generator=gen, dtype=torch.float32).to(device)
+    probe[0, 0, :16] = torch.tensor(
+        [0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0, 6.0],
+        device=device,
+        dtype=torch.float32,
+    )
+    probe[1, 0, :] = 0.0
+    probe[2, 1, 0] = 85.0
+    probe[3, 0, :8] = 1e-39
+
+    # 1. Global NVFP4 1-limb
+    t_nv1, t_rem = _launch_triton_nvfp4_raw(probe, group_size=16, per_channel=False, write_rem=True)
+    r_nv1 = _quant_nvfp4_torch(probe, group_size=16)
+    err_nv1 = float((t_nv1 - r_nv1).abs().max().item())
+
+    # 2. Global NVFP4 2-limb sum
+    assert t_rem is not None
+    t_nv2_sum, _ = _launch_triton_nvfp4_raw(t_rem, group_size=16, per_channel=False, add_base=t_nv1)
+    r_nv2_sum = r_nv1 + _quant_nvfp4_torch(probe - r_nv1, group_size=16)
+    err_nv2 = float((t_nv2_sum - r_nv2_sum).abs().max().item())
+
+    # 3. Per-channel NVFP4 1-limb
+    t_pc1, _ = _launch_triton_nvfp4_raw(probe, group_size=16, per_channel=True)
+    r_pc1 = _quant_nvfp4_per_channel_torch(probe, group_size=16)
+    err_pc1 = float((t_pc1 - r_pc1).abs().max().item())
+
+    # 4. Global NVFP4 4b+8b fused
+    t_48 = _launch_triton_nvfp4_4b8b_raw(probe, group_size=16)
+    r_48 = r_nv1 + _quant_int8_sym_torch(probe - r_nv1, group_size=16)
+    err_48 = float((t_48 - r_48).abs().max().item())
+
+    # 5. MXFP4 1-limb & 2-limb fused
+    t_mx1 = _launch_triton_mxfp4_raw(probe, group_size=32, two_limb=False)
+    r_mx1 = _quant_mxfp4_torch(probe, group_size=32)
+    err_mx1 = float((t_mx1 - r_mx1).abs().max().item())
+
+    t_mx2 = _launch_triton_mxfp4_raw(probe, group_size=32, two_limb=True)
+    r_mx2 = r_mx1 + _quant_mxfp4_torch(probe - r_mx1, group_size=32)
+    err_mx2 = float((t_mx2 - r_mx2).abs().max().item())
+
+    errs = {"nv1": err_nv1, "nv2": err_nv2, "pc1": err_pc1, "nv48": err_48, "mx1": err_mx1, "mx2": err_mx2}
+    worst = max(errs.values())
+    if not math.isfinite(worst) or worst > 1e-4:
+        raise RuntimeError(f"Gate 71 Triton FP4/MXFP4 parity check failed on {device}: {errs}")
+
+    _TRITON_VERIFIED_DEVICES.add(key)
+    return True
+
+
+def _pad_last_contiguous(x: torch.Tensor, group_size: int) -> tuple[torch.Tensor, int]:
+    n = int(x.shape[-1])
+    pad = (-n) % group_size
+    if pad:
+        return F.pad(x, (0, pad)).contiguous(), n
+    return x.contiguous(), n
+
+
+def quant_nvfp4_fast(x: torch.Tensor, group_size: int = 16, valid: torch.Tensor | None = None) -> torch.Tensor:
+    """Fast NVFP4 (fused Triton on CUDA with verified parity, sync-free PyTorch on CPU)."""
+    if x.numel() == 0:
+        return x.clone()
+    if group_size in (16, 32) and _ensure_triton_fp4_verified(x.device):
+        vm = valid.to(device=x.device, dtype=torch.bool).expand_as(x) if valid is not None else None
+        clean = torch.where(vm, x, 0.0) if vm is not None else x
+        xp, orig_n = _pad_last_contiguous(clean, group_size)
+        out_p, _ = _launch_triton_nvfp4_raw(xp, group_size=group_size, per_channel=False)
+        out = out_p[..., :orig_n] if orig_n != xp.shape[-1] else out_p
+        if vm is not None:
+            out = torch.where(vm, out, x)
+        return out.to(x.dtype)
+    return _quant_nvfp4_torch(x, group_size=group_size, valid=valid)
+
+
+def quant_nvfp4_per_channel_fast(x: torch.Tensor, group_size: int = 16) -> torch.Tensor:
+    """Fast per-channel NVFP4 (fused Triton on CUDA, sync-free PyTorch on CPU)."""
+    if x.numel() == 0:
+        return x.clone()
+    if group_size in (16, 32) and _ensure_triton_fp4_verified(x.device):
+        xp, orig_n = _pad_last_contiguous(x, group_size)
+        out_p, _ = _launch_triton_nvfp4_raw(xp, group_size=group_size, per_channel=True)
+        out = out_p[..., :orig_n] if orig_n != xp.shape[-1] else out_p
+        return out.to(x.dtype)
+    return _quant_nvfp4_per_channel_torch(x, group_size=group_size)
+
+
+quant_nvfp4_per_channel = quant_nvfp4_per_channel_fast
 
 
 def quant_mxfp4(x: torch.Tensor, group_size: int = 32, valid: torch.Tensor | None = None) -> torch.Tensor:
     """OCP MXFP4: E2M1 values + UE8M0 power-of-two block scale per ``group_size`` elements along last dim."""
-
-    def _enc(grp: torch.Tensor, mask_g: torch.Tensor) -> torch.Tensor:
-        clean = torch.where(mask_g, grp, torch.zeros_like(grp))
-        amax = clean.abs().amax(dim=-1, keepdim=True)
-        raw = (amax / E2M1_MAX).clamp_min(2.0**-127)
-        exp = torch.clamp(torch.ceil(torch.log2(raw)), min=-127.0, max=127.0)
-        scale = torch.where(amax > 0, torch.pow(2.0, exp), torch.ones_like(amax))
-        dec = round_e2m1(clean / scale) * scale
-        return torch.where((amax > 0) & mask_g, dec, torch.where(mask_g, torch.zeros_like(dec), grp))
-
-    return _apply_grouped_last(x, group_size, valid, _enc)
+    if x.numel() == 0:
+        return x.clone()
+    if group_size in (16, 32) and _ensure_triton_fp4_verified(x.device):
+        vm = valid.to(device=x.device, dtype=torch.bool).expand_as(x) if valid is not None else None
+        clean = torch.where(vm, x, 0.0) if vm is not None else x
+        xp, orig_n = _pad_last_contiguous(clean, group_size)
+        out_p = _launch_triton_mxfp4_raw(xp, group_size=group_size, two_limb=False)
+        out = out_p[..., :orig_n] if orig_n != xp.shape[-1] else out_p
+        if vm is not None:
+            out = torch.where(vm, out, x)
+        return out.to(x.dtype)
+    return _quant_mxfp4_torch(x, group_size=group_size, valid=valid)
 
 
 def quant_mxfp4_per_channel(
@@ -157,24 +603,41 @@ def quant_nvfp4_2limb_split(
     valid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Split ``x`` into standard NVFP4 coarse base ``hi`` and NVFP4 residual limb ``lo``."""
+    if x.numel() == 0:
+        return x.clone(), torch.zeros_like(x)
+    if group_size in (16, 32) and _ensure_triton_fp4_verified(x.device):
+        vm = valid.to(device=x.device, dtype=torch.bool).expand_as(x) if valid is not None else None
+        clean = torch.where(vm, x, 0.0) if vm is not None else x
+        xp, orig_n = _pad_last_contiguous(clean, group_size)
+        hi_buf = torch.empty(xp.shape, device=xp.device, dtype=torch.float32)
+        hi_p, rem_p = _launch_triton_nvfp4_raw(
+            xp, group_size=group_size, per_channel=per_channel, out=hi_buf, write_rem=True
+        )
+        assert rem_p is not None
+        lo_p, _ = _launch_triton_nvfp4_raw(rem_p, group_size=group_size, per_channel=per_channel)
+        hi_f = hi_p[..., :orig_n] if orig_n != xp.shape[-1] else hi_p
+        lo_f = lo_p[..., :orig_n] if orig_n != xp.shape[-1] else lo_p
+        if vm is not None:
+            hi_f = torch.where(vm, hi_f, x.float())
+            lo_f = torch.where(vm, lo_f, 0.0)
+        return hi_f.to(x.dtype), lo_f.to(x.dtype)
+
     xf = x.float()
     if per_channel:
         if valid is not None:
             vm = valid.to(device=xf.device, dtype=torch.bool).expand_as(xf)
-            clean = torch.where(vm, xf, torch.zeros_like(xf))
-            hi_c = quant_nvfp4_per_channel(clean, group_size).float()
-            rem_c = torch.where(vm, clean - hi_c, torch.zeros_like(clean))
-            lo_c = quant_nvfp4_per_channel(rem_c, group_size).float()
+            clean = torch.where(vm, xf, 0.0)
+            hi_c = _quant_nvfp4_per_channel_torch(clean, group_size).float()
+            rem_c = torch.where(vm, clean - hi_c, 0.0)
+            lo_c = _quant_nvfp4_per_channel_torch(rem_c, group_size).float()
             hi_f = torch.where(vm, hi_c, xf)
-            lo_f = torch.where(vm, lo_c, torch.zeros_like(lo_c))
+            lo_f = torch.where(vm, lo_c, 0.0)
         else:
-            hi_f = quant_nvfp4_per_channel(xf, group_size).float()
-            rem = xf - hi_f
-            lo_f = quant_nvfp4_per_channel(rem, group_size).float()
+            hi_f = _quant_nvfp4_per_channel_torch(xf, group_size).float()
+            lo_f = _quant_nvfp4_per_channel_torch(xf - hi_f, group_size).float()
     else:
-        hi_f = quant_nvfp4(xf, group_size, valid=valid).float()
-        rem = xf - hi_f
-        lo_f = quant_nvfp4(rem, group_size, valid=valid).float()
+        hi_f = _quant_nvfp4_torch(xf, group_size, valid=valid).float()
+        lo_f = _quant_nvfp4_torch(xf - hi_f, group_size, valid=valid).float()
     return hi_f.to(x.dtype), lo_f.to(x.dtype)
 
 
@@ -185,10 +648,82 @@ def quant_nvfp4_4b8b_split(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Split ``x`` into standard NVFP4 4-bit GPU base ``hi`` + symmetric INT8 8-bit host residual ``lo``."""
     xf = x.float()
-    hi_f = quant_nvfp4(xf, group_size, valid=valid).float()
+    hi_f = quant_nvfp4_fast(xf, group_size, valid=valid).float()
     rem = xf - hi_f
-    lo_f = quant_int8_sym(rem, group_size, valid=valid).float()
+    lo_f = _quant_int8_sym_torch(rem, group_size, valid=valid).float()
     return hi_f.to(x.dtype), lo_f.to(x.dtype)
+
+
+def _nvfp4_2limb_sum_fast(x: torch.Tensor, *, group_size: int = 16, out: torch.Tensor | None = None) -> torch.Tensor:
+    """Compute ``hi + lo`` (2-limb NVFP4) directly into ``out`` with zero intermediate syncs."""
+    if group_size in (16, 32) and _ensure_triton_fp4_verified(x.device):
+        xp, orig_n = _pad_last_contiguous(x, group_size)
+        hi_buf = torch.empty(xp.shape, device=xp.device, dtype=torch.float32)
+        hi_p, rem_p = _launch_triton_nvfp4_raw(
+            xp, group_size=group_size, per_channel=False, out=hi_buf, write_rem=True
+        )
+        assert rem_p is not None
+        direct_out = out if (out is not None and orig_n == xp.shape[-1] and out.is_contiguous()) else None
+        sum_p, _ = _launch_triton_nvfp4_raw(
+            rem_p, group_size=group_size, per_channel=False, out=direct_out, add_base=hi_p
+        )
+        del hi_buf, rem_p
+        res = sum_p[..., :orig_n] if orig_n != xp.shape[-1] else sum_p
+        if out is not None and direct_out is None:
+            out.copy_(res.to(out.dtype))
+            return out
+        return res if direct_out is not None else res.to(x.dtype)
+
+    xf = x.float()
+    hi, lo = quant_nvfp4_2limb_split(xf, group_size=group_size, per_channel=False)
+    res = (hi + lo).to(x.dtype if out is None else out.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def _nvfp4_4b8b_sum_fast(x: torch.Tensor, *, group_size: int = 16, out: torch.Tensor | None = None) -> torch.Tensor:
+    """Compute ``hi (NVFP4) + lo (INT8)`` in one fused Triton pass directly into ``out``."""
+    if group_size in (16, 32) and _ensure_triton_fp4_verified(x.device):
+        xp, orig_n = _pad_last_contiguous(x, group_size)
+        direct_out = out if (out is not None and orig_n == xp.shape[-1] and out.is_contiguous()) else None
+        sum_p = _launch_triton_nvfp4_4b8b_raw(xp, group_size=group_size, out=direct_out)
+        res = sum_p[..., :orig_n] if orig_n != xp.shape[-1] else sum_p
+        if out is not None and direct_out is None:
+            out.copy_(res.to(out.dtype))
+            return out
+        return res if direct_out is not None else res.to(x.dtype)
+
+    xf = x.float()
+    hi, lo = quant_nvfp4_4b8b_split(xf, group_size=group_size)
+    res = (hi + lo).to(x.dtype if out is None else out.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def _mxfp4_2limb_sum_fast(x: torch.Tensor, *, group_size: int = 32, out: torch.Tensor | None = None) -> torch.Tensor:
+    """Compute ``hi (MXFP4) + lo (MXFP4)`` in one fused Triton pass directly into ``out``."""
+    if group_size in (16, 32) and _ensure_triton_fp4_verified(x.device):
+        xp, orig_n = _pad_last_contiguous(x, group_size)
+        direct_out = out if (out is not None and orig_n == xp.shape[-1] and out.is_contiguous()) else None
+        sum_p = _launch_triton_mxfp4_raw(xp, group_size=group_size, two_limb=True, out=direct_out)
+        res = sum_p[..., :orig_n] if orig_n != xp.shape[-1] else sum_p
+        if out is not None and direct_out is None:
+            out.copy_(res.to(out.dtype))
+            return out
+        return res if direct_out is not None else res.to(x.dtype)
+
+    xf = x.float()
+    hi = _quant_mxfp4_torch(xf, group_size=group_size).float()
+    lo = _quant_mxfp4_torch(xf - hi, group_size=group_size).float()
+    res = (hi + lo).to(x.dtype if out is None else out.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 def quantize_gate71_sublayer_pair_inplace(
@@ -227,32 +762,76 @@ def quantize_gate71_sublayer_pair_inplace(
         raise ValueError(f"unsupported Gate 71 sublayer_z_fmt {fmt!r}")
 
     step = max(1, int(chunk_rows))
-    j_idx = torch.arange(n, device=dev)[None, :]
     for r0 in range(0, n, step):
         r1 = min(r0 + step, n)
-        chunk_f = act[r0:r1].float()
-        i_idx = torch.arange(r0, r1, device=dev)[:, None]
-        is_diag = i_idx == j_idx  # [R, N], w = 0
+        r_len = r1 - r0
+        local_r = torch.arange(r_len, device=dev)
+        global_r = torch.arange(r0, r1, device=dev)
         pm_sub = pm_bool[r0:r1]
-        valid_off = ((~is_diag) & pm_sub).unsqueeze(-1)
-        diag_valid = (is_diag & pm_sub).unsqueeze(-1)
-        chunk_off = chunk_f.masked_fill(~valid_off, 0.0)
+        diag_pm = pm_sub[local_r, global_r].unsqueeze(-1)
 
+        # Save O(R*C) diagonal slice, zero diagonal + padded entries in-place on a native-dtype working chunk.
+        work = act[r0:r1].clone()
+        diag_vals = work[local_r, global_r].clone()
+        work[local_r, global_r] = 0.0
+        work.masked_fill_(~pm_sub.unsqueeze(-1), 0.0)
+
+        dst_slice = act[r0:r1]
         if fmt == "de0_t16_nvfp4_4b4b":
-            hi, lo = quant_nvfp4_2limb_split(chunk_off, group_size=16, per_channel=False, valid=valid_off)
-            q_off = hi.float() + lo.float()
+            _nvfp4_2limb_sum_fast(work, group_size=16, out=dst_slice)
         elif fmt == "de0_t16_nvfp4_4b8b":
-            hi, lo = quant_nvfp4_4b8b_split(chunk_off, group_size=16, valid=valid_off)
-            q_off = hi.float() + lo.float()
+            _nvfp4_4b8b_sum_fast(work, group_size=16, out=dst_slice)
         else:  # "de0_t32_mxfp4_4b4b"
-            hi = quant_mxfp4(chunk_off, group_size=32, valid=valid_off).float()
-            lo = quant_mxfp4(chunk_off - hi, group_size=32, valid=valid_off).float()
-            q_off = hi + lo
+            _mxfp4_2limb_sum_fast(work, group_size=32, out=dst_slice)
 
-        out_f = torch.where(diag_valid, chunk_f, torch.where(valid_off, q_off, torch.zeros_like(chunk_f)))
-        act[r0:r1].copy_(out_f.to(act.dtype))
-        del chunk_f, chunk_off, hi, lo, q_off, out_f
+        # Restore exact valid i == j diagonal entries and keep padded diagonal strictly zero.
+        dst_slice[local_r, global_r] = torch.where(diag_pm, diag_vals, torch.zeros_like(diag_vals))
+        del work, diag_vals
     return act
+
+
+def quantize_trimul_operand_nvfp4_diag_excised(
+    op: torch.Tensor,
+    *,
+    width: int | None,
+    axis_k: int,
+    row_offset: int = 0,
+    mask_2d: torch.Tensor | None = None,
+    c_chunk: int = 16,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Fast diagonal-excised 1x16 per-channel NVFP4 quantization along TriMul reduction axis ``axis_k``."""
+    if axis_k not in (1, 2):
+        raise ValueError(f"axis_k must be 1 or 2, got {axis_k}")
+    out = op if inplace else op.clone()
+    view = out if axis_k == 2 else out.transpose(1, 2)  # [C, Outer, K]
+    c_dim, n_outer, n_k = view.shape
+    dev = view.device
+
+    m_diag: torch.Tensor | None = None
+    if width is not None:
+        outer_pos = torch.arange(row_offset, row_offset + n_outer, device=dev)
+        k_pos = torch.arange(n_k, device=dev)
+        m_diag = ((outer_pos[:, None] - k_pos[None, :]).abs() <= int(width)).unsqueeze(0)
+
+    valid_base: torch.Tensor | None = None
+    if mask_2d is not None:
+        m_ok = (mask_2d > 0.5) if axis_k == 2 else (mask_2d.transpose(0, 1) > 0.5)
+        valid_base = m_ok.unsqueeze(0)
+
+    for c0 in range(0, c_dim, c_chunk):
+        c1 = min(c0 + c_chunk, c_dim)
+        sub = view[c0:c1]
+        x_off = sub.masked_fill(m_diag, 0.0) if m_diag is not None else sub.clone()
+        if valid_base is not None:
+            x_off.masked_fill_(~valid_base, 0.0)
+        q_off = quant_nvfp4_per_channel_fast(x_off, group_size=16).to(view.dtype)
+        q_hat = torch.where(m_diag, sub, q_off) if m_diag is not None else q_off
+        if valid_base is not None:
+            q_hat = torch.where(valid_base, q_hat, torch.zeros_like(q_hat))
+        view[c0:c1].copy_(q_hat)
+        del x_off, q_off, q_hat
+    return out
 
 
 def quantize_trimul_operand_mxfp4_diag_excised(
@@ -283,23 +862,19 @@ def quantize_trimul_operand_mxfp4_diag_excised(
     if mask_2d is not None:
         m_ok = (mask_2d > 0.5) if axis_k == 2 else (mask_2d.transpose(0, 1) > 0.5)
         valid_base = m_ok.unsqueeze(0)
-    if m_diag is not None:
-        valid_off = (~m_diag) if valid_base is None else ((~m_diag) & valid_base)
-    else:
-        valid_off = valid_base
 
     for c0 in range(0, c_dim, c_chunk):
         c1 = min(c0 + c_chunk, c_dim)
-        sub_f = view[c0:c1].float()
-        x_off = sub_f.masked_fill(m_diag, 0.0) if m_diag is not None else sub_f
+        sub = view[c0:c1]
+        x_off = sub.masked_fill(m_diag, 0.0) if m_diag is not None else sub.clone()
         if valid_base is not None:
-            x_off = x_off.masked_fill(~valid_base, 0.0)
-        q_off = quant_mxfp4_per_channel(x_off, group_size=32, valid=valid_off).float()
-        q_hat = torch.where(m_diag, sub_f, q_off) if m_diag is not None else q_off
+            x_off.masked_fill_(~valid_base, 0.0)
+        q_off = quant_mxfp4(x_off, group_size=32).to(view.dtype)
+        q_hat = torch.where(m_diag, sub, q_off) if m_diag is not None else q_off
         if valid_base is not None:
             q_hat = torch.where(valid_base, q_hat, torch.zeros_like(q_hat))
-        view[c0:c1].copy_(q_hat.to(view.dtype))
-        del sub_f, x_off, q_off, q_hat
+        view[c0:c1].copy_(q_hat)
+        del x_off, q_off, q_hat
     return out
 
 
@@ -337,24 +912,24 @@ def split_trimul_operand_nvfp4_2limb_diag_excised(
 
     for c0 in range(0, c_dim, c_chunk):
         c1 = min(c0 + c_chunk, c_dim)
-        sub_f = view_hi[c0:c1].float()
-        x_off = sub_f.masked_fill(m_diag, 0.0) if m_diag is not None else sub_f
+        sub = view_hi[c0:c1]
+        x_off = sub.masked_fill(m_diag, 0.0) if m_diag is not None else sub.clone()
         if valid_base is not None:
-            x_off = x_off.masked_fill(~valid_base, 0.0)
+            x_off.masked_fill_(~valid_base, 0.0)
 
         hi_off, lo_off = quant_nvfp4_2limb_split(x_off, group_size=16, per_channel=True)
-        hi_off_f = hi_off.float()
-        lo_off_f = lo_off.float()
+        hi_off = hi_off.to(view_hi.dtype)
+        lo_off = lo_off.to(view_lo.dtype)
         if m_diag is not None:
-            hi_off_f = torch.where(m_diag, sub_f, hi_off_f)
-            lo_off_f = lo_off_f.masked_fill(m_diag, 0.0)
+            hi_off = torch.where(m_diag, sub, hi_off)
+            lo_off = lo_off.masked_fill(m_diag, 0.0)
         if valid_base is not None:
-            hi_off_f = torch.where(valid_base, hi_off_f, torch.zeros_like(hi_off_f))
-            lo_off_f = torch.where(valid_base, lo_off_f, torch.zeros_like(lo_off_f))
+            hi_off = torch.where(valid_base, hi_off, torch.zeros_like(hi_off))
+            lo_off = torch.where(valid_base, lo_off, torch.zeros_like(lo_off))
 
-        view_hi[c0:c1].copy_(hi_off_f.to(view_hi.dtype))
-        view_lo[c0:c1].copy_(lo_off_f.to(view_lo.dtype))
-        del sub_f, x_off, hi_off, lo_off, hi_off_f, lo_off_f
+        view_hi[c0:c1].copy_(hi_off)
+        view_lo[c0:c1].copy_(lo_off)
+        del x_off, hi_off, lo_off
     return hi_eff, lo_buf
 
 
@@ -372,8 +947,8 @@ def diag_excised_trimul_gate71(
     fast_variance: bool,
     residual: bool = True,
 ) -> torch.Tensor:
-    """Drop-in ``TriangleMultiplication`` supporting Gate 70 formats plus ``mxfp4`` and ``nvfp4_2limb_3gemm``."""
-    if fmt in ("int8_1x64", "nvfp4"):
+    """Drop-in ``TriangleMultiplication`` supporting ``int8_1x64``, fast ``nvfp4``, ``mxfp4``, and ``nvfp4_2limb_3gemm``."""
+    if fmt == "int8_1x64":
         return gate70.diag_excised_triangle_multiplication(
             act,
             pair_mask,
@@ -387,7 +962,7 @@ def diag_excised_trimul_gate71(
             fast_variance=fast_variance,
             residual=residual,
         )
-    if fmt not in ("mxfp4", "nvfp4_2limb_3gemm"):
+    if fmt not in ("nvfp4", "mxfp4", "nvfp4_2limb_3gemm"):
         raise ValueError(f"unsupported Gate 71 TriMul format {fmt!r}")
 
     n, _, c = act.shape
@@ -401,7 +976,15 @@ def diag_excised_trimul_gate71(
         p = p.reshape(c, 2, n, n)
         a = p[:, 0].contiguous()
         b = p[:, 1].contiguous()
-        if fmt == "mxfp4":
+        if fmt == "nvfp4":
+            quantize_trimul_operand_nvfp4_diag_excised(
+                a, width=width, axis_k=axis_k, row_offset=0, mask_2d=pair_mask, inplace=True
+            )
+            quantize_trimul_operand_nvfp4_diag_excised(
+                b, width=width, axis_k=axis_k, row_offset=0, mask_2d=pair_mask, inplace=True
+            )
+            out = torch.einsum("cik,cjk->cij" if outgoing else "ckj,cki->cij", a, b)
+        elif fmt == "mxfp4":
             quantize_trimul_operand_mxfp4_diag_excised(
                 a, width=width, axis_k=axis_k, row_offset=0, mask_2d=pair_mask, inplace=True
             )
@@ -440,7 +1023,11 @@ def diag_excised_trimul_gate71(
         del share
 
     b_lo: torch.Tensor | None = None
-    if fmt == "mxfp4":
+    if fmt == "nvfp4":
+        quantize_trimul_operand_nvfp4_diag_excised(
+            b, width=width, axis_k=axis_k, row_offset=0, mask_2d=pair_mask, inplace=True
+        )
+    elif fmt == "mxfp4":
         quantize_trimul_operand_mxfp4_diag_excised(
             b, width=width, axis_k=axis_k, row_offset=0, mask_2d=pair_mask, inplace=True
         )
@@ -460,7 +1047,13 @@ def diag_excised_trimul_gate71(
             rows, dest, mask_rows = act[:, r0 : r0 + rb], out[:, r0 : r0 + rb], mask_t[:, r0 : r0 + rb]
             pm_rows = pair_mask[:, r0 : r0 + rb]
         a = stages.operand_a(rows, mask_rows).view(c, *rows.shape[:2])
-        if fmt == "mxfp4":
+        if fmt == "nvfp4":
+            quantize_trimul_operand_nvfp4_diag_excised(
+                a, width=width, axis_k=axis_k, row_offset=r0, mask_2d=pm_rows, inplace=True
+            )
+            cij = stages.bmm(a, b.transpose(1, 2)) if outgoing else stages.bmm(b.transpose(1, 2), a)
+            del a
+        elif fmt == "mxfp4":
             quantize_trimul_operand_mxfp4_diag_excised(
                 a, width=width, axis_k=axis_k, row_offset=r0, mask_2d=pm_rows, inplace=True
             )
@@ -505,7 +1098,7 @@ def diag_excised_triattn_band_gate71(
     r32_cache: dict[tuple[str, int], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Run quantized bulk + exact diagonal-band ``TriAttn`` for one band ``[B, H, N, D]``."""
-    if fmt in ("fp8s", "int8", "fp8_tile64", "nvfp4"):
+    if fmt in ("fp8s", "int8", "fp8_tile64"):
         return gate70.diag_excised_triattn_band(
             q_ex,
             k_ex,
@@ -520,15 +1113,11 @@ def diag_excised_triattn_band_gate71(
             backend=backend,
             r32_cache=r32_cache,
         )
-    if fmt not in ("mxfp4", "nvfp4_2limb"):
+    if fmt not in ("nvfp4", "mxfp4", "nvfp4_2limb"):
         raise ValueError(f"unsupported Gate 71 TriAttn format {fmt!r}")
 
     band, heads, n, dim = q_ex.shape
     dtype = q_ex.dtype
-    q_src = q_ex.float()
-    k_src = k_ex.float()
-    v_src = v_ex.float()
-
     if r32_qk:
         ckey = (str(q_ex.device), int(dim))
         r32 = r32_cache.get(ckey) if r32_cache is not None else None
@@ -536,22 +1125,24 @@ def diag_excised_triattn_band_gate71(
             r32 = randomized_hadamard(dim, seed=0, device=q_ex.device)
             if r32_cache is not None:
                 r32_cache[ckey] = r32
-        q_src = apply_channel_rotation(q_src, r32, inverse=False)
-        k_src = apply_channel_rotation(k_src, r32, inverse=False)
+        q_src = apply_channel_rotation(q_ex.float(), r32, inverse=False)
+        k_src = apply_channel_rotation(k_ex.float(), r32, inverse=False)
+        v_src = v_ex
+    else:
+        q_src, k_src, v_src = q_ex, k_ex, v_ex
 
-    if fmt == "mxfp4":
+    if fmt == "nvfp4":
+        q_bg = quant_nvfp4_fast(q_src, group_size=16).to(dtype)
+        k_bg = quant_nvfp4_fast(k_src, group_size=16).to(dtype)
+        v_bg = quant_nvfp4_fast(v_src, group_size=16).to(dtype)
+    elif fmt == "mxfp4":
         q_bg = quant_mxfp4(q_src, group_size=32).to(dtype)
         k_bg = quant_mxfp4(k_src, group_size=32).to(dtype)
         v_bg = quant_mxfp4(v_src, group_size=32).to(dtype)
     else:  # "nvfp4_2limb"
-        qh, ql = quant_nvfp4_2limb_split(q_src, group_size=16)
-        kh, kl = quant_nvfp4_2limb_split(k_src, group_size=16)
-        vh, vl = quant_nvfp4_2limb_split(v_src, group_size=16)
-        q_bg = (qh.float() + ql.float()).to(dtype)
-        k_bg = (kh.float() + kl.float()).to(dtype)
-        v_bg = (vh.float() + vl.float()).to(dtype)
-        del qh, ql, kh, kl, vh, vl
-    del q_src, k_src, v_src
+        q_bg = _nvfp4_2limb_sum_fast(q_src, group_size=16).to(dtype)
+        k_bg = _nvfp4_2limb_sum_fast(k_src, group_size=16).to(dtype)
+        v_bg = _nvfp4_2limb_sum_fast(v_src, group_size=16).to(dtype)
 
     if width is None:
         return flash_attention(
@@ -607,8 +1198,8 @@ def diag_excised_triattn_gate71(
     mask_mode: str,
     r32_cache: dict[tuple[str, int], torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Drop-in ``TriangleAttention`` supporting Gate 70 formats plus ``mxfp4`` and ``nvfp4_2limb``."""
-    if fmt in ("fp8s", "int8", "fp8_tile64", "nvfp4"):
+    """Drop-in ``TriangleAttention`` supporting ``fp8s``, ``int8``, ``fp8_tile64``, fast ``nvfp4``, ``mxfp4``, and ``nvfp4_2limb``."""
+    if fmt in ("fp8s", "int8", "fp8_tile64"):
         return gate70.diag_excised_triangle_attention(
             act,
             pair_mask,
@@ -625,7 +1216,7 @@ def diag_excised_triattn_gate71(
             mask_mode=mask_mode,
             r32_cache=r32_cache,
         )
-    if fmt not in ("mxfp4", "nvfp4_2limb"):
+    if fmt not in ("nvfp4", "mxfp4", "nvfp4_2limb"):
         raise ValueError(f"unsupported Gate 71 TriAttn format {fmt!r}")
 
     n = int(act.shape[0])
@@ -1637,8 +2228,8 @@ def _probe_ptxas_sm120a() -> dict[str, Any]:
 
 
 def _load_cublaslt_fp4_extension(build_dir: Path | None = None) -> tuple[Any, dict[str, Any]]:
-    """JIT-compile and load the self-contained cuBLASLt FP4/FP6 extension."""
-    from torch.utils.cpp_extension import library_paths, load_inline
+    """JIT-compile and load the self-contained cuBLASLt FP4/FP6 extension (with direct g++ fallback if ninja absent)."""
+    from torch.utils.cpp_extension import include_paths, library_paths, load_inline
 
     hdr_info = _detect_cuda_header_symbols()
     syms = hdr_info["symbols"]
@@ -1650,31 +2241,94 @@ def _load_cublaslt_fp4_extension(build_dir: Path | None = None) -> tuple[Any, di
         f"-DRF_HAS_VEC32_UE8M0={1 if syms['CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0'] else 0}",
         f"-DRF_HAS_CUDA_R_6F_E2M3={1 if syms['CUDA_R_6F_E2M3'] else 0}",
     ]
-    extra_ldflags = ["-lcublasLt"]
+    lib_dirs: list[str] = []
     for lp in _torch_cuda_paths(library_paths):
-        if Path(lp).is_dir():
-            extra_ldflags.append(f"-L{lp}")
+        if Path(lp).is_dir() and lp not in lib_dirs:
+            lib_dirs.append(lp)
     cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
     if cuda_home and (Path(cuda_home) / "lib64").is_dir():
-        extra_ldflags.append(f"-L{Path(cuda_home) / 'lib64'}")
+        c_lib = str(Path(cuda_home) / "lib64")
+        if c_lib not in lib_dirs:
+            lib_dirs.append(c_lib)
+    extra_ldflags = ["-lcublasLt", *[f"-L{lp}" for lp in lib_dirs]]
 
     if build_dir is not None:
         build_dir.mkdir(parents=True, exist_ok=True)
-        bdir_str = str(build_dir)
+        bdir_path = build_dir
     else:
-        bdir_str = tempfile.mkdtemp(prefix="gate71_cublaslt_ext_")
+        bdir_path = Path(tempfile.mkdtemp(prefix="gate71_cublaslt_ext_"))
 
-    ext = load_inline(
-        name="resfold_gate71_cublaslt_fp4",
-        cpp_sources=[CUBLASLT_FP4_CPP_SRC],
-        functions=None,
-        extra_cflags=extra_cflags,
-        extra_ldflags=extra_ldflags,
-        build_directory=bdir_str,
-        with_cuda=True,
-        verbose=False,
-    )
-    return ext, {"build_directory": bdir_str, "header_scan": hdr_info, "capabilities": dict(ext.probe_capabilities())}
+    mod_name = "resfold_gate71_cublaslt_fp4"
+    build_method = "torch_load_inline"
+    if shutil.which("ninja"):
+        ext = load_inline(
+            name=mod_name,
+            cpp_sources=[CUBLASLT_FP4_CPP_SRC],
+            functions=None,
+            extra_cflags=extra_cflags,
+            extra_ldflags=extra_ldflags,
+            build_directory=str(bdir_path),
+            with_cuda=True,
+            verbose=False,
+        )
+    else:
+        build_method = "direct_cxx"
+        compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+        if not compiler:
+            raise RuntimeError("Neither ninja nor a C++ compiler (g++/clang++/c++) was found")
+        ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+        cpp_path = bdir_path / f"{mod_name}.cpp"
+        so_path = bdir_path / f"{mod_name}{ext_suffix}"
+        cpp_path.write_text(
+            f"#include <torch/extension.h>\n#define TORCH_EXTENSION_NAME {mod_name}\n" + CUBLASLT_FP4_CPP_SRC,
+            encoding="utf-8",
+        )
+        inc_dirs: list[str] = []
+        py_inc = sysconfig.get_path("include")
+        if py_inc and Path(py_inc).is_dir():
+            inc_dirs.append(py_inc)
+        for p in _torch_cuda_paths(include_paths):
+            if Path(p).is_dir() and p not in inc_dirs:
+                inc_dirs.append(p)
+        for p in hdr_info["include_dirs"]:
+            if Path(p).is_dir() and p not in inc_dirs:
+                inc_dirs.append(p)
+        abi_flag = 1 if bool(getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", True)) else 0
+        cmd = [
+            compiler,
+            "-shared",
+            "-fPIC",
+            *extra_cflags,
+            f"-D_GLIBCXX_USE_CXX11_ABI={abi_flag}",
+            *[f"-I{d}" for d in inc_dirs],
+            str(cpp_path),
+            "-o",
+            str(so_path),
+            *[f"-L{lp}" for lp in lib_dirs],
+            *[f"-Wl,-rpath,{lp}" for lp in lib_dirs],
+            "-lc10",
+            "-lc10_cuda",
+            "-ltorch",
+            "-ltorch_cpu",
+            "-ltorch_cuda",
+            "-ltorch_python",
+            "-lcublasLt",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
+        if proc.returncode != 0:
+            raise RuntimeError(f"direct g++ build failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:800]}")
+        spec = importlib.util.spec_from_file_location(mod_name, str(so_path))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"could not load compiled extension from {so_path}")
+        ext = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ext)
+
+    return ext, {
+        "build_directory": str(bdir_path),
+        "build_method": build_method,
+        "header_scan": hdr_info,
+        "capabilities": dict(ext.probe_capabilities()),
+    }
 
 
 def _allocate_cublaslt_operands(
@@ -1801,8 +2455,13 @@ def _verify_cublaslt_mode(
     }
 
 
-def _probe_pytorch_native_fp4(device: torch.device) -> tuple[dict[str, Any], Callable[[int, int, int], tuple[Callable[[], Any], list[torch.Tensor]]] | None]:
-    """Probe PyTorch native ``float4_e2m1fn_x2`` + ``torch._scaled_mm`` with mandatory ``256^3`` exact verification."""
+def _probe_pytorch_native_fp4(
+    device: torch.device,
+) -> tuple[
+    dict[str, Any],
+    dict[str, Callable[[int, int, int], tuple[Callable[[], Any], list[torch.Tensor]]]],
+]:
+    """Probe PyTorch native ``float4_e2m1fn_x2`` + ``torch._scaled_mm`` for NVFP4 (UE4M3) & MXFP4 (UE8M0)."""
     info: dict[str, Any] = {
         "has_float4_e2m1fn_x2": hasattr(torch, "float4_e2m1fn_x2"),
         "has_float8_e4m3fn": hasattr(torch, "float8_e4m3fn"),
@@ -1811,52 +2470,82 @@ def _probe_pytorch_native_fp4(device: torch.device) -> tuple[dict[str, Any], Cal
         "numeric_verified": False,
         "max_abs_err": None,
         "status": "unsupported",
+        "modes": {},
     }
-    if not (info["has_float4_e2m1fn_x2"] and info["has_float8_e4m3fn"] and info["has_scaled_mm"]):
-        return info, None
+    factories: dict[str, Callable[[int, int, int], tuple[Callable[[], Any], list[torch.Tensor]]]] = {}
+    if not (info["has_float4_e2m1fn_x2"] and info["has_scaled_mm"]):
+        return info, factories
 
-    try:
-        m = n = k = 256
-        fp4_dt = torch.float4_e2m1fn_x2
-        a_u8 = torch.full((m, k // 2), 0x22, device=device, dtype=torch.uint8).view(fp4_dt)
-        b_u8 = torch.full((n, k // 2), 0x22, device=device, dtype=torch.uint8).view(fp4_dt)
-        sa = torch.full(
-            (_round_up(m, 128), _round_up(k // 16, 4)), 0x38, device=device, dtype=torch.uint8
-        ).view(torch.float8_e4m3fn)
-        sb = torch.full(
-            (_round_up(n, 128), _round_up(k // 16, 4)), 0x38, device=device, dtype=torch.uint8
-        ).view(torch.float8_e4m3fn)
-        out = torch._scaled_mm(a_u8, b_u8.t(), scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)
-        torch.cuda.synchronize(device)
-        max_abs_err = float((out.float() - float(k)).abs().max().item())
-        verified = bool(math.isfinite(max_abs_err) and max_abs_err == 0.0)
-        info["numeric_verified"] = verified
-        info["max_abs_err"] = max_abs_err
-        info["status"] = "verified" if verified else "numeric_mismatch"
-        if not verified:
-            return info, None
+    fp4_dt = torch.float4_e2m1fn_x2
+    mode_specs: list[tuple[str, str, int, int]] = []
+    if info["has_float8_e4m3fn"]:
+        mode_specs.append(("torch_scaled_mm_nvfp4", "float8_e4m3fn", 16, 0x38))
+    if info["has_float8_e8m0fnu"]:
+        mode_specs.append(("torch_scaled_mm_mxfp4", "float8_e8m0fnu", 32, 0x7F))
 
-        def _make_runner(mm: int, nn: int, kk: int) -> tuple[Callable[[], Any], list[torch.Tensor]]:
-            aa = torch.randint(0, 256, (mm, kk // 2), device=device, dtype=torch.uint8).view(fp4_dt)
-            bb = torch.randint(0, 256, (nn, kk // 2), device=device, dtype=torch.uint8).view(fp4_dt).t()
-            saa = torch.full(
-                (_round_up(mm, 128), _round_up(kk // 16, 4)), 0x38, device=device, dtype=torch.uint8
-            ).view(torch.float8_e4m3fn)
-            sbb = torch.full(
-                (_round_up(nn, 128), _round_up(kk // 16, 4)), 0x38, device=device, dtype=torch.uint8
-            ).view(torch.float8_e4m3fn)
-            return (
-                lambda _a=aa, _b=bb, _sa=saa, _sb=sbb: torch._scaled_mm(
-                    _a, _b, scale_a=_sa, scale_b=_sb, out_dtype=torch.bfloat16
-                ),
-                [aa, bb, saa, sbb],
-            )
+    for vname, scale_attr, block_size, unit_byte in mode_specs:
+        mode_rec: dict[str, Any] = {
+            "scale_dtype": scale_attr,
+            "block_size": block_size,
+            "numeric_verified": False,
+            "max_abs_err": None,
+            "status": "unsupported",
+        }
+        try:
+            scale_dt = getattr(torch, scale_attr)
+            m = n = k = 256
+            a_u8 = torch.full((m, k // 2), 0x22, device=device, dtype=torch.uint8).view(fp4_dt)
+            b_u8 = torch.full((n, k // 2), 0x22, device=device, dtype=torch.uint8).view(fp4_dt)
+            sa = torch.full(
+                (_round_up(m, 128), _round_up(k // block_size, 4)), unit_byte, device=device, dtype=torch.uint8
+            ).view(scale_dt)
+            sb = torch.full(
+                (_round_up(n, 128), _round_up(k // block_size, 4)), unit_byte, device=device, dtype=torch.uint8
+            ).view(scale_dt)
+            out = torch._scaled_mm(a_u8, b_u8.t(), scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)
+            torch.cuda.synchronize(device)
+            max_abs_err = float((out.float() - float(k)).abs().max().item())
+            verified = bool(math.isfinite(max_abs_err) and max_abs_err == 0.0)
+            mode_rec["numeric_verified"] = verified
+            mode_rec["max_abs_err"] = max_abs_err
+            mode_rec["status"] = "verified" if verified else "numeric_mismatch"
+            if verified:
 
-        return info, _make_runner
-    except Exception as exc:
-        info["status"] = "error"
-        info["error"] = f"{type(exc).__name__}: {exc}"
-        return info, None
+                def _make_runner(
+                    mm: int,
+                    nn: int,
+                    kk: int,
+                    _sdt=scale_dt,
+                    _bs: int = block_size,
+                    _ub: int = unit_byte,
+                ) -> tuple[Callable[[], Any], list[torch.Tensor]]:
+                    aa = torch.randint(0, 256, (mm, kk // 2), device=device, dtype=torch.uint8).view(fp4_dt)
+                    bb = torch.randint(0, 256, (nn, kk // 2), device=device, dtype=torch.uint8).view(fp4_dt).t()
+                    saa = torch.full(
+                        (_round_up(mm, 128), _round_up(kk // _bs, 4)), _ub, device=device, dtype=torch.uint8
+                    ).view(_sdt)
+                    sbb = torch.full(
+                        (_round_up(nn, 128), _round_up(kk // _bs, 4)), _ub, device=device, dtype=torch.uint8
+                    ).view(_sdt)
+                    return (
+                        lambda _a=aa, _b=bb, _sa=saa, _sb=sbb: torch._scaled_mm(
+                            _a, _b, scale_a=_sa, scale_b=_sb, out_dtype=torch.bfloat16
+                        ),
+                        [aa, bb, saa, sbb],
+                    )
+
+                factories[vname] = _make_runner
+        except Exception as exc:
+            mode_rec["status"] = "error"
+            mode_rec["error"] = f"{type(exc).__name__}: {exc}"
+        info["modes"][vname] = mode_rec
+
+    nv_rec = info["modes"].get("torch_scaled_mm_nvfp4")
+    if nv_rec is not None:
+        info["numeric_verified"] = nv_rec["numeric_verified"]
+        info["max_abs_err"] = nv_rec["max_abs_err"]
+        info["status"] = nv_rec["status"]
+    return info, factories
 
 
 def run_sm120_fp4_rate_probe(
@@ -1887,8 +2576,8 @@ def run_sm120_fp4_rate_probe(
     pci_bus = _active_pci_bus_id(device)
     baseline_tel = _query_gpu_telemetry(pci_bus)
 
-    # 1. Probe PyTorch native FP4.
-    torch_fp4_info, torch_fp4_factory = _probe_pytorch_native_fp4(device)
+    # 1. Probe PyTorch native FP4 (NVFP4 + MXFP4).
+    torch_fp4_info, torch_fp4_factories = _probe_pytorch_native_fp4(device)
 
     # 2. Build & verify self-contained cuBLASLt C++ extension for NVFP4 / MXFP4 / MXFP6.
     workspace = torch.empty(32 * 1024 * 1024, device=device, dtype=torch.uint8)
@@ -1957,19 +2646,19 @@ def run_sm120_fp4_rate_probe(
             except Exception as exc:
                 errors["cublas_int8"] = f"{type(exc).__name__}: {exc}"
 
-        if torch_fp4_factory is not None:
+        for vname, factory in torch_fp4_factories.items():
             try:
-                fn_tfp4, ts_tfp4 = torch_fp4_factory(m, n, k)
+                fn_tfp4, ts_tfp4 = factory(m, n, k)
                 _ = fn_tfp4()
                 torch.cuda.synchronize(device)
                 keep_tensors.extend(ts_tfp4)
-                variants["torch_scaled_mm_nvfp4"] = fn_tfp4
-                variant_meta["torch_scaled_mm_nvfp4"] = {
+                variants[vname] = fn_tfp4
+                variant_meta[vname] = {
                     "numeric_verified": True,
-                    "max_abs_err": torch_fp4_info["max_abs_err"],
+                    "max_abs_err": torch_fp4_info["modes"][vname]["max_abs_err"],
                 }
             except Exception as exc:
-                errors["torch_scaled_mm_nvfp4"] = f"{type(exc).__name__}: {exc}"
+                errors[vname] = f"{type(exc).__name__}: {exc}"
 
         if ext is not None:
             for mode, out_dt in verified_modes.items():

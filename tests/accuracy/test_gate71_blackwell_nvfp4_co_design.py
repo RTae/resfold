@@ -528,3 +528,134 @@ def test_rate_probe_helpers_dry_cli_worker_roundtrip_and_job_script_syntax(tmp_p
     assert job_sh.is_file()
     proc = subprocess.run(["bash", "-n", str(job_sh)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
+
+
+def test_fast_sync_free_quantizers_bit_identical_to_gate60_and_gate70_references() -> None:
+    """Fast sync-free NVFP4, per-channel NVFP4, 2-limb, 4b+8b, sublayer Z, and TriMul match references bit-for-bit."""
+    from benchmarks.accuracy import gate60_trunk_mantissa_compaction_probe as g60
+    from benchmarks.accuracy import gate60b_hadamard_trimul_and_exact_triattn_probe as g60b
+
+    torch.manual_seed(101)
+    # Cover exact E2M1 tie-break boundaries, tail lengths (non-multiple of 16/32), zeros, spikes, and masks.
+    edges = torch.tensor(
+        [0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0, 6.0],
+        dtype=torch.float32,
+    )
+    assert torch.equal(g71._round_e2m1_torch(edges), g60.round_e2m1(edges))
+
+    x = torch.randn(4, 9, 53, dtype=torch.float32)
+    x[0, 0, :16] = edges
+    x[1] = 0.0
+    x[2, 3, 7] = 90.0
+    valid = torch.ones_like(x, dtype=torch.bool)
+    valid[..., 41:] = False
+    x_poll = x.clone()
+    x_poll[..., 41:] = 1.0e5
+
+    # 1. Global NVFP4 (with and without mask, and all-zero tensor)
+    assert torch.equal(g71.quant_nvfp4_fast(x, 16), g60.quant_nvfp4(x, 16))
+    assert torch.equal(g71.quant_nvfp4_fast(x_poll, 16, valid=valid), g60.quant_nvfp4(x_poll, 16, valid=valid))
+    assert torch.equal(g71.quant_nvfp4_fast(torch.zeros_like(x), 16), torch.zeros_like(x))
+
+    # 2. Per-channel NVFP4
+    assert torch.equal(g71.quant_nvfp4_per_channel_fast(x, 16), g60b.quant_nvfp4_per_channel(x, 16))
+
+    # 3. Symmetric INT8
+    assert torch.equal(g71._quant_int8_sym_torch(x_poll, 16, valid=valid), g60.quant_int8_sym(x_poll, 16, valid=valid))
+
+    # 4. Fast TriMul DiagExcised NVFP4 matches Gate 70 reference identically in both orientations
+    c, n = 8, 37
+    op = torch.randn(c, n, n, dtype=torch.bfloat16)
+    pm = torch.ones(n, n, dtype=torch.bool)
+    pm[31:, :] = False
+    pm[:, 31:] = False
+    for axis_k in (1, 2):
+        got = g71.quantize_trimul_operand_nvfp4_diag_excised(op, width=1, axis_k=axis_k, mask_2d=pm, c_chunk=4)
+        ref = g70.quantize_trimul_operand_diag_excised(op, fmt="nvfp4", width=1, axis_k=axis_k, mask_2d=pm, c_chunk=4)
+        assert torch.equal(got, ref), f"axis_k={axis_k} mismatch"
+
+    # 5. Fast TriAttn NVFP4 band matches Gate 70 reference identically
+    q = torch.randn(4, 4, 24, 32, dtype=torch.bfloat16)
+    k = torch.randn(4, 4, 24, 32, dtype=torch.bfloat16)
+    v = torch.randn(4, 4, 24, 32, dtype=torch.bfloat16)
+    bias = torch.randn(4, 24, 24, dtype=torch.bfloat16)
+    km = torch.ones(4, 24, dtype=torch.bool)
+    km[:, -2:] = False
+    got_ta = g71.diag_excised_triattn_band_gate71(
+        q, k, v, bias, km, row_start=4, fmt="nvfp4", width=4, backend="torch"
+    )
+    ref_ta = g70.diag_excised_triattn_band(
+        q, k, v, bias, km, row_start=4, fmt="nvfp4", r32_qk=False, width=4, mask_mode="where", backend="torch"
+    )
+    assert torch.equal(got_ta, ref_ta)
+
+    # 6. Sublayer Z fast sum helpers match explicit 2-limb split sums
+    z = torch.randn(20, 20, 128, dtype=torch.bfloat16)
+    z_idx = torch.arange(20)
+    z[z_idx, z_idx] *= 50.0
+    pm2 = torch.ones(20, 20, dtype=torch.bool)
+    pm2[17:, :] = False
+    pm2[:, 17:] = False
+    for fmt in ("de0_t16_nvfp4_4b4b", "de0_t16_nvfp4_4b8b", "de0_t32_mxfp4_4b4b"):
+        z_got = g71.quantize_gate71_sublayer_pair_inplace(z.clone(), pm2, fmt=fmt, chunk_rows=8)
+        # Explicit reference on first chunk [0:8]
+        sub = z[:8].float().clone()
+        ii = torch.arange(8)[:, None]
+        jj = torch.arange(20)[None, :]
+        valid_off = ((ii != jj) & pm2[:8]).unsqueeze(-1)
+        diag_v = ((ii == jj) & pm2[:8]).unsqueeze(-1)
+        sub_off = sub.masked_fill(~valid_off, 0.0)
+        if fmt == "de0_t16_nvfp4_4b4b":
+            h_r = g60.quant_nvfp4(sub_off, 16, valid=valid_off).float()
+            l_r = g60.quant_nvfp4(sub_off - h_r, 16, valid=valid_off).float()
+        elif fmt == "de0_t16_nvfp4_4b8b":
+            h_r = g60.quant_nvfp4(sub_off, 16, valid=valid_off).float()
+            l_r = g60.quant_int8_sym(sub_off - h_r, 16, valid=valid_off).float()
+        else:
+            h_r = g71._quant_mxfp4_torch(sub_off, 32, valid=valid_off).float()
+            l_r = g71._quant_mxfp4_torch(sub_off - h_r, 32, valid=valid_off).float()
+        exp_sub = torch.where(diag_v, sub, torch.where(valid_off, h_r + l_r, 0.0)).to(torch.bfloat16)
+        assert torch.equal(z_got[:8], exp_sub), f"sublayer Z mismatch for {fmt}"
+
+
+def test_direct_cxx_fallback_invoked_when_ninja_absent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """When ninja is absent, _load_cublaslt_fp4_extension compiles via direct g++ and loads the shared library."""
+    captured_cmds: list[list[str]] = []
+
+    orig_which = g71.shutil.which
+
+    def _fake_which(name: str):
+        if name == "ninja":
+            return None
+        if name in ("g++", "clang++", "c++"):
+            return "/usr/bin/g++"
+        return orig_which(name)
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(list(cmd))
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_bytes(b"fake-so")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    class _FakeLoader:
+        def exec_module(self, mod):
+            mod.probe_capabilities = lambda: {"cublaslt_version": 120900, "has_cuda_r_4f_e2m1": True}
+
+    monkeypatch.setattr(g71.shutil, "which", _fake_which)
+    monkeypatch.setattr(g71.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        g71.importlib.util,
+        "spec_from_file_location",
+        lambda name, _path: SimpleNamespace(name=name, loader=_FakeLoader()),
+    )
+    monkeypatch.setattr(g71.importlib.util, "module_from_spec", lambda _spec: SimpleNamespace())
+
+    ext, meta = g71._load_cublaslt_fp4_extension(build_dir=tmp_path)
+    assert meta["build_method"] == "direct_cxx"
+    assert meta["capabilities"]["has_cuda_r_4f_e2m1"] is True
+    assert hasattr(ext, "probe_capabilities")
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "-shared" in cmd and "-fPIC" in cmd and "-lcublasLt" in cmd and "-ltorch_python" in cmd
+    assert any(tok.startswith("-D_GLIBCXX_USE_CXX11_ABI=") for tok in cmd)
+    assert (tmp_path / "resfold_gate71_cublaslt_fp4.cpp").is_file()
