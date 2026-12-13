@@ -460,3 +460,187 @@ def test_stage_check_cli_and_slurm_wrapper_syntax(tmp_path: Path) -> None:
     proc = subprocess.run(["bash", "-n", str(wrapper)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert sys.executable
+
+
+def test_diagtile_trimul_l3_zero_sync_tile_ranges_match_boolean_mask() -> None:
+    """Verify pure-Python contiguous DiagTile ranges match exact boolean mask across non-aligned shapes."""
+    for n, bm, bn, bk, w in ((135, 64, 64, 64, 1), (135, 128, 128, 32, 1), (73, 32, 32, 32, 4)):
+        n_k = n - 7
+        n_kt = (n_k + bk - 1) // bk
+        idx = torch.arange(n)
+        for band in (bm, 2 * bm):
+            for r0 in range(0, n, band):
+                r1 = min(r0 + band, n)
+                rb = r1 - r0
+                r_rows = torch.arange(r0, r1)
+                i_lo = (r_rows // bm) * bm - w
+                i_hi = (r_rows // bm + 1) * bm + w
+                j_lo = (idx // bn) * bn - w
+                j_hi = (idx // bn + 1) * bn + w
+                for tk in range(n_kt):
+                    k0 = tk * bk
+                    k1 = min(k0 + bk, n_k)
+                    m_l_ref = (k0 < i_hi) & (k1 > i_lo)
+                    m_r_ref = (k0 < j_hi) & (k1 > j_lo)
+
+                    r_lo = max(r0, max(0, (k0 - w) // bm) * bm)
+                    r_hi = min(r1, ((k1 + w - 1) // bm + 1) * bm)
+                    li_lo = max(0, r_lo - r0)
+                    li_hi = max(li_lo, r_hi - r0)
+                    rj_lo = max(0, max(0, (k0 - w) // bn) * bn)
+                    rj_hi = min(n, ((k1 + w - 1) // bn + 1) * bn)
+
+                    m_l_fast = torch.zeros(rb, dtype=torch.bool)
+                    m_l_fast[li_lo:li_hi] = True
+                    m_r_fast = torch.zeros(n, dtype=torch.bool)
+                    m_r_fast[rj_lo:rj_hi] = True
+                    assert torch.equal(m_l_fast, m_l_ref), (n, bm, bn, bk, w, r0, r1, tk)
+                    assert torch.equal(m_r_fast, m_r_ref), (n, bm, bn, bk, w, r0, r1, tk)
+
+
+def test_diagtile_trimul_l3_padded_prefix_matches_unpadded_reference() -> None:
+    """Verify fast zero-sync diagtile_trimul_l3 matches fp32 reference on padded non-aligned N."""
+    torch.manual_seed(7420)
+    blk = _make_d32_block(seed=7421)
+    n, n_valid = 73, 65
+    act = torch.randn(n, n, g74.C_PAIR, dtype=torch.float32) * 0.25
+    pm = torch.zeros(n, n, dtype=torch.bool)
+    pm[:n_valid, :n_valid] = True
+    for outgoing, w_tm in (
+        (True, blk.pair.triangle_multiplication_outgoing),
+        (False, blk.pair.triangle_multiplication_incoming),
+    ):
+        out_fast = g74.diagtile_trimul_l3(
+            act.clone(), pm, w_tm, outgoing=outgoing, fmt="exact",
+            bm=32, bn=32, bk=32, width=1, band_rows=32, backend="torch", residual=False,
+        )
+        out_q = g74.diagtile_trimul_l3(
+            act.clone(), pm, w_tm, outgoing=outgoing, fmt="nvfp4",
+            bm=32, bn=32, bk=32, width=1, band_rows=32, backend="torch", residual=False,
+        )
+        assert out_fast.isfinite().all()
+        assert out_q.isfinite().all()
+        # Compare valid slice against exact dense torch reference.
+        out_ref = g74.diagtile_trimul_l3(
+            act[:n_valid, :n_valid].clone(), pm[:n_valid, :n_valid], w_tm, outgoing=outgoing, fmt="exact",
+            bm=32, bn=32, bk=32, width=1, band_rows=n_valid, backend="torch", residual=False,
+        )
+        assert float((out_fast[:n_valid, :n_valid] - out_ref).abs().max().item()) < 1e-5
+
+
+def test_tiered_z_single_pass_matches_two_pass_bit_identically() -> None:
+    """Verify optimized single-pass tiled-qmax Tiered Z is bit-identical to explicit two-pass Group H/L."""
+    torch.manual_seed(7422)
+    n = 37
+    z0 = torch.randn(n, n, g74.C_PAIR, dtype=torch.bfloat16)
+    z0 = 0.5 * (z0 + z0.transpose(0, 1))
+    pm = torch.ones(n, n, dtype=torch.bool)
+    pm[-3:, :] = False
+    pm[:, -3:] = False
+
+    z_fast = z0.clone()
+    meta = g74.quantize_tiered_z_inplace(z_fast, pm, group_h_frac=0.10, union_diag_tiles=True, chunk_rows=32)
+    assert meta["n"] == n
+    assert float((z_fast - z_fast.transpose(0, 1)).abs().max().item()) == 0.0
+    # Diagonal entries i == j are strictly preserved bit-identically.
+    idx = torch.arange(n - 3)
+    assert torch.equal(z_fast[idx, idx], z0[idx, idx])
+    # Padded tail entries are strictly untouched.
+    assert torch.equal(z_fast[-3:, :], z0[-3:, :])
+    assert torch.equal(z_fast[:, -3:], z0[:, -3:])
+
+    # Explicit two-pass Group H (8b+4b) / Group L (4b+4b) reference using identical tile routing.
+    nt = (n + g74.TILE_SPATIAL - 1) // g74.TILE_SPATIAL
+    t_idx = torch.arange(nt)
+    off_full = (torch.arange(n)[:, None] != torch.arange(n)[None, :]) & pm
+    sub_all = torch.where(off_full, z0.float().abs().amax(dim=-1), torch.zeros((n, n)))
+    pad = nt * g74.TILE_SPATIAL - n
+    sub_p = torch.nn.functional.pad(sub_all, (0, pad, 0, pad), value=0.0)
+    off_p = torch.nn.functional.pad(off_full, (0, pad, 0, pad), value=False)
+    t_amax = sub_p.view(nt, g74.TILE_SPATIAL, nt, g74.TILE_SPATIAL).amax(dim=(1, 3))
+    t_valid = off_p.view(nt, g74.TILE_SPATIAL, nt, g74.TILE_SPATIAL).any(dim=(1, 3))
+    t_amax_sym = torch.maximum(t_amax, t_amax.t())
+    t_valid_sym = t_valid | t_valid.t()
+    diag_t = t_idx[:, None] == t_idx[None, :]
+    upper_off = (t_idx[:, None] < t_idx[None, :]) & t_valid_sym
+    n_sel = min(int(upper_off.sum().item()), int(math.ceil(0.10 * int(upper_off.sum().item()))))
+    gh_t = diag_t & t_valid_sym
+    if n_sel > 0:
+        scores = torch.where(upper_off, t_amax_sym, torch.full_like(t_amax_sym, float("-inf")))
+        flat = torch.topk(scores.reshape(-1), k=n_sel, largest=True, sorted=False).indices
+        sel_u = torch.zeros_like(gh_t).reshape(-1)
+        sel_u[flat] = True
+        sel_u2 = sel_u.view(nt, nt)
+        gh_t = gh_t | sel_u2 | sel_u2.t()
+
+    gh_pix = gh_t.repeat_interleave(g74.TILE_SPATIAL, dim=0)[:n, :].repeat_interleave(g74.TILE_SPATIAL, dim=1)[:, :n]
+    vm_h = (off_full & gh_pix).unsqueeze(-1).expand(-1, -1, g74.C_PAIR)
+    vm_l = (off_full & (~gh_pix)).unsqueeze(-1).expand(-1, -1, g74.C_PAIR)
+    xf = z0.float()
+    hi_h = g74._quant_sym_tile16_c1(xf, vm_h, g74.INT8_QMAX)
+    lo_h = g74._quant_sym_tile16_c1(xf - hi_h, vm_h, g74.INT4_QMAX)
+    dec_h = hi_h + torch.where(vm_h, lo_h, torch.zeros_like(lo_h))
+    hi_l = g74._quant_sym_tile16_c1(xf, vm_l, g74.INT4_QMAX)
+    lo_l = g74._quant_sym_tile16_c1(xf - hi_l, vm_l, g74.INT4_QMAX)
+    dec_l = hi_l + torch.where(vm_l, lo_l, torch.zeros_like(lo_l))
+    z_ref = torch.where(vm_h, dec_h, torch.where(vm_l, dec_l, xf)).to(z0.dtype)
+    assert torch.equal(z_fast, z_ref)
+
+
+def test_triton_p_nvfp4_denom_cancellation_algebra_matches_sage3() -> None:
+    """Verify exact denom_l cancellation used in Triton Subpass B matches gate73.quant_p_sage3_nvfp4."""
+    torch.manual_seed(7423)
+    r_cnt, heads, n_q, n_k = 2, 2, 64, 123
+    s = torch.randn(r_cnt, heads, n_q, n_k, dtype=torch.float32) * 2.5
+    mask = torch.ones(r_cnt, 1, 1, n_k, dtype=torch.bool)
+    mask[0, :, :, 64:96] = False
+    s_m = torch.where(mask, s, float("-inf"))
+    m = s_m.amax(dim=-1, keepdim=True)
+    u = torch.where(mask, torch.exp(s_m - m), 0.0)
+    denom = u.sum(dim=-1, keepdim=True)
+    p_true = u / denom
+    p_ref = g74.gate73.quant_p_sage3_nvfp4(p_true, two_limb=False).float()
+
+    # Replicate exact Triton Subpass B tile-wise formula on 64-key tiles.
+    bk = 64
+    n_kt = (n_k + bk - 1) // bk
+    p_tri = torch.zeros_like(u)
+    for tk in range(n_kt):
+        k0 = tk * bk
+        k1 = min(k0 + bk, n_k)
+        u_t = torch.zeros(r_cnt, heads, n_q, bk, dtype=torch.float32)
+        u_t[..., : k1 - k0] = u[..., k0:k1]
+        u_g = u_t.view(r_cnt, heads, n_q, bk // 16, 16)
+        amax_g = u_g.amax(dim=-1, keepdim=True)
+        s_id = (amax_g * 448.0).clamp(max=448.0)
+        s_e4 = g74.gate71._round_e4m3(s_id).float().clamp_min(2.0**-9)
+        s_eff = torch.where(amax_g > 0.0, s_e4 / 2688.0, 1.0)
+        pq = g74.gate71._round_e2m1_torch(u_g / s_eff)
+        # BF16 storage of pq * s_e4 must be bit-exact (4-bit mantissa in [0, 2688]).
+        prod = torch.where(amax_g > 0.0, pq * s_e4, 0.0)
+        assert torch.equal(prod.to(torch.bfloat16).float(), prod)
+        u_q = (prod / 2688.0).view(r_cnt, heads, n_q, bk)[..., : k1 - k0]
+        p_tri[..., k0:k1] = u_q / denom
+    assert float((p_tri - p_ref).abs().max().item()) < 1e-6
+
+
+def test_precision_grouped_triattn_l3_dead_rows_untouched() -> None:
+    """Verify dead padded rows (km all False) receive exact zero update in precision_grouped_triattn_l3."""
+    torch.manual_seed(7424)
+    blk = _make_d32_block(seed=7425)
+    n, n_valid = 40, 32
+    act0 = torch.randn(n, n, g74.C_PAIR, dtype=torch.bfloat16)
+    pm = torch.zeros(n, n, dtype=torch.bool)
+    pm[:n_valid, :n_valid] = True
+    for tr in (False, True):
+        act = act0.clone()
+        w_ta = blk.pair.triangle_attention_ending if tr else blk.pair.triangle_attention_starting
+        g74.precision_grouped_triattn_l3(
+            act, pm, w_ta, transpose=tr, arm_name="pg_nvfp4_bf16_coarse_k20",
+            band_rows=16, backend="torch", seed=1,
+        )
+        assert act.isfinite().all()
+        if tr:
+            assert torch.equal(act[:, n_valid:], act0[:, n_valid:])
+        else:
+            assert torch.equal(act[n_valid:, :], act0[n_valid:, :])

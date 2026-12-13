@@ -306,7 +306,7 @@ def _select_topk_tiles(
     n_valid_kt: torch.Tensor,
     top_k_frac: float,
 ) -> torch.Tensor:
-    """Select top-``ceil(top_k_frac * n_valid_kt)`` tiles per ``(r, h, tq)`` strictly from ``rem_valid``."""
+    """Select top-``max(1, round(top_k_frac * n_valid_kt))`` tiles per ``(r, h, tq)`` strictly from ``rem_valid``."""
     r_cnt, heads, n_qt, n_kt = scores.shape
     selected = torch.zeros((r_cnt, heads, n_qt, n_kt), device=scores.device, dtype=torch.bool)
     if top_k_frac <= 0.0:
@@ -551,6 +551,397 @@ def precision_grouped_triattn_lse(
         "desk_blended_mma_rate_sm120": round(desk_mma, 4),
     }
     return out, stats
+
+
+_G74_TRITON_CACHE: dict[str, Any] = {}
+
+
+def _get_gate74_triton_triattn_kernels() -> tuple[Any, Any, Any]:
+    """Lazily compile fused Triton kernels for L3 Precision-Grouped TriAttn (zero N x N HBM)."""
+    if "kernels" in _G74_TRITON_CACHE:
+        return _G74_TRITON_CACHE["kernels"]
+    try:
+        import triton
+        import triton.language as tl
+    except ImportError as exc:
+        raise RuntimeError(
+            "Gate 74 Triton L3 TriAttn requires Triton on CUDA; pass --backend torch to use PyTorch reference"
+        ) from exc
+
+    @triton.jit(do_not_specialize=["n_rows", "n_q", "n_k", "n_kt"])
+    def _pg_coarse_tile_scores_kernel(
+        Q_l, K_l, B, CJ, KM, OUT,
+        sq_r, sq_h, sq_n, sq_d,
+        sk_r, sk_h, sk_n, sk_d,
+        sb_h, sb_q, sb_k,
+        sc_r, sc_h, sc_n,
+        sm_r, sm_n,
+        so_r, so_h, so_q, so_k,
+        n_rows, H, n_q, n_k, n_kt, scale,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_CJ: tl.constexpr,
+    ):
+        pid_q = tl.program_id(0).to(tl.int64)
+        pid_rh = tl.program_id(1).to(tl.int64)
+        r = pid_rh // H
+        h = pid_rh % H
+        if r >= n_rows:
+            return
+        offs_q = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q).to(tl.int64)
+        offs_d = tl.arange(0, BLOCK_D).to(tl.int64)
+        q_valid = offs_q < n_q
+
+        ql = tl.load(
+            Q_l + r * sq_r + h * sq_h + offs_q[:, None] * sq_n + offs_d[None, :] * sq_d,
+            mask=q_valid[:, None],
+            other=0.0,
+        )
+        if HAS_CJ:
+            cj = tl.load(CJ + r * sc_r + h * sc_h + offs_q * sc_n, mask=q_valid, other=0.0).to(tl.float32)
+
+        for tk in range(0, n_kt):
+            offs_k = tk * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+            k_valid = offs_k < n_k
+            km_k = tl.load(KM + r * sm_r + offs_k * sm_n, mask=k_valid, other=0) != 0
+            kl = tl.load(
+                K_l + r * sk_r + h * sk_h + offs_k[:, None] * sk_n + offs_d[None, :] * sk_d,
+                mask=k_valid[:, None],
+                other=0.0,
+            )
+            s = tl.dot(ql, tl.trans(kl)) * scale
+            if HAS_CJ:
+                s = s + cj[:, None]
+            b_tile = tl.load(
+                B + h * sb_h + offs_q[:, None] * sb_q + offs_k[None, :] * sb_k,
+                mask=q_valid[:, None] & k_valid[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            s = s + b_tile
+            s = tl.where(q_valid[:, None] & km_k[None, :], s, float("-inf"))
+            t_max = tl.max(tl.max(s, axis=1), axis=0)
+            tl.store(OUT + r * so_r + h * so_h + pid_q * so_q + tk * so_k, t_max)
+
+    @triton.jit(do_not_specialize=["n_rows", "n_q", "n_k", "n_kt"])
+    def _pg_triattn_flash_lse_kernel(
+        Q_h, K_h, V_h, Q_l, K_l, V_l, B, CJ, MUV, KM, GH, OUT,
+        sqh_r, sqh_h, sqh_n, sqh_d,
+        skh_r, skh_h, skh_n, skh_d,
+        svh_r, svh_h, svh_n, svh_d,
+        sql_r, sql_h, sql_n, sql_d,
+        skl_r, skl_h, skl_n, skl_d,
+        svl_r, svl_h, svl_n, svl_d,
+        sb_h, sb_q, sb_k,
+        sc_r, sc_h, sc_n,
+        su_r, su_h, su_d,
+        sm_r, sm_n,
+        sg_r, sg_h, sg_q, sg_k,
+        so_r, so_h, so_n, so_d,
+        n_rows, H, n_q, n_k, n_kt, scale,
+        BLOCK_Q: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        M_P_GROUPS: tl.constexpr,
+        HAS_CJ: tl.constexpr,
+        HAS_MUV: tl.constexpr,
+        P_NVFP4: tl.constexpr,
+    ):
+        pid_q = tl.program_id(0).to(tl.int64)
+        pid_rh = tl.program_id(1).to(tl.int64)
+        r = pid_rh // H
+        h = pid_rh % H
+        if r >= n_rows:
+            return
+        offs_q = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q).to(tl.int64)
+        offs_d = tl.arange(0, BLOCK_D).to(tl.int64)
+        q_valid = offs_q < n_q
+
+        qh = tl.load(
+            Q_h + r * sqh_r + h * sqh_h + offs_q[:, None] * sqh_n + offs_d[None, :] * sqh_d,
+            mask=q_valid[:, None],
+            other=0.0,
+        )
+        ql = tl.load(
+            Q_l + r * sql_r + h * sql_h + offs_q[:, None] * sql_n + offs_d[None, :] * sql_d,
+            mask=q_valid[:, None],
+            other=0.0,
+        )
+        log2_e = 1.4426950408889634
+        ln2_c = 0.6931471805599453
+        qk_scale2 = scale * log2_e
+
+        m_h = tl.full([BLOCK_Q], float("-inf"), tl.float32)
+        l_h = tl.zeros([BLOCK_Q], tl.float32)
+        o_h = tl.zeros([BLOCK_Q, BLOCK_D], tl.float32)
+
+        m_l = tl.full([BLOCK_Q], float("-inf"), tl.float32)
+        l_l = tl.zeros([BLOCK_Q], tl.float32)
+        o_l = tl.zeros([BLOCK_Q, BLOCK_D], tl.float32)
+
+        gh_base = r * sg_r + h * sg_h + pid_q * sg_q
+        # Subpass A: finish Group H completely; for Group L find exact global m_l (or finish directly if not P_NVFP4).
+        for tk in range(0, n_kt):
+            is_h = tl.load(GH + gh_base + tk * sg_k) != 0
+            offs_k = tk * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+            k_valid = offs_k < n_k
+            km_k = tl.load(KM + r * sm_r + offs_k * sm_n, mask=k_valid, other=0) != 0
+            b_tile = (
+                tl.load(
+                    B + h * sb_h + offs_q[:, None] * sb_q + offs_k[None, :] * sb_k,
+                    mask=q_valid[:, None] & k_valid[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                * log2_e
+            )
+            if is_h:
+                kh = tl.load(
+                    K_h + r * skh_r + h * skh_h + offs_k[:, None] * skh_n + offs_d[None, :] * skh_d,
+                    mask=k_valid[:, None],
+                    other=0.0,
+                )
+                s = tl.dot(qh, tl.trans(kh)) * qk_scale2 + b_tile
+                s = tl.where(km_k[None, :], s, float("-inf"))
+                m_new = tl.maximum(m_h, tl.max(s, axis=1))
+                m_safe = tl.where(m_new > -1.0e30, m_new, 0.0)
+                alpha = tl.where(m_h > -1.0e30, tl.exp2(m_h - m_safe), 0.0)
+                p = tl.where(km_k[None, :] & (m_new[:, None] > -1.0e30), tl.exp2(s - m_safe[:, None]), 0.0)
+                l_h = l_h * alpha + tl.sum(p, axis=1)
+                vh = tl.load(
+                    V_h + r * svh_r + h * svh_h + offs_k[:, None] * svh_n + offs_d[None, :] * svh_d,
+                    mask=k_valid[:, None],
+                    other=0.0,
+                )
+                o_h = o_h * alpha[:, None] + tl.dot(p.to(tl.bfloat16), vh)
+                m_h = m_new
+            else:
+                kl = tl.load(
+                    K_l + r * skl_r + h * skl_h + offs_k[:, None] * skl_n + offs_d[None, :] * skl_d,
+                    mask=k_valid[:, None],
+                    other=0.0,
+                )
+                s = tl.dot(ql, tl.trans(kl)) * qk_scale2 + b_tile
+                s = tl.where(km_k[None, :], s, float("-inf"))
+                if P_NVFP4:
+                    m_l = tl.maximum(m_l, tl.max(s, axis=1))
+                else:
+                    m_new = tl.maximum(m_l, tl.max(s, axis=1))
+                    m_safe = tl.where(m_new > -1.0e30, m_new, 0.0)
+                    alpha = tl.where(m_l > -1.0e30, tl.exp2(m_l - m_safe), 0.0)
+                    p = tl.where(km_k[None, :] & (m_new[:, None] > -1.0e30), tl.exp2(s - m_safe[:, None]), 0.0)
+                    l_l = l_l * alpha + tl.sum(p, axis=1)
+                    vl = tl.load(
+                        V_l + r * svl_r + h * svl_h + offs_k[:, None] * svl_n + offs_d[None, :] * svl_d,
+                        mask=k_valid[:, None],
+                        other=0.0,
+                    )
+                    o_l = o_l * alpha[:, None] + tl.dot(p.to(tl.bfloat16), vl)
+                    m_l = m_new
+
+        # Subpass B (P_NVFP4 only): exact full-row Sage3 1x16 NVFP4 P quantization using global m_l.
+        if P_NVFP4:
+            m_l_ok = m_l > -1.0e30
+            m_l_safe = tl.where(m_l_ok, m_l, 0.0)
+            for tk in range(0, n_kt):
+                if tl.load(GH + gh_base + tk * sg_k) == 0:
+                    offs_k = tk * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+                    k_valid = offs_k < n_k
+                    km_k = tl.load(KM + r * sm_r + offs_k * sm_n, mask=k_valid, other=0) != 0
+                    b_tile = (
+                        tl.load(
+                            B + h * sb_h + offs_q[:, None] * sb_q + offs_k[None, :] * sb_k,
+                            mask=q_valid[:, None] & k_valid[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        * log2_e
+                    )
+                    kl = tl.load(
+                        K_l + r * skl_r + h * skl_h + offs_k[:, None] * skl_n + offs_d[None, :] * skl_d,
+                        mask=k_valid[:, None],
+                        other=0.0,
+                    )
+                    s = tl.dot(ql, tl.trans(kl)) * qk_scale2 + b_tile
+                    s_shift = tl.where(km_k[None, :] & m_l_ok[:, None], s - m_l_safe[:, None], float("-inf"))
+                    u = tl.where(km_k[None, :] & m_l_ok[:, None], tl.exp2(s_shift), 0.0)
+                    l_l = l_l + tl.sum(u, axis=1)
+
+                    # Exact 1x16 NVFP4 quantization of u in [0, 1] (denom_l cancels in g_scale).
+                    u_2d = tl.reshape(u, (M_P_GROUPS, 16))
+                    amax_g = tl.max(u_2d, axis=1)
+                    s_id = tl.minimum(amax_g * 448.0, 448.0)
+                    s_e4 = tl.maximum(s_id.to(tl.float8e4nv).to(tl.float32), 0.001953125)
+                    s_eff = tl.where(amax_g > 0.0, s_e4 * (1.0 / 2688.0), 1.0)
+                    pn = tl.div_rn(u_2d, s_eff[:, None])
+                    pq = tl.full([M_P_GROUPS, 16], 6.0, tl.float32)
+                    pq = tl.where(pn <= 5.0, 4.0, pq)
+                    pq = tl.where(pn < 3.5, 3.0, pq)
+                    pq = tl.where(pn <= 2.5, 2.0, pq)
+                    pq = tl.where(pn < 1.75, 1.5, pq)
+                    pq = tl.where(pn <= 1.25, 1.0, pq)
+                    pq = tl.where(pn < 0.75, 0.5, pq)
+                    pq = tl.where(pn <= 0.25, 0.0, pq)
+                    # Store exact 4-bit-mantissa product pq * s_e4 in BF16; divide by 2688 * l_l in epilogue.
+                    uq_2d = tl.where((amax_g > 0.0)[:, None], pq * s_e4[:, None], 0.0)
+                    uq = tl.reshape(uq_2d, (BLOCK_Q, BLOCK_K)).to(tl.bfloat16)
+                    vl = tl.load(
+                        V_l + r * svl_r + h * svl_h + offs_k[:, None] * svl_n + offs_d[None, :] * svl_d,
+                        mask=k_valid[:, None],
+                        other=0.0,
+                    )
+                    o_l = o_l + tl.dot(uq, vl)
+
+        has_h = (l_h > 0.0) & (m_h > -1.0e30)
+        has_l = (l_l > 0.0) & (m_l > -1.0e30)
+        lse_h = tl.where(has_h, m_h * ln2_c + tl.log(tl.maximum(l_h, 1.0e-30)), -1.0e38)
+        lse_l = tl.where(has_l, m_l * ln2_c + tl.log(tl.maximum(l_l, 1.0e-30)), -1.0e38)
+        if HAS_CJ:
+            cj = tl.load(CJ + r * sc_r + h * sc_h + offs_q * sc_n, mask=q_valid, other=0.0).to(tl.float32)
+            lse_l = tl.where(has_l, lse_l + cj, -1.0e38)
+
+        m_both = tl.maximum(lse_h, lse_l)
+        w_h = tl.where(has_h, tl.exp(lse_h - m_both), 0.0)
+        w_l = tl.where(has_l, tl.exp(lse_l - m_both), 0.0)
+        denom = w_h + w_l
+
+        o_h_norm = tl.where(has_h[:, None], o_h / tl.maximum(l_h[:, None], 1.0e-30), 0.0)
+        l_div = l_l * 2688.0 if P_NVFP4 else l_l
+        o_l_norm = tl.where(has_l[:, None], o_l / tl.maximum(l_div[:, None], 1.0e-30), 0.0)
+        if HAS_MUV:
+            muv = tl.load(MUV + r * su_r + h * su_h + offs_d * su_d).to(tl.float32)
+            o_l_norm = tl.where(has_l[:, None], o_l_norm + muv[None, :], 0.0)
+
+        out = tl.where(
+            (denom > 0.0)[:, None],
+            (w_h[:, None] * o_h_norm + w_l[:, None] * o_l_norm) / tl.maximum(denom[:, None], 1.0e-30),
+            0.0,
+        )
+        tl.store(
+            OUT + r * so_r + h * so_h + offs_q[:, None] * so_n + offs_d[None, :] * so_d,
+            out,
+            mask=q_valid[:, None],
+        )
+
+    _G74_TRITON_CACHE["kernels"] = (triton, _pg_coarse_tile_scores_kernel, _pg_triattn_flash_lse_kernel)
+    return _G74_TRITON_CACHE["kernels"]
+
+
+@torch.no_grad()
+def precision_grouped_triattn_lse_triton(
+    b_ex: torch.Tensor,
+    row_pos: torch.Tensor,
+    key_mask_sub: torch.Tensor,
+    *,
+    q_h: torch.Tensor,
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    q_l: torch.Tensor,
+    k_l: torch.Tensor,
+    v_l: torch.Tensor,
+    bq: int = 64,
+    bk: int = 64,
+    width: int = 4,
+    strict_tile_eq: bool = False,
+    group_l_mode: str = "nvfp4_1limb",
+    selector: str = "none",
+    top_k_frac: float = 0.0,
+    smoothk_c_j: torch.Tensor | None = None,
+    smoothv_mu_v: torch.Tensor | None = None,
+    n_k_eff: int | None = None,
+) -> torch.Tensor:
+    """Fused Triton Flash implementation of Precision-Grouped ``TriAttn`` (zero N x N HBM allocation)."""
+    _, score_kernel, flash_kernel = _get_gate74_triton_triattn_kernels()
+    r_cnt, heads, n_q, dim = q_h.shape
+    dev = q_h.device
+    km_sub = key_mask_sub.bool()
+    n_k = int(n_k_eff) if n_k_eff is not None else int(n_q)
+    n_qt = math.ceil(n_q / bq)
+    n_kt = math.ceil(n_k / bk)
+    scale = float(dim**-0.5)
+
+    diag_tiles_full = build_triattn_diagtile_mask(n_q, row_pos, bq=bq, bk=bk, width=width, strict_tile_eq=strict_tile_eq)
+    diag_tiles = diag_tiles_full[:, :, :n_kt]
+    km_eff = km_sub[:, :n_k]
+    valid_kt = _valid_ktiles(km_eff, n_k, bk)
+    diag_valid = diag_tiles & valid_kt[:, None, :]
+    rem_valid = (~diag_tiles) & valid_kt[:, None, :]
+    n_valid_kt = valid_kt.sum(dim=-1)
+
+    qh_b = q_h.to(torch.bfloat16).contiguous()
+    kh_b = k_h[:, :, :n_k, :].to(torch.bfloat16).contiguous()
+    vh_b = v_h[:, :, :n_k, :].to(torch.bfloat16).contiguous()
+    ql_b = q_l.to(torch.bfloat16).contiguous()
+    kl_b = k_l[:, :, :n_k, :].to(torch.bfloat16).contiguous()
+    vl_b = v_l[:, :, :n_k, :].to(torch.bfloat16).contiguous()
+    b_b = b_ex[:, :, :n_k] if b_ex.dtype == torch.bfloat16 else b_ex[:, :, :n_k].to(torch.bfloat16)
+    km_u8 = km_eff.to(torch.uint8).contiguous()
+
+    has_cj = smoothk_c_j is not None
+    cj_t = (
+        smoothk_c_j.squeeze(-1).float().contiguous()
+        if smoothk_c_j is not None
+        else torch.empty((1, 1, 1), device=dev, dtype=torch.float32)
+    )
+    has_muv = smoothv_mu_v is not None
+    muv_t = (
+        smoothv_mu_v.squeeze(-2).float().contiguous()
+        if smoothv_mu_v is not None
+        else torch.empty((1, 1, 1), device=dev, dtype=torch.float32)
+    )
+
+    if selector != "none" and top_k_frac > 0.0:
+        if selector == "coarse_qk_plus_b":
+            scores = torch.empty((r_cnt, heads, n_qt, n_kt), device=dev, dtype=torch.float32)
+            score_kernel[(n_qt, r_cnt * heads)](
+                ql_b, kl_b, b_b, cj_t, km_u8, scores,
+                ql_b.stride(0), ql_b.stride(1), ql_b.stride(2), ql_b.stride(3),
+                kl_b.stride(0), kl_b.stride(1), kl_b.stride(2), kl_b.stride(3),
+                b_b.stride(0), b_b.stride(1), b_b.stride(2),
+                cj_t.stride(0), cj_t.stride(1), cj_t.stride(2),
+                km_u8.stride(0), km_u8.stride(1),
+                scores.stride(0), scores.stride(1), scores.stride(2), scores.stride(3),
+                r_cnt, heads, n_q, n_k, n_kt, scale,
+                BLOCK_Q=bq, BLOCK_K=bk, BLOCK_D=dim, HAS_CJ=has_cj,
+                num_warps=4, num_stages=2,
+            )
+        elif selector == "bias_max":
+            b_f = b_ex[:, :, :n_k].float()
+            scores = torch.empty((r_cnt, heads, n_qt, n_kt), device=dev, dtype=torch.float32)
+            for r0 in range(0, r_cnt, 16):
+                r1 = min(r0 + 16, r_cnt)
+                km_r = km_eff[r0:r1, None, None, :]
+                b_r = torch.where(km_r, b_f[None, :, :, :].expand(r1 - r0, -1, -1, -1), float("-inf"))
+                b_p = _pad_last2_neg_inf(b_r, n_qt, bq, n_kt, bk)
+                scores[r0:r1] = b_p.view(r1 - r0, heads, n_qt, bq, n_kt, bk).amax(dim=(3, 5))
+        else:
+            raise ValueError(f"unsupported Triton L3 selector {selector!r}")
+        sel_tiles = _select_topk_tiles(scores, rem_valid, n_valid_kt, top_k_frac)
+        del scores
+    else:
+        sel_tiles = torch.zeros((r_cnt, heads, n_qt, n_kt), device=dev, dtype=torch.bool)
+
+    gh_u8 = (diag_valid[:, None, :, :] | sel_tiles).to(torch.uint8).contiguous()
+    out = torch.empty((r_cnt, heads, n_q, dim), device=dev, dtype=torch.float32)
+    p_nvfp4 = group_l_mode == "nvfp4_1limb"
+    flash_kernel[(n_qt, r_cnt * heads)](
+        qh_b, kh_b, vh_b, ql_b, kl_b, vl_b, b_b, cj_t, muv_t, km_u8, gh_u8, out,
+        qh_b.stride(0), qh_b.stride(1), qh_b.stride(2), qh_b.stride(3),
+        kh_b.stride(0), kh_b.stride(1), kh_b.stride(2), kh_b.stride(3),
+        vh_b.stride(0), vh_b.stride(1), vh_b.stride(2), vh_b.stride(3),
+        ql_b.stride(0), ql_b.stride(1), ql_b.stride(2), ql_b.stride(3),
+        kl_b.stride(0), kl_b.stride(1), kl_b.stride(2), kl_b.stride(3),
+        vl_b.stride(0), vl_b.stride(1), vl_b.stride(2), vl_b.stride(3),
+        b_b.stride(0), b_b.stride(1), b_b.stride(2),
+        cj_t.stride(0), cj_t.stride(1), cj_t.stride(2),
+        muv_t.stride(0), muv_t.stride(1), muv_t.stride(2),
+        km_u8.stride(0), km_u8.stride(1),
+        gh_u8.stride(0), gh_u8.stride(1), gh_u8.stride(2), gh_u8.stride(3),
+        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+        r_cnt, heads, n_q, n_k, n_kt, scale,
+        BLOCK_Q=bq, BLOCK_K=bk, BLOCK_D=dim, M_P_GROUPS=bq * (bk // 16),
+        HAS_CJ=has_cj, HAS_MUV=has_muv, P_NVFP4=p_nvfp4,
+        num_warps=4, num_stages=2,
+    )
+    return out
 
 
 @torch.no_grad()
@@ -1594,7 +1985,9 @@ def compute_gate74_tiered_z_bytes_per_pair(
     }
 
 
-def _quant_sym_tile16_c1(xf: torch.Tensor, vm: torch.Tensor, qmax: float) -> torch.Tensor:
+def _quant_sym_tile16_c1(
+    xf: torch.Tensor, vm: torch.Tensor, qmax: float | torch.Tensor
+) -> torch.Tensor:
     """Symmetric per-channel ``16x16x1`` quantization with FP16 scales on padded ``[R, N, C]`` tensor."""
     r_cnt, n_cols, c_dim = xf.shape
     n_tr = math.ceil(r_cnt / TILE_SPATIAL)
@@ -1607,8 +2000,14 @@ def _quant_sym_tile16_c1(xf: torch.Tensor, vm: torch.Tensor, qmax: float) -> tor
         clean = F.pad(clean, (0, 0, 0, pad_c, 0, pad_r))
     t = clean.view(n_tr, TILE_SPATIAL, n_tc, TILE_SPATIAL, c_dim)
     amax = t.abs().amax(dim=(1, 3), keepdim=True)  # [n_tr, 1, n_tc, 1, C]
-    s = (amax / float(qmax)).clamp_min(SCALE_FLOOR).to(torch.float16).float()
-    q = torch.round(t / s).clamp(-float(qmax), float(qmax))
+    if isinstance(qmax, torch.Tensor):
+        qm = qmax.to(device=xf.device, dtype=torch.float32)
+        s = (amax / qm).clamp_min(SCALE_FLOOR).to(torch.float16).float()
+        q = torch.round(t / s).clamp(-qm, qm)
+    else:
+        qf = float(qmax)
+        s = (amax / qf).clamp_min(SCALE_FLOOR).to(torch.float16).float()
+        q = torch.round(t / s).clamp(-qf, qf)
     dec = (q * s).reshape(n_tr * TILE_SPATIAL, n_tc * TILE_SPATIAL, c_dim)[:r_cnt, :n_cols, :]
     return torch.where(vm, dec, xf)
 
@@ -1676,34 +2075,23 @@ def quantize_tiered_z_inplace(
         sel_u2 = sel_upper.view(nt, nt)
         group_h_tiles = group_h_tiles | sel_u2 | sel_u2.t()
 
-    # Pass 2: quantize Group H (INT8 + INT4 = 12b) and Group L (INT4 + INT4 = 8b) in aligned row chunks.
+    # Pass 2: single-pass per-tile qmax (Group H = INT8, Group L = INT4) for hi, then INT4 lo everywhere.
     for r0 in range(0, n, chunk):
         r1 = min(r0 + chunk, n)
         tr0 = r0 // TILE_SPATIAL
         n_tr = math.ceil((r1 - r0) / TILE_SPATIAL)
         row_idx = torch.arange(r0, r1, device=dev)
         off_m = (row_idx[:, None] != col_idx[None, :]) & pm_bool[r0:r1]  # [rc, N]
-        gh_chunk = (
-            group_h_tiles[tr0 : tr0 + n_tr]
-            .repeat_interleave(TILE_SPATIAL, dim=0)[: r1 - r0, :]
-            .repeat_interleave(TILE_SPATIAL, dim=1)[:, :n]
-        )
-        vm_h = (off_m & gh_chunk).unsqueeze(-1).expand(-1, -1, c_dim)
-        vm_l = (off_m & (~gh_chunk)).unsqueeze(-1).expand(-1, -1, c_dim)
+        vm = off_m.unsqueeze(-1).expand(-1, -1, c_dim)
+        gh_tiles_sub = group_h_tiles[tr0 : tr0 + n_tr]  # [n_tr, nt]
+        qmax_hi = torch.where(gh_tiles_sub, INT8_QMAX, INT4_QMAX)[:, None, :, None, None]
 
         xf = act[r0:r1].float()
-        # Group H: 8-bit hi + 4-bit lo
-        hi_h = _quant_sym_tile16_c1(xf, vm_h, INT8_QMAX)
-        lo_h = _quant_sym_tile16_c1(xf - hi_h, vm_h, INT4_QMAX)
-        dec_h = hi_h + torch.where(vm_h, lo_h, torch.zeros_like(lo_h))
-        # Group L: 4-bit hi + 4-bit lo
-        hi_l = _quant_sym_tile16_c1(xf, vm_l, INT4_QMAX)
-        lo_l = _quant_sym_tile16_c1(xf - hi_l, vm_l, INT4_QMAX)
-        dec_l = hi_l + torch.where(vm_l, lo_l, torch.zeros_like(lo_l))
-
-        out_f = torch.where(vm_h, dec_h, torch.where(vm_l, dec_l, xf))
+        hi = _quant_sym_tile16_c1(xf, vm, qmax_hi)
+        lo = _quant_sym_tile16_c1(xf - hi, vm, INT4_QMAX)
+        out_f = torch.where(vm, hi + torch.where(vm, lo, torch.zeros_like(lo)), xf)
         act[r0:r1].copy_(out_f.to(act.dtype))
-        del xf, hi_h, lo_h, dec_h, hi_l, lo_l, dec_l, out_f
+        del xf, hi, lo, out_f
 
     n_valid_tot = max(int(t_valid_sym.sum().item()), 1)
     return {
@@ -1760,47 +2148,58 @@ def diagtile_trimul_l3(
         b_q_k: torch.Tensor,
         r0: int,
         r1: int,
+        n_k: int,
     ) -> torch.Tensor:
-        """Compute exact ``DiagTile`` ``[C, rb, N]`` = ``a_k @ b_k^T`` for rows ``[r0, r1)``."""
-        out_f = torch.bmm(a_q_k.float(), b_q_k.float().transpose(1, 2))
+        """Zero-sync contiguous-slice ``DiagTile`` ``[C, rb, N]`` = ``a_k @ b_k^T`` using native Tensor Core dtype."""
+        # Use native act.dtype (BF16 Tensor Cores on GPU, FP32 on FP32 CPU tests) and restrict K to active prefix n_k.
+        a_q_eff = a_q_k[:, :, :n_k]
+        b_q_eff = b_q_k[:, :, :n_k]
+        out = torch.bmm(a_q_eff, b_q_eff.transpose(1, 2))
         if fmt == "exact":
-            return out_f.to(act.dtype)
+            return out
         rb = r1 - r0
-        n_kt = math.ceil(n / bk)
-        r_rows = torch.arange(r0, r1, device=dev)
-        ti_r = r_rows // bm
-        i_lo = (ti_r * bm - int(width)).clamp_min(0)
-        i_hi = ((ti_r + 1) * bm + int(width)).clamp_max(n)
-        tj_j = idx // bn
-        j_lo = (tj_j * bn - int(width)).clamp_min(0)
-        j_hi = ((tj_j + 1) * bn + int(width)).clamp_max(n)
-
+        w_int = int(width)
+        n_kt = math.ceil(n_k / bk)
         for tk in range(n_kt):
             k0 = tk * bk
-            k1 = min(k0 + bk, n)
-            m_l = (k0 < i_hi) & (k1 > i_lo)
-            m_r = (k0 < j_hi) & (k1 > j_lo)
-            cnt_l = int(m_l.sum().item())
-            cnt_r = int(m_r.sum().item())
-            if cnt_l == 0 and cnt_r == 0:
+            k1 = min(k0 + bk, n_k)
+            r_lo = max(r0, max(0, (k0 - w_int) // bm) * bm)
+            r_hi = min(r1, ((k1 + w_int - 1) // bm + 1) * bm)
+            li_lo = max(0, r_lo - r0)
+            li_hi = max(li_lo, r_hi - r0)
+
+            rj_lo = max(0, max(0, (k0 - w_int) // bn) * bn)
+            rj_hi = min(n, ((k1 + w_int - 1) // bn + 1) * bn)
+            has_l = li_hi > li_lo
+            has_r = rj_hi > rj_lo
+            if not has_l and not has_r:
                 continue
-            if cnt_l == rb:
-                ex_s = torch.bmm(a_exact_k[:, :, k0:k1].float(), b_exact_k[:, :, k0:k1].float().transpose(1, 2))
-                q_s = torch.bmm(a_q_k[:, :, k0:k1].float(), b_q_k[:, :, k0:k1].float().transpose(1, 2))
-                out_f.add_(ex_s - q_s)
+
+            if li_lo == 0 and li_hi == rb:
+                ex_s = torch.bmm(a_exact_k[:, :, k0:k1], b_exact_k[:, :, k0:k1].transpose(1, 2))
+                q_s = torch.bmm(a_q_k[:, :, k0:k1], b_q_k[:, :, k0:k1].transpose(1, 2))
+                out.add_(ex_s - q_s)
             else:
-                if cnt_l > 0:
-                    li = m_l.nonzero(as_tuple=False).squeeze(-1)
-                    ex_s = torch.bmm(a_exact_k[:, li, k0:k1].float(), b_exact_k[:, :, k0:k1].float().transpose(1, 2))
-                    q_s = torch.bmm(a_q_k[:, li, k0:k1].float(), b_q_k[:, :, k0:k1].float().transpose(1, 2))
-                    out_f[:, li, :] += ex_s - q_s
-                if cnt_r > 0:
-                    nli = (~m_l).nonzero(as_tuple=False).squeeze(-1)
-                    rj = m_r.nonzero(as_tuple=False).squeeze(-1)
-                    ex_s = torch.bmm(a_exact_k[:, nli, k0:k1].float(), b_exact_k[:, rj, k0:k1].float().transpose(1, 2))
-                    q_s = torch.bmm(a_q_k[:, nli, k0:k1].float(), b_q_k[:, rj, k0:k1].float().transpose(1, 2))
-                    out_f[:, nli[:, None], rj[None, :]] += ex_s - q_s
-        return out_f.to(act.dtype)
+                if has_l:
+                    ex_s = torch.bmm(a_exact_k[:, li_lo:li_hi, k0:k1], b_exact_k[:, :, k0:k1].transpose(1, 2))
+                    q_s = torch.bmm(a_q_k[:, li_lo:li_hi, k0:k1], b_q_k[:, :, k0:k1].transpose(1, 2))
+                    out[:, li_lo:li_hi, :].add_(ex_s - q_s)
+                if has_r:
+                    b_ex_r = b_exact_k[:, rj_lo:rj_hi, k0:k1].transpose(1, 2)
+                    b_q_r = b_q_k[:, rj_lo:rj_hi, k0:k1].transpose(1, 2)
+                    if li_lo > 0:
+                        ex_s = torch.bmm(a_exact_k[:, :li_lo, k0:k1], b_ex_r)
+                        q_s = torch.bmm(a_q_k[:, :li_lo, k0:k1], b_q_r)
+                        out[:, :li_lo, rj_lo:rj_hi].add_(ex_s - q_s)
+                    if li_hi < rb:
+                        ex_s = torch.bmm(a_exact_k[:, li_hi:, k0:k1], b_ex_r)
+                        q_s = torch.bmm(a_q_k[:, li_hi:, k0:k1], b_q_r)
+                        out[:, li_hi:, rj_lo:rj_hi].add_(ex_s - q_s)
+        return out
+
+    # Trailing k >= n_k_eff have pair_mask == 0 so a_k[:, :, k] == b_k[:, :, k] == 0 identically.
+    k_any = valid_2d.any(dim=0)
+    n_k_eff = int(torch.nonzero(k_any, as_tuple=False)[-1].item()) + 1 if bool(k_any.any().item()) else n
 
     if backend == "torch":
         x = layer_norm(act, w.ln_scale, w.ln_offset, fast_variance=fast_variance)
@@ -1826,7 +2225,7 @@ def diagtile_trimul_l3(
                     c1 = min(c0 + 32, c)
                     q_hi, _ = _quant_trimul_operand_offdiag(a_sub[c0:c1], off_a, fmt)
                     a_sub_q[c0:c1] = q_hi.to(act.dtype)
-            cij_k[:, r0:r1, :] = _diagtile_band_contract(a_sub, a_sub_q, b_k, b_q, r0, r1)
+            cij_k[:, r0:r1, :] = _diagtile_band_contract(a_sub, a_sub_q, b_k, b_q, r0, r1, n_k_eff)
         cij = cij_k if outgoing else cij_k.transpose(1, 2).contiguous()
         out = layer_norm(cij.movedim(0, -1), w.center_scale, w.center_offset, fast_variance=fast_variance)
         upd = linear(out, w.w_output) * torch.sigmoid(linear(x, w.w_gating))
@@ -1862,7 +2261,7 @@ def diagtile_trimul_l3(
                 c1 = min(c0 + 32, c)
                 q_hi, _ = _quant_trimul_operand_offdiag(a_k[c0:c1], off_a, fmt)
                 a_q[c0:c1] = q_hi.to(act.dtype)
-        cij_k = _diagtile_band_contract(a_k, a_q, b_k, b_q, r0, r1)
+        cij_k = _diagtile_band_contract(a_k, a_q, b_k, b_q, r0, r1, n_k_eff)
         cij = cij_k if outgoing else cij_k.transpose(1, 2).contiguous()
         stages._epilogue(cij, rows, dest, residual)
         del a, a_k, a_q, cij_k, cij
@@ -1927,10 +2326,26 @@ def precision_grouped_triattn_l3(
     w_out = w.output.to(act.dtype).contiguous()
 
     col_idx = torch.arange(n, device=dev)
+    k_any = km_bool.any(dim=0)
+    n_k_eff = int(torch.nonzero(k_any, as_tuple=False)[-1].item()) + 1 if bool(k_any.any().item()) else n
+    r_any = km_bool.any(dim=1)
+    n_r_eff = int(torch.nonzero(r_any, as_tuple=False)[-1].item()) + 1 if bool(r_any.any().item()) else 0
+
+    use_triton_flash = (
+        dev.type == "cuda"
+        and eff_backend != "torch"
+        and dim in (16, 32, 64)
+        and sp.bq in (32, 64, 128)
+        and sp.bk in (32, 64)
+        and sp.selector in ("none", "coarse_qk_plus_b", "bias_max")
+    )
     rc_step = 16 if n <= 2600 else (4 if n <= 4200 else 2)
     step = max(1, int(band_rows))
-    for r0 in range(0, n, step):
-        r1 = min(r0 + step, n)
+    for r0 in range(0, n_r_eff, step):
+        r1 = min(r0 + step, n_r_eff)
+        km_sub = km_bool[r0:r1]
+        if not bool(km_sub.any().item()):
+            continue
         row_pos = torch.arange(r0, r1, device=dev, dtype=torch.long)
         rows = act.transpose(0, 1)[r0:r1].contiguous() if transpose else act[r0:r1]
         x_ln = layer_norm(rows, w.norm_scale, w.norm_offset, fast_variance=fast_variance)
@@ -1939,7 +2354,6 @@ def precision_grouped_triattn_l3(
         q_b = q_b.unflatten(-1, (heads, dim)).permute(0, 2, 1, 3).contiguous()
         k_b = k_b.unflatten(-1, (heads, dim)).permute(0, 2, 1, 3).contiguous()
         v_b = v_b.unflatten(-1, (heads, dim)).permute(0, 2, 1, 3).contiguous()
-        km_sub = km_bool[r0:r1]
 
         qf, kf, vf = q_b.float(), k_b.float(), v_b.float()
         ik_off = (row_pos[:, None] - col_idx[None, :]).abs() > int(sp.width)
@@ -1972,14 +2386,23 @@ def precision_grouped_triattn_l3(
             vl = gate73.quant_nvfp4_per_rh(v_sm, valid=valid_kv, four_over_six=True)
             mv = mu_v
 
-        ao, _ = precision_grouped_triattn_lse(
-            q_b, k_b, v_b, b_eff, row_pos, km_sub,
-            q_h=qh, k_h=kh, v_h=vh, q_l=ql, k_l=kl, v_l=vl,
-            bq=sp.bq, bk=sp.bk, width=sp.width, strict_tile_eq=sp.strict_tile_eq,
-            group_h_prec=sp.group_h_prec, group_l_mode=sp.group_l_mode,
-            selector=sp.selector, top_k_frac=sp.top_k_frac,
-            smoothk_c_j=cj, smoothv_mu_v=mv, seed=seed + r0, row_chunk=rc_step,
-        )
+        if use_triton_flash:
+            ao = precision_grouped_triattn_lse_triton(
+                b_eff, row_pos, km_sub,
+                q_h=qh, k_h=kh, v_h=vh, q_l=ql, k_l=kl, v_l=vl,
+                bq=sp.bq, bk=sp.bk, width=sp.width, strict_tile_eq=sp.strict_tile_eq,
+                group_l_mode=sp.group_l_mode, selector=sp.selector, top_k_frac=sp.top_k_frac,
+                smoothk_c_j=cj, smoothv_mu_v=mv, n_k_eff=n_k_eff,
+            )
+        else:
+            ao, _ = precision_grouped_triattn_lse(
+                q_b, k_b, v_b, b_eff, row_pos, km_sub,
+                q_h=qh, k_h=kh, v_h=vh, q_l=ql, k_l=kl, v_l=vl,
+                bq=sp.bq, bk=sp.bk, width=sp.width, strict_tile_eq=sp.strict_tile_eq,
+                group_h_prec=sp.group_h_prec, group_l_mode=sp.group_l_mode,
+                selector=sp.selector, top_k_frac=sp.top_k_frac,
+                smoothk_c_j=cj, smoothv_mu_v=mv, seed=seed + r0, row_chunk=rc_step,
+            )
         o_flat = ao.permute(0, 2, 1, 3).reshape(r1 - r0, n, hd).to(act.dtype)
         gate = torch.sigmoid(linear(x_ln, w_gate))
         upd = linear(o_flat * gate, w_out)
@@ -2179,6 +2602,7 @@ def patch_gate74_trunk(
 
         act = trunk_gpu.working_copy(pair, policy.dtype, inplace=inplace)
         s_act = trunk_gpu.working_copy(single, policy.single_track_dtype, inplace=False) if single is not None else None
+        t_pass0 = time.perf_counter()
         state["in_main"] = True
         try:
             if arm.z_storage is not None:
@@ -2189,8 +2613,15 @@ def patch_gate74_trunk(
                 )
         finally:
             state["in_main"] = False
+        if act.is_cuda:
+            torch.cuda.synchronize(act.device)
         counts["pf_calls"] = counts.get("pf_calls", 0) + 1
         counts["pf_blocks"] = counts.get("pf_blocks", 0) + len(blocks)
+        print(
+            f"[gate74-t2] {arm.name} pass {state['pass_idx'] + 1}/{total_passes} "
+            f"({'hi' if _is_final_refine_pass() else 'lo'}) wall={time.perf_counter() - t_pass0:.1f}s",
+            flush=True,
+        )
         return act, s_act
 
     trunk_gpu.pairformer_stack = wrapped_pf
@@ -2812,6 +3243,10 @@ def run_stage_t2(args: argparse.Namespace, *, run_score: bool = True) -> dict[st
     triattn_arm = triattn_arm or "pg_nvfp4_bf16_coarse_k15"
     print(f"[gate74-t2] using triattn_arm={triattn_arm} case={case_spec.name} models={models}", flush=True)
 
+    if str(args.device).startswith("cuda") and str(args.backend) != "torch":
+        parity = _check_triton_l3_parity(torch.device(args.device))
+        print(f"[gate74-t2] triton L3 parity pre-check passed: {parity}", flush=True)
+
     folds_dir = args.out / "t2_folds"
     folds_dir.mkdir(parents=True, exist_ok=True)
     statuses: dict[str, Any] = {}
@@ -2855,6 +3290,94 @@ def run_stage_t2(args: argparse.Namespace, *, run_score: bool = True) -> dict[st
 
 
 @torch.no_grad()
+def _check_triton_l3_parity(device: torch.device) -> dict[str, Any]:
+    """Verify fused Triton L3 TriAttn matches reference ``precision_grouped_triattn_lse`` across all 3 L3 modes.
+
+    Uses ``n = 519, n_k_eff = 507`` (``8`` key tiles) so ``Group L`` holds substantial multi-tile mass for both
+    ``selector="none"`` and ``coarse_k20``, plus a second tail-band call (``r_cnt = 2``) mirroring real L3 bands.
+    """
+    torch.manual_seed(7401)
+    n, n_k_eff, r_cnt, heads, dim = 519, 507, 4, 2, 32
+    q_h = torch.randn(r_cnt, heads, n, dim, device=device, dtype=torch.bfloat16)
+    k_h = torch.randn(r_cnt, heads, n, dim, device=device, dtype=torch.bfloat16)
+    v_h = torch.randn(r_cnt, heads, n, dim, device=device, dtype=torch.bfloat16)
+    b = torch.randn(heads, n, n, device=device, dtype=torch.bfloat16) * 0.5
+    km = torch.zeros(r_cnt, n, device=device, dtype=torch.bool)
+    km[:3, :n_k_eff] = True  # row 3 is fully masked (dead-row NaN guard)
+    rp = torch.tensor([0, 130, 380, 510], device=device, dtype=torch.long)
+
+    col_idx = torch.arange(n, device=device)
+    ik_off = (rp[:, None] - col_idx[None, :]).abs() > 4
+    valid_kv = (ik_off & km)[:, None, :, None]
+    r32 = randomized_hadamard(dim, seed=0, device=device)
+    qf, kf, vf = q_h.float(), k_h.float(), v_h.float()
+    qr = apply_channel_rotation(qf, r32, inverse=False)
+    mu_k, mu_v = gate73.compute_smooth_kv_stats(kf, vf, valid_kv)
+    cj = gate73.compute_smoothk_logit_shift(qf, mu_k)
+    kr_sm = apply_channel_rotation(kf - mu_k, r32, inverse=False)
+    v_sm = vf - mu_v
+    # Match Triton kernel BF16 operand inputs so parity isolates kernel math without FP32->BF16 E2M1 step flips.
+    q_l = gate73.quant_nvfp4_per_rh(qr, valid=valid_kv, four_over_six=True).to(torch.bfloat16)
+    k_l = gate73.quant_nvfp4_per_rh(kr_sm, valid=valid_kv, four_over_six=True).to(torch.bfloat16)
+    v_l = gate73.quant_nvfp4_per_rh(v_sm, valid=valid_kv, four_over_six=True).to(torch.bfloat16)
+    q_fp8 = quant_fp8_fp32scale_last(qr).to(torch.bfloat16)
+    k_fp8 = quant_fp8_fp32scale_last(apply_channel_rotation(kf, r32, inverse=False)).to(torch.bfloat16)
+    v_fp8 = quant_fp8_fp32scale_last(vf).to(torch.bfloat16)
+
+    modes = (
+        ("ctrl_diagtile_fp8_bq64", q_h, k_h, v_h, q_fp8, k_fp8, v_fp8, "fp8", "none", 0.0, None, None),
+        ("diagtile_nvfp4_1limb_bq64", q_h, k_h, v_h, q_l, k_l, v_l, "nvfp4_1limb", "none", 0.0, cj, mu_v),
+        ("pg_nvfp4_bf16_coarse_k20", q_h, k_h, v_h, q_l, k_l, v_l, "nvfp4_1limb", "coarse_qk_plus_b", 0.20, cj, mu_v),
+    )
+    res: dict[str, Any] = {}
+    for name, qh_m, kh_m, vh_m, ql_m, kl_m, vl_m, gl_m, sel_m, topk_m, cj_m, mv_m in modes:
+        ref, ref_st = precision_grouped_triattn_lse(
+            q_h, k_h, v_h, b, rp, km,
+            q_h=qh_m, k_h=kh_m, v_h=vh_m, q_l=ql_m, k_l=kl_m, v_l=vl_m,
+            bq=64, bk=64, width=4, strict_tile_eq=False, group_h_prec="bf16",
+            group_l_mode=gl_m, selector=sel_m, top_k_frac=topk_m,
+            smoothk_c_j=cj_m, smoothv_mu_v=mv_m, row_chunk=4,
+        )
+        if float(ref_st["group_l_tile_frac"]) <= 0.10:
+            raise RuntimeError(f"Triton L3 parity check vacuous for {name}: group_l_tile_frac={ref_st['group_l_tile_frac']}")
+        tri = precision_grouped_triattn_lse_triton(
+            b, rp, km,
+            q_h=qh_m, k_h=kh_m, v_h=vh_m, q_l=ql_m, k_l=kl_m, v_l=vl_m,
+            bq=64, bk=64, width=4, strict_tile_eq=False,
+            group_l_mode=gl_m, selector=sel_m, top_k_frac=topk_m,
+            smoothk_c_j=cj_m, smoothv_mu_v=mv_m, n_k_eff=n_k_eff,
+        )
+        # Second call with a smaller tail-band row count (r_cnt=2) mirrors L3 final band & do_not_specialize dispatch.
+        tri_tail = precision_grouped_triattn_lse_triton(
+            b, rp[:2], km[:2],
+            q_h=qh_m[:2], k_h=kh_m[:2], v_h=vh_m[:2], q_l=ql_m[:2], k_l=kl_m[:2], v_l=vl_m[:2],
+            bq=64, bk=64, width=4, strict_tile_eq=False,
+            group_l_mode=gl_m, selector=sel_m, top_k_frac=topk_m,
+            smoothk_c_j=cj_m[:2] if cj_m is not None else None,
+            smoothv_mu_v=mv_m[:2] if mv_m is not None else None,
+            n_k_eff=n_k_eff,
+        )
+        if not bool(tri.isfinite().all().item()) or not bool(tri_tail.isfinite().all().item()):
+            raise RuntimeError(f"Triton L3 parity check produced non-finite values in {name}")
+        tail_diff = float((tri_tail - tri[:2]).abs().max().item())
+        dead_max = float(tri[3].abs().max().item())
+        diff = (tri - ref).abs()
+        max_abs = float(diff.max().item())
+        rel_rmse = float((tri - ref).square().sum().sqrt().item() / max(float(ref.square().sum().sqrt().item()), 1e-12))
+        res[name] = {
+            "group_l_frac": ref_st["group_l_tile_frac"],
+            "max_abs": round(max_abs, 6),
+            "rel_rmse": round(rel_rmse, 6),
+            "tail_band_diff": round(tail_diff, 6),
+            "dead_row_max": dead_max,
+        }
+        bar = 0.02 if sel_m == "none" else 0.05
+        if dead_max != 0.0 or tail_diff > 1e-5 or rel_rmse > bar or (sel_m == "none" and max_abs > 0.05):
+            raise RuntimeError(f"Triton L3 parity check failed for {name}: {res[name]}")
+    return res
+
+
+@torch.no_grad()
 def run_stage_check(device: torch.device, out_dir: Path) -> dict[str, Any]:
     """Fast CPU/GPU self-check verifying precision-grouped LSE identity, DiagTile TriMul, and Tiered Z bytes."""
     torch.manual_seed(74)
@@ -2889,6 +3412,7 @@ def run_stage_check(device: torch.device, out_dir: Path) -> dict[str, Any]:
     quantize_tiered_z_inplace(z, pm, group_h_frac=0.10, chunk_rows=32)
     sym_err = float((z - z.transpose(0, 1)).abs().max().item())
     b8k = compute_gate74_tiered_z_bytes_per_pair(8256, group_h_frac=0.10, union_diag_tiles=True)
+    triton_parity = _check_triton_l3_parity(device) if device.type == "cuda" else None
 
     passed = triattn_err < 1e-4 and trimul_err < 1e-4 and sym_err == 0.0 and b8k["gpu_offdiag_bytes_per_pair"] < 72.0
     doc = {
@@ -2902,6 +3426,7 @@ def run_stage_check(device: torch.device, out_dir: Path) -> dict[str, Any]:
         "tiered_z_8k_gpu_bp": b8k["gpu_offdiag_bytes_per_pair"],
         "tiered_z_8k_host_bp": b8k["host_offdiag_bytes_per_pair"],
         "pg_stats": pg_st,
+        "triton_l3_parity": triton_parity,
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     bench_driver._write_json_atomic(out_dir / "gate74_check.json", doc)
