@@ -312,6 +312,11 @@ def _restore_diag_1d(out: torch.Tensor, diag_1d: torch.Tensor, r0: int, c0: int)
     return out
 
 
+def _ieee_div(x: torch.Tensor, divisor: float) -> torch.Tensor:
+    """IEEE FP32 division matching Triton ``tl.div_rn`` and ``src/kernels/residual_pair.py:99``."""
+    return torch.div(x, torch.full((1,), divisor, device=x.device, dtype=x.dtype))
+
+
 def _quant_limb_i4_t16_c1_torch(
     tiles: torch.Tensor,
     d0: int,
@@ -322,13 +327,13 @@ def _quant_limb_i4_t16_c1_torch(
     p0 = nt_r * TILE_SPATIAL
     p1 = nt_c * TILE_SPATIAL
     amax = tiles.abs().amax(dim=(1, 3))  # [nt_r, nt_c, 128]
-    s_f16 = (amax / INT4_QMAX).clamp(max=FP16_MAX).to(torch.float16)
+    s_f16 = _ieee_div(amax, INT4_QMAX).clamp(max=FP16_MAX).to(torch.float16)
     s = s_f16.float()
     active = s > SCALE_FLOOR
     safe_s = torch.where(active, s, torch.ones_like(s))
     q_tiles = torch.where(
         active[:, None, :, None, :],
-        torch.round((tiles / safe_s[:, None, :, None, :]).clamp(-INT4_QMAX, INT4_QMAX)),
+        torch.round(torch.div(tiles, safe_s[:, None, :, None, :]).clamp(-INT4_QMAX, INT4_QMAX)),
         torch.zeros_like(tiles),
     )
     q_trim = q_tiles.reshape(p0, p1, C_PAIR)[:d0, :d1]

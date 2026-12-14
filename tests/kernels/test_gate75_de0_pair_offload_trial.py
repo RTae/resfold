@@ -443,3 +443,20 @@ def test_static_triton_kernel_ast_and_card_pin_validation():
     assert pin_info["card_row"]["gres"] == "gpu:PRO6000:1"
     assert "0:38:00.0" in pin_info["allowed_bus_keys"]
     assert "0:16:00.0" in pin_info["allowed_bus_keys"]
+
+
+def test_torch_reference_uses_ieee_div_matching_triton_div_rn():
+    """Guard against PyTorch CUDA lowering ``amax / 7.0`` to reciprocal multiply (1 FP16 ULP drift on delta)."""
+    gen = torch.Generator(device="cpu").manual_seed(7501)
+    d0, d1 = 32, 48
+    band = torch.randn((d0, d1, 128), generator=gen, dtype=torch.bfloat16)
+    delta = 0.1 * torch.randn((d0, d1, 128), generator=gen, dtype=torch.bfloat16)
+    rows = torch.arange(d0)
+    band[rows, rows] *= 35.0
+    packed = trial_b3.pack_de0_i4_t16_c1_torch(band, r0=0, c0=0, delta=delta)
+    # Recompute scales using explicit IEEE div (tensor/tensor); must match s_hi bit-for-bit.
+    src = band.float() + delta.float()
+    clean = torch.where(trial_b3._diag_mask(0, 0, d0, d1, torch.device("cpu")).unsqueeze(-1), 0.0, src)
+    amax = clean.view(2, 16, 3, 16, 128).abs().amax(dim=(1, 3))
+    want_s_hi = torch.div(amax, torch.full((1,), 7.0)).clamp(max=65504.0).to(torch.float16)
+    assert torch.equal(packed["s_hi"], want_s_hi)
