@@ -35,7 +35,9 @@ if __name__ == "__main__" and not any(name in os.environ for name in VARIABLES):
 
 import argparse  # noqa: E402
 import contextlib  # noqa: E402
+import fcntl  # noqa: E402
 import gc  # noqa: E402
+import hashlib  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import socket  # noqa: E402
@@ -179,6 +181,14 @@ T2_ARMS: tuple[str, ...] = (
     "pg_nvfp4_unified_de0_i4c1",
     "pg_nvfp4_unified_tiered_z",
     "recycle_prog_nvfp4_de0_i4c1",
+    "pos_ctrl_z_4b0b_sublayer",
+)
+
+# Gate 75 active L3 arms (explicitly excludes retired pg_nvfp4_unified_tiered_z).
+GATE75_ACTIVE_T2_ARMS: tuple[str, ...] = (
+    "control_bf16",
+    "recycle_prog_nvfp4_de0_i4c1",
+    "pg_nvfp4_unified_de0_i4c1",
     "pos_ctrl_z_4b0b_sublayer",
 )
 
@@ -2654,6 +2664,252 @@ def patch_gate74_trunk(
 # ------------------------------------------------------------------ 4. Stage T2 / L3 Subprocess Worker, Scoring & CLI
 
 
+def parse_seed_list(
+    seeds_arg: str | None,
+    fallback_seed: int,
+    *,
+    flag_name: str = "--seeds",
+) -> tuple[int, ...]:
+    """Parse unique positive integer seeds preserving order, falling back to ``(fallback_seed,)``."""
+    if seeds_arg is None:
+        if isinstance(fallback_seed, bool) or int(fallback_seed) <= 0:
+            raise ValueError(f"fallback seed must be a positive integer, got {fallback_seed!r}")
+        return (int(fallback_seed),)
+    raw = str(seeds_arg).strip()
+    if not raw:
+        raise ValueError(f"{flag_name} cannot be empty")
+    seeds: list[int] = []
+    seen: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            raise ValueError(f"{flag_name} contains an empty seed entry: {seeds_arg!r}")
+        try:
+            val = int(tok)
+        except ValueError as exc:
+            raise ValueError(f"{flag_name} contains non-integer seed {tok!r}") from exc
+        if val <= 0:
+            raise ValueError(f"{flag_name} requires positive integer seeds, got {val}")
+        if val in seen:
+            raise ValueError(f"{flag_name} contains duplicate seed {val}")
+        seen.add(val)
+        seeds.append(val)
+    return tuple(seeds)
+
+
+def parse_t2_arms(arms_arg: str | None) -> tuple[str, ...]:
+    """Parse optional comma-separated subset of ``T2_ARMS`` preserving order (default: all ``T2_ARMS``)."""
+    if arms_arg is None:
+        return T2_ARMS
+    raw = str(arms_arg).strip()
+    if not raw:
+        raise ValueError("--arms cannot be empty")
+    arms: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            raise ValueError(f"--arms contains an empty arm entry: {arms_arg!r}")
+        if tok not in T2_ARMS:
+            raise ValueError(f"unsupported arm {tok!r} in --arms; expected subset of {T2_ARMS}")
+        if tok in seen:
+            raise ValueError(f"duplicate arm {tok!r} in --arms")
+        seen.add(tok)
+        arms.append(tok)
+    return tuple(arms)
+
+
+def build_t2_fold_schedule(
+    models: Sequence[str],
+    arms: Sequence[str],
+    case_name: str,
+    seeds: Sequence[int],
+    pos_ctrl_seeds: Sequence[int] | None = None,
+) -> list[tuple[str, str, str, int]]:
+    """Build deterministic ``(model, arm, case, seed)`` fold schedule with optional ``pos_ctrl`` seed filter."""
+    if not models:
+        raise ValueError("models must be non-empty")
+    if not arms:
+        raise ValueError("arms must be non-empty")
+    if not seeds:
+        raise ValueError("seeds must be non-empty")
+    if not str(case_name).strip():
+        raise ValueError("case_name must be non-empty")
+
+    norm_models: list[str] = []
+    for m in models:
+        ms = str(m).strip()
+        if not ms or ms in norm_models:
+            raise ValueError(f"invalid or duplicate model {m!r} in schedule")
+        norm_models.append(ms)
+
+    norm_arms: list[str] = []
+    for a in arms:
+        as_ = str(a).strip()
+        if as_ not in T2_ARMS:
+            raise ValueError(f"unsupported arm {a!r}; expected subset of {T2_ARMS}")
+        if as_ in norm_arms:
+            raise ValueError(f"duplicate arm {a!r} in schedule")
+        norm_arms.append(as_)
+
+    norm_seeds: list[int] = []
+    for s in seeds:
+        if isinstance(s, bool) or not isinstance(s, int) or s <= 0:
+            raise ValueError(f"schedule seeds must be positive integers, got {s!r}")
+        if s in norm_seeds:
+            raise ValueError(f"duplicate seed {s} in schedule")
+        norm_seeds.append(int(s))
+
+    pos_set: set[int] | None = None
+    if pos_ctrl_seeds is not None:
+        pos_set = set()
+        for s in pos_ctrl_seeds:
+            if isinstance(s, bool) or not isinstance(s, int) or s <= 0:
+                raise ValueError(f"pos_ctrl_seeds must be positive integers, got {s!r}")
+            if s in pos_set:
+                raise ValueError(f"duplicate seed {s} in pos_ctrl_seeds")
+            pos_set.add(int(s))
+
+    schedule: list[tuple[str, str, str, int]] = []
+    cname = str(case_name)
+    for mname in norm_models:
+        for arm_name in norm_arms:
+            for seed in norm_seeds:
+                if arm_name == "pos_ctrl_z_4b0b_sublayer" and pos_set is not None and seed not in pos_set:
+                    continue
+                schedule.append((mname, arm_name, cname, seed))
+    return schedule
+
+
+def _batch_valid_and_padded_tokens(model_name: str, batch: Mapping[str, torch.Tensor]) -> tuple[int, int]:
+    """Return ``(valid_tokens, padded_tokens)`` directly from the loaded batch mask."""
+    if model_name == "af3" and "seq_mask" in batch:
+        mask = batch["seq_mask"]
+        return int((mask > 0.5).sum().item()), int(mask.shape[0])
+    if model_name == "boltz2" and "token_pad_mask" in batch:
+        mask = batch["token_pad_mask"]
+        m1 = mask[0] if mask.ndim >= 2 else mask
+        return int((m1 > 0.5).sum().item()), int(m1.shape[0])
+    if "token_mask" in batch:
+        mask = batch["token_mask"]
+        return int((mask > 0.5).sum().item()), int(mask.shape[0])
+    n = int(e2e_driver._batch_tokens(model_name, dict(batch)))
+    return n, n
+
+
+def _shard_slug(
+    models: Sequence[str],
+    arms: Sequence[str],
+    case_name: str,
+    seeds: Sequence[int],
+    pos_ctrl_seeds: Sequence[int] | None,
+) -> str:
+    payload = json.dumps(
+        {
+            "models": list(models),
+            "arms": list(arms),
+            "case": str(case_name),
+            "seeds": [int(s) for s in seeds],
+            "pos_ctrl_seeds": None if pos_ctrl_seeds is None else [int(s) for s in pos_ctrl_seeds],
+        },
+        sort_keys=True,
+    )
+    digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:8]
+    m_tag = "-".join(models)
+    s_tag = "-".join(str(int(s)) for s in seeds)
+    return f"{case_name}_{m_tag}_s{s_tag}_{digest}"
+
+
+def _merge_t2_shard_status(
+    out_dir: Path,
+    shard_doc: Mapping[str, Any],
+    *,
+    is_sharded: bool,
+) -> dict[str, Any]:
+    """Persist per-shard status JSON (when sharded) and merge into ``gate74_t2.json`` without clobbering."""
+    out_path = out_dir / "gate74_t2.json"
+    if not is_sharded:
+        doc = dict(shard_doc)
+        bench_driver._write_json_atomic(out_path, doc)
+        return doc
+
+    slug = str(shard_doc["shard_slug"])
+    shard_path = out_dir / f"gate74_t2_shard_{slug}.json"
+    bench_driver._write_json_atomic(shard_path, dict(shard_doc))
+
+    lock_path = out_dir / ".gate74_t2.lock"
+    with lock_path.open("a+", encoding="utf-8") as lfh:
+        locked = False
+        try:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        except OSError:
+            locked = False
+        try:
+            existing: dict[str, Any] = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else {}
+            merged_statuses: dict[str, Any] = dict(existing.get("t2_statuses") or {})
+            merged_models: list[str] = list(existing.get("models") or [])
+            merged_arms: list[str] = list(existing.get("arms") or [])
+            merged_seeds: list[int] = [int(s) for s in (existing.get("seeds") or [])]
+            merged_shards: list[str] = list(existing.get("shards") or [])
+
+            for sp in sorted(out_dir.glob("gate74_t2_shard_*.json")):
+                try:
+                    sdoc = json.loads(sp.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                merged_statuses.update(sdoc.get("t2_statuses") or {})
+                for m in sdoc.get("models") or ():
+                    if m not in merged_models:
+                        merged_models.append(str(m))
+                for a in sdoc.get("arms") or ():
+                    if a not in merged_arms:
+                        merged_arms.append(str(a))
+                for s in sdoc.get("seeds") or ():
+                    if int(s) not in merged_seeds:
+                        merged_seeds.append(int(s))
+                sslug = sdoc.get("shard_slug")
+                if sslug and str(sslug) not in merged_shards:
+                    merged_shards.append(str(sslug))
+
+            merged_statuses.update(shard_doc.get("t2_statuses") or {})
+            for m in shard_doc.get("models") or ():
+                if m not in merged_models:
+                    merged_models.append(str(m))
+            for a in shard_doc.get("arms") or ():
+                if a not in merged_arms:
+                    merged_arms.append(str(a))
+            for s in shard_doc.get("seeds") or ():
+                if int(s) not in merged_seeds:
+                    merged_seeds.append(int(s))
+            if slug not in merged_shards:
+                merged_shards.append(slug)
+
+            merged = {
+                **existing,
+                "gate": shard_doc.get("gate", "gate74"),
+                "stage": "t2",
+                "completed": False,
+                "commit": shard_doc.get("commit") or existing.get("commit") or _git_head(),
+                "hostname": shard_doc.get("hostname") or existing.get("hostname") or socket.gethostname(),
+                "device": shard_doc.get("device") or existing.get("device"),
+                "backend": shard_doc.get("backend") or existing.get("backend"),
+                "seed": int(merged_seeds[0]) if merged_seeds else int(shard_doc.get("seed", 1)),
+                "seeds": sorted(merged_seeds),
+                "case": shard_doc.get("case") or existing.get("case"),
+                "models": merged_models,
+                "arms": merged_arms,
+                "t1_triattn_arm": shard_doc.get("t1_triattn_arm") or existing.get("t1_triattn_arm"),
+                "shards": sorted(merged_shards),
+                "t2_statuses": merged_statuses,
+            }
+            bench_driver._write_json_atomic(out_path, merged)
+            return merged
+        finally:
+            if locked:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
 def _t2_config_sig(
     args: argparse.Namespace,
     model_name: str,
@@ -2861,7 +3117,10 @@ def _run_t2_worker(args: argparse.Namespace) -> int:
             raise FileNotFoundError(f"missing weights env var for {model_name}")
         params, config = e2e_driver._load_model_params(args, dev, wpath)
         batch, tokens_actual, _ = e2e_driver._load_batch_from_path(model_name, Path(args.worker_batch), dev)
+        valid_tokens, padded_tokens = _batch_valid_and_padded_tokens(model_name, batch)
         base_record["tokens"] = int(tokens_actual)
+        base_record["valid_tokens"] = int(valid_tokens)
+        base_record["padded_tokens"] = int(padded_tokens)
 
         out, tracker, wall, counts, tel = _execute_t2_cell_forward(
             model_name, params, config, batch, arm, args, dev
@@ -2977,13 +3236,15 @@ def _run_t2_cell_subprocess(
     case: Any,
     wl: dict[str, int],
     cell_dir: Path,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     cell_dir.mkdir(parents=True, exist_ok=True)
     status_path = cell_dir / "status.json"
     record_path = cell_dir / "record.json"
+    eff_seed = int(args.seed if seed is None else seed)
     w_args = argparse.Namespace(**vars(args))
     w_args.recycles, w_args.steps, w_args.samples = wl["recycles"], wl["steps"], wl["samples"]
-    expected_sig = _t2_config_sig(w_args, model_name, arm, case.name, case.tokens, int(args.seed))
+    expected_sig = _t2_config_sig(w_args, model_name, arm, case.name, case.tokens, eff_seed)
     if args.resume and status_path.is_file() and record_path.is_file():
         existing = json.loads(status_path.read_text(encoding="utf-8"))
         if existing.get("status") == "fit" and existing.get("config_signature") == expected_sig:
@@ -2997,7 +3258,7 @@ def _run_t2_cell_subprocess(
         "--worker-arm", arm.name,
         "--worker-t2-triattn-arm", arm.triattn_arm,
         "--worker-tiered-h-frac", str(arm.tiered_group_h_frac),
-        "--worker-seed", str(int(args.seed)),
+        "--worker-seed", str(eff_seed),
         "--worker-case", case.name,
         "--worker-pdb-id", case.pdb_id or "",
         "--worker-tokens", str(case.tokens),
@@ -3136,6 +3397,1077 @@ def evaluate_gate74_t2_verdict(
     }
 
 
+_GATE75_METRICS: tuple[str, ...] = (
+    "tm_score_top",
+    "lddt_top",
+    "dockq_top",
+    "clashes_top",
+    "bond_outliers_top",
+    "angle_outliers_top",
+)
+
+_GATE75_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "tm_score_top": ("tm_score_top", "tm_score"),
+    "lddt_top": ("lddt_top", "lddt"),
+    "dockq_top": ("dockq_top", "dockq_global"),
+    "clashes_top": ("clashes_top", "clashes"),
+    "bond_outliers_top": ("bond_outliers_top", "bond_outliers"),
+    "angle_outliers_top": ("angle_outliers_top", "angle_outliers"),
+}
+
+_GATE75_EPS = 1e-12
+
+
+def _as_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _as_exact_int(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return int(val)
+
+
+def _row_metric_float(row: Mapping[str, Any] | None, metric: str) -> float | None:
+    if row is None:
+        return None
+    if metric == "dockq_top" and row.get("dockq_status") in ("error", "not_requested", "not_applicable"):
+        return None
+    for key in _GATE75_METRIC_ALIASES[metric]:
+        if key in row and row[key] is not None:
+            return _as_finite_float(row[key])
+    return None
+
+
+def _row_metric_int(row: Mapping[str, Any] | None, metric: str) -> int | None:
+    if row is None:
+        return None
+    for key in _GATE75_METRIC_ALIASES[metric]:
+        if key in row and row[key] is not None:
+            return _as_exact_int(row[key])
+    return None
+
+
+def _row_top_sample_index(row: Mapping[str, Any] | None) -> int | None:
+    if row is None:
+        return None
+    for key in ("top_sample_index", "best_sample_index", "selected_sample_index", "top_sample"):
+        val = _as_exact_int(row.get(key))
+        if val is not None:
+            return val
+    structures = row.get("structures")
+    if isinstance(structures, Mapping):
+        return _as_exact_int(structures.get("top_sample"))
+    return None
+
+
+def _row_geometry_status_ok(row: Mapping[str, Any] | None) -> bool:
+    if row is None or row.get("geometry_status") != "ok":
+        return False
+    for broken_key in ("missing_covalent_bonds", "broken_covalent_bonds"):
+        if broken_key in row and row[broken_key] is not None:
+            bval = _as_exact_int(row[broken_key])
+            if bval is None or bval > 0:
+                return False
+    return True
+
+
+def _row_fit_and_finite(row: Mapping[str, Any] | None) -> bool:
+    if row is None or row.get("status") != "fit":
+        return False
+    return bool(row.get("coords_finite", True))
+
+
+def _linear_quantile(sorted_vals: Sequence[float], q: float) -> float:
+    n = len(sorted_vals)
+    if n == 0:
+        raise ValueError("cannot compute quantile of empty sequence")
+    if n == 1:
+        return float(sorted_vals[0])
+    pos = float(q) * (n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(sorted_vals[lo])
+    frac = pos - lo
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def _summarize_metric_by_seed(
+    values_by_seed: Mapping[int, float | None],
+    ordered_seeds: Sequence[int],
+) -> tuple[dict[str, Any], dict[str, float | None]]:
+    """Return ``(rounded_summary_dict, raw_unrounded_stats)`` for one metric across ``ordered_seeds``."""
+    vals = [float(values_by_seed[int(s)]) for s in ordered_seeds if values_by_seed.get(int(s)) is not None]
+    v_map = {
+        str(int(s)): (None if values_by_seed.get(int(s)) is None else round(float(values_by_seed[int(s)]), 6))
+        for s in ordered_seeds
+    }
+    if not vals:
+        empty_raw: dict[str, float | None] = {
+            "median": None, "mean": None, "q25": None, "q75": None,
+            "iqr": None, "min": None, "max": None, "spread": None, "half_spread": None,
+        }
+        return {"values_by_seed": v_map, "n_seeds": 0, **empty_raw}, empty_raw
+    svals = sorted(vals)
+    q25 = _linear_quantile(svals, 0.25)
+    med = _linear_quantile(svals, 0.50)
+    q75 = _linear_quantile(svals, 0.75)
+    mean = math.fsum(vals) / len(vals)
+    vmin = svals[0]
+    vmax = svals[-1]
+    spread = vmax - vmin
+    raw = {
+        "median": med,
+        "mean": mean,
+        "q25": q25,
+        "q75": q75,
+        "iqr": q75 - q25,
+        "min": vmin,
+        "max": vmax,
+        "spread": spread,
+        "half_spread": spread / 2.0,
+    }
+    summary = {
+        "values_by_seed": v_map,
+        "n_seeds": len(svals),
+        "median": round(med, 6),
+        "mean": round(mean, 6),
+        "q25": round(q25, 6),
+        "q75": round(q75, 6),
+        "iqr": round(q75 - q25, 6),
+        "min": round(vmin, 6),
+        "max": round(vmax, 6),
+        "spread": round(spread, 6),
+        "half_spread": round(spread / 2.0, 6),
+    }
+    return summary, raw
+
+
+_DOCKQ_NON_APPLICABLE_STATUSES: frozenset[str | None] = frozenset(
+    {None, "not_requested", "no_interface", "not_applicable"}
+)
+
+
+def _dockq_non_applicable_ok(rows: Sequence[Mapping[str, Any] | None]) -> bool:
+    """Return True only when every control row legitimately lacks an interface (never on DockQ errors)."""
+    if not rows:
+        return False
+    for row in rows:
+        if row is None:
+            return False
+        raw_status = row.get("dockq_status")
+        norm = str(raw_status).strip().lower() if raw_status is not None else None
+        if norm not in _DOCKQ_NON_APPLICABLE_STATUSES:
+            return False
+    return True
+
+
+def _eval_pos_ctrl_against_ctrl(
+    pc_row: Mapping[str, Any],
+    ctrl_row: Mapping[str, Any] | None,
+    *,
+    tm_tol: float,
+    lddt_tol: float,
+    dockq_tol: float,
+    clash_ratio: float,
+    clash_margin: int,
+    bond_margin: int,
+    angle_margin: int,
+) -> dict[str, Any]:
+    """Check whether ``pos_ctrl_z_4b0b_sublayer`` collapsed (Gate 70 positive-control bar)."""
+    fit_ok = _row_fit_and_finite(pc_row) and _row_geometry_status_ok(pc_row)
+    pc_tm = _row_metric_float(pc_row, "tm_score_top")
+    pc_lddt = _row_metric_float(pc_row, "lddt_top")
+    pc_dq = _row_metric_float(pc_row, "dockq_top")
+    pc_clashes = _row_metric_int(pc_row, "clashes_top")
+    pc_bonds = _row_metric_int(pc_row, "bond_outliers_top")
+    pc_angles = _row_metric_int(pc_row, "angle_outliers_top")
+
+    if ctrl_row is None or not _row_fit_and_finite(ctrl_row) or not _row_geometry_status_ok(ctrl_row):
+        guard_triggered = not fit_ok
+        return {
+            "guard_triggered": guard_triggered,
+            "pass": guard_triggered,
+            "fit_ok": fit_ok,
+            "tm_ok": None,
+            "lddt_ok": None,
+            "dockq_ok": None,
+            "geom_ok": None,
+            "tm_score_top": pc_tm,
+            "lddt_top": pc_lddt,
+            "dockq_top": pc_dq,
+            "clashes_top": pc_clashes,
+            "bond_outliers_top": pc_bonds,
+            "angle_outliers_top": pc_angles,
+            "top_sample_index": _row_top_sample_index(pc_row),
+        }
+
+    ctrl_tm = _row_metric_float(ctrl_row, "tm_score_top")
+    ctrl_lddt = _row_metric_float(ctrl_row, "lddt_top")
+    ctrl_dq = _row_metric_float(ctrl_row, "dockq_top")
+    ctrl_clashes = _row_metric_int(ctrl_row, "clashes_top")
+    ctrl_bonds = _row_metric_int(ctrl_row, "bond_outliers_top")
+    ctrl_angles = _row_metric_int(ctrl_row, "angle_outliers_top")
+
+    tm_ok = bool(fit_ok and ctrl_tm is not None and pc_tm is not None and pc_tm >= ctrl_tm - tm_tol - _GATE75_EPS)
+    lddt_ok = bool(
+        fit_ok and ctrl_lddt is not None and pc_lddt is not None and pc_lddt >= ctrl_lddt - lddt_tol - _GATE75_EPS
+    )
+    geom_ok = False
+    if (
+        fit_ok
+        and None not in (ctrl_clashes, ctrl_bonds, ctrl_angles)
+        and None not in (pc_clashes, pc_bonds, pc_angles)
+    ):
+        assert ctrl_clashes is not None and ctrl_bonds is not None and ctrl_angles is not None
+        assert pc_clashes is not None and pc_bonds is not None and pc_angles is not None
+        geom_ok = (
+            float(pc_clashes) <= float(ctrl_clashes) * clash_ratio + clash_margin + _GATE75_EPS
+            and pc_bonds <= ctrl_bonds + bond_margin
+            and pc_angles <= ctrl_angles + angle_margin
+        )
+
+    dockq_ok: bool | None = None
+    if ctrl_dq is not None:
+        if pc_dq is not None:
+            dockq_ok = bool(fit_ok and pc_dq >= ctrl_dq - dockq_tol - _GATE75_EPS)
+        elif pc_row.get("dockq_status") == "error":
+            dockq_ok = False
+
+    passes_bar = bool(fit_ok and tm_ok and lddt_ok and geom_ok and (dockq_ok is not False))
+    guard_triggered = not passes_bar
+    return {
+        "guard_triggered": guard_triggered,
+        "pass": guard_triggered,
+        "fit_ok": fit_ok,
+        "tm_ok": tm_ok,
+        "lddt_ok": lddt_ok,
+        "dockq_ok": dockq_ok,
+        "geom_ok": geom_ok,
+        "tm_score_top": pc_tm,
+        "lddt_top": pc_lddt,
+        "dockq_top": pc_dq,
+        "clashes_top": pc_clashes,
+        "bond_outliers_top": pc_bonds,
+        "angle_outliers_top": pc_angles,
+        "top_sample_index": _row_top_sample_index(pc_row),
+    }
+
+
+def _discover_candidate_arms(
+    rows: Sequence[Mapping[str, Any]],
+    candidate_arms: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if candidate_arms is not None:
+        return tuple(str(a) for a in candidate_arms if str(a) not in ("control_bf16", "pos_ctrl_z_4b0b_sublayer"))
+    present = {
+        str(r.get("arm"))
+        for r in rows
+        if r.get("arm") is not None and str(r.get("arm")) not in ("control_bf16", "pos_ctrl_z_4b0b_sublayer")
+    }
+    ordered = [a for a in GATE75_ACTIVE_T2_ARMS if a in present]
+    for a in T2_ARMS:
+        if a in present and a not in ordered:
+            ordered.append(a)
+    for a in sorted(present):
+        if a not in ordered:
+            ordered.append(a)
+    return tuple(ordered)
+
+
+def evaluate_gate75_a1_multiseed_verdict(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    expected_seeds: Sequence[int] = (1, 2, 3, 4, 5),
+    pos_ctrl_seeds: Sequence[int] = (1,),
+    expected_models: Sequence[str] = ("af3", "boltz2"),
+    candidate_arms: Sequence[str] | None = None,
+    clash_ratio: float = 1.25,
+    clash_margin: int = 10,
+    max_clash_misses_per_model: int = 1,
+    bond_margin: int = 5,
+    angle_margin: int = 10,
+    pos_ctrl_tm_tol: float = 0.015,
+    pos_ctrl_lddt_tol: float = 0.015,
+    pos_ctrl_dockq_tol: float = 0.030,
+) -> dict[str, Any]:
+    """Evaluate Gate 75 Stage A1 multi-seed resolution floor and candidate eligibility."""
+    exp_seeds = tuple(int(s) for s in expected_seeds)
+    pc_seeds = tuple(int(s) for s in pos_ctrl_seeds)
+    exp_models = tuple(str(m) for m in expected_models)
+
+    if not rows:
+        return {
+            "gate": "gate75_a1",
+            "margin_origin": "measured_multiseed_floor",
+            "verdict": "NO-GO",
+            "go": False,
+            "control_geometry_ok": False,
+            "positive_control_present": False,
+            "positive_control_guard_ok": False,
+            "control_floors": {},
+            "candidate_all_pass": {},
+            "stage_a2_eligible_arms": [],
+            "any_candidate_all_pass": False,
+            "per_model": {},
+            "reasons": ["no rows found"],
+        }
+
+    reasons: list[str] = []
+    row_map: dict[tuple[str, str, str, int], Mapping[str, Any]] = {}
+    duplicate_keys: list[str] = []
+    gpu_names: set[str] = set()
+    cases_seen: list[str] = []
+
+    for r in rows:
+        m = str(r.get("model") or "")
+        c = str(r.get("case") or "")
+        a = str(r.get("arm") or "")
+        s_val = _as_exact_int(r.get("seed"))
+        if s_val is None or s_val <= 0:
+            reasons.append(f"invalid or missing integer seed in row {m}/{a}/{c}: {r.get('seed')!r}")
+            continue
+        if c and c not in cases_seen:
+            cases_seen.append(c)
+        gname = r.get("gpu_name")
+        if gname:
+            gpu_names.add(str(gname))
+        key = (m, c, a, s_val)
+        if key in row_map:
+            dup_label = f"{m}/{a}/{c}/seed-{s_val}"
+            duplicate_keys.append(dup_label)
+            reasons.append(f"duplicate row for {dup_label}")
+        else:
+            row_map[key] = r
+
+    gpu_homogeneous = len(gpu_names) <= 1
+    if not gpu_homogeneous:
+        reasons.append(f"mixed GPU types cannot be pooled in multi-seed floor: {sorted(gpu_names)}")
+
+    cases_sorted = sorted(cases_seen)
+    mc_pairs = [(m, c) for m in exp_models for c in cases_sorted]
+    use_model_key = len(cases_sorted) == 1
+    cand_arms = _discover_candidate_arms(rows, candidate_arms)
+    if not cand_arms:
+        reasons.append("no candidate arms present in rows")
+
+    control_floors: dict[str, Any] = {}
+    per_model: dict[str, Any] = {}
+    control_geometry_ok = bool(mc_pairs)
+    positive_control_present = bool(mc_pairs and pc_seeds)
+    positive_control_guard_ok = bool(mc_pairs and pc_seeds)
+    arm_pass_by_mc: dict[str, list[bool]] = {a: [] for a in cand_arms}
+
+    for model_name, case_name in mc_pairs:
+        mkey = model_name if use_model_key else f"{model_name}/{case_name}"
+        ctrl_by_seed = {s: row_map.get((model_name, case_name, "control_bf16", s)) for s in exp_seeds}
+
+        ctrl_missing_seeds: list[int] = []
+        ctrl_bad_geom_seeds: list[int] = []
+        ctrl_ok_count = 0
+        for s in exp_seeds:
+            cr = ctrl_by_seed[s]
+            if cr is None:
+                ctrl_missing_seeds.append(s)
+                continue
+            c_fit = _row_fit_and_finite(cr)
+            c_geom = _row_geometry_status_ok(cr)
+            c_tm = _row_metric_float(cr, "tm_score_top")
+            c_lddt = _row_metric_float(cr, "lddt_top")
+            c_cl = _row_metric_int(cr, "clashes_top")
+            c_bo = _row_metric_int(cr, "bond_outliers_top")
+            c_an = _row_metric_int(cr, "angle_outliers_top")
+            if c_fit and c_geom and None not in (c_tm, c_lddt, c_cl, c_bo, c_an):
+                ctrl_ok_count += 1
+            else:
+                ctrl_bad_geom_seeds.append(s)
+
+        model_ctrl_ok = ctrl_ok_count == len(exp_seeds)
+        if not model_ctrl_ok:
+            control_geometry_ok = False
+            if ctrl_missing_seeds:
+                reasons.append(f"{mkey} control_bf16 missing seeds {ctrl_missing_seeds}")
+            if ctrl_bad_geom_seeds:
+                reasons.append(f"{mkey} control_bf16 failed fit/geometry on seeds {ctrl_bad_geom_seeds}")
+
+        ctrl_metric_summaries: dict[str, Any] = {}
+        ctrl_metric_raw: dict[str, dict[str, float | None]] = {}
+        ctrl_metric_by_seed: dict[str, dict[int, float | None]] = {}
+        for metric in _GATE75_METRICS:
+            vals_s = {s: _row_metric_float(ctrl_by_seed[s], metric) for s in exp_seeds}
+            ctrl_metric_by_seed[metric] = vals_s
+            summ, raw = _summarize_metric_by_seed(vals_s, exp_seeds)
+            ctrl_metric_summaries[metric] = summ
+            ctrl_metric_raw[metric] = raw
+
+        ctrl_dockq_non_applicable = _dockq_non_applicable_ok([ctrl_by_seed[s] for s in exp_seeds])
+        if int(ctrl_metric_summaries["dockq_top"]["n_seeds"]) == 0 and not ctrl_dockq_non_applicable:
+            reasons.append(f"{mkey} control_bf16 dockq_status error or missing value")
+
+        ctrl_floor_entry = {
+            "model": model_name,
+            "case": case_name,
+            "expected_seeds": list(exp_seeds),
+            "n_fit_ok": ctrl_ok_count,
+            "all_seeds_ok": model_ctrl_ok,
+            "top_sample_index_by_seed": {str(s): _row_top_sample_index(ctrl_by_seed[s]) for s in exp_seeds},
+            **ctrl_metric_summaries,
+        }
+        control_floors[mkey] = ctrl_floor_entry
+
+        # Positive control guard across pos_ctrl_seeds
+        pos_ctrl_by_seed: dict[str, Any] = {}
+        model_pos_present = True
+        model_pos_guard_ok = True
+        for s in pc_seeds:
+            pcr = row_map.get((model_name, case_name, "pos_ctrl_z_4b0b_sublayer", s))
+            if pcr is None:
+                model_pos_present = False
+                model_pos_guard_ok = False
+                positive_control_present = False
+                positive_control_guard_ok = False
+                pos_ctrl_by_seed[str(s)] = {"present": False, "guard_triggered": False, "pass": False}
+                reasons.append(f"{mkey} pos_ctrl_z_4b0b_sublayer missing seed {s}")
+                continue
+            pc_eval = _eval_pos_ctrl_against_ctrl(
+                pcr,
+                ctrl_by_seed.get(s),
+                tm_tol=pos_ctrl_tm_tol,
+                lddt_tol=pos_ctrl_lddt_tol,
+                dockq_tol=pos_ctrl_dockq_tol,
+                clash_ratio=clash_ratio,
+                clash_margin=clash_margin,
+                bond_margin=bond_margin,
+                angle_margin=angle_margin,
+            )
+            pos_ctrl_by_seed[str(s)] = {"present": True, **pc_eval}
+            if not pc_eval["guard_triggered"]:
+                model_pos_guard_ok = False
+                positive_control_guard_ok = False
+                reasons.append(f"{mkey} pos_ctrl_z_4b0b_sublayer survived on seed {s}")
+
+        # Candidate arm evaluations
+        cand_results: dict[str, Any] = {}
+        for arm_name in cand_arms:
+            cand_by_seed = {s: row_map.get((model_name, case_name, arm_name, s)) for s in exp_seeds}
+            missing_seeds = [s for s in exp_seeds if cand_by_seed[s] is None]
+            nonfit_seeds = [s for s in exp_seeds if cand_by_seed[s] is not None and not _row_fit_and_finite(cand_by_seed[s])]
+            bad_geom_status_seeds = [
+                s for s in exp_seeds if cand_by_seed[s] is not None and not _row_geometry_status_ok(cand_by_seed[s])
+            ]
+            all_seeds_present = not missing_seeds
+            all_seeds_fit = all_seeds_present and not nonfit_seeds
+            all_seeds_geom_status_ok = all_seeds_present and not bad_geom_status_seeds
+
+            cand_metric_summaries: dict[str, Any] = {}
+            cand_metric_raw: dict[str, dict[str, float | None]] = {}
+            paired_deltas: dict[str, Any] = {}
+            for metric in _GATE75_METRICS:
+                c_vals = {s: _row_metric_float(cand_by_seed[s], metric) for s in exp_seeds}
+                summ, raw = _summarize_metric_by_seed(c_vals, exp_seeds)
+                cand_metric_summaries[metric] = summ
+                cand_metric_raw[metric] = raw
+
+                d_vals: dict[int, float | None] = {}
+                for s in exp_seeds:
+                    cv = c_vals[s]
+                    rv = ctrl_metric_by_seed[metric][s]
+                    d_vals[s] = (cv - rv) if (cv is not None and rv is not None) else None
+                d_summ, _ = _summarize_metric_by_seed(d_vals, exp_seeds)
+                non_null_d = [(s, abs(v)) for s, v in d_vals.items() if v is not None]
+                max_abs_seed = max(non_null_d, key=lambda kv: kv[1])[0] if non_null_d else None
+                paired_deltas[metric] = {
+                    **d_summ,
+                    "max_abs_delta_seed": max_abs_seed,
+                }
+
+            # Floor checks for accuracy metrics (TM, lDDT, DockQ)
+            accuracy_checks: dict[str, Any] = {}
+            for acc_metric in ("tm_score_top", "lddt_top", "dockq_top"):
+                ctrl_n = int(ctrl_metric_summaries[acc_metric]["n_seeds"])
+                cand_n = int(cand_metric_summaries[acc_metric]["n_seeds"])
+                if acc_metric == "dockq_top" and ctrl_n == 0 and ctrl_dockq_non_applicable:
+                    accuracy_checks[acc_metric] = {
+                        "applicable": False,
+                        "ctrl_median": None,
+                        "ctrl_spread": None,
+                        "cand_median": None,
+                        "median_delta": None,
+                        "median_drop": None,
+                        "unresolved_within_control_spread": None,
+                        "pass": True,
+                    }
+                    continue
+                if ctrl_n < len(exp_seeds) or cand_n < len(exp_seeds):
+                    accuracy_checks[acc_metric] = {
+                        "applicable": True,
+                        "ctrl_median": ctrl_metric_summaries[acc_metric]["median"],
+                        "ctrl_spread": ctrl_metric_summaries[acc_metric]["spread"],
+                        "cand_median": cand_metric_summaries[acc_metric]["median"],
+                        "median_delta": None,
+                        "median_drop": None,
+                        "unresolved_within_control_spread": None,
+                        "pass": False,
+                    }
+                    continue
+                c_med = ctrl_metric_raw[acc_metric]["median"]
+                c_spr = ctrl_metric_raw[acc_metric]["spread"]
+                a_med = cand_metric_raw[acc_metric]["median"]
+                assert c_med is not None and c_spr is not None and a_med is not None
+                med_delta = a_med - c_med
+                med_drop = c_med - a_med
+                unresolved = abs(med_delta) <= c_spr + _GATE75_EPS
+                passes_floor = med_drop <= c_spr + _GATE75_EPS
+                accuracy_checks[acc_metric] = {
+                    "applicable": True,
+                    "ctrl_median": round(c_med, 6),
+                    "ctrl_spread": round(c_spr, 6),
+                    "cand_median": round(a_med, 6),
+                    "median_delta": round(med_delta, 6),
+                    "median_drop": round(med_drop, 6),
+                    "unresolved_within_control_spread": bool(unresolved),
+                    "pass": bool(passes_floor),
+                }
+
+            # Per-seed paired CCP4 geometry caps
+            clash_miss_seeds: list[int] = []
+            bond_miss_seeds: list[int] = []
+            angle_miss_seeds: list[int] = []
+            for s in exp_seeds:
+                cr = ctrl_by_seed[s]
+                ar = cand_by_seed[s]
+                c_cl = _row_metric_int(cr, "clashes_top")
+                a_cl = _row_metric_int(ar, "clashes_top")
+                if c_cl is None or a_cl is None or float(a_cl) > float(c_cl) * clash_ratio + clash_margin + _GATE75_EPS:
+                    clash_miss_seeds.append(s)
+
+                c_bo = _row_metric_int(cr, "bond_outliers_top")
+                a_bo = _row_metric_int(ar, "bond_outliers_top")
+                if c_bo is None or a_bo is None or a_bo > c_bo + bond_margin:
+                    bond_miss_seeds.append(s)
+
+                c_an = _row_metric_int(cr, "angle_outliers_top")
+                a_an = _row_metric_int(ar, "angle_outliers_top")
+                if c_an is None or a_an is None or a_an > c_an + angle_margin:
+                    angle_miss_seeds.append(s)
+
+            clash_ok = len(clash_miss_seeds) <= int(max_clash_misses_per_model)
+            bond_ok = len(bond_miss_seeds) == 0
+            angle_cap_pass = len(angle_miss_seeds) == 0
+
+            model_pass = bool(
+                model_ctrl_ok
+                and all_seeds_present
+                and all_seeds_fit
+                and all_seeds_geom_status_ok
+                and accuracy_checks["tm_score_top"]["pass"]
+                and accuracy_checks["lddt_top"]["pass"]
+                and accuracy_checks["dockq_top"]["pass"]
+                and clash_ok
+                and bond_ok
+            )
+            arm_pass_by_mc[arm_name].append(model_pass)
+
+            arm_fail_reasons: list[str] = []
+            if missing_seeds:
+                arm_fail_reasons.append(f"missing seeds {missing_seeds}")
+            if nonfit_seeds:
+                arm_fail_reasons.append(f"non-fit/non-finite seeds {nonfit_seeds}")
+            if bad_geom_status_seeds:
+                arm_fail_reasons.append(f"geometry_status!=ok on seeds {bad_geom_status_seeds}")
+            for m_acc in ("tm_score_top", "lddt_top", "dockq_top"):
+                if not accuracy_checks[m_acc]["pass"]:
+                    arm_fail_reasons.append(
+                        f"{m_acc} drop {accuracy_checks[m_acc]['median_drop']} > ctrl_spread {accuracy_checks[m_acc]['ctrl_spread']}"
+                    )
+            if not clash_ok:
+                arm_fail_reasons.append(
+                    f"clash misses {len(clash_miss_seeds)}/{len(exp_seeds)} > {max_clash_misses_per_model} (seeds {clash_miss_seeds})"
+                )
+            if not bond_ok:
+                arm_fail_reasons.append(f"bond-cap failures on seeds {bond_miss_seeds}")
+
+            cand_results[arm_name] = {
+                "model_pass": model_pass,
+                "all_seeds_present": all_seeds_present,
+                "all_seeds_fit": all_seeds_fit,
+                "all_seeds_geometry_ok": all_seeds_geom_status_ok,
+                "missing_seeds": missing_seeds,
+                "top_sample_index_by_seed": {str(s): _row_top_sample_index(cand_by_seed[s]) for s in exp_seeds},
+                "metrics": cand_metric_summaries,
+                "paired_deltas": paired_deltas,
+                "accuracy_checks": accuracy_checks,
+                "geometry_checks": {
+                    "geometry_status_ok_all_seeds": all_seeds_geom_status_ok,
+                    "clash_misses": len(clash_miss_seeds),
+                    "clash_miss_seeds": clash_miss_seeds,
+                    "clash_cap_pass": clash_ok,
+                    "bond_misses": len(bond_miss_seeds),
+                    "bond_miss_seeds": bond_miss_seeds,
+                    "bond_cap_pass": bond_ok,
+                    "angle_misses": len(angle_miss_seeds),
+                    "angle_miss_seeds": angle_miss_seeds,
+                    "angle_cap_pass": angle_cap_pass,
+                },
+                "fail_reasons": arm_fail_reasons,
+            }
+
+        per_model[mkey] = {
+            "model": model_name,
+            "case": case_name,
+            "control_geometry_ok": model_ctrl_ok,
+            "control_floor": ctrl_floor_entry,
+            "positive_control_present": model_pos_present,
+            "positive_control_guard_ok": model_pos_guard_ok,
+            "positive_control": pos_ctrl_by_seed,
+            "candidates": cand_results,
+        }
+
+    candidate_all_pass: dict[str, bool] = {}
+    for arm_name in cand_arms:
+        flags = arm_pass_by_mc[arm_name]
+        all_ok = bool(mc_pairs and len(flags) == len(mc_pairs) and all(flags))
+        candidate_all_pass[arm_name] = all_ok
+        for mkey, mdoc in per_model.items():
+            mdoc["candidates"][arm_name]["all_models_pass"] = all_ok
+            mdoc["candidates"][arm_name]["stage_a2_eligible"] = all_ok
+        if not all_ok:
+            failed_models = [mk for mk, md in per_model.items() if not md["candidates"][arm_name]["model_pass"]]
+            reasons.append(f"candidate {arm_name} failed Stage A1 on {failed_models}")
+
+    stage_a2_eligible_arms = [a for a in cand_arms if candidate_all_pass.get(a, False)]
+    any_candidate_all_pass = bool(stage_a2_eligible_arms)
+    overall_go = bool(
+        control_geometry_ok
+        and positive_control_present
+        and positive_control_guard_ok
+        and any_candidate_all_pass
+        and gpu_homogeneous
+        and not duplicate_keys
+    )
+    return {
+        "gate": "gate75_a1",
+        "margin_origin": "measured_multiseed_floor",
+        "verdict": "GO" if overall_go else "NO-GO",
+        "go": overall_go,
+        "expected_models": list(exp_models),
+        "expected_seeds": list(exp_seeds),
+        "pos_ctrl_seeds": list(pc_seeds),
+        "control_geometry_ok": bool(control_geometry_ok),
+        "positive_control_present": bool(positive_control_present),
+        "positive_control_guard_ok": bool(positive_control_guard_ok),
+        "gpu_homogeneous": bool(gpu_homogeneous),
+        "control_floors": control_floors,
+        "candidate_all_pass": candidate_all_pass,
+        "stage_a2_eligible_arms": stage_a2_eligible_arms,
+        "any_candidate_all_pass": any_candidate_all_pass,
+        "per_model": per_model,
+        "reasons": reasons,
+    }
+
+
+def _extract_model_floor(floor_doc: Mapping[str, Any], model_name: str) -> Mapping[str, Any] | None:
+    floors = floor_doc.get("control_floors")
+    if not isinstance(floors, Mapping):
+        return None
+    direct = floors.get(model_name)
+    if isinstance(direct, Mapping):
+        return direct
+    matches = [v for k, v in floors.items() if str(k).startswith(f"{model_name}/") and isinstance(v, Mapping)]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def evaluate_gate75_a2_verdict(
+    rows: Sequence[Mapping[str, Any]],
+    floor_doc: Mapping[str, Any],
+    *,
+    expected_models: Sequence[str] = ("af3", "boltz2"),
+    expected_seed: int = 1,
+    candidate_arms: Sequence[str] | None = None,
+    floor_source: str | None = None,
+    clash_ratio: float = 1.25,
+    clash_margin: int = 10,
+    bond_margin: int = 5,
+    angle_margin: int = 10,
+    pos_ctrl_tm_tol: float = 0.015,
+    pos_ctrl_lddt_tol: float = 0.015,
+    pos_ctrl_dockq_tol: float = 0.030,
+) -> dict[str, Any]:
+    """Evaluate Gate 75 Stage A2 (``4k_10fd`` single-seed) against Stage A1's measured multi-seed floor."""
+    exp_models = tuple(str(m) for m in expected_models)
+    exp_seed = int(expected_seed)
+    fsrc = floor_source or str(floor_doc.get("floor_source") or floor_doc.get("gate") or "gate75_a1")
+
+    if not rows:
+        return {
+            "gate": "gate75_a2",
+            "margin_origin": "measured_multiseed_floor",
+            "floor_source": fsrc,
+            "floor_valid": False,
+            "verdict": "NO-GO",
+            "go": False,
+            "control_geometry_ok": False,
+            "positive_control_present": False,
+            "positive_control_guard_ok": False,
+            "applied_floors": {},
+            "candidate_all_pass": {},
+            "any_candidate_all_pass": False,
+            "per_model": {},
+            "reasons": ["no rows found"],
+        }
+
+    reasons: list[str] = []
+    row_map: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+    duplicate_keys: list[str] = []
+    gpu_names: set[str] = set()
+    cases_seen: list[str] = []
+
+    for r in rows:
+        m = str(r.get("model") or "")
+        c = str(r.get("case") or "")
+        a = str(r.get("arm") or "")
+        s_raw = r.get("seed")
+        if s_raw is not None:
+            s_val = _as_exact_int(s_raw)
+            if s_val is None or s_val != exp_seed:
+                continue
+        if c and c not in cases_seen:
+            cases_seen.append(c)
+        gname = r.get("gpu_name")
+        if gname:
+            gpu_names.add(str(gname))
+        key = (m, c, a)
+        if key in row_map:
+            dup_label = f"{m}/{a}/{c}/seed-{exp_seed}"
+            duplicate_keys.append(dup_label)
+            reasons.append(f"duplicate row for {dup_label}")
+        else:
+            row_map[key] = r
+
+    gpu_homogeneous = len(gpu_names) <= 1
+    if not gpu_homogeneous:
+        reasons.append(f"mixed GPU types cannot be pooled in Stage A2 verdict: {sorted(gpu_names)}")
+
+    cases_sorted = sorted(cases_seen)
+    mc_pairs = [(m, c) for m in exp_models for c in cases_sorted]
+    use_model_key = len(cases_sorted) == 1
+    cand_arms = _discover_candidate_arms(rows, candidate_arms)
+    if not cand_arms:
+        reasons.append("no candidate arms present in rows")
+
+    applied_floors: dict[str, Any] = {}
+    per_model: dict[str, Any] = {}
+    floor_valid = bool(mc_pairs)
+    control_geometry_ok = bool(mc_pairs)
+    positive_control_present = bool(mc_pairs)
+    positive_control_guard_ok = bool(mc_pairs)
+    arm_pass_by_mc: dict[str, list[bool]] = {a: [] for a in cand_arms}
+
+    for model_name, case_name in mc_pairs:
+        mkey = model_name if use_model_key else f"{model_name}/{case_name}"
+        m_floor = _extract_model_floor(floor_doc, model_name)
+        spreads: dict[str, float | None] = {}
+        model_floor_ok = m_floor is not None
+        for acc_metric in ("tm_score_top", "lddt_top", "dockq_top"):
+            metric_entry = m_floor.get(acc_metric) if isinstance(m_floor, Mapping) else None
+            sp = _as_finite_float(metric_entry.get("spread")) if isinstance(metric_entry, Mapping) else None
+            if sp is not None and sp < 0.0:
+                sp = None
+            spreads[acc_metric] = sp
+        if spreads["tm_score_top"] is None or spreads["lddt_top"] is None:
+            model_floor_ok = False
+            floor_valid = False
+            reasons.append(f"{mkey} missing measured Stage A1 floor for tm_score_top/lddt_top")
+        applied_floors[mkey] = {
+            "model": model_name,
+            "source_case": m_floor.get("case") if isinstance(m_floor, Mapping) else None,
+            "tm_score_top_spread": spreads["tm_score_top"],
+            "lddt_top_spread": spreads["lddt_top"],
+            "dockq_top_spread": spreads["dockq_top"],
+            "valid": model_floor_ok,
+        }
+
+        ctrl_row = row_map.get((model_name, case_name, "control_bf16"))
+        ctrl_tm = _row_metric_float(ctrl_row, "tm_score_top")
+        ctrl_lddt = _row_metric_float(ctrl_row, "lddt_top")
+        ctrl_dq = _row_metric_float(ctrl_row, "dockq_top")
+        ctrl_cl = _row_metric_int(ctrl_row, "clashes_top")
+        ctrl_bo = _row_metric_int(ctrl_row, "bond_outliers_top")
+        ctrl_an = _row_metric_int(ctrl_row, "angle_outliers_top")
+        model_ctrl_ok = bool(
+            ctrl_row is not None
+            and _row_fit_and_finite(ctrl_row)
+            and _row_geometry_status_ok(ctrl_row)
+            and None not in (ctrl_tm, ctrl_lddt, ctrl_cl, ctrl_bo, ctrl_an)
+        )
+        if not model_ctrl_ok:
+            control_geometry_ok = False
+            reasons.append(f"{mkey} control_bf16 missing or failed fit/geometry")
+        ctrl_dockq_non_applicable = _dockq_non_applicable_ok([ctrl_row])
+        if ctrl_dq is None and not ctrl_dockq_non_applicable:
+            reasons.append(f"{mkey} control_bf16 dockq_status error or missing value")
+
+        # Positive control guard
+        pc_row = row_map.get((model_name, case_name, "pos_ctrl_z_4b0b_sublayer"))
+        if pc_row is None:
+            positive_control_present = False
+            positive_control_guard_ok = False
+            pc_doc: dict[str, Any] = {"present": False, "guard_triggered": False, "pass": False}
+            reasons.append(f"{mkey} pos_ctrl_z_4b0b_sublayer missing")
+        else:
+            pc_eval = _eval_pos_ctrl_against_ctrl(
+                pc_row,
+                ctrl_row,
+                tm_tol=pos_ctrl_tm_tol,
+                lddt_tol=pos_ctrl_lddt_tol,
+                dockq_tol=pos_ctrl_dockq_tol,
+                clash_ratio=clash_ratio,
+                clash_margin=clash_margin,
+                bond_margin=bond_margin,
+                angle_margin=angle_margin,
+            )
+            pc_doc = {"present": True, **pc_eval}
+            if not pc_eval["guard_triggered"]:
+                positive_control_guard_ok = False
+                reasons.append(f"{mkey} pos_ctrl_z_4b0b_sublayer survived")
+
+        cand_results: dict[str, Any] = {}
+        for arm_name in cand_arms:
+            ar = row_map.get((model_name, case_name, arm_name))
+            fit_ok = _row_fit_and_finite(ar)
+            geom_status_ok = _row_geometry_status_ok(ar)
+
+            acc_checks: dict[str, Any] = {}
+            for acc_metric, ctrl_val in (
+                ("tm_score_top", ctrl_tm),
+                ("lddt_top", ctrl_lddt),
+                ("dockq_top", ctrl_dq),
+            ):
+                cand_val = _row_metric_float(ar, acc_metric)
+                sp = spreads[acc_metric]
+                if acc_metric == "dockq_top" and ctrl_val is None and ctrl_dockq_non_applicable:
+                    acc_checks[acc_metric] = {
+                        "applicable": False,
+                        "ctrl_value": None,
+                        "cand_value": cand_val,
+                        "measured_spread": sp,
+                        "delta": None,
+                        "drop": None,
+                        "unresolved_within_floor": None,
+                        "pass": True,
+                    }
+                    continue
+                if sp is None or ctrl_val is None or cand_val is None:
+                    acc_checks[acc_metric] = {
+                        "applicable": True,
+                        "ctrl_value": ctrl_val,
+                        "cand_value": cand_val,
+                        "measured_spread": sp,
+                        "delta": None,
+                        "drop": None,
+                        "unresolved_within_floor": None,
+                        "pass": False,
+                    }
+                    continue
+                delta = cand_val - ctrl_val
+                drop = ctrl_val - cand_val
+                unresolved = abs(delta) <= sp + _GATE75_EPS
+                passes_floor = drop <= sp + _GATE75_EPS
+                acc_checks[acc_metric] = {
+                    "applicable": True,
+                    "ctrl_value": round(ctrl_val, 6),
+                    "cand_value": round(cand_val, 6),
+                    "measured_spread": round(sp, 6),
+                    "delta": round(delta, 6),
+                    "drop": round(drop, 6),
+                    "unresolved_within_floor": bool(unresolved),
+                    "pass": bool(passes_floor),
+                }
+
+            a_cl = _row_metric_int(ar, "clashes_top")
+            a_bo = _row_metric_int(ar, "bond_outliers_top")
+            a_an = _row_metric_int(ar, "angle_outliers_top")
+            clash_ok = bool(
+                ctrl_cl is not None
+                and a_cl is not None
+                and float(a_cl) <= float(ctrl_cl) * clash_ratio + clash_margin + _GATE75_EPS
+            )
+            bond_ok = bool(ctrl_bo is not None and a_bo is not None and a_bo <= ctrl_bo + bond_margin)
+            angle_ok = bool(ctrl_an is not None and a_an is not None and a_an <= ctrl_an + angle_margin)
+            geom_ok = bool(geom_status_ok and clash_ok and bond_ok and angle_ok)
+
+            model_pass = bool(
+                model_floor_ok
+                and model_ctrl_ok
+                and fit_ok
+                and geom_ok
+                and acc_checks["tm_score_top"]["pass"]
+                and acc_checks["lddt_top"]["pass"]
+                and acc_checks["dockq_top"]["pass"]
+            )
+            arm_pass_by_mc[arm_name].append(model_pass)
+
+            fail_reasons: list[str] = []
+            if ar is None:
+                fail_reasons.append("missing row")
+            elif not fit_ok:
+                fail_reasons.append(f"status={ar.get('status')} coords_finite={ar.get('coords_finite')}")
+            if not geom_status_ok:
+                fail_reasons.append(f"geometry_status={None if ar is None else ar.get('geometry_status')}")
+            for m_acc in ("tm_score_top", "lddt_top", "dockq_top"):
+                if not acc_checks[m_acc]["pass"]:
+                    fail_reasons.append(
+                        f"{m_acc} drop {acc_checks[m_acc]['drop']} > measured_spread {acc_checks[m_acc]['measured_spread']}"
+                    )
+            if not clash_ok:
+                fail_reasons.append(f"clashes {a_cl} > cap")
+            if not bond_ok:
+                fail_reasons.append(f"bonds {a_bo} > cap")
+            if not angle_ok:
+                fail_reasons.append(f"angles {a_an} > cap")
+
+            cand_results[arm_name] = {
+                "model_pass": model_pass,
+                "fit_ok": fit_ok,
+                "top_sample_index": _row_top_sample_index(ar),
+                "accuracy_checks": acc_checks,
+                "geometry_checks": {
+                    "geometry_status_ok": geom_status_ok,
+                    "clashes_top": a_cl,
+                    "bond_outliers_top": a_bo,
+                    "angle_outliers_top": a_an,
+                    "clash_cap_pass": clash_ok,
+                    "bond_cap_pass": bond_ok,
+                    "angle_cap_pass": angle_ok,
+                    "geom_ok": geom_ok,
+                },
+                "fail_reasons": fail_reasons,
+            }
+
+        per_model[mkey] = {
+            "model": model_name,
+            "case": case_name,
+            "control_geometry_ok": model_ctrl_ok,
+            "control": {
+                "tm_score_top": ctrl_tm,
+                "lddt_top": ctrl_lddt,
+                "dockq_top": ctrl_dq,
+                "clashes_top": ctrl_cl,
+                "bond_outliers_top": ctrl_bo,
+                "angle_outliers_top": ctrl_an,
+                "top_sample_index": _row_top_sample_index(ctrl_row),
+            },
+            "applied_floor": applied_floors[mkey],
+            "positive_control": pc_doc,
+            "candidates": cand_results,
+        }
+
+    candidate_all_pass = {
+        arm_name: bool(mc_pairs and len(arm_pass_by_mc[arm_name]) == len(mc_pairs) and all(arm_pass_by_mc[arm_name]))
+        for arm_name in cand_arms
+    }
+    for arm_name, all_ok in candidate_all_pass.items():
+        if not all_ok:
+            failed_models = [mk for mk, md in per_model.items() if not md["candidates"][arm_name]["model_pass"]]
+            reasons.append(f"candidate {arm_name} failed Stage A2 on {failed_models}")
+    any_candidate_all_pass = any(candidate_all_pass.values())
+    overall_go = bool(
+        floor_valid
+        and control_geometry_ok
+        and positive_control_present
+        and positive_control_guard_ok
+        and any_candidate_all_pass
+        and gpu_homogeneous
+        and not duplicate_keys
+    )
+    return {
+        "gate": "gate75_a2",
+        "margin_origin": "measured_multiseed_floor",
+        "floor_source": fsrc,
+        "floor_valid": bool(floor_valid),
+        "verdict": "GO" if overall_go else "NO-GO",
+        "go": overall_go,
+        "expected_models": list(exp_models),
+        "expected_seed": exp_seed,
+        "control_geometry_ok": bool(control_geometry_ok),
+        "positive_control_present": bool(positive_control_present),
+        "positive_control_guard_ok": bool(positive_control_guard_ok),
+        "gpu_homogeneous": bool(gpu_homogeneous),
+        "applied_floors": applied_floors,
+        "candidate_all_pass": candidate_all_pass,
+        "any_candidate_all_pass": bool(any_candidate_all_pass),
+        "per_model": per_model,
+        "reasons": reasons,
+    }
+
+
+def _attach_gate75_row_metadata(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Attach ``top_sample_index``, ``valid_tokens``, and ``padded_tokens`` from ``record.json`` when present."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        enriched = dict(row)
+        rec_path_str = str(enriched.get("record_path") or "")
+        rec: dict[str, Any] = {}
+        if rec_path_str and Path(rec_path_str).is_file():
+            try:
+                rec = json.loads(Path(rec_path_str).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rec = {}
+        if _row_top_sample_index(enriched) is None:
+            top_idx = _as_exact_int((rec.get("structures") or {}).get("top_sample"))
+            if top_idx is not None:
+                enriched["top_sample_index"] = top_idx
+        if enriched.get("valid_tokens") is None:
+            vt = _as_exact_int(rec.get("valid_tokens"))
+            if vt is None:
+                vt = _as_exact_int((rec.get("structures") or {}).get("real_tokens"))
+            if vt is not None:
+                enriched["valid_tokens"] = vt
+        if enriched.get("padded_tokens") is None:
+            pt = _as_exact_int(rec.get("padded_tokens"))
+            if pt is None:
+                pt = _as_exact_int(rec.get("tokens"))
+            if pt is not None:
+                enriched["padded_tokens"] = pt
+        out.append(enriched)
+    return out
+
+
+def _print_gate75_a1_report(verdict: Mapping[str, Any]) -> None:
+    print(
+        f"[gate75-a1] verdict={verdict['verdict']} margin_origin={verdict['margin_origin']} "
+        f"stage_a2_eligible={verdict['stage_a2_eligible_arms']}",
+        flush=True,
+    )
+    for mkey, mdoc in sorted((verdict.get("per_model") or {}).items()):
+        cf = mdoc["control_floor"]
+        tm_c = cf["tm_score_top"]
+        ld_c = cf["lddt_top"]
+        cl_c = cf["clashes_top"]
+        print(
+            f"[gate75-a1] {mkey} control_bf16: TM med={tm_c['median']} mean={tm_c['mean']} "
+            f"iqr={tm_c['iqr']} spread={tm_c['spread']} | lDDT med={ld_c['median']} spread={ld_c['spread']} | "
+            f"clashes med={cl_c['median']} spread={cl_c['spread']} | top_samples={cf['top_sample_index_by_seed']}",
+            flush=True,
+        )
+        for aname, adoc in (mdoc.get("candidates") or {}).items():
+            d_tm = adoc["paired_deltas"]["tm_score_top"]["values_by_seed"]
+            d_cl = adoc["paired_deltas"]["clashes_top"]["values_by_seed"]
+            m_tm = adoc["metrics"]["tm_score_top"]
+            print(
+                f"[gate75-a1] {mkey} {aname} pass={adoc['model_pass']} eligible={adoc.get('stage_a2_eligible')}: "
+                f"TM med={m_tm['median']} mean={m_tm['mean']} spread={m_tm['spread']} dTM={d_tm} "
+                f"dClashes={d_cl} top_samples={adoc['top_sample_index_by_seed']}",
+                flush=True,
+            )
+
+
 def _run_score_subprocess(args: argparse.Namespace) -> None:
     assert args.score_python is not None
     cmd = [
@@ -3150,6 +4482,16 @@ def _run_score_subprocess(args: argparse.Namespace) -> None:
         "--device", "cpu",
         "--out", str(args.out),
     ]
+    if getattr(args, "seeds", None) is not None:
+        cmd.extend(["--seeds", str(args.seeds)])
+    if getattr(args, "arms", None) is not None:
+        cmd.extend(["--arms", str(args.arms)])
+    if getattr(args, "pos_ctrl_seeds", None) is not None:
+        cmd.extend(["--pos-ctrl-seeds", str(args.pos_ctrl_seeds)])
+    if getattr(args, "floor_json", None) is not None:
+        cmd.extend(["--floor-json", str(args.floor_json)])
+    if getattr(args, "gate75_stage", "auto") != "auto":
+        cmd.extend(["--gate75-stage", str(args.gate75_stage)])
     if args.monlib is not None:
         cmd.extend(["--monlib", str(args.monlib)])
     if args.dockq_bin is not None:
@@ -3179,28 +4521,165 @@ def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
     existing: dict[str, Any] = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else {}
     models = bench_driver.parse_csv_strings(args.models, flag_name="--models")
     cases_filter = bench_driver.parse_csv_strings(args.cases, flag_name="--cases")
-    t2_case = str(existing.get("case") or ("2k_30gd" if "2k_30gd" in cases_filter else cases_filter[0]))
+    seeds = parse_seed_list(getattr(args, "seeds", None), int(args.seed))
+    arms = parse_t2_arms(getattr(args, "arms", None))
+    pos_ctrl_seeds_arg = getattr(args, "pos_ctrl_seeds", None)
+    pos_ctrl_seeds = (
+        parse_seed_list(pos_ctrl_seeds_arg, int(args.seed), flag_name="--pos-ctrl-seeds")
+        if pos_ctrl_seeds_arg is not None
+        else None
+    )
+    floor_json = getattr(args, "floor_json", None)
+    gate75_stage_raw = str(getattr(args, "gate75_stage", "auto") or "auto")
+    if gate75_stage_raw == "auto":
+        if len(seeds) > 1:
+            eff_stage = "a1"
+        elif floor_json is not None:
+            eff_stage = "a2"
+        else:
+            eff_stage = "gate74"
+    else:
+        eff_stage = gate75_stage_raw
+
+    if eff_stage == "a2" and floor_json is None:
+        raise ValueError("--gate75-stage a2 requires --floor-json")
+
+    if len(cases_filter) == 1:
+        t2_case = cases_filter[0]
+    else:
+        t2_case = str(existing.get("case") or ("2k_30gd" if "2k_30gd" in cases_filter else cases_filter[0]))
     t2_cases = bench_driver.discover_cases(prepared_dir=args.prepared_dir, cases_filter=(t2_case,))
     folds_dir = args.out / "t2_folds"
+    schedule = build_t2_fold_schedule(models, arms, t2_case, seeds, pos_ctrl_seeds=pos_ctrl_seeds)
+    allowed_cells = set(schedule)
 
     score_payload = bench_driver._score_and_aggregate(
         out_dir=folds_dir,
         models=models,
-        arms=list(T2_ARMS),
+        arms=list(arms),
         cases=t2_cases,
-        seeds=(int(args.seed),),
+        seeds=seeds,
         usalign_bin=args.usalign,
         monlib_dir=args.monlib,
         ceilings=None,
         score_workers=int(args.score_workers),
     )
-    enriched_rows = gate70.augment_rows_with_records_and_dockq(
-        score_payload["rows"], dockq_bin=args.dockq_bin, dockq_n_cpu=args.dockq_n_cpu
+    filtered_rows = [
+        r
+        for r in score_payload["rows"]
+        if (str(r.get("model")), str(r.get("arm")), str(r.get("case")), int(r.get("seed", 0))) in allowed_cells
+    ]
+    enriched_rows = _attach_gate75_row_metadata(
+        gate70.augment_rows_with_records_and_dockq(
+            filtered_rows, dockq_bin=args.dockq_bin, dockq_n_cpu=args.dockq_n_cpu
+        )
     )
+    present_cells = {
+        (str(r.get("model")), str(r.get("arm")), str(r.get("case")), int(r.get("seed", 0))) for r in enriched_rows
+    }
+    missing_scheduled = [cell for cell in schedule if cell not in present_cells]
+    monlib_ok = gate73._control_monlib_geometry_ok(enriched_rows, args.monlib)
+
+    if eff_stage == "a1":
+        eff_pc_seeds = pos_ctrl_seeds if pos_ctrl_seeds is not None else seeds
+        verdict = evaluate_gate75_a1_multiseed_verdict(
+            enriched_rows,
+            expected_seeds=seeds,
+            pos_ctrl_seeds=eff_pc_seeds,
+            expected_models=models,
+        )
+        a1_verdict_path = args.out / "gate75_a1_verdict.json"
+        a1_summary_path = args.out / "gate75_a1_multiseed_summary.json"
+        bench_driver._write_json_atomic(a1_verdict_path, {**verdict, "rows": enriched_rows})
+        summary_doc = {
+            "gate": "gate75_a1",
+            "stage": "a1",
+            "margin_origin": verdict["margin_origin"],
+            "completed": bool(monlib_ok and not missing_scheduled),
+            "commit": existing.get("commit") or _git_head(),
+            "hostname": existing.get("hostname") or socket.gethostname(),
+            "device": existing.get("device") or str(args.device),
+            "backend": existing.get("backend") or args.backend,
+            "case": t2_case,
+            "models": list(models),
+            "arms": list(arms),
+            "seeds": list(seeds),
+            "pos_ctrl_seeds": list(eff_pc_seeds),
+            "scheduled_folds": len(schedule),
+            "scored_folds": len(enriched_rows),
+            "missing_scheduled_folds": [f"{m}/{a}/{c}/seed-{s}" for m, a, c, s in missing_scheduled],
+            "scoring_python": sys.executable,
+            "verdict": verdict["verdict"],
+            "go": verdict["go"],
+            "control_floors": verdict["control_floors"],
+            "candidate_all_pass": verdict["candidate_all_pass"],
+            "stage_a2_eligible_arms": verdict["stage_a2_eligible_arms"],
+            "per_model": verdict["per_model"],
+            "reasons": verdict["reasons"],
+            "a1_verdict": verdict,
+            "rows": enriched_rows,
+        }
+        bench_driver._write_json_atomic(a1_summary_path, summary_doc)
+        _print_gate75_a1_report(verdict)
+        print(
+            f"[gate75-score] wrote {a1_summary_path} and {a1_verdict_path} "
+            f"verdict={verdict['verdict']} completed={summary_doc['completed']}",
+            flush=True,
+        )
+        return summary_doc
+
+    if eff_stage == "a2":
+        assert floor_json is not None
+        floor_path = Path(floor_json)
+        floor_doc = json.loads(floor_path.read_text(encoding="utf-8"))
+        verdict = evaluate_gate75_a2_verdict(
+            enriched_rows,
+            floor_doc,
+            expected_models=models,
+            expected_seed=int(seeds[0]),
+            floor_source=str(floor_path),
+        )
+        a2_verdict_path = args.out / "gate75_a2_verdict.json"
+        a2_summary_path = args.out / "gate75_a2_summary.json"
+        bench_driver._write_json_atomic(a2_verdict_path, {**verdict, "rows": enriched_rows})
+        summary_doc = {
+            "gate": "gate75_a2",
+            "stage": "a2",
+            "margin_origin": verdict["margin_origin"],
+            "floor_source": str(floor_path),
+            "completed": bool(monlib_ok and not missing_scheduled),
+            "commit": existing.get("commit") or _git_head(),
+            "hostname": existing.get("hostname") or socket.gethostname(),
+            "device": existing.get("device") or str(args.device),
+            "backend": existing.get("backend") or args.backend,
+            "case": t2_case,
+            "models": list(models),
+            "arms": list(arms),
+            "seeds": list(seeds),
+            "scheduled_folds": len(schedule),
+            "scored_folds": len(enriched_rows),
+            "missing_scheduled_folds": [f"{m}/{a}/{c}/seed-{s}" for m, a, c, s in missing_scheduled],
+            "scoring_python": sys.executable,
+            "verdict": verdict["verdict"],
+            "go": verdict["go"],
+            "applied_floors": verdict["applied_floors"],
+            "candidate_all_pass": verdict["candidate_all_pass"],
+            "per_model": verdict["per_model"],
+            "reasons": verdict["reasons"],
+            "a2_verdict": verdict,
+            "rows": enriched_rows,
+        }
+        bench_driver._write_json_atomic(a2_summary_path, summary_doc)
+        print(
+            f"[gate75-score] wrote {a2_summary_path} and {a2_verdict_path} "
+            f"verdict={verdict['verdict']} margin_origin={verdict['margin_origin']} completed={summary_doc['completed']}",
+            flush=True,
+        )
+        return summary_doc
+
+    # Default Gate 74 single-seed verdict path (100% backwards compatible)
     verdict = evaluate_gate74_t2_verdict(enriched_rows, t1_triattn_arm=existing.get("t1_triattn_arm"))
     bench_driver._write_json_atomic(verdict_path, {**verdict, "rows": enriched_rows})
-
-    monlib_ok = gate73._control_monlib_geometry_ok(enriched_rows, args.monlib)
     payload = {
         **existing,
         "gate": "gate74",
@@ -3210,7 +4689,7 @@ def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
         "hostname": existing.get("hostname") or socket.gethostname(),
         "device": existing.get("device") or str(args.device),
         "backend": existing.get("backend") or args.backend,
-        "seed": int(args.seed),
+        "seed": int(seeds[0]),
         "case": t2_case,
         "models": models,
         "scoring_python": sys.executable,
@@ -3225,7 +4704,28 @@ def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
 def run_stage_t2(args: argparse.Namespace, *, run_score: bool = True) -> dict[str, Any]:
     out_path = args.out / "gate74_t2.json"
     verdict_path = args.out / "gate74_t2_verdict.json"
-    if args.resume and out_path.is_file() and verdict_path.is_file():
+    seeds_arg = getattr(args, "seeds", None)
+    arms_arg = getattr(args, "arms", None)
+    pos_ctrl_seeds_arg = getattr(args, "pos_ctrl_seeds", None)
+    no_score = bool(getattr(args, "no_score", False))
+    effective_run_score = bool(run_score) and not no_score
+
+    seeds = parse_seed_list(seeds_arg, int(args.seed))
+    arms = parse_t2_arms(arms_arg)
+    pos_ctrl_seeds = (
+        parse_seed_list(pos_ctrl_seeds_arg, int(args.seed), flag_name="--pos-ctrl-seeds")
+        if pos_ctrl_seeds_arg is not None
+        else None
+    )
+    is_sharded = (
+        seeds_arg is not None
+        or arms_arg is not None
+        or pos_ctrl_seeds_arg is not None
+        or no_score
+        or not effective_run_score
+    )
+
+    if (not is_sharded) and args.resume and out_path.is_file() and verdict_path.is_file():
         cached = json.loads(out_path.read_text(encoding="utf-8"))
         if cached.get("completed") is True and gate73._control_monlib_geometry_ok(cached.get("t2_rows") or [], args.monlib):
             print(f"[gate74-t2] resumed completed {out_path}", flush=True)
@@ -3235,13 +4735,18 @@ def run_stage_t2(args: argparse.Namespace, *, run_score: bool = True) -> dict[st
     cases_filter = bench_driver.parse_csv_strings(args.cases, flag_name="--cases")
     t2_case = "2k_30gd" if "2k_30gd" in cases_filter else cases_filter[0]
     case_spec = bench_driver.discover_cases(prepared_dir=args.prepared_dir, cases_filter=(t2_case,))[0]
+    schedule = build_t2_fold_schedule(models, arms, case_spec.name, seeds, pos_ctrl_seeds=pos_ctrl_seeds)
 
     triattn_arm = args.t2_triattn_arm
     if triattn_arm is None and (args.out / "gate74_t1.json").is_file():
         t1_doc = json.loads((args.out / "gate74_t1.json").read_text(encoding="utf-8"))
         triattn_arm = str(t1_doc.get("verdict", {}).get("best_non_oracle_arm", "pg_nvfp4_bf16_coarse_k15"))
     triattn_arm = triattn_arm or "pg_nvfp4_bf16_coarse_k15"
-    print(f"[gate74-t2] using triattn_arm={triattn_arm} case={case_spec.name} models={models}", flush=True)
+    print(
+        f"[gate74-t2] using triattn_arm={triattn_arm} case={case_spec.name} models={models} "
+        f"arms={list(arms)} seeds={list(seeds)} pos_ctrl_seeds={pos_ctrl_seeds} folds={len(schedule)}",
+        flush=True,
+    )
 
     if str(args.device).startswith("cuda") and str(args.backend) != "torch":
         parity = _check_triton_l3_parity(torch.device(args.device))
@@ -3249,23 +4754,25 @@ def run_stage_t2(args: argparse.Namespace, *, run_score: bool = True) -> dict[st
 
     folds_dir = args.out / "t2_folds"
     folds_dir.mkdir(parents=True, exist_ok=True)
+    wl_by_model = {mname: bench_driver._effective_workload(args, mname) for mname in models}
+    use_seed_keys = is_sharded or len(seeds) > 1
     statuses: dict[str, Any] = {}
-    for mname in models:
-        wl = bench_driver._effective_workload(args, mname)
-        for arm_name in T2_ARMS:
-            arm_obj = build_t2_arm(
-                arm_name,
-                triattn_arm=triattn_arm,
-                tiered_group_h_frac=float(args.tiered_group_h_frac),
-                tiered_union_diag=not bool(args.tiered_strict_cap),
-                seed=int(args.seed),
-            )
-            cell_dir = folds_dir / mname / arm_name / case_spec.name / f"seed-{int(args.seed)}"
-            st = _run_t2_cell_subprocess(args, mname, arm_obj, case_spec, wl, cell_dir)
-            statuses[f"{mname}/{arm_name}/{case_spec.name}"] = st.get("status")
-            print(f"[gate74-t2] {mname}/{arm_name}/{case_spec.name}: {st.get('status')}", flush=True)
+    for mname, arm_name, cname, seed in schedule:
+        arm_obj = build_t2_arm(
+            arm_name,
+            triattn_arm=triattn_arm,
+            tiered_group_h_frac=float(args.tiered_group_h_frac),
+            tiered_union_diag=not bool(args.tiered_strict_cap),
+            seed=int(seed),
+        )
+        cell_dir = folds_dir / mname / arm_name / cname / f"seed-{int(seed)}"
+        st = _run_t2_cell_subprocess(args, mname, arm_obj, case_spec, wl_by_model[mname], cell_dir, seed=int(seed))
+        skey = f"{mname}/{arm_name}/{cname}/seed-{int(seed)}" if use_seed_keys else f"{mname}/{arm_name}/{cname}"
+        statuses[skey] = st.get("status")
+        print(f"[gate74-t2] {skey}: {st.get('status')}", flush=True)
 
-    pre = {
+    slug = _shard_slug(models, arms, case_spec.name, seeds, pos_ctrl_seeds)
+    pre: dict[str, Any] = {
         "gate": "gate74",
         "stage": "t2",
         "completed": False,
@@ -3273,18 +4780,29 @@ def run_stage_t2(args: argparse.Namespace, *, run_score: bool = True) -> dict[st
         "hostname": socket.gethostname(),
         "device": str(args.device),
         "backend": args.backend,
-        "seed": int(args.seed),
+        "seed": int(seeds[0]),
+        "seeds": list(seeds),
+        "pos_ctrl_seeds": None if pos_ctrl_seeds is None else list(pos_ctrl_seeds),
         "case": case_spec.name,
         "models": models,
+        "arms": list(arms),
         "t1_triattn_arm": triattn_arm,
         "t2_statuses": statuses,
     }
-    bench_driver._write_json_atomic(out_path, pre)
+    if is_sharded:
+        pre["shard_slug"] = slug
+        pre["scheduled_folds"] = len(schedule)
+    merged = _merge_t2_shard_status(args.out, pre, is_sharded=is_sharded)
 
-    if not run_score:
-        return pre
+    if not effective_run_score:
+        return merged
     if args.score_python is not None and Path(args.score_python).is_file() and os.access(args.score_python, os.X_OK):
         _run_score_subprocess(args)
+        stage_tag = str(getattr(args, "gate75_stage", "auto") or "auto")
+        if stage_tag == "a1" or (stage_tag == "auto" and len(seeds) > 1):
+            return json.loads((args.out / "gate75_a1_multiseed_summary.json").read_text(encoding="utf-8"))
+        if stage_tag == "a2" or (stage_tag == "auto" and getattr(args, "floor_json", None) is not None):
+            return json.loads((args.out / "gate75_a2_summary.json").read_text(encoding="utf-8"))
         return json.loads(out_path.read_text(encoding="utf-8"))
     return run_stage_score(args)
 
@@ -3437,13 +4955,22 @@ def run_stage_check(device: torch.device, out_dir: Path) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Gate 74: Precision-Grouped NVFP4 Compute & Tiered Storage Gate")
+    p = argparse.ArgumentParser(
+        description="Gate 74/75: Precision-Grouped NVFP4 Compute, Multi-Seed Sharding & 4k L3 Gate",
+        allow_abbrev=False,
+    )
     p.add_argument("--stage", choices=("check", "t1", "t3", "l2", "t2", "l3", "score", "all"), default="l2")
     p.add_argument("--prepared-dir", type=Path, default=DEFAULT_PREPARED_DIR)
     p.add_argument("--cases", type=str, default="2k_30gd,4k_10fd")
     p.add_argument("--models", type=str, default="af3,boltz2")
     p.add_argument("--weights", type=Path, default=None)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--seeds", type=str, default=None)
+    p.add_argument("--arms", type=str, default=None)
+    p.add_argument("--pos-ctrl-seeds", type=str, default=None)
+    p.add_argument("--no-score", action="store_true")
+    p.add_argument("--floor-json", type=Path, default=None)
+    p.add_argument("--gate75-stage", choices=("auto", "a1", "a2"), default="auto")
     p.add_argument("--probe-recycle", type=int, default=1)
     p.add_argument("--sample-rows", type=int, default=DEFAULT_SAMPLE_ROWS)
     p.add_argument("--band-rows", type=int, default=64)
@@ -3506,14 +5033,14 @@ def main(argv: list[str] | None = None) -> int:
         run_stage_t2(args, run_score=False)
         return 0
     if args.stage == "l3":
-        run_stage_t2(args, run_score=True)
+        run_stage_t2(args, run_score=not bool(args.no_score))
         return 0
     if args.stage == "score":
         run_stage_score(args)
         return 0
     # "all": Stage A (t1 -> t3) then Stage B (t2 -> score)
     l2 = run_stage_l2(args)
-    t2 = run_stage_t2(args, run_score=True)
+    t2 = run_stage_t2(args, run_score=not bool(args.no_score))
     bench_driver._write_json_atomic(
         args.out / "gate74_all.json",
         {"gate": "gate74", "stage": "all", "completed": bool(t2.get("completed")), "l2": l2, "t2": t2},
