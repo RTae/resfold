@@ -2,6 +2,10 @@
 # Ready-to-submit Slurm wrapper for Gate 75 Phase 1 Track B (Blackwell sm_120 Operation Trials).
 #
 # Submit ONLY after explicit owner approval (use '+' instead of ',' inside --export because Slurm splits commas):
+# 0) Step-0 SM120a ISA micro-probe (verifies m16n8k64 scale_vec::4X lane map, cvt.e2m1x2, FP8/INT8 m16n8k32, ~2-5 min, -t 00:15:00):
+#   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse \
+#     'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=64G -t 00:15:00 -J rf-g75-probe -o /mnt/fuse4_data/tae/measure/logs/rf-g75-probe-%j.log --open-mode=append --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any,G75_TRIAL=probe,G75_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/gate75_track_b /home/tae/resfold/benchmarks/cluster/gate75_track_b_job.sh'
+#
 # 1) Trial B3 (de0_i4_t16_c1 4b+4b BandStream offload, isolated fuse3 pro6000-any, ~14-18 min wall, -t 00:30:00):
 #   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse \
 #     'sbatch -p Star --nodelist=fuse3 --gres=gpu:PRO6000:1 --cpus-per-task=16 --mem=128G -t 00:30:00 -J rf-g75-b3 -o /mnt/fuse4_data/tae/measure/logs/rf-g75-b3-%j.log --open-mode=append --export=ALL,SF_NODE=fuse3,SF_CARD=pro6000-any,G75_TRIAL=b3,G75_CASES=4k_10fd+8k_8vb4,G75_OUT_DIR=/mnt/fuse4_data/tae/measure/runs/gate75_track_b /home/tae/resfold/benchmarks/cluster/gate75_track_b_job.sh'
@@ -19,11 +23,19 @@ set -euo pipefail
 REPO="${SF_REPO:-/home/tae/resfold}"
 G75_TRIAL="${G75_TRIAL:-b3}"
 case "$G75_TRIAL" in
-  b1|b2|b3) ;;
-  *) echo "ERROR: invalid G75_TRIAL='$G75_TRIAL' (expected b1, b2, or b3)" >&2; exit 2 ;;
+  probe|b1|b2|b3) ;;
+  *) echo "ERROR: invalid G75_TRIAL='$G75_TRIAL' (expected probe, b1, b2, or b3)" >&2; exit 2 ;;
 esac
 
-export BACKEND="${G75_BACKEND:-triton}"
+if [[ -z "${G75_BACKEND:-}" ]]; then
+  if [[ "$G75_TRIAL" == "b3" ]]; then
+    export BACKEND="triton"
+  else
+    export BACKEND="cute"
+  fi
+else
+  export BACKEND="$G75_BACKEND"
+fi
 if [[ -z "${SF_REQUIRE_PCI_BUS:-}" ]]; then
   export SF_NODE="${SF_NODE:-${SLURMD_NODENAME:-fuse3}}"
   export SF_CARD="${SF_CARD:-${SF_CARD_ROLE:-pro6000-any}}"
@@ -62,6 +74,16 @@ fi
 echo "Py: $PY  DataDir: $DATA_DIR  Weights: ${WEIGHTS_ARG:-auto}  Out: $OUT_DIR"
 
 case "$G75_TRIAL" in
+  probe)
+    SCRIPT="$REPO/benchmarks/kernels/_gate75_sm120a_ext.py"
+    OUT_JSON="$OUT_DIR/gate75_sm120a_isa_probe_${RUN_TAG}.json"
+    echo "OutJSON: $OUT_JSON"
+    "$PY" -u "$SCRIPT" \
+      --probe \
+      --node "$NODE_ARG" \
+      --card "$CARD_ARG" \
+      --out "$OUT_JSON"
+    ;;
   b3)
     SCRIPT="$REPO/benchmarks/kernels/gate75_de0_pair_offload_trial.py"
     G75_CASES="${G75_CASES:-4k_10fd+8k_8vb4}"
