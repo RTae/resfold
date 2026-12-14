@@ -163,6 +163,24 @@ _FORBIDDEN_FAST_MATH_FLAGS: frozenset[str] = frozenset(
     }
 )
 
+_CUDA_PI_PASS1_RE = re.compile(
+    r"^(extern\s+__DEVICE_FUNCTIONS_DECL__\s+__device_builtin__\s+"
+    r"(?:double|float)\s+(?:sinpi|sinpif|cospi|cospif)\s*\([^;)]*\))\s*;",
+    re.MULTILINE,
+)
+_CUDA_PI_PASS2_DECL_RE = re.compile(
+    r"^(__func__\(\s*(?:double|float)\s+(?:sinpi|sinpif|cospi|cospif)\s*\([^;)]*\))\s*\)\s*;",
+    re.MULTILINE,
+)
+_CUDA_PI_PASS2_DEF_RE = re.compile(
+    r"^(__func__\(\s*(?:double|float)\s+(?:sinpi|sinpif|cospi|cospif)\s*\([^;)]*\))\s*\)(?=\s*\{)",
+    re.MULTILINE,
+)
+_GLIBC241_GUARD = (
+    "!(defined(_MATH_H) && defined(__GLIBC_USE_IEC_60559_FUNCS_EXT_C23) "
+    "&& __GLIBC_USE_IEC_60559_FUNCS_EXT_C23)"
+)
+
 
 # ------------------------------------------------------------------ 1. CUDA C++20 Extension Compiler
 
@@ -588,6 +606,197 @@ def _collect_cuda_and_torch_paths(nvcc_bin: str) -> tuple[list[str], list[str], 
     return cuda_inc, all_inc, lib_dirs
 
 
+def _detect_glibc_version() -> tuple[int, int] | None:
+    """Return ``(major, minor)`` glibc version on Linux, or ``None`` on non-glibc hosts."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        raw = os.confstr("CS_GNU_LIBC_VERSION")
+    except (AttributeError, OSError, ValueError):
+        raw = None
+    if raw:
+        m = re.search(r"(\d+)\.(\d+)", str(raw))
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def _host_mathcalls_declares_cospi() -> bool:
+    """Check whether system glibc ``bits/mathcalls.h`` declares C23 ``cospi``/``sinpi``."""
+    for p in (
+        Path("/usr/include/x86_64-linux-gnu/bits/mathcalls.h"),
+        Path("/usr/include/aarch64-linux-gnu/bits/mathcalls.h"),
+        Path("/usr/include/bits/mathcalls.h"),
+    ):
+        try:
+            if p.is_file() and "cospi" in p.read_text(encoding="utf-8", errors="ignore"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def patch_cuda_math_functions_h_for_glibc241(text: str) -> tuple[str, int]:
+    """Patch CUDA <=12.9.0 ``crt/math_functions.h`` for glibc 2.41+ C23 ``cospi``/``sinpi`` ``noexcept``.
+
+    Adds ``noexcept (true)`` to the Pass 1 (``__CUDACC__``) prototypes for ``sinpi``, ``sinpif``,
+    ``cospi``, ``cospif`` and guards/annotates the Pass 2 (``!__CUDACC__``) host prototypes so
+    neither ``cudafe++`` nor host ``g++`` clashes with ``bits/mathcalls.h``.
+    """
+    patched, n_pass1 = _CUDA_PI_PASS1_RE.subn(r"\1 noexcept (true);", text)
+    if n_pass1 == 0:
+        return text, 0
+
+    def _repl_pass2(match: re.Match[str]) -> str:
+        sig = match.group(1)
+        if "noexcept" in sig:
+            return match.group(0)
+        return (
+            f"#if {_GLIBC241_GUARD}\n"
+            "#ifdef __cplusplus\n"
+            f'extern "C" {sig} noexcept (true));\n'
+            "#else\n"
+            f"{sig});\n"
+            "#endif\n"
+            "#endif"
+        )
+
+    patched, n_pass2 = _CUDA_PI_PASS2_DECL_RE.subn(_repl_pass2, patched)
+    return patched, n_pass1 + n_pass2
+
+
+def _find_matching_brace(text: str, open_idx: int) -> int:
+    """Find the index of the ``}`` matching ``text[open_idx] == '{'`` (skipping comments/strings)."""
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def patch_cuda_math_functions_hpp_for_glibc241(text: str) -> tuple[str, int]:
+    """Patch CUDA <=12.9.0 ``crt/math_functions.hpp`` Pass 2 host definitions for ``sinpi``/``cospi``."""
+    matches = list(_CUDA_PI_PASS2_DEF_RE.finditer(text))
+    if not matches:
+        return text, 0
+
+    out = text
+    patched_count = 0
+    for match in reversed(matches):
+        sig = match.group(1)
+        if "noexcept" in sig:
+            continue
+        open_idx = out.find("{", match.end())
+        if open_idx < 0:
+            continue
+        close_idx = _find_matching_brace(out, open_idx)
+        if close_idx < 0:
+            continue
+        body = out[open_idx : close_idx + 1]
+        replacement = (
+            f"#if {_GLIBC241_GUARD}\n"
+            "#ifdef __cplusplus\n"
+            f'extern "C" {sig} noexcept (true))\n'
+            "#else\n"
+            f"{sig})\n"
+            "#endif\n"
+            f"{body}\n"
+            "#endif"
+        )
+        out = out[: match.start()] + replacement + out[close_idx + 1 :]
+        patched_count += 1
+    return out, patched_count
+
+
+def prepare_cuda_glibc241_compat_inc(
+    build_dir: Path,
+    cuda_inc_dirs: Sequence[str],
+    *,
+    force: bool = False,
+) -> Path | None:
+    """Create a user-space CUDA include overlay in ``build_dir`` when CUDA <=12.9.0 meets glibc 2.41+.
+
+    Never modifies system or Spack headers. Copies ``cuda_runtime.h``, ``crt/common_functions.h``,
+    and ``crt/host_runtime.h`` alongside patched ``crt/math_functions.h`` and
+    ``crt/math_functions.hpp``, symlinking all other ``crt/*`` sibling headers so quoted
+    ``#include`` directives inside ``cuda_runtime.h`` and ``crt/host_runtime.h`` resolve cleanly
+    through the overlay in both ``cudafe++`` and host ``g++`` passes.
+    """
+    if not force:
+        glibc_ver = _detect_glibc_version()
+        glibc_241_plus = glibc_ver is not None and glibc_ver >= (2, 41)
+        if not (glibc_241_plus or (sys.platform.startswith("linux") and _host_mathcalls_declares_cospi())):
+            return None
+
+    src_inc: Path | None = None
+    for d in cuda_inc_dirs:
+        cand = Path(d)
+        if (cand / "cuda_runtime.h").is_file() and (cand / "crt" / "math_functions.h").is_file():
+            src_inc = cand.resolve()
+            break
+    if src_inc is None:
+        return None
+
+    orig_math_h = (src_inc / "crt" / "math_functions.h").read_text(encoding="utf-8")
+    patched_math_h, n_h = patch_cuda_math_functions_h_for_glibc241(orig_math_h)
+    if n_h == 0:
+        return None
+
+    compat_dir = build_dir / "cuda_compat_inc"
+    compat_crt = compat_dir / "crt"
+    if compat_dir.exists():
+        shutil.rmtree(compat_dir)
+    compat_crt.mkdir(parents=True, exist_ok=True)
+
+    # Real copies for top-level entry headers so relative #include "..." stays inside compat_dir.
+    (compat_dir / "cuda_runtime.h").write_bytes((src_inc / "cuda_runtime.h").read_bytes())
+
+    src_crt = src_inc / "crt"
+    real_copy_names = {"common_functions.h", "host_runtime.h"}
+    for entry in sorted(src_crt.iterdir(), key=lambda p: p.name):
+        dst = compat_crt / entry.name
+        if entry.name == "math_functions.h":
+            dst.write_text(patched_math_h, encoding="utf-8")
+        elif entry.name == "math_functions.hpp":
+            orig_hpp = entry.read_text(encoding="utf-8")
+            patched_hpp, _ = patch_cuda_math_functions_hpp_for_glibc241(orig_hpp)
+            dst.write_text(patched_hpp, encoding="utf-8")
+        elif entry.name in real_copy_names and entry.is_file():
+            dst.write_bytes(entry.read_bytes())
+        else:
+            os.symlink(entry.resolve(), dst)
+
+    return compat_dir
+
+
 def compile_sm120a_cuda_extension(
     name: str,
     cu_source: str,
@@ -671,6 +880,8 @@ def compile_sm120a_cuda_extension(
         cpp_path = build_dir / f"{mod_name}_bind.cpp"
         cpp_path.write_text(cpp_source, encoding="utf-8")
 
+    compat_inc_dir = prepare_cuda_glibc241_compat_inc(build_dir, cuda_inc)
+
     # Note: nvcc rejects "--use_fast_math=false" (boolean flag); omit --use_fast_math and pin IEEE flags explicitly.
     nvcc_cmd = [
         nvcc_bin,
@@ -688,18 +899,22 @@ def compile_sm120a_cuda_extension(
         f"-D_GLIBCXX_USE_CXX11_ABI={abi_flag}",
         *extra_nvcc_flags,
     ]
+    if compat_inc_dir is not None:
+        # GCC searches -iquote BEFORE all -I dirs (including nvcc.profile's INCLUDES) for
+        # -include cuda_runtime.h and #include "crt/host_runtime.h"; -I covers angle-bracket includes.
+        nvcc_cmd.extend(["-Xcompiler", "-iquote", "-Xcompiler", str(compat_inc_dir)])
     if cpp_source is None:
         nvcc_cmd.append(f"-DTORCH_EXTENSION_NAME={mod_name}")
-        nvcc_inc = all_inc
+        nvcc_inc = ([str(compat_inc_dir)] if compat_inc_dir is not None else []) + all_inc
     else:
-        nvcc_inc = cuda_inc
+        nvcc_inc = ([str(compat_inc_dir)] if compat_inc_dir is not None else []) + cuda_inc
     nvcc_cmd.extend(f"-I{d}" for d in nvcc_inc)
     nvcc_cmd.extend(["-c", str(cu_path), "-o", str(cu_obj_path)])
 
     t0 = time.perf_counter()
     nvcc_proc = subprocess.run(nvcc_cmd, capture_output=True, text=True, check=False, timeout=240)
     if nvcc_proc.returncode != 0:
-        err_out = (nvcc_proc.stderr or nvcc_proc.stdout).strip()[:1600]
+        err_out = (nvcc_proc.stderr or nvcc_proc.stdout).strip()[:4000]
         raise RuntimeError(f"nvcc compilation failed (rc={nvcc_proc.returncode}) for {arch}:\n{err_out}")
 
     ptxas_combined = (nvcc_proc.stderr or "") + "\n" + (nvcc_proc.stdout or "")
@@ -752,6 +967,7 @@ def compile_sm120a_cuda_extension(
         "torch_version": torch_ver,
         "nvcc_cmd": nvcc_cmd,
         "link_cmd": link_cmd,
+        "cuda_glibc241_compat_inc": str(compat_inc_dir) if compat_inc_dir is not None else None,
         "ptxas_verbose": ptxas_info,
         "ptxas_stderr": ptxas_combined.strip()[:4000],
         "compile_seconds": compile_s,
@@ -2713,6 +2929,10 @@ def run_sm120a_isa_probe(
     card_pin = _validate_card_pin(node, card, device)
     telemetry = _query_gpu_telemetry(card_pin.get("pci_bus_id"))
     ptxas_preflight = probe_ptxas_sm120a_mnemonics(arch=arch)
+    print(
+        f"[gate75-sm120a-probe] ptxas_preflight={json.dumps(ptxas_preflight, sort_keys=True)}",
+        flush=True,
+    )
 
     extra_flags = [
         f"-DRF_NVFP4_MMA_VARIANT={int(ptxas_preflight['nvfp4_mma_variant_id'])}",
@@ -2817,6 +3037,9 @@ SM120A_EXT_SYMBOLS: dict[str, Any] = {
     "compute_extension_cache_key": compute_extension_cache_key,
     "parse_ptxas_verbose": parse_ptxas_verbose,
     "probe_ptxas_sm120a_mnemonics": probe_ptxas_sm120a_mnemonics,
+    "patch_cuda_math_functions_h_for_glibc241": patch_cuda_math_functions_h_for_glibc241,
+    "patch_cuda_math_functions_hpp_for_glibc241": patch_cuda_math_functions_hpp_for_glibc241,
+    "prepare_cuda_glibc241_compat_inc": prepare_cuda_glibc241_compat_inc,
     "compile_sm120a_cuda_extension": compile_sm120a_cuda_extension,
     "parse_cuobjdump_sass": parse_cuobjdump_sass,
     "audit_so_sass_kernels": audit_so_sass_kernels,

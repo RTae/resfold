@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,9 @@ def test_sm120a_ext_symbol_table_resolves_to_real_callables():
         "compute_extension_cache_key",
         "parse_ptxas_verbose",
         "probe_ptxas_sm120a_mnemonics",
+        "patch_cuda_math_functions_h_for_glibc241",
+        "patch_cuda_math_functions_hpp_for_glibc241",
+        "prepare_cuda_glibc241_compat_inc",
         "compile_sm120a_cuda_extension",
         "parse_cuobjdump_sass",
         "audit_so_sass_kernels",
@@ -372,3 +377,213 @@ def test_cli_check_syntax_writes_json_report(tmp_path: Path):
     assert rc == 0
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["syntax_check"]["passed"] is True
+
+
+def test_cuda_glibc241_compat_overlay_fixes_pass1_and_pass2_with_iquote(tmp_path: Path):
+    """Verify user-space CUDA 12.9 glibc 2.41 overlay intercepts quoted crt includes via -iquote."""
+    orig_inc = tmp_path / "cuda_129_inc"
+    orig_crt = orig_inc / "crt"
+    orig_crt.mkdir(parents=True)
+
+    (orig_inc / "builtin_types.h").write_text("#pragma once\n", encoding="utf-8")
+    (orig_inc / "cuda_runtime.h").write_text(
+        '#pragma once\n#include "builtin_types.h"\n#include "crt/common_functions.h"\n',
+        encoding="utf-8",
+    )
+    (orig_crt / "storage_class.h").write_text("#pragma once\n", encoding="utf-8")
+    (orig_crt / "func_macro.h").write_text("#pragma once\n#define __func__(decl) inline decl\n", encoding="utf-8")
+    (orig_crt / "host_runtime.h").write_text(
+        '#pragma once\n#include "builtin_types.h"\n#include "storage_class.h"\n#include "common_functions.h"\n',
+        encoding="utf-8",
+    )
+    (orig_crt / "common_functions.h").write_text('#pragma once\n#include "math_functions.h"\n', encoding="utf-8")
+    (orig_crt / "math_functions.h").write_text(
+        """#pragma once
+#define __DEVICE_FUNCTIONS_DECL__
+#define __device_builtin__
+#if defined(__cplusplus) && defined(__CUDACC__)
+extern "C" {
+extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ double                 sinpi(double x);
+extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ float                  sinpif(float x);
+extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ double                 cospi(double x);
+extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ float                  cospif(float x);
+}
+#endif
+#if !defined(__CUDACC__)
+#include "func_macro.h"
+__func__(double sinpi(double a));
+__func__(double cospi(double a));
+__func__(float sinpif(float a));
+__func__(float cospif(float a));
+#endif
+#include "math_functions.hpp"
+""",
+        encoding="utf-8",
+    )
+    (orig_crt / "math_functions.hpp").write_text(
+        """#pragma once
+#if !defined(__CUDACC__)
+#include "func_macro.h"
+__func__(double sinpi(double a))
+{
+  return a;
+}
+__func__(double cospi(double a))
+{
+  return a;
+}
+__func__(float sinpif(const float a))
+{
+  return a;
+}
+__func__(float cospif(const float a))
+{
+  return a;
+}
+__func__(void sincospi(const double a, double *sptr, double *cptr))
+{
+  *sptr = sinpi(a);
+  *cptr = cospi(a);
+}
+#endif
+""",
+        encoding="utf-8",
+    )
+
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    compat_dir = sm120a_ext.prepare_cuda_glibc241_compat_inc(build_dir, [str(orig_inc)], force=True)
+    assert compat_dir is not None
+    assert (compat_dir / "cuda_runtime.h").is_file() and not (compat_dir / "cuda_runtime.h").is_symlink()
+    assert (compat_dir / "crt" / "common_functions.h").is_file()
+    assert not (compat_dir / "crt" / "common_functions.h").is_symlink()
+    assert (compat_dir / "crt" / "host_runtime.h").is_file()
+    assert not (compat_dir / "crt" / "host_runtime.h").is_symlink()
+    assert (compat_dir / "crt" / "storage_class.h").is_symlink()
+
+    # Original header must remain untouched.
+    assert "noexcept (true)" not in (orig_crt / "math_functions.h").read_text(encoding="utf-8")
+
+    # Already-patched include tree needs no overlay (idempotent for CUDA 12.9.1+ / 13.0).
+    assert sm120a_ext.prepare_cuda_glibc241_compat_inc(tmp_path / "b2", [str(compat_dir)], force=True) is None
+
+    compiler = shutil.which("clang++") or shutil.which("g++")
+    assert compiler is not None
+
+    glibc_decls = """
+extern "C" {
+extern double cospi(double __x) noexcept (true);
+extern double sinpi(double __x) noexcept (true);
+extern float cospif(float __x) noexcept (true);
+extern float sinpif(float __x) noexcept (true);
+}
+"""
+    pass1_src = tmp_path / "pass1.cpp"
+    pass1_src.write_text(glibc_decls + "int ok1() { return 0; }\n", encoding="utf-8")
+
+    # Unpatched orig_inc MUST fail Pass 1 (reproducing fuse3 Job 35630).
+    unpatched_p1 = subprocess.run(
+        [compiler, "-std=c++20", "-D__CUDACC__", f"-I{orig_inc}", "-include", "cuda_runtime.h", "-fsyntax-only", str(pass1_src)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unpatched_p1.returncode != 0
+
+    # Even when orig_inc appears BEFORE compat_dir via -I, -iquote compat_dir MUST win for -include cuda_runtime.h!
+    patched_p1 = subprocess.run(
+        [
+            compiler,
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-D__CUDACC__",
+            f"-I{orig_inc}",
+            "-iquote",
+            str(compat_dir),
+            "-include",
+            "cuda_runtime.h",
+            "-fsyntax-only",
+            str(pass1_src),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert patched_p1.returncode == 0, patched_p1.stderr
+
+    # Pass 2A: preprocessed glibc declarations precede #include "crt/host_runtime.h" (exact cudafe1.cpp order).
+    pass2a_src = tmp_path / "pass2a.cpp"
+    pass2a_src.write_text(glibc_decls + '#include "crt/host_runtime.h"\nint ok2a() { return 0; }\n', encoding="utf-8")
+    unpatched_p2a = subprocess.run(
+        [compiler, "-std=c++20", f"-I{orig_inc}", "-fsyntax-only", str(pass2a_src)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unpatched_p2a.returncode != 0
+
+    patched_p2a = subprocess.run(
+        [
+            compiler,
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            f"-I{orig_inc}",
+            "-iquote",
+            str(compat_dir),
+            "-fsyntax-only",
+            str(pass2a_src),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert patched_p2a.returncode == 0, patched_p2a.stderr
+
+    # Pass 2B: #include "crt/host_runtime.h" precedes glibc declarations.
+    pass2b_src = tmp_path / "pass2b.cpp"
+    pass2b_src.write_text('#include "crt/host_runtime.h"\n' + glibc_decls + "int ok2b() { return 0; }\n", encoding="utf-8")
+    patched_p2b = subprocess.run(
+        [
+            compiler,
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            f"-I{orig_inc}",
+            "-iquote",
+            str(compat_dir),
+            "-fsyntax-only",
+            str(pass2b_src),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert patched_p2b.returncode == 0, patched_p2b.stderr
+
+    # Pass 2C: _MATH_H + __GLIBC_USE_IEC_60559_FUNCS_EXT_C23=1 active (skips CUDA fallback defs cleanly).
+    pass2c_src = tmp_path / "pass2c.cpp"
+    pass2c_src.write_text(
+        "#define _MATH_H 1\n#define __GLIBC_USE_IEC_60559_FUNCS_EXT_C23 1\n"
+        + glibc_decls
+        + '#include "crt/host_runtime.h"\nint ok2c() { return 0; }\n',
+        encoding="utf-8",
+    )
+    patched_p2c = subprocess.run(
+        [
+            compiler,
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            f"-I{orig_inc}",
+            "-iquote",
+            str(compat_dir),
+            "-fsyntax-only",
+            str(pass2c_src),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert patched_p2c.returncode == 0, patched_p2c.stderr
