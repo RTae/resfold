@@ -125,9 +125,22 @@ case "$G75_TRIAL" in
       --prepared-dir "$DATA_DIR"
       --out "$OUT_JSON"
     )
+    if [[ -n "${G75_CASES:-}" ]]; then
+      CMD+=(--cases "${G75_CASES//+/,}")
+    fi
+    if [[ -n "${G75_ARMS:-}" ]]; then
+      CMD+=(--arms "${G75_ARMS//+/,}")
+    fi
+    if [[ -n "${G75_ORIENTATIONS:-}" ]]; then
+      CMD+=(--orientations "${G75_ORIENTATIONS//+/,}")
+    fi
+    if [[ -n "${G75_STRETCH_SECONDS:-}" ]]; then
+      CMD+=(--stretch-seconds "$G75_STRETCH_SECONDS")
+    fi
     if [[ -n "$WEIGHTS_ARG" ]]; then
       CMD+=(--weights "$WEIGHTS_ARG")
     fi
+    echo "OutJSON: $OUT_JSON"
     "${CMD[@]}"
     ;;
   b2)
@@ -144,9 +157,22 @@ case "$G75_TRIAL" in
       --prepared-dir "$DATA_DIR"
       --out "$OUT_JSON"
     )
+    if [[ -n "${G75_CASES:-}" ]]; then
+      CMD+=(--cases "${G75_CASES//+/,}")
+    fi
+    if [[ -n "${G75_ARMS:-}" ]]; then
+      CMD+=(--arms "${G75_ARMS//+/,}")
+    fi
+    if [[ -n "${G75_ORIENTATIONS:-}" ]]; then
+      CMD+=(--orientations "${G75_ORIENTATIONS//+/,}")
+    fi
+    if [[ -n "${G75_STRETCH_SECONDS:-}" ]]; then
+      CMD+=(--stretch-seconds "$G75_STRETCH_SECONDS")
+    fi
     if [[ -n "$WEIGHTS_ARG" ]]; then
       CMD+=(--weights "$WEIGHTS_ARG")
     fi
+    echo "OutJSON: $OUT_JSON"
     "${CMD[@]}"
     ;;
 esac
