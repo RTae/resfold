@@ -20,7 +20,7 @@ MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_empirical_stud
 MPLCONFIGDIR=/tmp/mpl-cache uv run python benchmarks/figures/plot_resfold_results.py --data-root DATA_DIR --out-dir OUT_DIR
 ```
 
-To render the 14 standalone motivation figures (`fig-mot-*`) use [plot_motivation.py](plot_motivation.py), to render the four standalone empirical-study figures (`fig-empirical-*`) use [plot_empirical_study.py](plot_empirical_study.py), and to render the 17 standalone ResFold evaluation figures (`fig-resfold-*`) use [plot_resfold_results.py](plot_resfold_results.py).
+To render the 14 standalone motivation figures (`fig-mot-*`) use [plot_motivation.py](plot_motivation.py), to render the four standalone empirical-study figures (`fig-empirical-*`) use [plot_empirical_study.py](plot_empirical_study.py), to render the three Gate 76 AF3 biology 4-bit anatomy and causal figures (`fig-empirical-gate76-*`) from [gate76_biology_probe_35945.json](../result-data/gate76_biology_probe_35945.json) use [plot_gate76_biology_4bit.py](plot_gate76_biology_4bit.py), and to render the 17 standalone ResFold evaluation figures (`fig-resfold-*`) use [plot_resfold_results.py](plot_resfold_results.py).
 
 To render multi-length benchmark speed, peak memory, and E2E accuracy figures from [resfold_benchmark.py](../run/resfold_benchmark.py) (with optional [official_baseline](../accuracy/README.md) overlay) using [plot_resfold_benchmark.py](plot_resfold_benchmark.py):
 
