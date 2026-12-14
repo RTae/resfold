@@ -797,6 +797,18 @@ def prepare_cuda_glibc241_compat_inc(
     return compat_dir
 
 
+def _nvcc_arch_flags(arch: str) -> list[str]:
+    """Return explicit ``-gencode`` flags so ``sm_120a`` preserves ``compute_120a`` virtual PTX target.
+
+    Passing ``-arch=sm_120a`` to CUDA 12.9 ``nvcc`` emits ``compute_120`` (dropping the ``a`` suffix)
+    which makes ``ptxas`` reject ``.e2m1x2`` and ``kind::mxf4nvf4.block_scale`` instructions.
+    """
+    a = arch.strip()
+    if a.startswith("sm_"):
+        return [f"-gencode=arch=compute_{a[3:]},code={a}"]
+    return [f"-arch={a}"]
+
+
 def compile_sm120a_cuda_extension(
     name: str,
     cu_source: str,
@@ -885,7 +897,7 @@ def compile_sm120a_cuda_extension(
     # Note: nvcc rejects "--use_fast_math=false" (boolean flag); omit --use_fast_math and pin IEEE flags explicitly.
     nvcc_cmd = [
         nvcc_bin,
-        f"-arch={arch}",
+        *_nvcc_arch_flags(arch),
         "-O3",
         "-std=c++20",
         "--ftz=false",
@@ -948,7 +960,7 @@ def compile_sm120a_cuda_extension(
     link_proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False, timeout=180)
     if link_proc.returncode != 0:
         tmp_so_path.unlink(missing_ok=True)
-        err_out = (link_proc.stderr or link_proc.stdout).strip()[:1600]
+        err_out = (link_proc.stderr or link_proc.stdout).strip()[:4000]
         raise RuntimeError(f"C++ link failed (rc={link_proc.returncode}):\n{err_out}")
 
     os.replace(tmp_so_path, so_path)

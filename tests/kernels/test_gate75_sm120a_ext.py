@@ -71,6 +71,9 @@ def test_compute_extension_cache_key_sensitive_to_all_inputs():
     assert base != sm120a_ext.compute_extension_cache_key("cu_a", "cpp_a", "12.9.0", "2.13.0", "sm_120a", ("-DFOO=1",))
     assert base != sm120a_ext.compute_extension_cache_key("cu_a", "cpp_a", "12.9.0", "2.14.0", "sm_100a", ("-DFOO=1",))
     assert base != sm120a_ext.compute_extension_cache_key("cu_a", "cpp_a", "12.9.0", "2.14.0", "sm_120a", ("-DFOO=2",))
+    assert sm120a_ext._nvcc_arch_flags("sm_120a") == ["-gencode=arch=compute_120a,code=sm_120a"]
+    assert sm120a_ext._nvcc_arch_flags("sm_90a") == ["-gencode=arch=compute_90a,code=sm_90a"]
+    assert sm120a_ext._nvcc_arch_flags("compute_120a") == ["-arch=compute_120a"]
 
 
 def test_mac_cuda_syntax_check_passes_probe_and_catches_injected_errors():
