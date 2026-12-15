@@ -279,8 +279,9 @@ if _triton_available():
         x_stride_k,
         out_stride_c,
         BLOCK_K: tl.constexpr,
+        EXCISE_W1: tl.constexpr = True,
     ):
-        """Zero-temporary per-row off-band amax (|g_row - k| > 1) with 64-bit pointer arithmetic."""
+        """Zero-temporary per-row amax (off-band |g_row - k| > 1 when EXCISE_W1, else full row)."""
         c = tl.program_id(0).to(tl.int64)
         r = tl.program_id(1).to(tl.int64)
         g_row = r + row_offset
@@ -289,7 +290,10 @@ if _triton_available():
         acc = tl.full((), 0.0, dtype=tl.float32)
         for k0 in range(0, n_cols, BLOCK_K):
             k = k0 + offs_k
-            m = (k < n_cols) & (tl.abs(g_row - k) > 1)
+            if EXCISE_W1:
+                m = (k < n_cols) & (tl.abs(g_row - k) > 1)
+            else:
+                m = k < n_cols
             v = tl.load(x_ptr + row_base + k * x_stride_k, mask=m, other=0.0).to(tl.float32)
             acc = tl.maximum(acc, tl.max(tl.abs(v), axis=0))
         tl.store(row_amax_ptr + c * out_stride_c + r, acc)
@@ -333,8 +337,9 @@ if _triton_available():
         b_stride_c,
         b_stride_r,
         BLOCK_KB: tl.constexpr,
+        EXCISE_W1: tl.constexpr = True,
     ):
-        """Vectorized fused Stage-1: extract w=1 exact BF16 band, zero |i-k|<=1, pack E2M1 & 128x4 swizzle UE4M3."""
+        """Vectorized Stage-1: pack E2M1 & 128x4 swizzle UE4M3 (with optional w=1 excision when EXCISE_W1)."""
         c = tl.program_id(0).to(tl.int64)
         r = tl.program_id(1).to(tl.int64)
         kb_blk = tl.program_id(2).to(tl.int64)
@@ -346,13 +351,14 @@ if _triton_available():
         c_6 = tl.full((), 6.0, dtype=tl.float32)
 
         # Extract the 3 covalent-band entries once per (c, r) on kb_blk == 0.
-        if kb_blk == 0:
-            if r < r_rows:
-                for slot in tl.static_range(3):
-                    k_pos = g_row + (slot - 1)
-                    in_b = (k_pos >= 0) & (k_pos < n_cols)
-                    val_b = tl.load(x_ptr + x_row_base + k_pos * x_stride_k, mask=in_b, other=0.0)
-                    tl.store(band_out_ptr + c * b_stride_c + r * b_stride_r + slot, val_b.to(tl.bfloat16))
+        if EXCISE_W1:
+            if kb_blk == 0:
+                if r < r_rows:
+                    for slot in tl.static_range(3):
+                        k_pos = g_row + (slot - 1)
+                        in_b = (k_pos >= 0) & (k_pos < n_cols)
+                        val_b = tl.load(x_ptr + x_row_base + k_pos * x_stride_k, mask=in_b, other=0.0)
+                        tl.store(band_out_ptr + c * b_stride_c + r * b_stride_r + slot, val_b.to(tl.bfloat16))
 
         # Vectorized [BLOCK_KB, 8] coalesced load & pack across BLOCK_KB blocks of 16 elements.
         kb_offs = kb_blk * BLOCK_KB + tl.arange(0, BLOCK_KB).to(tl.int64)  # [BLOCK_KB]
@@ -361,8 +367,12 @@ if _triton_available():
         ke = kb_offs[:, None] * 16 + offs8[None, :] * 2  # [BLOCK_KB, 8]
         ko = ke + 1
         row_ok = r < r_rows
-        me = row_ok & (ke < n_cols) & (tl.abs(g_row - ke) > 1)
-        mo = row_ok & (ko < n_cols) & (tl.abs(g_row - ko) > 1)
+        if EXCISE_W1:
+            me = row_ok & (ke < n_cols) & (tl.abs(g_row - ke) > 1)
+            mo = row_ok & (ko < n_cols) & (tl.abs(g_row - ko) > 1)
+        else:
+            me = row_ok & (ke < n_cols)
+            mo = row_ok & (ko < n_cols)
         xe = tl.load(x_ptr + x_row_base + ke * x_stride_k, mask=me, other=0.0).to(tl.float32)
         xo = tl.load(x_ptr + x_row_base + ko * x_stride_k, mask=mo, other=0.0).to(tl.float32)
 
@@ -536,13 +546,14 @@ def pack_operand_nvfp4_w1_triton(
     s_swiz_out: torch.Tensor | None = None,
     band_out: torch.Tensor | None = None,
     row_amax_buf: torch.Tensor | None = None,
+    excise_w1: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused zero-temp Stage-1: pack ``x [C, R, N]`` -> ``(q_pack, s_swiz, g_scale, x_band)`` on GPU."""
     c, rb, _ = x.shape
     k_pad = round_up(n_total, 32)
     r_pad, kb_pad = nvfp4_scale_shape(rb, k_pad)
 
-    # Zero-temp Triton per-row off-band amax: [C, rb] fp32 is only 4 MiB even at N = 8,256.
+    # Zero-temp Triton per-row amax: [C, rb] fp32 is only 4 MiB even at N = 8,256.
     row_amax = (
         row_amax_buf[:c, :rb]
         if (row_amax_buf is not None and row_amax_buf.shape[0] >= c and row_amax_buf.shape[1] >= rb)
@@ -558,6 +569,7 @@ def pack_operand_nvfp4_w1_triton(
         x.stride(2),
         row_amax.stride(0),
         BLOCK_K=256,
+        EXCISE_W1=bool(excise_w1),
         num_warps=4,
     )
     g_amax = row_amax.amax(dim=1)
@@ -568,7 +580,11 @@ def pack_operand_nvfp4_w1_triton(
     if s_swiz_out is None:
         s_swiz_out = torch.empty((c, r_pad, kb_pad), device=x.device, dtype=torch.uint8)
     if band_out is None:
-        band_out = torch.empty((c, rb, BAND_SLOTS), device=x.device, dtype=torch.bfloat16)
+        band_out = (
+            torch.empty((c, rb, BAND_SLOTS), device=x.device, dtype=torch.bfloat16)
+            if excise_w1
+            else torch.empty((1, 1, BAND_SLOTS), device=x.device, dtype=torch.bfloat16)
+        )
 
     block_kb = 8
     grid = (c, r_pad, (kb_pad + block_kb - 1) // block_kb)
@@ -593,6 +609,7 @@ def pack_operand_nvfp4_w1_triton(
         band_out.stride(0),
         band_out.stride(1),
         BLOCK_KB=block_kb,
+        EXCISE_W1=bool(excise_w1),
         num_warps=2,
     )
     return q_out, s_swiz_out, g_scale, band_out
@@ -671,6 +688,7 @@ class NVFP4TriMulRunner:
         workspace: torch.Tensor,
         fast_variance: bool = True,
         use_out_kwarg: bool = False,
+        excise_w1: bool = True,
     ) -> None:
         self.w = w
         self.dispatch_mode = dispatch_mode
@@ -678,6 +696,7 @@ class NVFP4TriMulRunner:
         self.c = int(act_template.shape[2])
         self.band_rows = min(int(band_rows), self.n)
         self.outgoing = bool(outgoing)
+        self.excise_w1 = bool(excise_w1)
         self.ext = ext
         self.workspace = workspace
         self.use_out_kwarg = bool(use_out_kwarg)
@@ -695,7 +714,11 @@ class NVFP4TriMulRunner:
         # Pre-allocate persistent NVFP4 b buffers once per runner (mirrors shipping b allocation).
         self.b_q = torch.empty((self.c, self.n_pad, self.k_pad // 2), device=self.device, dtype=torch.uint8)
         self.b_s = torch.empty((self.c, self.n_pad, self.kb_pad), device=self.device, dtype=torch.uint8)
-        self.b_band = torch.empty((self.c, self.n, BAND_SLOTS), device=self.device, dtype=torch.bfloat16)
+        self.b_band = (
+            torch.empty((self.c, self.n, BAND_SLOTS), device=self.device, dtype=torch.bfloat16)
+            if self.excise_w1
+            else torch.empty((1, 1, BAND_SLOTS), device=self.device, dtype=torch.bfloat16)
+        )
         self._row_amax_buf = torch.empty((self.c, self.n), device=self.device, dtype=torch.float32)
 
     def _get_buffers(self, rb: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -779,6 +802,7 @@ class NVFP4TriMulRunner:
             s_swiz_out=self.b_s,
             band_out=self.b_band,
             row_amax_buf=self._row_amax_buf,
+            excise_w1=self.excise_w1,
         )
         del b_bf16, b_src
 
@@ -800,28 +824,144 @@ class NVFP4TriMulRunner:
                 q_out=a_q,
                 s_swiz_out=a_s,
                 row_amax_buf=self._row_amax_buf,
+                excise_w1=self.excise_w1,
             )
             del a_bf16
 
             self._contract(a_q, a_s, d_pad)
-            apply_diag_w1_epilogue_triton(
-                d_pad,
-                cij_out,
-                a_band,
-                self.b_band,
-                a_q,
-                a_s,
-                self.b_q,
-                self.b_s,
-                g_a,
-                g_b,
-                row_offset=r0,
-                n_total=self.n,
-            )
+            if self.excise_w1:
+                apply_diag_w1_epilogue_triton(
+                    d_pad,
+                    cij_out,
+                    a_band,
+                    self.b_band,
+                    a_q,
+                    a_s,
+                    self.b_q,
+                    self.b_s,
+                    g_a,
+                    g_b,
+                    row_offset=r0,
+                    n_total=self.n,
+                )
+            else:
+                scale = (g_a * g_b).to(cij_out.dtype).view(self.c, 1, 1)
+                torch.mul(d_pad[:, :rb, : self.n], scale, out=cij_out)
             cij_epi = cij_out if self.outgoing else cij_out.transpose(1, 2).contiguous()
             self.stages._epilogue(cij_epi, rows, dest, residual)
             del a_band, cij_epi
         return out
+
+    @torch.no_grad()
+    def run_timed_stages(
+        self, act: torch.Tensor, pair_mask: torch.Tensor, *, residual: bool = True
+    ) -> dict[str, float]:
+        """Run one full pass recording CUDA-event milliseconds for every stage."""
+        def _mark() -> torch.cuda.Event:
+            ev = torch.cuda.Event(enable_timing=True)
+            ev.record()
+            return ev
+
+        events: list[tuple[str, torch.cuda.Event, torch.cuda.Event]] = []
+        mask_t = pair_mask.to(act.dtype)
+
+        e0 = _mark()
+        b_bf16 = self.stages.operand(act, mask_t).view(self.c, self.n, self.n)
+        b_src = b_bf16 if self.outgoing else b_bf16.transpose(1, 2).contiguous()
+        e1 = _mark()
+        events.append(("stage1_b_proj_ms", e0, e1))
+
+        e0 = _mark()
+        _, _, g_b, _ = pack_operand_nvfp4_w1_triton(
+            b_src,
+            row_offset=0,
+            n_total=self.n,
+            q_out=self.b_q,
+            s_swiz_out=self.b_s,
+            band_out=self.b_band,
+            row_amax_buf=self._row_amax_buf,
+            excise_w1=self.excise_w1,
+        )
+        e1 = _mark()
+        events.append(("stage1_b_pack_ms", e0, e1))
+        del b_bf16, b_src
+
+        out = act if residual else torch.empty_like(act)
+        for r0 in range(0, self.n, self.band_rows):
+            rb = min(self.band_rows, self.n - r0)
+            e0 = _mark()
+            if self.outgoing:
+                rows, dest, m_rows = act[r0 : r0 + rb], out[r0 : r0 + rb], mask_t[r0 : r0 + rb]
+                a_bf16 = self.stages.operand_a(rows, m_rows).view(self.c, rb, self.n)
+            else:
+                rows, dest, m_rows = act[:, r0 : r0 + rb], out[:, r0 : r0 + rb], mask_t[:, r0 : r0 + rb]
+                a_bf16 = self.stages.operand_a(rows, m_rows).view(self.c, self.n, rb).transpose(1, 2).contiguous()
+            e1 = _mark()
+            events.append(("stage1_a_proj_ms", e0, e1))
+
+            a_q, a_s, d_pad, cij_out = self._get_buffers(rb)
+            e0 = _mark()
+            _, _, g_a, a_band = pack_operand_nvfp4_w1_triton(
+                a_bf16,
+                row_offset=r0,
+                n_total=self.n,
+                q_out=a_q,
+                s_swiz_out=a_s,
+                row_amax_buf=self._row_amax_buf,
+                excise_w1=self.excise_w1,
+            )
+            e1 = _mark()
+            events.append(("stage1_a_pack_ms", e0, e1))
+            del a_bf16
+
+            e0 = _mark()
+            self._contract(a_q, a_s, d_pad)
+            e1 = _mark()
+            events.append(("stage2_contract_ms", e0, e1))
+
+            e0 = _mark()
+            if self.excise_w1:
+                apply_diag_w1_epilogue_triton(
+                    d_pad,
+                    cij_out,
+                    a_band,
+                    self.b_band,
+                    a_q,
+                    a_s,
+                    self.b_q,
+                    self.b_s,
+                    g_a,
+                    g_b,
+                    row_offset=r0,
+                    n_total=self.n,
+                )
+            else:
+                scale = (g_a * g_b).to(cij_out.dtype).view(self.c, 1, 1)
+                torch.mul(d_pad[:, :rb, : self.n], scale, out=cij_out)
+            e1 = _mark()
+            events.append(("stage3_post_contract_ms", e0, e1))
+
+            e0 = _mark()
+            cij_epi = cij_out if self.outgoing else cij_out.transpose(1, 2).contiguous()
+            self.stages._epilogue(cij_epi, rows, dest, residual)
+            e1 = _mark()
+            events.append(("stage3_out_epilogue_ms", e0, e1))
+            del a_band, cij_epi
+
+        torch.cuda.synchronize(self.device)
+        totals: dict[str, float] = {
+            "stage1_b_proj_ms": 0.0,
+            "stage1_b_pack_ms": 0.0,
+            "stage1_a_proj_ms": 0.0,
+            "stage1_a_pack_ms": 0.0,
+            "stage2_contract_ms": 0.0,
+            "stage3_post_contract_ms": 0.0,
+            "stage3_out_epilogue_ms": 0.0,
+        }
+        for key, ev0, ev1 in events:
+            totals[key] += float(ev0.elapsed_time(ev1))
+        totals["stage_sum_ms"] = sum(totals.values())
+        return totals
 
     def close(self) -> None:
         if self.ext is not None:
@@ -1461,9 +1601,381 @@ def run_cpu_self_check() -> dict[str, Any]:
     }
 
 
+def summarize_trimul_breakdown(
+    bf16_stages: dict[str, float],
+    diag_stages: dict[str, float] | None,
+    bulk_stages: dict[str, float] | None,
+    *,
+    stage2_only_by_dispatch: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Compute exact per-stage speedups, overhead shares, and ideal fused-Stage1/3 ceilings."""
+    bf16_total = float(bf16_stages.get("stage_sum_ms", 0.0))
+    bf16_s2 = float(bf16_stages.get("stage2_contract_ms", 0.0))
+    bf16_non_s2 = (
+        float(bf16_stages.get("stage1_b_proj_ms", 0.0))
+        + float(bf16_stages.get("stage1_a_proj_ms", 0.0))
+        + float(bf16_stages.get("stage3_out_epilogue_ms", 0.0))
+    )
+
+    def _ratio(num: float, den: float) -> float | None:
+        return round(num / den, 4) if (den > 0.0 and num >= 0.0) else None
+
+    out: dict[str, Any] = {
+        "bf16_stage_sum_ms": round(bf16_total, 4),
+        "bf16_stage2_ms": round(bf16_s2, 4),
+        "bf16_non_stage2_ms": round(bf16_non_s2, 4),
+        "bf16_stage2_share_pct": round(100.0 * bf16_s2 / bf16_total, 2) if bf16_total > 0.0 else None,
+    }
+    if diag_stages is not None:
+        d_tot = float(diag_stages.get("stage_sum_ms", 0.0))
+        d_s2 = float(diag_stages.get("stage2_contract_ms", 0.0))
+        d_pack = float(diag_stages.get("stage1_b_pack_ms", 0.0)) + float(diag_stages.get("stage1_a_pack_ms", 0.0))
+        d_post = float(diag_stages.get("stage3_post_contract_ms", 0.0))
+        out["diag_w1"] = {
+            "stage_sum_ms": round(d_tot, 4),
+            "speedup_vs_bf16": _ratio(bf16_total, d_tot),
+            "stage2_speedup_vs_bf16": _ratio(bf16_s2, d_s2),
+            "pack_ms": round(d_pack, 4),
+            "diag_epilogue_ms": round(d_post, 4),
+        }
+    if bulk_stages is not None:
+        b_tot = float(bulk_stages.get("stage_sum_ms", 0.0))
+        b_s2 = float(bulk_stages.get("stage2_contract_ms", 0.0))
+        b_pack = float(bulk_stages.get("stage1_b_pack_ms", 0.0)) + float(bulk_stages.get("stage1_a_pack_ms", 0.0))
+        b_post = float(bulk_stages.get("stage3_post_contract_ms", 0.0))
+        ideal_fused_ms = bf16_non_s2 + b_s2
+        out["pure_bulk"] = {
+            "stage_sum_ms": round(b_tot, 4),
+            "speedup_vs_bf16": _ratio(bf16_total, b_tot),
+            "stage2_speedup_vs_bf16": _ratio(bf16_s2, b_s2),
+            "pack_ms": round(b_pack, 4),
+            "bulk_rescale_ms": round(b_post, 4),
+            "ideal_fused_total_ms": round(ideal_fused_ms, 4),
+            "ideal_fused_speedup_vs_bf16": _ratio(bf16_total, ideal_fused_ms),
+        }
+    if stage2_only_by_dispatch:
+        s2_cmp: dict[str, Any] = {}
+        for dmode, ms in stage2_only_by_dispatch.items():
+            ms_f = float(ms)
+            ideal_ms = bf16_non_s2 + ms_f
+            s2_cmp[dmode] = {
+                "stage2_ms": round(ms_f, 4),
+                "stage2_speedup_vs_bf16": _ratio(bf16_s2, ms_f),
+                "ideal_fused_total_ms": round(ideal_ms, 4),
+                "ideal_fused_speedup_vs_bf16": _ratio(bf16_total, ideal_ms),
+            }
+        out["stage2_by_dispatch"] = s2_cmp
+    return out
+
+
+def _median_stage_dict(samples: Sequence[dict[str, float]]) -> dict[str, float]:
+    keys = list(samples[0].keys())
+    return {k: round(float(statistics.median(s[k] for s in samples)), 4) for k in keys}
+
+
+def _bf16_run_timed_stages(
+    st: TriangleMultiplicationStages,
+    act: torch.Tensor,
+    pair_mask: torch.Tensor,
+    *,
+    band_rows: int,
+    device: torch.device,
+) -> dict[str, float]:
+    """Run one outgoing shipping BF16 TriMul pass recording CUDA-event ms per stage."""
+    def _mark() -> torch.cuda.Event:
+        ev = torch.cuda.Event(enable_timing=True)
+        ev.record()
+        return ev
+
+    n_tok = int(act.shape[0])
+    c = int(act.shape[2])
+    mask_t = pair_mask.to(act.dtype)
+    b_op = st.new_operand(n_tok, device)
+    events: list[tuple[str, torch.cuda.Event, torch.cuda.Event]] = []
+
+    e0 = _mark()
+    if b_op.is_contiguous():
+        st.operand(act, mask_t, out=b_op.view(c, n_tok * n_tok))
+    else:
+        b_op.copy_(st.operand(act, mask_t).view(c, n_tok, n_tok))
+    e1 = _mark()
+    events.append(("stage1_b_proj_ms", e0, e1))
+
+    for r0 in range(0, n_tok, band_rows):
+        rb = min(band_rows, n_tok - r0)
+        rows = act[r0 : r0 + rb]
+        m_r = mask_t[r0 : r0 + rb]
+
+        e0 = _mark()
+        a = st.operand_a(rows, m_r).view(c, rb, n_tok)
+        e1 = _mark()
+        events.append(("stage1_a_proj_ms", e0, e1))
+
+        e0 = _mark()
+        cij = st.bmm(a, b_op.transpose(1, 2))
+        e1 = _mark()
+        events.append(("stage2_contract_ms", e0, e1))
+        del a
+
+        e0 = _mark()
+        st._epilogue(cij, rows, rows, True)
+        e1 = _mark()
+        events.append(("stage3_out_epilogue_ms", e0, e1))
+        del cij
+
+    torch.cuda.synchronize(device)
+    totals: dict[str, float] = {
+        "stage1_b_proj_ms": 0.0,
+        "stage1_a_proj_ms": 0.0,
+        "stage2_contract_ms": 0.0,
+        "stage3_out_epilogue_ms": 0.0,
+    }
+    for key, ev0, ev1 in events:
+        totals[key] += float(ev0.elapsed_time(ev1))
+    totals["stage_sum_ms"] = sum(totals.values())
+    return totals
+
+
+def run_trimul_breakdown(
+    device: torch.device,
+    *,
+    cases: Sequence[str],
+    band_rows_list: Sequence[int],
+    prepared_dir: Path,
+    weights_path: Path | None,
+    synthetic: bool,
+    warmup: int,
+    repeats: int,
+    ext_build_dir: Path | None,
+) -> dict[str, Any]:
+    """Time exact TriMul stage splits (BF16 vs NVFP4 DiagExcised vs NVFP4 Pure-Bulk + Stage-2 dispatchers)."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        raise RuntimeError("run_trimul_breakdown requires CUDA")
+
+    from benchmarks.kernels._gate72_cublaslt_nvfp4 import (
+        verify_cublaslt_batched_per_channel_scales,
+        verify_nvfp4_nonuniform_scales,
+    )
+
+    pci_bus = _active_pci_bus_id(device)
+    tel_before = _query_gpu_telemetry(pci_bus)
+    workspace = torch.empty(4 * 32 * 1024 * 1024, device=device, dtype=torch.uint8)
+    ext, ext_info = load_gate72_cublaslt_extension(build_dir=ext_build_dir)
+    nonuniform_verify = verify_nvfp4_nonuniform_scales(ext, device, workspace)
+    batched_verify = verify_cublaslt_batched_per_channel_scales(ext, device, workspace)
+    use_out_kwarg = bool(nonuniform_verify.get("torch_scaled_mm", {}).get("supports_out_kwarg", False))
+
+    dispatch_modes: list[str] = []
+    if nonuniform_verify.get("cublaslt", {}).get("status") == "verified":
+        if batched_verify.get("status") == "verified":
+            dispatch_modes.append("nvfp4_cublaslt_batched")
+        dispatch_modes.extend(["nvfp4_cublaslt_cached_loop", "nvfp4_cublaslt_4stream"])
+    if nonuniform_verify.get("torch_scaled_mm", {}).get("status") == "verified":
+        dispatch_modes.append("nvfp4_torch_scaled_mm_graphed")
+    primary_mode = dispatch_modes[0] if dispatch_modes else "nvfp4_cublaslt_batched"
+
+    synth_lens = {"2k_30gd": 2560, "4k_10fd": 4096, "8k_8vb4": 8256}
+    cases_out: dict[str, Any] = {}
+
+    for cname in cases:
+        if synthetic:
+            n_tok = synth_lens.get(cname, int(cname.lstrip("n")) if cname.lstrip("n").isdigit() else 4096)
+            act_saved, pair_mask, w_out, _ = make_synthetic_trimul_input(n_tok, device)
+            input_origin = "generated_input"
+        else:
+            act_saved, pair_mask, w_out, _ = load_real_af3_block0_input(prepared_dir / cname, weights_path, device)
+            n_tok = int(act_saved.shape[0])
+            input_origin = "real_af3_block0"
+        print(f"[gate72-breakdown] loaded {cname} n={n_tok} origin={input_origin}", flush=True)
+        act_work = act_saved.clone()
+        band_out: dict[str, Any] = {}
+
+        for br in band_rows_list:
+            if br > n_tok:
+                continue
+            bkey = f"band_{br}"
+
+            # 1. BF16 shipping cublas + triton breakdown + reference output for parity.
+            st_bf16 = TriangleMultiplicationStages(
+                w_out, act_work, contraction="cublas", fast_variance=True, backend="triton"
+            )
+            for _ in range(max(1, warmup)):
+                act_work.copy_(act_saved)
+                _bf16_run_timed_stages(st_bf16, act_work, pair_mask, band_rows=br, device=device)
+            bf16_samples: list[dict[str, float]] = []
+            for _ in range(max(3, repeats)):
+                act_work.copy_(act_saved)
+                bf16_samples.append(_bf16_run_timed_stages(st_bf16, act_work, pair_mask, band_rows=br, device=device))
+            bf16_med = _median_stage_dict(bf16_samples)
+            ref_bf16_cpu = act_work.detach().cpu()
+            del st_bf16
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            # 2. NVFP4 DiagExcised w=1 vs Pure Bulk on primary_mode.
+            diag_med: dict[str, float] | None = None
+            bulk_med: dict[str, float] | None = None
+            bulk_rel_rms: float | None = None
+            diag_rel_rms: float | None = None
+            for label, ex_w1 in (("diag_w1", True), ("pure_bulk", False)):
+                runner = None
+                try:
+                    runner = NVFP4TriMulRunner(
+                        w_out,
+                        act_saved,
+                        dispatch_mode=primary_mode,
+                        band_rows=br,
+                        outgoing=True,
+                        ext=ext,
+                        workspace=workspace,
+                        use_out_kwarg=use_out_kwarg,
+                        excise_w1=ex_w1,
+                    )
+                    for _ in range(max(1, warmup)):
+                        act_work.copy_(act_saved)
+                        runner.run_timed_stages(act_work, pair_mask, residual=True)
+                    samples: list[dict[str, float]] = []
+                    for _ in range(max(3, repeats)):
+                        act_work.copy_(act_saved)
+                        samples.append(runner.run_timed_stages(act_work, pair_mask, residual=True))
+                    med = _median_stage_dict(samples)
+                    rms_diff, _, ref_rms = _chunked_parity_stats(act_work, ref_bf16_cpu)
+                    rel = round(rms_diff / max(ref_rms, 1e-12), 6)
+                    if ex_w1:
+                        diag_med = med
+                        diag_rel_rms = rel
+                    else:
+                        bulk_med = med
+                        bulk_rel_rms = rel
+                finally:
+                    if runner is not None:
+                        runner.close()
+                    gc.collect()
+                    torch.cuda.empty_cache()
+
+            # 3. Pure Stage-2 contraction alone across every verified NVFP4 dispatcher.
+            stage2_by_dispatch: dict[str, float] = {}
+            for dmode in dispatch_modes:
+                runner_s2 = None
+                try:
+                    runner_s2 = NVFP4TriMulRunner(
+                        w_out,
+                        act_saved,
+                        dispatch_mode=dmode,
+                        band_rows=br,
+                        outgoing=True,
+                        ext=ext,
+                        workspace=workspace,
+                        use_out_kwarg=use_out_kwarg,
+                        excise_w1=False,
+                    )
+                    # Pack one band of real input once, then time all bands' Stage-2 contraction alone.
+                    mask_t = pair_mask.to(act_saved.dtype)
+                    b_bf16 = runner_s2.stages.operand(act_saved, mask_t).view(runner_s2.c, n_tok, n_tok)
+                    pack_operand_nvfp4_w1_triton(
+                        b_bf16,
+                        row_offset=0,
+                        n_total=n_tok,
+                        q_out=runner_s2.b_q,
+                        s_swiz_out=runner_s2.b_s,
+                        band_out=runner_s2.b_band,
+                        row_amax_buf=runner_s2._row_amax_buf,
+                        excise_w1=False,
+                    )
+                    del b_bf16
+                    band_slices: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                    packed_rpads: set[int] = set()
+                    for r0 in range(0, n_tok, br):
+                        rb = min(br, n_tok - r0)
+                        a_q, a_s, d_pad, _ = runner_s2._get_buffers(rb)
+                        r_pad = int(a_q.shape[1])
+                        if r_pad not in packed_rpads:
+                            a_bf16 = runner_s2.stages.operand_a(act_saved[r0 : r0 + rb], mask_t[r0 : r0 + rb]).view(
+                                runner_s2.c, rb, n_tok
+                            )
+                            pack_operand_nvfp4_w1_triton(
+                                a_bf16,
+                                row_offset=r0,
+                                n_total=n_tok,
+                                q_out=a_q,
+                                s_swiz_out=a_s,
+                                row_amax_buf=runner_s2._row_amax_buf,
+                                excise_w1=False,
+                            )
+                            del a_bf16
+                            packed_rpads.add(r_pad)
+                        band_slices.append((rb, a_q, a_s, d_pad))
+
+                    def _run_all_s2(_r=runner_s2, _sl=band_slices) -> None:
+                        for _, _aq, _as, _dp in _sl:
+                            _r._contract(_aq, _as, _dp)
+
+                    for _ in range(max(1, warmup)):
+                        _run_all_s2()
+                    torch.cuda.synchronize(device)
+                    s2_ms: list[float] = []
+                    for _ in range(max(3, repeats)):
+                        ev0 = torch.cuda.Event(enable_timing=True)
+                        ev1 = torch.cuda.Event(enable_timing=True)
+                        ev0.record()
+                        _run_all_s2()
+                        ev1.record()
+                        torch.cuda.synchronize(device)
+                        s2_ms.append(float(ev0.elapsed_time(ev1)))
+                    stage2_by_dispatch[dmode] = round(float(statistics.median(s2_ms)), 4)
+                except Exception as exc:
+                    print(f"[gate72-breakdown] WARN stage2 {dmode} failed: {exc}", flush=True)
+                finally:
+                    if runner_s2 is not None:
+                        runner_s2.close()
+                    gc.collect()
+                    torch.cuda.empty_cache()
+
+            summary = summarize_trimul_breakdown(
+                bf16_med,
+                diag_med,
+                bulk_med,
+                stage2_only_by_dispatch=stage2_by_dispatch,
+            )
+            band_out[bkey] = {
+                "band_rows": int(br),
+                "primary_dispatch": primary_mode,
+                "bf16_cublas_triton": bf16_med,
+                "nvfp4_diag_w1": {"stages": diag_med, "rel_rms_vs_bf16": diag_rel_rms},
+                "nvfp4_pure_bulk": {"stages": bulk_med, "rel_rms_vs_bf16": bulk_rel_rms},
+                "summary": summary,
+                "telemetry": _query_gpu_telemetry(pci_bus),
+            }
+            pb = summary.get("pure_bulk", {})
+            print(
+                f"[gate72-breakdown] {cname}/{bkey}: bf16={summary['bf16_stage_sum_ms']:.2f}ms "
+                f"(s2={summary['bf16_stage2_ms']:.2f}ms) | bulk={pb.get('stage_sum_ms')}ms "
+                f"({pb.get('speedup_vs_bf16')}x, s2_spd={pb.get('stage2_speedup_vs_bf16')}x, "
+                f"ideal_fused={pb.get('ideal_fused_total_ms')}ms/{pb.get('ideal_fused_speedup_vs_bf16')}x, "
+                f"rel_rms={bulk_rel_rms})",
+                flush=True,
+            )
+            del ref_bf16_cpu
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        cases_out[cname] = {"tokens": int(n_tok), "input_origin": input_origin, "band_sweep": band_out}
+        del act_saved, act_work, pair_mask, w_out
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    return {
+        "telemetry_before": tel_before,
+        "telemetry_after": _query_gpu_telemetry(pci_bus),
+        "cublaslt_extension": ext_info,
+        "active_dispatch_modes": dispatch_modes,
+        "cases": cases_out,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Gate 72 Stage 0b Blackwell sm_120 NVFP4 TriMul + 4b+4b Pair Trial")
-    p.add_argument("--stage", choices=("check", "trimul", "pair", "all"), default="check")
+    p.add_argument("--stage", choices=("check", "trimul", "pair", "all", "breakdown"), default="check")
     p.add_argument("--cases", default=",".join(DEFAULT_CASES))
     p.add_argument("--band-rows", default=",".join(str(x) for x in DEFAULT_BAND_ROWS))
     p.add_argument("--pair-lengths", default="4096,8256")
@@ -1502,8 +2014,8 @@ def main(argv: list[str] | None = None) -> int:
         pair_lens = tuple(int(x.strip()) for x in args.pair_lengths.split(",") if x.strip())
 
         real_bands: dict[int, torch.Tensor] = {}
-        if args.stage in ("trimul", "all"):
-            out["trimul"] = run_trimul_trial(
+        if args.stage == "breakdown":
+            out["breakdown"] = run_trimul_breakdown(
                 device,
                 cases=cases,
                 band_rows_list=bands,
@@ -1513,34 +2025,49 @@ def main(argv: list[str] | None = None) -> int:
                 warmup=int(args.warmup),
                 repeats=int(args.repeats),
                 ext_build_dir=args.ext_build_dir,
-                capture_pair_band_rows=int(args.pair_band_rows),
-                captured_bands_out=real_bands,
             )
-        if args.stage in ("pair", "all"):
-            if not args.synthetic:
-                len_to_case = {2560: "2k_30gd", 4096: "4k_10fd", 8256: "8k_8vb4"}
-                for plen in pair_lens:
-                    if plen not in real_bands and plen in len_to_case:
-                        cdir = args.prepared_dir / len_to_case[plen]
-                        if cdir.is_dir():
-                            act_p, _, _, _ = load_real_af3_block0_input(cdir, args.weights, device)
-                            real_bands[int(act_p.shape[0])] = act_p[: min(int(args.pair_band_rows), int(act_p.shape[0]))].detach().cpu()
-                            del act_p
-                            gc.collect()
-                            if device.type == "cuda":
-                                torch.cuda.empty_cache()
-            out["pair"] = run_pair_4b4b_trial(
-                device,
-                lengths=pair_lens,
-                band_rows=int(args.pair_band_rows),
-                warmup=int(args.warmup),
-                repeats=int(args.repeats),
-                real_bands=real_bands if real_bands else None,
-            )
-        tv = out.get("trimul", {}).get("verdict", {}).get("verdict")
-        pv = out.get("pair", {}).get("verdict", {}).get("verdict")
-        out["passed"] = True if args.stage != "all" else (tv is not None and pv is not None)
-        out["overall_verdict"] = "GO" if (tv in (None, "GO") and pv in (None, "GO")) else "NO-GO"
+            out["passed"] = bool(out["breakdown"].get("cases"))
+            out["overall_verdict"] = "DIAGNOSTIC"
+        else:
+            if args.stage in ("trimul", "all"):
+                out["trimul"] = run_trimul_trial(
+                    device,
+                    cases=cases,
+                    band_rows_list=bands,
+                    prepared_dir=args.prepared_dir,
+                    weights_path=args.weights,
+                    synthetic=bool(args.synthetic),
+                    warmup=int(args.warmup),
+                    repeats=int(args.repeats),
+                    ext_build_dir=args.ext_build_dir,
+                    capture_pair_band_rows=int(args.pair_band_rows),
+                    captured_bands_out=real_bands,
+                )
+            if args.stage in ("pair", "all"):
+                if not args.synthetic:
+                    len_to_case = {2560: "2k_30gd", 4096: "4k_10fd", 8256: "8k_8vb4"}
+                    for plen in pair_lens:
+                        if plen not in real_bands and plen in len_to_case:
+                            cdir = args.prepared_dir / len_to_case[plen]
+                            if cdir.is_dir():
+                                act_p, _, _, _ = load_real_af3_block0_input(cdir, args.weights, device)
+                                real_bands[int(act_p.shape[0])] = act_p[: min(int(args.pair_band_rows), int(act_p.shape[0]))].detach().cpu()
+                                del act_p
+                                gc.collect()
+                                if device.type == "cuda":
+                                    torch.cuda.empty_cache()
+                out["pair"] = run_pair_4b4b_trial(
+                    device,
+                    lengths=pair_lens,
+                    band_rows=int(args.pair_band_rows),
+                    warmup=int(args.warmup),
+                    repeats=int(args.repeats),
+                    real_bands=real_bands if real_bands else None,
+                )
+            tv = out.get("trimul", {}).get("verdict", {}).get("verdict")
+            pv = out.get("pair", {}).get("verdict", {}).get("verdict")
+            out["passed"] = True if args.stage != "all" else (tv is not None and pv is not None)
+            out["overall_verdict"] = "GO" if (tv in (None, "GO") and pv in (None, "GO")) else "NO-GO"
 
     text = json.dumps(out, indent=2, sort_keys=True)
     if args.out is not None:

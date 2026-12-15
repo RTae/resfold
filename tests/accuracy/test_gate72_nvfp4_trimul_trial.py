@@ -402,3 +402,57 @@ def test_cli_stage_check_runs_cleanly(tmp_path: Path):
     assert doc["swizzle_bijection_ok"] is True
     assert doc["w1_algebraic_identity_ok"] is True
     assert doc["nvfp4_4b4b_8k_host_cut_pct"] >= 47.0
+
+
+def test_breakdown_cli_and_summary_ceiling_math():
+    """Verify --stage breakdown parser and exact per-stage speedup / ideal-fused ceiling math."""
+    args = g72.build_parser().parse_args(
+        ["--stage", "breakdown", "--cases", "4k_10fd,8k_8vb4", "--band-rows", "2048"]
+    )
+    assert args.stage == "breakdown"
+    assert args.cases == "4k_10fd,8k_8vb4"
+    assert args.band_rows == "2048"
+
+    bf16 = {
+        "stage1_b_proj_ms": 6.0,
+        "stage1_a_proj_ms": 6.0,
+        "stage2_contract_ms": 50.0,
+        "stage3_out_epilogue_ms": 8.0,
+        "stage_sum_ms": 70.0,
+    }
+    diag = {
+        "stage1_b_proj_ms": 6.0,
+        "stage1_b_pack_ms": 20.0,
+        "stage1_a_proj_ms": 6.0,
+        "stage1_a_pack_ms": 20.0,
+        "stage2_contract_ms": 20.0,
+        "stage3_post_contract_ms": 50.0,
+        "stage3_out_epilogue_ms": 8.0,
+        "stage_sum_ms": 130.0,
+    }
+    bulk = {
+        "stage1_b_proj_ms": 6.0,
+        "stage1_b_pack_ms": 18.0,
+        "stage1_a_proj_ms": 6.0,
+        "stage1_a_pack_ms": 18.0,
+        "stage2_contract_ms": 20.0,
+        "stage3_post_contract_ms": 4.0,
+        "stage3_out_epilogue_ms": 8.0,
+        "stage_sum_ms": 80.0,
+    }
+    s = g72.summarize_trimul_breakdown(
+        bf16,
+        diag,
+        bulk,
+        stage2_only_by_dispatch={"nvfp4_cublaslt_batched": 20.0, "nvfp4_torch_scaled_mm_graphed": 25.0},
+    )
+    assert s["bf16_non_stage2_ms"] == 20.0
+    assert s["bf16_stage2_share_pct"] == round(100.0 * 50.0 / 70.0, 2)
+    assert s["diag_w1"]["pack_ms"] == 40.0
+    assert s["diag_w1"]["diag_epilogue_ms"] == 50.0
+    assert s["diag_w1"]["stage2_speedup_vs_bf16"] == 2.5
+    assert s["pure_bulk"]["ideal_fused_total_ms"] == 40.0
+    assert s["pure_bulk"]["ideal_fused_speedup_vs_bf16"] == 1.75
+    assert s["stage2_by_dispatch"]["nvfp4_torch_scaled_mm_graphed"]["stage2_speedup_vs_bf16"] == 2.0
+    assert hasattr(g72, "run_trimul_breakdown")
+    assert hasattr(g72.NVFP4TriMulRunner, "run_timed_stages")
