@@ -43,6 +43,7 @@ from typing import Any  # noqa: E402
 import torch  # noqa: E402
 
 from benchmarks.accuracy.gate69_sm120_rate_and_closed_loop_probe import (  # noqa: E402
+    _active_pci_bus_id,
     _query_gpu_telemetry,
 )
 from benchmarks.kernels import gate78_fp8_cute_triattn_trial as gate78  # noqa: E402
@@ -1239,35 +1240,35 @@ def _run_case_fullop_ab(
     fused_best_runner.run_full_op(work_fbest, pmask, w_op, transpose=tr)
     acc_full = sampled_accuracy_metrics_f64(work_fbest, work_bf)
     det5 = _check_determinism_5x(
-        lambda: fused_best_runner.run_full_op(act0.clone(), pmask, w_op, transpose=tr),
+        lambda wf=work_fbest: fused_best_runner.run_full_op(wf, pmask, w_op, transpose=tr),
+        act0,
+        work_fbest,
         device,
     )
     del work_bf, work_fbest
 
     def _timed_clean(fn_bf, fn_cand) -> tuple[dict[str, Any], dict[str, Any]]:
-        w_a = act0.clone()
-        w_b = act0.clone()
+        work = torch.empty_like(act0)
         for _ in range(warmup):
-            w_a.copy_(act0)
-            fn_bf(w_a)
-            w_b.copy_(act0)
-            fn_cand(w_b)
+            work.copy_(act0)
+            fn_bf(work)
+            work.copy_(act0)
+            fn_cand(work)
         torch.cuda.synchronize(device)
         ta: list[float] = []
         tb: list[float] = []
         for rep in range(repeats):
             seq = ("a", "b") if (rep % 2 == 0) else ("b", "a")
             for tag in seq:
-                buf = w_a if tag == "a" else w_b
-                buf.copy_(act0)
+                work.copy_(act0)
                 ev0 = torch.cuda.Event(enable_timing=True)
                 ev1 = torch.cuda.Event(enable_timing=True)
                 torch.cuda.synchronize(device)
                 ev0.record()
                 if tag == "a":
-                    fn_bf(buf)
+                    fn_bf(work)
                 else:
-                    fn_cand(buf)
+                    fn_cand(work)
                 ev1.record()
                 torch.cuda.synchronize(device)
                 (ta if tag == "a" else tb).append(float(ev0.elapsed_time(ev1)))
@@ -1352,7 +1353,8 @@ def run_stage_cuda(args: argparse.Namespace) -> dict[str, Any]:
     orientations = [o.strip() for o in args.orientations.split(",") if o.strip()]
 
     # 1. GPU Triton fused LN-QKVG-FP8 parity check vs Torch reference on non-16 N=73.
-    act_t, pmask_t, ws_t, we_t = make_synthetic_triattn_input(73, device, seed=8120)
+    act_t_cpu, pmask_t, ws_t, we_t = make_synthetic_triattn_input(73, device, seed=8120)
+    act_t = act_t_cpu.to(device)
     precheck: dict[str, Any] = {}
     for orient, w_op, tr in (("starting", ws_t, False), ("ending", we_t, True)):
         b_sz = 16
@@ -1393,11 +1395,13 @@ def run_stage_cuda(args: argparse.Namespace) -> dict[str, Any]:
     for case_name in cases:
         if args.synthetic:
             n_tok = SYNTHETIC_CASE_TOKENS.get(case_name, 4096)
-            act0, pmask, ws, we = make_synthetic_triattn_input(n_tok, device, seed=8130)
+            act0_cpu, pmask, ws, we = make_synthetic_triattn_input(n_tok, device, seed=8130)
         else:
-            act0, pmask, ws, we = load_real_af3_block0_triattn_input(
-                case_name, args.prepared_dir, args.weights, device
+            act0_cpu, pmask, ws, we = load_real_af3_block0_triattn_input(
+                args.prepared_dir / case_name, args.weights, device
             )
+        act0 = act0_cpu.to(device)
+        del act0_cpu
         n_tok = int(act0.shape[0])
         band_rows = int(args.band_rows)
         _log(f"Loaded {case_name}: N={n_tok}, band={band_rows}")
@@ -1452,7 +1456,7 @@ def run_stage_cuda(args: argparse.Namespace) -> dict[str, Any]:
         "commit": _git_head(),
         "hostname": socket.gethostname(),
         "cute_dsl_version": cute_dsl_version(),
-        "gpu_telemetry": _query_gpu_telemetry(device),
+        "gpu_telemetry": _query_gpu_telemetry(_active_pci_bus_id(device)),
         "precheck": precheck,
         "kernel_sweep": kernel_sweep,
         "fullop": fullop_results,

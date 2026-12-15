@@ -1653,20 +1653,33 @@ class C1aNVFP4PairRunner:
 # ------------------------------------------------------------------ Helpers: Parity, Memory & Cluster Checks
 
 
-def _chunked_rel_rms(cand_cpu: torch.Tensor, ref_cpu: torch.Tensor, chunk_rows: int = 512) -> dict[str, float]:
+def _chunked_rel_rms(
+    cand_cpu: torch.Tensor,
+    ref_cpu: torch.Tensor,
+    pair_mask_cpu: torch.Tensor | None = None,
+    chunk_rows: int = 512,
+) -> dict[str, float]:
     n = int(ref_cpu.shape[0])
+    c_dim = int(ref_cpu.shape[-1])
     diff_sq = 0.0
     ref_sq = 0.0
     max_abs = 0.0
+    n_el = 0.0
     for r0 in range(0, n, chunk_rows):
         r1 = min(n, r0 + chunk_rows)
         c = cand_cpu[r0:r1].float()
         r = ref_cpu[r0:r1].float()
+        if pair_mask_cpu is not None:
+            mb = (pair_mask_cpu[r0:r1] > 0.5).unsqueeze(-1)
+            c = torch.where(mb, c, torch.zeros_like(c))
+            r = torch.where(mb, r, torch.zeros_like(r))
+            n_el += float(mb.sum().item()) * c_dim
+        else:
+            n_el += float(r.numel())
         d = c - r
         diff_sq += float((d * d).sum(dtype=torch.float64).item())
         ref_sq += float((r * r).sum(dtype=torch.float64).item())
         max_abs = max(max_abs, float(d.abs().max().item()))
-    n_el = float(ref_cpu.numel())
     rms = math.sqrt(diff_sq / max(n_el, 1.0))
     ref_rms = max(math.sqrt(ref_sq / max(n_el, 1.0)), 1e-12)
     return {"rms": round(rms, 6), "rel_rms": round(rms / ref_rms, 6), "max_abs": round(max_abs, 6)}
@@ -2274,7 +2287,7 @@ def run_gpu_overlap_trial(
                     break
 
             c1a_dense_cpu = state.reconstruct_dense_cpu(pair_mask_cpu, include_lo=True, band_rows=band_rows)
-            c1a_parity = _chunked_rel_rms(c1a_dense_cpu, ref_bf16_out_cpu)
+            c1a_parity = _chunked_rel_rms(c1a_dense_cpu, ref_bf16_out_cpu, pair_mask_cpu=pair_mask_cpu)
             del c1a_dense_cpu, snap_sync_final, snap_async_final, snap_init
 
             t_sync = _summarize_times(sync_times, warmup)
