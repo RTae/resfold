@@ -7,12 +7,14 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
 import torch
 
 from benchmarks.kernels import _gate72_cublaslt_nvfp4 as g72_lt
 from benchmarks.kernels import _gate72_pair_4b4b as g72_pair
 from benchmarks.kernels import gate72_nvfp4_trimul_trial as g72
 from benchmarks.run import resfold_e2e as e2e_driver
+from src.kernels.primitives import gated_linear_unit, layer_norm
 from src.models.af3 import OfficialAF3Config
 from src.models.af3 import random_official_params as random_af3_params
 
@@ -55,6 +57,10 @@ def test_gate72_symbols_and_cpp20_syntax_and_wrapper():
                 "extract_band_w1_and_zero_off",
                 "diag_w1_contract_reference",
                 "reference_trimul_fp32",
+                "compute_static_glu_nvfp4_g_scale",
+                "fused_pure_bulk_trimul_reference_torch",
+                "project_nvfp4_fused_triton",
+                "epilogue_scaled_nvfp4_triton",
                 "NVFP4TriMulRunner",
                 "extract_af3_block0_input",
                 "load_real_af3_block0_input",
@@ -337,6 +343,7 @@ def test_triton_kernels_static_safety_guards():
         REPO_ROOT / "benchmarks/kernels/gate72_nvfp4_trimul_trial.py",
         REPO_ROOT / "benchmarks/kernels/_gate72_pair_4b4b.py",
     )
+    scanned_kernels: set[str] = set()
     for path in kernel_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
@@ -349,6 +356,7 @@ def test_triton_kernels_static_safety_guards():
             )
             if not is_jit:
                 continue
+            scanned_kernels.add(node.name)
             param_names = {a.arg for a in node.args.args}
             for sub in ast.walk(node):
                 # 0. Ban Python BoolOp (`and`/`or`) on runtime tensors inside @triton.jit.
@@ -390,6 +398,7 @@ def test_triton_kernels_static_safety_guards():
                         assert not isinstance(sub.args[1], ast.Constant), (
                             f"{path.name}:{sub.lineno}: wrap constant denominator in tl.full((), ..., tl.float32)"
                         )
+    assert {"_project_nvfp4_fused_kernel", "_epilogue_scaled_nvfp4_kernel"}.issubset(scanned_kernels)
 
 
 def test_cli_stage_check_runs_cleanly(tmp_path: Path):
@@ -401,6 +410,8 @@ def test_cli_stage_check_runs_cleanly(tmp_path: Path):
     assert doc["cpp_syntax_check"]["passed"] is True
     assert doc["swizzle_bijection_ok"] is True
     assert doc["w1_algebraic_identity_ok"] is True
+    assert doc["cauchy_schwarz_zero_clip_ok"] is True
+    assert doc["fused_bulk_cpu_parity_ok"] is True
     assert doc["nvfp4_4b4b_8k_host_cut_pct"] >= 47.0
 
 
@@ -454,5 +465,182 @@ def test_breakdown_cli_and_summary_ceiling_math():
     assert s["pure_bulk"]["ideal_fused_total_ms"] == 40.0
     assert s["pure_bulk"]["ideal_fused_speedup_vs_bf16"] == 1.75
     assert s["stage2_by_dispatch"]["nvfp4_torch_scaled_mm_graphed"]["stage2_speedup_vs_bf16"] == 2.0
+    assert "fused_bulk" not in s
     assert hasattr(g72, "run_trimul_breakdown")
     assert hasattr(g72.NVFP4TriMulRunner, "run_timed_stages")
+
+
+def test_static_cauchy_schwarz_g_scale_zero_clipping_and_nvfp4_rel_rms():
+    """Verify exact Cauchy-Schwarz zero-clipping bound and NVFP4 rel_rms <= 1.25x of dynamic g_scale."""
+    gen = torch.Generator(device="cpu").manual_seed(61)
+    n, c = 64, 128
+    ln_scale = (1.0 + 0.5 * torch.randn((c,), generator=gen, dtype=torch.float32)).to(torch.bfloat16)
+    ln_offset = (0.3 * torch.randn((c,), generator=gen, dtype=torch.float32)).to(torch.bfloat16)
+    w_gate = ((1.0 / (c**0.5)) * torch.randn((c, 2 * c), generator=gen, dtype=torch.float32)).to(torch.bfloat16)
+    w_proj = ((1.0 / (c**0.5)) * torch.randn((c, 2 * c), generator=gen, dtype=torch.float32)).to(torch.bfloat16)
+    glu = torch.stack([w_gate.float(), w_proj.float()], dim=1)
+
+    g_a = g72.compute_static_glu_nvfp4_g_scale(ln_scale, ln_offset, w_proj[:, 0::2])
+    g_b = g72.compute_static_glu_nvfp4_g_scale(ln_scale, ln_offset, w_proj[:, 1::2])
+    assert tuple(g_a.shape) == (c,) and g_a.dtype == torch.float32 and (g_a > 0).all()
+    assert tuple(g_b.shape) == (c,) and g_b.dtype == torch.float32 and (g_b > 0).all()
+
+    act_rand = torch.randn((n, n, c), generator=gen, dtype=torch.float32)
+    act_spike = act_rand.clone()
+    idx = torch.arange(n)
+    act_spike[idx, idx] *= 30.0
+    act_spike[idx[:-1], idx[1:]] *= 10.0
+    act_spike[idx[1:], idx[:-1]] *= 10.0
+    pair_mask = torch.ones((n, n), dtype=torch.float32)
+    pair_mask[-4:, :] = 0.0
+    pair_mask[:, -4:] = 0.0
+
+    for act_in in (act_rand, act_spike):
+        for fast_var in (True, False):
+            x_ln = layer_norm(act_in, ln_scale.float(), ln_offset.float(), fast_variance=fast_var)
+            p = (gated_linear_unit(x_ln, glu, "sigmoid").permute(2, 0, 1) * pair_mask[None]).reshape(c, 2, n, n)
+            for op, g_stat in ((p[:, 0], g_a), (p[:, 1], g_b)):
+                bound = g72_lt.E2M1_MAX * g72_lt.E4M3_MAX * g_stat[:, None, None]
+                assert bool((op.abs() <= bound).all().item()), "Cauchy-Schwarz static bound clipped an element"
+
+                q_dyn, s_dyn, g_dyn = g72_lt.quantize_nvfp4_to_packed_torch(op)
+                rec_dyn = g72_lt.dequantize_nvfp4_packed_torch(q_dyn, s_dyn, g_dyn, n, n)
+                q_stat, s_stat, _ = g72_lt.quantize_nvfp4_to_packed_torch(op, g_scale=g_stat)
+                rec_stat = g72_lt.dequantize_nvfp4_packed_torch(q_stat, s_stat, g_stat, n, n)
+
+                op_rms = max(op.pow(2).mean().sqrt().item(), 1e-12)
+                rel_dyn = (rec_dyn - op).pow(2).mean().sqrt().item() / op_rms
+                rel_stat = (rec_stat - op).pow(2).mean().sqrt().item() / op_rms
+                assert rel_stat <= 1.25 * rel_dyn, f"static rel_rms {rel_stat:.6f} > 1.25x dynamic {rel_dyn:.6f}"
+
+    with pytest.raises(ValueError):
+        g72.compute_static_glu_nvfp4_g_scale(ln_scale[:64], ln_offset, w_proj[:, 0::2])
+    with pytest.raises(ValueError):
+        g72.compute_static_glu_nvfp4_g_scale(ln_scale, ln_offset, w_proj[:, 0::2], safety=0.0)
+
+
+def test_fused_pure_bulk_reference_parity_band_invariance_and_standin_guard():
+    """Verify fused pure-bulk CPU reference parity, exact band-size invariance, and stand-in rejection."""
+    for n, bands in ((32, (16, 32)), (136, (32, 64, 136))):
+        act, mask, w_out, w_in = g72.make_synthetic_trimul_input(n, torch.device("cpu"), c=128, seed=72)
+        if n == 32:
+            mask = mask.clone()
+            mask[-3:, :] = False
+            mask[:, -3:] = False
+
+        outs_by_orient: dict[bool, torch.Tensor] = {}
+        refs_by_orient: dict[bool, torch.Tensor] = {}
+        for outgoing, ww in ((True, w_out), (False, w_in)):
+            ref = g72.reference_trimul_fp32(act, mask, ww, outgoing=outgoing, fast_variance=True, residual=True)
+            full_out = g72.fused_pure_bulk_trimul_reference_torch(
+                act, mask, ww, outgoing=outgoing, fast_variance=True, residual=True, band_rows=bands[-1]
+            )
+            ref_rms = max(ref.pow(2).mean().sqrt().item(), 1e-12)
+            rel_err = (full_out - ref).pow(2).mean().sqrt().item() / ref_rms
+            assert rel_err < 0.10, f"N={n} outgoing={outgoing} rel_rms={rel_err:.6f} too high"
+            for br in bands[:-1]:
+                banded = g72.fused_pure_bulk_trimul_reference_torch(
+                    act, mask, ww, outgoing=outgoing, fast_variance=True, residual=True, band_rows=br
+                )
+                assert torch.equal(banded, full_out), f"band_rows={br} diverged from {bands[-1]} at N={n}"
+            outs_by_orient[outgoing] = full_out
+            refs_by_orient[outgoing] = ref
+
+        # Verify residual=False path matches non-residual reference on small case.
+        if n == 32:
+            ref_nores = g72.reference_trimul_fp32(act, mask, w_out, outgoing=True, residual=False)
+            fus_nores = g72.fused_pure_bulk_trimul_reference_torch(
+                act, mask, w_out, outgoing=True, residual=False, band_rows=16
+            )
+            rel_nores = (fus_nores - ref_nores).pow(2).mean().sqrt().item() / max(
+                ref_nores.pow(2).mean().sqrt().item(), 1e-12
+            )
+            assert rel_nores < 0.15
+
+        # Broken stand-ins (channel-rolled and orientation-swapped) MUST fail parity cleanly.
+        ref_rms_out = max(refs_by_orient[True].pow(2).mean().sqrt().item(), 1e-12)
+        rolled = outs_by_orient[True].roll(shifts=1, dims=-1)
+        rel_rolled = (rolled - refs_by_orient[True]).pow(2).mean().sqrt().item() / ref_rms_out
+        assert rel_rolled > 0.5
+        rel_swapped_orient = (outs_by_orient[False] - refs_by_orient[True]).pow(2).mean().sqrt().item() / ref_rms_out
+        assert rel_swapped_orient > 0.25
+
+
+def test_fused_bulk_breakdown_summary_and_runner_validation():
+    """Verify summarize_trimul_breakdown fused_bulk metrics and NVFP4TriMulRunner fused_stages validation."""
+    bf16 = {
+        "stage1_b_proj_ms": 6.0,
+        "stage1_a_proj_ms": 6.0,
+        "stage2_contract_ms": 50.0,
+        "stage3_out_epilogue_ms": 8.0,
+        "stage_sum_ms": 70.0,
+    }
+    bulk = {
+        "stage1_b_proj_ms": 6.0,
+        "stage1_b_pack_ms": 18.0,
+        "stage1_a_proj_ms": 6.0,
+        "stage1_a_pack_ms": 18.0,
+        "stage2_contract_ms": 20.0,
+        "stage3_post_contract_ms": 4.0,
+        "stage3_out_epilogue_ms": 8.0,
+        "stage_sum_ms": 80.0,
+    }
+    fused = {
+        "stage1_b_proj_ms": 6.5,
+        "stage1_b_pack_ms": 0.0,
+        "stage1_a_proj_ms": 6.5,
+        "stage1_a_pack_ms": 0.0,
+        "stage2_contract_ms": 20.0,
+        "stage3_post_contract_ms": 0.0,
+        "stage3_out_epilogue_ms": 9.0,
+        "stage_sum_ms": 42.0,
+    }
+    s_with_bulk = g72.summarize_trimul_breakdown(bf16, None, bulk, fused_bulk_stages=fused)
+    fb = s_with_bulk["fused_bulk"]
+    assert fb["stage_sum_ms"] == 42.0
+    assert fb["speedup_vs_bf16"] == round(70.0 / 42.0, 4)
+    assert fb["stage2_speedup_vs_bf16"] == 2.5
+    assert fb["non_stage2_ms"] == 22.0
+    assert fb["ideal_ceiling_capture_pct"] == round(100.0 * 40.0 / 42.0, 2)
+
+    s_no_bulk = g72.summarize_trimul_breakdown(bf16, None, None, fused_bulk_stages=fused)
+    assert s_no_bulk["fused_bulk"]["ideal_ceiling_capture_pct"] is None
+
+    # NVFP4TriMulRunner must reject fused_stages=True combined with excise_w1=True.
+    act, mask, w_out, _ = g72.make_synthetic_trimul_input(16, torch.device("cpu"), c=128, seed=72)
+    with pytest.raises(ValueError, match="fused_stages"):
+        g72.NVFP4TriMulRunner(
+            w_out,
+            act,
+            dispatch_mode="nvfp4_cublaslt_batched",
+            band_rows=16,
+            outgoing=True,
+            ext=None,
+            workspace=torch.empty(16, dtype=torch.uint8),
+            excise_w1=True,
+            fused_stages=True,
+        )
+
+    # Fused Triton wrappers must fail clearly when Triton/CUDA is unavailable (no silent fallback).
+    if not g72._triton_available():
+        glu_a = torch.stack([w_out.w_gate[:, 0::2], w_out.w_projection[:, 0::2]], dim=1).contiguous()
+        g_a = g72.compute_static_glu_nvfp4_g_scale(w_out.ln_scale, w_out.ln_offset, w_out.w_projection[:, 0::2])
+        with pytest.raises(RuntimeError):
+            g72.project_nvfp4_fused_triton(
+                act, w_out.ln_scale, w_out.ln_offset, glu_a, mask.to(act.dtype), g_a, outgoing=True
+            )
+        with pytest.raises(RuntimeError):
+            g72.epilogue_scaled_nvfp4_triton(
+                torch.empty((128, 128, 128), dtype=torch.bfloat16),
+                act,
+                w_out.ln_scale,
+                w_out.ln_offset,
+                w_out.center_scale,
+                w_out.center_offset,
+                w_out.w_output,
+                w_out.w_gating,
+                g_a * g_a,
+                act.clone(),
+                True,
+                outgoing=True,
+            )
