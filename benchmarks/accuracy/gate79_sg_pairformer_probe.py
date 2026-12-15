@@ -307,7 +307,7 @@ def compute_cone_axis(
     pm = _mask_to_bool(pair_mask, z.shape[:-1], dev)
 
     acc = torch.zeros((c,), device=dev, dtype=torch.float64)
-    total_valid = 0.0
+    total_valid_t = torch.zeros((), device=dev, dtype=torch.float64)
     if z.ndim == 3 and z.shape[0] > chunk_rows:
         n = int(z.shape[0])
         for r0 in range(0, n, chunk_rows):
@@ -317,10 +317,10 @@ def compute_cone_axis(
             if pm is not None:
                 ms = pm[r0:r1]
                 zc = torch.where(ms.unsqueeze(-1), zc, torch.zeros_like(zc))
-                total_valid += float(ms.sum().item())
+                total_valid_t = total_valid_t + ms.sum(dtype=torch.float64)
             else:
-                total_valid += float(zc.shape[0] * zc.shape[1])
-            acc += zc.sum(dim=(0, 1), dtype=torch.float64)
+                total_valid_t = total_valid_t + float(zc.shape[0] * zc.shape[1])
+            acc = acc + zc.sum(dim=(0, 1), dtype=torch.float64)
             del sub, zc
     else:
         zf = z.float().reshape(-1, c)
@@ -328,18 +328,19 @@ def compute_cone_axis(
         if pm is not None:
             mf = pm.reshape(-1)
             zc = torch.where(mf.unsqueeze(-1), zc, torch.zeros_like(zc))
-            total_valid = float(mf.sum().item())
+            total_valid_t = mf.sum(dtype=torch.float64)
         else:
-            total_valid = float(zc.shape[0])
+            total_valid_t = torch.tensor(float(zc.shape[0]), device=dev, dtype=torch.float64)
         acc = zc.sum(dim=0, dtype=torch.float64)
 
-    if total_valid <= 0.0:
-        return torch.zeros((c,), device=dev, dtype=torch.float32)
-    mu = (acc / total_valid).float()
+    has_valid = total_valid_t > 0.0
+    mu = torch.where(
+        has_valid,
+        (acc / total_valid_t.clamp_min(1.0)).float(),
+        torch.zeros((c,), device=dev, dtype=torch.float32),
+    )
     mu = mu - mu.mean()
-    rms = float(mu.square().mean().sqrt().item())
-    if rms < SG_R_FLOOR:
-        return (mu / SG_R_FLOOR).float()
+    rms = mu.square().mean().sqrt().clamp_min(SG_R_FLOOR)
     return (mu / rms).float()
 
 
@@ -381,6 +382,7 @@ def sg_encode_pair(
     chunk_rows: int = 256,
     carry_on_host: bool = True,
     pin_host: bool = False,
+    out_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Exact orthogonal polar / spherical-gauge encoder for ``Z [..., C]``.
 
@@ -398,6 +400,8 @@ def sg_encode_pair(
         on CUDA when ``pin_host=True``, CPU tensor otherwise).
     When ``quantize_v=False``:
       - ``(zbar, r, cos_t, v_hi)`` are exact FP32 with ``e_v = None`` for exact algebraic checks.
+    When ``out_state`` is provided, existing GPU and pinned Host buffers are overwritten in place
+    with zero reallocations or ``cudaHostAlloc``/``cudaFreeHost`` churn.
     """
     if z.ndim < 2:
         raise ValueError(f"z must have at least 2 dims [..., C], got {tuple(z.shape)}")
@@ -410,40 +414,72 @@ def sg_encode_pair(
     n_groups = c // eff_g
 
     gauge_dtype = torch.float16 if quantize_v else torch.float32
-    zbar_out = torch.zeros(lead, device=dev, dtype=gauge_dtype)
-    r_out = torch.zeros(lead, device=dev, dtype=gauge_dtype)
-    cos_out = torch.zeros(lead, device=dev, dtype=gauge_dtype)
-
-    host_tensors: list[HostTensor] = []
-    if quantize_v:
-        q_last = (c // 2) if (bits_v == 4 and (c % 2) == 0) else c
-        q_dtype = torch.uint8 if (bits_v == 4 and (c % 2) == 0) else torch.int8
-        v_hi_q = torch.zeros((*lead, q_last), device=dev, dtype=q_dtype)
-        v_hi_s = torch.zeros((*lead, n_groups), device=dev, dtype=torch.float16)
-        e_v_q, ht_q = _alloc_host_or_device(
-            (*lead, q_last), q_dtype, carry_on_host=carry_on_host, pin_host=pin_host, device=dev
-        )
-        e_v_s, ht_s = _alloc_host_or_device(
-            (*lead, n_groups), torch.float16, carry_on_host=carry_on_host, pin_host=pin_host, device=dev
-        )
-        if ht_q is not None:
-            host_tensors.append(ht_q)
-        if ht_s is not None:
-            host_tensors.append(ht_s)
-        v_hi_exact: torch.Tensor | None = None
+    shape_tuple = tuple(int(s) for s in z.shape)
+    if out_state is not None:
+        if (
+            tuple(out_state["shape"]) != shape_tuple
+            or bool(out_state["quantize_v"]) != bool(quantize_v)
+            or int(out_state["bits_v"]) != int(bits_v)
+            or int(out_state["group_size"]) != int(eff_g)
+        ):
+            raise ValueError("out_state shape/quantization layout does not match sg_encode_pair call")
+        zbar_out = out_state["zbar"]
+        r_out = out_state["r"]
+        cos_out = out_state["cos_t"]
+        host_tensors = list(out_state.get("_host_tensors") or ())
+        if quantize_v:
+            v_hi_q = out_state["v_hi"]["q"]
+            v_hi_s = out_state["v_hi"]["s"]
+            e_v_q = out_state["e_v"]["q"]
+            e_v_s = out_state["e_v"]["s"]
+            v_hi_exact: torch.Tensor | None = None
+        else:
+            v_hi_q = v_hi_s = e_v_q = e_v_s = None
+            v_hi_exact = out_state["v_hi"]
     else:
-        v_hi_q = v_hi_s = e_v_q = e_v_s = None
-        v_hi_exact = torch.zeros((*lead, c), device=dev, dtype=torch.float32)
+        zbar_out = torch.zeros(lead, device=dev, dtype=gauge_dtype)
+        r_out = torch.zeros(lead, device=dev, dtype=gauge_dtype)
+        cos_out = torch.zeros(lead, device=dev, dtype=gauge_dtype)
 
-    sin2_sum = 0.0
-    cos_sum = 0.0
-    snr_sum = 0.0
-    valid_cnt = 0.0
+        host_tensors = []
+        if quantize_v:
+            q_last = (c // 2) if (bits_v == 4 and (c % 2) == 0) else c
+            q_dtype = torch.uint8 if (bits_v == 4 and (c % 2) == 0) else torch.int8
+            v_hi_q = torch.zeros((*lead, q_last), device=dev, dtype=q_dtype)
+            v_hi_s = torch.zeros((*lead, n_groups), device=dev, dtype=torch.float16)
+            e_v_q, ht_q = _alloc_host_or_device(
+                (*lead, q_last), q_dtype, carry_on_host=carry_on_host, pin_host=pin_host, device=dev
+            )
+            e_v_s, ht_s = _alloc_host_or_device(
+                (*lead, n_groups), torch.float16, carry_on_host=carry_on_host, pin_host=pin_host, device=dev
+            )
+            if ht_q is not None:
+                host_tensors.append(ht_q)
+            if ht_s is not None:
+                host_tensors.append(ht_s)
+            v_hi_exact = None
+        else:
+            v_hi_q = v_hi_s = e_v_q = e_v_s = None
+            v_hi_exact = torch.zeros((*lead, c), device=dev, dtype=torch.float32)
+
+    sin2_sum_t = torch.zeros((), device=dev, dtype=torch.float64)
+    cos_sum_t = torch.zeros((), device=dev, dtype=torch.float64)
+    snr_sum_t = torch.zeros((), device=dev, dtype=torch.float64)
+    valid_cnt_t = torch.zeros((), device=dev, dtype=torch.float64)
 
     def _encode_slice(
         z_slc: torch.Tensor,
         pm_slc: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float, float, float, float]:
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         zf = z_slc.float()
         zb = zf.mean(dim=-1)
         zc = zf - zb.unsqueeze(-1)
@@ -463,21 +499,23 @@ def sg_encode_pair(
             v_perp / st.clamp_min(SG_SIN_FLOOR).unsqueeze(-1),
             torch.zeros_like(u),
         )
+        inv_st = 1.0 / st.clamp_min(0.05)
         if pm_slc is not None:
-            zb = torch.where(pm_slc, zb, torch.zeros_like(zb))
-            r = torch.where(pm_slc, r, torch.zeros_like(r))
-            ct = torch.where(pm_slc, ct, torch.zeros_like(ct))
-            st = torch.where(pm_slc, st, torch.zeros_like(st))
+            zeros2d = torch.zeros_like(zb)
+            zb = torch.where(pm_slc, zb, zeros2d)
+            r = torch.where(pm_slc, r, zeros2d)
+            ct = torch.where(pm_slc, ct, zeros2d)
+            st = torch.where(pm_slc, st, zeros2d)
             v_raw = torch.where(pm_slc.unsqueeze(-1), v_raw, torch.zeros_like(v_raw))
-            s2 = float((st * st)[pm_slc].sum().item())
-            cs = float(ct[pm_slc].sum().item())
-            sn = float((1.0 / st.clamp_min(0.05))[pm_slc].sum().item())
-            vc = float(pm_slc.sum().item())
+            s2 = (st * st).sum(dtype=torch.float64)
+            cs = ct.sum(dtype=torch.float64)
+            sn = torch.where(pm_slc, inv_st, zeros2d).sum(dtype=torch.float64)
+            vc = pm_slc.sum(dtype=torch.float64)
         else:
-            s2 = float((st * st).sum().item())
-            cs = float(ct.sum().item())
-            sn = float((1.0 / st.clamp_min(0.05)).sum().item())
-            vc = float(st.numel())
+            s2 = (st * st).sum(dtype=torch.float64)
+            cs = ct.sum(dtype=torch.float64)
+            sn = inv_st.sum(dtype=torch.float64)
+            vc = torch.tensor(float(st.numel()), device=dev, dtype=torch.float64)
         return zb, r, ct, v_raw, s2, cs, sn, vc
 
     if z.ndim == 3 and z.shape[0] > chunk_rows:
@@ -486,14 +524,14 @@ def sg_encode_pair(
             r1 = min(r0 + chunk_rows, n)
             pm_s = pm[r0:r1] if pm is not None else None
             zb, r, ct, v_raw, s2, cs, sn, vc = _encode_slice(z[r0:r1], pm_s)
-            sin2_sum += s2
-            cos_sum += cs
-            snr_sum += sn
-            valid_cnt += vc
+            sin2_sum_t = sin2_sum_t + s2
+            cos_sum_t = cos_sum_t + cs
+            snr_sum_t = snr_sum_t + sn
+            valid_cnt_t = valid_cnt_t + vc
             if quantize_v:
-                zbar_out[r0:r1] = zb.clamp(-FP16_MAX, FP16_MAX).to(torch.float16)
-                r_out[r0:r1] = r.clamp(0.0, FP16_MAX).to(torch.float16)
-                cos_out[r0:r1] = ct.clamp(-1.0, 1.0).to(torch.float16)
+                zbar_out[r0:r1].copy_(zb.clamp(-FP16_MAX, FP16_MAX).to(torch.float16))
+                r_out[r0:r1].copy_(r.clamp(0.0, FP16_MAX).to(torch.float16))
+                cos_out[r0:r1].copy_(ct.clamp(-1.0, 1.0).to(torch.float16))
                 qh, sh, vh_rec = _pack_pair_local_sym(v_raw, bits=bits_v, group_size=eff_g)
                 qe, se, _ = _pack_pair_local_sym(v_raw - vh_rec, bits=bits_v, group_size=eff_g)
                 assert v_hi_q is not None and v_hi_s is not None and e_v_q is not None and e_v_s is not None
@@ -504,13 +542,17 @@ def sg_encode_pair(
                 del qh, sh, vh_rec, qe, se
             else:
                 assert v_hi_exact is not None
-                zbar_out[r0:r1] = zb
-                r_out[r0:r1] = r
-                cos_out[r0:r1] = ct
-                v_hi_exact[r0:r1] = v_raw
+                zbar_out[r0:r1].copy_(zb)
+                r_out[r0:r1].copy_(r)
+                cos_out[r0:r1].copy_(ct)
+                v_hi_exact[r0:r1].copy_(v_raw)
             del zb, r, ct, v_raw
     else:
-        zb, r, ct, v_raw, sin2_sum, cos_sum, snr_sum, valid_cnt = _encode_slice(z, pm)
+        zb, r, ct, v_raw, s2, cs, sn, vc = _encode_slice(z, pm)
+        sin2_sum_t = s2
+        cos_sum_t = cs
+        snr_sum_t = sn
+        valid_cnt_t = vc
         if quantize_v:
             zbar_out.copy_(zb.clamp(-FP16_MAX, FP16_MAX).to(torch.float16))
             r_out.copy_(r.clamp(0.0, FP16_MAX).to(torch.float16))
@@ -529,7 +571,14 @@ def sg_encode_pair(
             cos_out.copy_(ct)
             v_hi_exact.copy_(v_raw)
 
-    denom = max(valid_cnt, 1.0)
+    sin2_val, cos_val, snr_val, valid_val = torch.stack((sin2_sum_t, cos_sum_t, snr_sum_t, valid_cnt_t)).cpu().tolist()
+    denom = max(float(valid_val), 1.0)
+    if out_state is not None:
+        out_state["mu_hat"] = mh
+        out_state["eta_t"] = float(sin2_val / denom)
+        out_state["cos_theta_mean"] = float(cos_val / denom)
+        out_state["snr_boost"] = float(snr_val / denom)
+        return out_state
     return {
         "zbar": zbar_out,
         "r": r_out,
@@ -541,10 +590,10 @@ def sg_encode_pair(
         "bits_v": int(bits_v),
         "group_size": int(eff_g),
         "channels": c,
-        "shape": tuple(int(s) for s in z.shape),
-        "eta_t": float(sin2_sum / denom),
-        "cos_theta_mean": float(cos_sum / denom),
-        "snr_boost": float(snr_sum / denom),
+        "shape": shape_tuple,
+        "eta_t": float(sin2_val / denom),
+        "cos_theta_mean": float(cos_val / denom),
+        "snr_boost": float(snr_val / denom),
         "_host_tensors": host_tensors,
     }
 
@@ -680,25 +729,27 @@ def compute_delta_theta_mean(
     """Compute mean spherical rotation angle ``E_{valid}[||delta_perp||_RMS / r]`` (radians)."""
     dev = z_before.device
     pm = _mask_to_bool(pair_mask, z_before.shape[:-1], dev)
-    angle_sum = 0.0
-    cnt = 0.0
+    angle_sum_t = torch.zeros((), device=dev, dtype=torch.float64)
+    cnt_t = torch.zeros((), device=dev, dtype=torch.float64)
 
-    def _slice_angle(zb_s: torch.Tensor, d_s: torch.Tensor, pm_s: torch.Tensor | None) -> tuple[float, float]:
+    def _slice_angle(
+        zb_s: torch.Tensor, d_s: torch.Tensor, pm_s: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         zc = zb_s.float()
         zc = zc - zc.mean(dim=-1, keepdim=True)
         r = zc.square().mean(dim=-1).sqrt()
         r_ok = r >= 1e-6
         if pm_s is not None:
             r_ok = r_ok & pm_s
-        if not bool(r_ok.any()):
-            return 0.0, 0.0
-        u = torch.where(r_ok.unsqueeze(-1), zc / r.clamp_min(1e-6).unsqueeze(-1), torch.zeros_like(zc))
+        r_safe = r.clamp_min(1e-6)
+        u = torch.where(r_ok.unsqueeze(-1), zc / r_safe.unsqueeze(-1), torch.zeros_like(zc))
         dc = d_s.float()
         dc = dc - dc.mean(dim=-1, keepdim=True)
         alpha = (dc * u).mean(dim=-1, keepdim=True)
         d_perp = dc - alpha * u
-        ang = d_perp.square().mean(dim=-1).sqrt() / r.clamp_min(1e-6)
-        return float(ang[r_ok].sum().item()), float(r_ok.sum().item())
+        ang = d_perp.square().mean(dim=-1).sqrt() / r_safe
+        ang_valid = torch.where(r_ok, ang, torch.zeros_like(ang))
+        return ang_valid.sum(dtype=torch.float64), r_ok.sum(dtype=torch.float64)
 
     if z_before.ndim == 3 and z_before.shape[0] > chunk_rows:
         n = int(z_before.shape[0])
@@ -706,11 +757,12 @@ def compute_delta_theta_mean(
             r1 = min(r0 + chunk_rows, n)
             pm_s = pm[r0:r1] if pm is not None else None
             a_s, c_s = _slice_angle(z_before[r0:r1], delta[r0:r1], pm_s)
-            angle_sum += a_s
-            cnt += c_s
+            angle_sum_t = angle_sum_t + a_s
+            cnt_t = cnt_t + c_s
     else:
-        angle_sum, cnt = _slice_angle(z_before, delta, pm)
-    return float(angle_sum / max(cnt, 1.0))
+        angle_sum_t, cnt_t = _slice_angle(z_before, delta, pm)
+    angle_sum, cnt = torch.stack((angle_sum_t, cnt_t)).cpu().tolist()
+    return float(angle_sum / max(float(cnt), 1.0))
 
 
 # ------------------------------------------------------------------ Pure-Bulk NVFP4 TriMul & FP8 QKVP TriAttn
@@ -1156,7 +1208,7 @@ def _compute_masked_channel_mean(
     dev = z.device
     pm = _mask_to_bool(pair_mask, z.shape[:-1], dev)
     acc = torch.zeros((c,), device=dev, dtype=torch.float64)
-    cnt = 0.0
+    cnt_t = torch.zeros((), device=dev, dtype=torch.float64)
     if z.ndim == 3 and z.shape[0] > chunk_rows:
         n = int(z.shape[0])
         for r0 in range(0, n, chunk_rows):
@@ -1165,21 +1217,21 @@ def _compute_masked_channel_mean(
             if pm is not None:
                 ms = pm[r0:r1]
                 sub = torch.where(ms.unsqueeze(-1), sub, torch.zeros_like(sub))
-                cnt += float(ms.sum().item())
+                cnt_t = cnt_t + ms.sum(dtype=torch.float64)
             else:
-                cnt += float(sub.shape[0] * sub.shape[1])
-            acc += sub.sum(dim=(0, 1), dtype=torch.float64)
+                cnt_t = cnt_t + float(sub.shape[0] * sub.shape[1])
+            acc = acc + sub.sum(dim=(0, 1), dtype=torch.float64)
             del sub
     else:
         zf = z.float().reshape(-1, c)
         if pm is not None:
             mf = pm.reshape(-1)
             zf = torch.where(mf.unsqueeze(-1), zf, torch.zeros_like(zf))
-            cnt = float(mf.sum().item())
+            cnt_t = mf.sum(dtype=torch.float64)
         else:
-            cnt = float(zf.shape[0])
+            cnt_t = torch.tensor(float(zf.shape[0]), device=dev, dtype=torch.float64)
         acc = zf.sum(dim=0, dtype=torch.float64)
-    return (acc / max(cnt, 1.0)).float()
+    return (acc / cnt_t.clamp_min(1.0)).float()
 
 
 def _de0_pack_band(
@@ -1355,7 +1407,7 @@ class _SGStateManager:
                 z_comp[r0:r1].masked_fill_(~pm[r0:r1].unsqueeze(-1), 0.0)
 
         mu_lagged = self.mu_hat_next
-        new_state = sg_encode_pair(
+        sg_encode_pair(
             z_comp,
             mu_lagged,
             pair_mask=pair_mask,
@@ -1365,12 +1417,10 @@ class _SGStateManager:
             chunk_rows=self.chunk_rows,
             carry_on_host=True,
             pin_host=self.pin_host,
+            out_state=self.state,
         )
         # Accumulate next causal axis from Y during the same epilogue sweep.
         self.mu_hat_next = compute_cone_axis(z_comp, pair_mask, chunk_rows=self.chunk_rows)
-        old_state = self.state
-        self.state = new_state
-        close_sg_state(old_state)
 
         rec = {
             "block": int(block_idx),
@@ -1522,7 +1572,13 @@ class _KahanSublayerStateManager:
 
 
 class _KahanBlockCPUStateManager:
-    """Persistent state manager for ``c1b_kahan_block_cpu`` (D2H-only CPU carry + 1x H2D flush/block)."""
+    """Persistent state manager for ``c1b_kahan_block_cpu`` (D2H-only carry + 1x H2D flush/block).
+
+    In this ``emulated_precision_only`` L3 accuracy probe, ``accum_on_device=True`` keeps the
+    exact FP32 residual accumulator on ``pair.device`` so per-sublayer residual unpacking runs on
+    GPU instead of stalling for hours in Python CPU loops while preserving identical FP32 Kahan
+    carry math and once-per-block flush semantics.
+    """
 
     def __init__(
         self,
@@ -1531,10 +1587,12 @@ class _KahanBlockCPUStateManager:
         *,
         chunk_rows: int = 256,
         use_triton: bool = True,
+        accum_on_device: bool = True,
     ) -> None:
         self.n = int(pair.shape[0])
         self.c = int(pair.shape[2])
         self.device = pair.device
+        self.accum_device = self.device if accum_on_device else torch.device("cpu")
         self.dtype = pair.dtype
         self.band_rows = max(gate75.TILE_SPATIAL, (int(chunk_rows) // gate75.TILE_SPATIAL) * gate75.TILE_SPATIAL)
         self.use_triton = bool(use_triton)
@@ -1543,12 +1601,12 @@ class _KahanBlockCPUStateManager:
         self.mu_stored = mu0.clone()
         self.mu_next = mu0.clone()
         self.bands_gpu: list[dict[str, torch.Tensor]] = []
-        self.c_host = torch.zeros((self.n, self.n, self.c), device="cpu", dtype=torch.float32)
+        self.c_host = torch.zeros((self.n, self.n, self.c), device=self.accum_device, dtype=torch.float32)
         self._pack_and_accum_host(pair, pair_mask, mu_peel=mu0, alloc_new=True, reset_host=True)
 
     def close(self) -> None:
-        # Release host FP32 accumulator promptly.
-        self.c_host = torch.empty((0,), device="cpu", dtype=torch.float32)
+        # Release FP32 accumulator promptly.
+        self.c_host = torch.empty((0,), device=self.accum_device, dtype=torch.float32)
 
     def _pack_and_accum_host(
         self,
@@ -1577,12 +1635,12 @@ class _KahanBlockCPUStateManager:
                 self.bands_gpu[idx]["z_hi"].copy_(pk["z_hi"])
                 self.bands_gpu[idx]["s_hi"].copy_(pk["s_hi"])
                 self.bands_gpu[idx]["diag_1d"].copy_(pk["diag_1d"])
-            # D2H-only residual transfer -> CPU FP32 accumulation (ZERO H2D).
-            z_lo_cpu = pk["z_lo"].cpu()
-            s_lo_cpu = pk["s_lo"].cpu()
-            r_t_cpu = _de0_unpack_lo_only_fp32(z_lo_cpu, s_lo_cpu, channels=self.c)
-            self.c_host[r0:r1].add_(r_t_cpu)
-            del res, pk, z_lo_cpu, s_lo_cpu, r_t_cpu
+            # Exact FP32 residual accumulation (on GPU when emulated_precision_only on CUDA, CPU otherwise).
+            z_lo_acc = pk["z_lo"] if pk["z_lo"].device == self.accum_device else pk["z_lo"].to(self.accum_device)
+            s_lo_acc = pk["s_lo"] if pk["s_lo"].device == self.accum_device else pk["s_lo"].to(self.accum_device)
+            r_t = _de0_unpack_lo_only_fp32(z_lo_acc, s_lo_acc, channels=self.c)
+            self.c_host[r0:r1].add_(r_t)
+            del res, pk, z_lo_acc, s_lo_acc, r_t
 
     def reconstruct_fwd_into(self, dst: torch.Tensor, pair_mask: torch.Tensor | None) -> torch.Tensor:
         pm = _mask_to_bool(pair_mask, dst.shape[:-1], self.device)

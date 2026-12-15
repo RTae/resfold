@@ -568,3 +568,81 @@ def test_discover_cases_multi_root_resolves_across_primary_and_external_dirs(tmp
 
     with pytest.raises(FileNotFoundError, match="missing_case"):
         gate79.discover_cases_multi_root(root_a, ["missing_case"], extra_prepared_dirs=[root_b])
+
+
+def test_sg_inplace_reuse_and_kahan_block_accum_parity() -> None:
+    gen = torch.Generator(device="cpu").manual_seed(7933)
+    n, c = 35, 128
+    pm = torch.ones((n, n), dtype=torch.bool)
+    pm[31:, :] = False
+    pm[:, 31:] = False
+    z0 = torch.where(pm.unsqueeze(-1), 0.5 + 3.0 * torch.randn((n, n, c), generator=gen), torch.zeros((n, n, c))).to(
+        torch.bfloat16
+    )
+    deltas = [
+        torch.where(pm.unsqueeze(-1), 0.1 * torch.randn((n, n, c), generator=gen), torch.zeros((n, n, c))).to(
+            torch.bfloat16
+        )
+        for _ in range(3)
+    ]
+
+    # 1. Verify sg_encode_pair(out_state=...) is bit-identical to fresh allocation and preserves storage pointers.
+    mu0 = gate79.compute_cone_axis(z0, pm, chunk_rows=16)
+    st_reuse = gate79.sg_encode_pair(z0, mu0, pair_mask=pm, quantize_v=True, chunk_rows=16, carry_on_host=True)
+    ptrs_before = (
+        st_reuse["zbar"].data_ptr(),
+        st_reuse["r"].data_ptr(),
+        st_reuse["cos_t"].data_ptr(),
+        st_reuse["v_hi"]["q"].data_ptr(),
+        st_reuse["v_hi"]["s"].data_ptr(),
+        st_reuse["e_v"]["q"].data_ptr(),
+        st_reuse["e_v"]["s"].data_ptr(),
+    )
+    z1 = z0 + deltas[0]
+    mu1 = gate79.compute_cone_axis(z1, pm, chunk_rows=16)
+    st_fresh = gate79.sg_encode_pair(z1, mu1, pair_mask=pm, quantize_v=True, chunk_rows=16, carry_on_host=True)
+    st_after = gate79.sg_encode_pair(
+        z1, mu1, pair_mask=pm, quantize_v=True, chunk_rows=16, carry_on_host=True, out_state=st_reuse
+    )
+    assert st_after is st_reuse
+    assert (
+        st_after["zbar"].data_ptr(),
+        st_after["r"].data_ptr(),
+        st_after["cos_t"].data_ptr(),
+        st_after["v_hi"]["q"].data_ptr(),
+        st_after["v_hi"]["s"].data_ptr(),
+        st_after["e_v"]["q"].data_ptr(),
+        st_after["e_v"]["s"].data_ptr(),
+    ) == ptrs_before
+    assert torch.equal(st_after["zbar"], st_fresh["zbar"])
+    assert torch.equal(st_after["r"], st_fresh["r"])
+    assert torch.equal(st_after["cos_t"], st_fresh["cos_t"])
+    assert torch.equal(st_after["v_hi"]["q"], st_fresh["v_hi"]["q"])
+    assert torch.equal(st_after["v_hi"]["s"], st_fresh["v_hi"]["s"])
+    assert torch.equal(st_after["e_v"]["q"], st_fresh["e_v"]["q"])
+    assert torch.equal(st_after["e_v"]["s"], st_fresh["e_v"]["s"])
+    assert math.isclose(st_after["eta_t"], st_fresh["eta_t"], rel_tol=1e-12, abs_tol=1e-12)
+
+    # 2. Verify _SGStateManager reuses buffers across integrate_delta steps without reallocating.
+    mgr = gate79._SGStateManager(z0, pm, chunk_rows=16, pin_host=False)
+    mgr_ptrs = (mgr.state["v_hi"]["q"].data_ptr(), mgr.state["e_v"]["q"].data_ptr())
+    work = torch.empty_like(z0)
+    for step, d in enumerate(deltas):
+        mgr.integrate_delta(d, pm, work_buf=work, block_idx=0, sublayer=f"s{step}")
+    assert (mgr.state["v_hi"]["q"].data_ptr(), mgr.state["e_v"]["q"].data_ptr()) == mgr_ptrs
+    mgr.close()
+
+    # 3. Verify _KahanBlockCPUStateManager accum_on_device=True matches accum_on_device=False bit-identically.
+    m_dev = gate79._KahanBlockCPUStateManager(z0, pm, chunk_rows=16, use_triton=False, accum_on_device=True)
+    m_cpu = gate79._KahanBlockCPUStateManager(z0, pm, chunk_rows=16, use_triton=False, accum_on_device=False)
+    w_dev, w_cpu = torch.empty_like(z0), torch.empty_like(z0)
+    for d in deltas:
+        m_dev.integrate_delta_d2h_only(d, pm, work_buf=w_dev)
+        m_cpu.integrate_delta_d2h_only(d, pm, work_buf=w_cpu)
+    m_dev.flush_host_carry(pm, work_buf=w_dev)
+    m_cpu.flush_host_carry(pm, work_buf=w_cpu)
+    out_dev = m_dev.reconstruct_comp_into(torch.empty_like(z0), pm)
+    out_cpu = m_cpu.reconstruct_comp_into(torch.empty_like(z0), pm)
+    assert torch.equal(out_dev, out_cpu)
+    m_dev.close()
+    m_cpu.close()
