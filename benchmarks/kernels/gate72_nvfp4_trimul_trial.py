@@ -345,10 +345,6 @@ if _triton_available():
     LAYER_NORM_EPS = tl.constexpr(constants.LAYER_NORM_EPS)
 
     @triton.jit
-    def _g72_row_offsets(rows64, INNER, s_outer, s_inner):
-        return (rows64 // INNER) * s_outer + (rows64 % INNER) * s_inner
-
-    @triton.jit
     def _g72_layer_norm_rows(X, x_off, row_ok, sxc, SCALE, OFFSET, cc, C: tl.constexpr, FAST_VAR: tl.constexpr):
         """LayerNorm of a [BLOCK_M, C] tile in float32 (mirrors ``src/kernels/_trimul_triton.py``)."""
         xv = tl.load(X + x_off[:, None] + cc[None, :] * sxc, mask=row_ok[:, None], other=0.0).to(tl.float32)
@@ -664,21 +660,7 @@ if _triton_available():
 
         tl.store(cij_out_ptr + c * cij_out_stride_c + r * cij_out_stride_r + j_offs, y.to(tl.bfloat16), mask=j_mask)
 
-    @triton.jit(
-        do_not_specialize=[
-            "r_rows",
-            "n_cols",
-            "q_cols",
-            "n_cb",
-            "sxr",
-            "sxk",
-            "smr",
-            "smk",
-            "q_stride_c",
-            "q_stride_r",
-            "s_stride_c",
-        ]
-    )
+    @triton.jit
     def _project_nvfp4_fused_kernel(
         X,
         SCALE,
@@ -709,8 +691,8 @@ if _triton_available():
         IEEE: tl.constexpr,
     ):
         """Fused Stage-1: LayerNorm -> GLU * mask -> NVFP4 E2M1 pack + 128x4 UE4M3 scale swizzle."""
-        r = tl.program_id(0).to(tl.int64)
-        kb4 = tl.program_id(1).to(tl.int64)
+        kb4 = tl.program_id(0).to(tl.int64)
+        r = tl.program_id(1).to(tl.int64)
 
         r_in = r % 128
         swiz_base = (((r // 128) * n_cb + kb4) * 32 + (r_in % 32)) * 16 + (r_in // 32) * 4
@@ -765,7 +747,8 @@ if _triton_available():
                 val_4x16 = tl.reshape(val_t, (BLOCK_N, 4, 16))
                 amax = tl.max(tl.abs(val_4x16), axis=2)
                 g_s = tl.load(G_SCALE + nn).to(tl.float32)
-                s_ideal = tl.minimum(tl.div_rn(amax, c_6 * g_s[:, None]), 448.0)
+                inv_6_g = tl.div_rn(tl.full([BLOCK_N], 1.0, dtype=tl.float32), c_6 * g_s)
+                s_ideal = tl.minimum(amax * inv_6_g[:, None], 448.0)
                 s_fp8 = s_ideal.to(tl.float8e4nv)
                 s_f32 = tl.maximum(s_fp8.to(tl.float32), 2.0**-9)
                 is_nz = ((kb_offs[None, :] * 16) < n_cols) & (amax > 0.0)
@@ -775,9 +758,10 @@ if _triton_available():
                     s_clean.to(tl.float32) * g_s[:, None],
                     tl.full([BLOCK_N, 4], 1.0, dtype=tl.float32),
                 )
+                inv_s_eff = tl.div_rn(tl.full([BLOCK_N, 4], 1.0, dtype=tl.float32), s_eff)
                 codes = tl.where(
                     is_nz[:, :, None],
-                    _t_encode_e2m1(tl.div_rn(val_4x16, s_eff[:, :, None])),
+                    _t_encode_e2m1(val_4x16 * inv_s_eff[:, :, None]),
                     tl.zeros([BLOCK_N, 4, 16], dtype=tl.uint8),
                 )
                 ce, co = tl.split(tl.reshape(codes, (BLOCK_N, 32, 2)))
@@ -792,18 +776,7 @@ if _triton_available():
                     s_clean,
                 )
 
-    @triton.jit(
-        do_not_specialize=[
-            "M",
-            "INNER",
-            "sdc",
-            "sdo",
-            "sxo",
-            "sxi",
-            "soo",
-            "soi",
-        ]
-    )
+    @triton.jit
     def _epilogue_scaled_nvfp4_kernel(
         D_PAD,
         X,
@@ -815,11 +788,9 @@ if _triton_available():
         WOUT,
         WGATE,
         OUT,
-        M,
-        INNER,
+        N_COLS,
         sdc,
         sdo,
-        sdi,
         sxo,
         sxi,
         sxc,
@@ -837,19 +808,20 @@ if _triton_available():
         HAS_RES: tl.constexpr,
         FAST_VAR: tl.constexpr,
     ):
-        """Fused Stage-3: direct strided ``D_PAD`` read + ``g_a*g_b`` fold + ``center_norm`` + out_proj + gate + res."""
-        rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-        row_ok = rows < M
-        rows64 = rows.to(tl.int64)
-        d_off = _g72_row_offsets(rows64, INNER, sdo, sdi)
-        x_off = _g72_row_offsets(rows64, INNER, sxo, sxi)
-        o_off = _g72_row_offsets(rows64, INNER, soo, soi)
+        """Fused Stage-3: unit-stride ``D_PAD`` read + ``g_a*g_b`` fold + ``center_norm`` + out_proj + gate + res."""
+        j = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+        r = tl.program_id(1).to(tl.int64)
+        j_ok = j < N_COLS
+        j64 = j.to(tl.int64)
+        x_off = r * sxo + j64 * sxi
+        o_off = r * soo + j64 * soi
         cc = tl.arange(0, C)
         cc64 = cc.to(tl.int64)
 
+        # Unit stride along j64 preserves 128-bit coalesced vector loads on padded [C, r_pad, n_pad].
         t = tl.load(
-            D_PAD + cc64[None, :] * sdc + d_off[:, None],
-            mask=row_ok[:, None],
+            D_PAD + cc64[None, :] * sdc + r * sdo + j64[:, None],
+            mask=j_ok[:, None],
             other=0.0,
         ).to(tl.float32)
         t = t * tl.load(G_AB + cc).to(tl.float32)[None, :]
@@ -864,7 +836,7 @@ if _triton_available():
         t = t * tl.load(CEN_SCALE + cc).to(tl.float32)[None, :] + tl.load(CEN_OFFSET + cc).to(tl.float32)[None, :]
         t = t.to(WOUT.dtype.element_ty)
 
-        xn = _g72_layer_norm_rows(X, x_off, row_ok, sxc, LN_SCALE, LN_OFFSET, cc, C, FAST_VAR).to(
+        xn = _g72_layer_norm_rows(X, x_off, j_ok, sxc, LN_SCALE, LN_OFFSET, cc, C, FAST_VAR).to(
             WGATE.dtype.element_ty
         )
 
@@ -882,9 +854,9 @@ if _triton_available():
             gate = gate.to(OUT.dtype.element_ty).to(tl.float32)
             y = (proj * tl.sigmoid(gate)).to(OUT.dtype.element_ty)
             if HAS_RES:
-                r = tl.load(X + x_off[:, None] + nn[None, :] * sxc, mask=row_ok[:, None], other=0.0)
-                y = (r.to(tl.float32) + y.to(tl.float32)).to(OUT.dtype.element_ty)
-            tl.store(OUT + o_off[:, None] + nn[None, :] * soc, y, mask=row_ok[:, None])
+                res = tl.load(X + x_off[:, None] + nn[None, :] * sxc, mask=j_ok[:, None], other=0.0)
+                y = (res.to(tl.float32) + y.to(tl.float32)).to(OUT.dtype.element_ty)
+            tl.store(OUT + o_off[:, None] + nn[None, :] * soc, y, mask=j_ok[:, None])
 
 
 @torch.no_grad()
@@ -1083,9 +1055,10 @@ def project_nvfp4_fused_triton(
         )
 
     ieee = x.dtype == torch.float32
-    block_n = min(32 if ieee else 64, c)
-    grid = (r_pad, n_cb)
-    # 1 pipeline stage keeps xn + wg + wp + val_t scratch <= 64 KiB (fits SM89/SM120 99 KiB smem cap).
+    block_n = min(constants.TRIMUL_PROJECT_BLOCK_N, c)
+    num_stages = constants.FP32_NUM_STAGES if ieee else constants.HALF_NUM_STAGES
+    grid = (n_cb, r_pad)
+    # 64x32 tile + HALF_NUM_STAGES matches shipping _project_kernel and fits <= 64 KiB under the 99 KiB SMEM cap.
     _project_nvfp4_fused_kernel[grid](
         x,
         _as_fp32_contig(ln_scale),
@@ -1114,8 +1087,8 @@ def project_nvfp4_fused_triton(
         BLOCK_N=block_n,
         FAST_VAR=bool(fast_variance),
         IEEE=ieee,
-        num_warps=4,
-        num_stages=1,
+        num_warps=constants.TRIMUL_NUM_WARPS,
+        num_stages=num_stages,
     )
     return q_out, s_swiz_out
 
@@ -1172,11 +1145,11 @@ def epilogue_scaled_nvfp4_triton(
         raise ValueError(f"expected g_ab shape {(c,)}, got {tuple(g_ab.shape)}")
 
     ieee = x.dtype == torch.float32
-    block_m = 32 if ieee else 64
-    block_n = min(32 if ieee else 64, c)
-    m = rb * n_total
-    grid = ((m + block_m - 1) // block_m,)
-    # 1 pipeline stage keeps t + xn + wo + wg <= 64 KiB with 64x64 tiles (fits SM89/SM120 99 KiB smem cap).
+    block_m = constants.FP32_MAX_BLOCK if ieee else constants.TRIMUL_EPILOGUE_BLOCK_M
+    block_n = min(constants.TRIMUL_EPILOGUE_BLOCK_N, c)
+    num_stages = constants.FP32_NUM_STAGES if ieee else constants.HALF_NUM_STAGES
+    grid = ((n_total + block_m - 1) // block_m, rb)
+    # 2D grid (j_blk, r) keeps D_PAD unit-stride along j64 for 128-bit coalesced loads and matches shipping 64x32 tiles.
     _epilogue_scaled_nvfp4_kernel[grid](
         d_pad,
         x,
@@ -1188,11 +1161,9 @@ def epilogue_scaled_nvfp4_triton(
         w_out,
         w_gate,
         out,
-        m,
         n_total,
         d_pad.stride(0),
         d_pad.stride(1),
-        d_pad.stride(2),
         sxo,
         sxi,
         sxc,
@@ -1209,8 +1180,8 @@ def epilogue_scaled_nvfp4_triton(
         IEEE=ieee,
         HAS_RES=bool(residual),
         FAST_VAR=bool(fast_variance),
-        num_warps=4,
-        num_stages=1,
+        num_warps=constants.TRIMUL_NUM_WARPS,
+        num_stages=num_stages,
     )
     return out
 
