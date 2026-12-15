@@ -547,3 +547,24 @@ def test_job_script_bash_syntax_and_zero_gate77_or_vault_references() -> None:
         text = path.read_text(encoding="utf-8")
         for tok in forbidden:
             assert tok not in text, f"forbidden token {tok!r} found in {path}"
+
+
+def test_discover_cases_multi_root_resolves_across_primary_and_external_dirs(tmp_path: Path) -> None:
+    root_a = tmp_path / "primary"
+    root_b = tmp_path / "external"
+    c1 = root_a / "2k_30gd"
+    c2 = root_b / "n2624_9h1g"
+    c1.mkdir(parents=True)
+    c2.mkdir(parents=True)
+    (c1 / "af3_batch.pkl.zst").write_bytes(b"stub")
+    (c2 / "af3_batch.pkl.zst").write_bytes(b"stub")
+    (c1 / "source_meta.json").write_text(json.dumps({"pdb_id": "30GD", "total_tokens": 2248}), encoding="utf-8")
+    (c2 / "source_meta.json").write_text(json.dumps({"pdb_id": "9H1G", "total_tokens": 2624}), encoding="utf-8")
+
+    specs = gate79.discover_cases_multi_root(root_a, ["2k_30gd", "n2624_9h1g"], extra_prepared_dirs=[root_b])
+    assert [s.name for s in specs] == ["2k_30gd", "n2624_9h1g"]
+    assert specs[0].case_dir == c1
+    assert specs[1].case_dir == c2
+
+    with pytest.raises(FileNotFoundError, match="missing_case"):
+        gate79.discover_cases_multi_root(root_a, ["missing_case"], extra_prepared_dirs=[root_b])

@@ -85,6 +85,7 @@ CMD=(
   "$PY" -u "$REPO/benchmarks/accuracy/gate79_sg_pairformer_probe.py"
   --stage "$G79_STAGE"
   --prepared-dir "${G79_DATA_DIR:-/home/tae/protein-sequence-input-data}"
+  --extra-prepared-dirs "${G79_EXTRA_DATA_DIRS:-$SF_DATA/external_bench_inputs}"
   --models "${G79_MODELS//+/,}"
   --cases "${G79_CASES//+/,}"
   --arms "${G79_ARMS//+/,}"

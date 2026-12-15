@@ -3447,6 +3447,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cases", default=",".join(DEFAULT_CASES), help="Comma-separated prepared cases")
     p.add_argument("--arms", default=",".join(DEFAULT_ARMS), help="Comma-separated Gate 79 arms")
     p.add_argument("--prepared-dir", type=Path, default=bench_driver.DEFAULT_PREPARED_DIR)
+    p.add_argument(
+        "--extra-prepared-dirs",
+        type=str,
+        default="/mnt/fuse4_data/tae/external_bench_inputs",
+        help="Optional colon- or comma-separated extra prepared case directories searched in order.",
+    )
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--recycles", type=int, default=None)
     p.add_argument("--steps", type=int, default=None)
@@ -3480,6 +3486,51 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def discover_cases_multi_root(
+    prepared_dir: Path,
+    case_names: Sequence[str],
+    *,
+    extra_prepared_dirs: Sequence[Path] = (),
+) -> list[bench_driver.CaseSpec]:
+    """Resolve each requested case across ``prepared_dir`` and optional ``extra_prepared_dirs`` in order."""
+    roots: list[Path] = []
+    for raw in (prepared_dir, *extra_prepared_dirs):
+        p = Path(raw)
+        if p not in roots:
+            roots.append(p)
+    existing_roots = [r for r in roots if r.is_dir()]
+    if not existing_roots:
+        raise FileNotFoundError(f"none of the prepared directories exist: {[str(r) for r in roots]}")
+    resolved: list[bench_driver.CaseSpec] = []
+    for name in case_names:
+        found: bench_driver.CaseSpec | None = None
+        for root in existing_roots:
+            try:
+                matches = bench_driver.discover_cases(prepared_dir=root, cases_filter=[name])
+            except FileNotFoundError:
+                continue
+            if matches:
+                found = matches[0]
+                break
+        if found is None:
+            raise FileNotFoundError(
+                f"requested case {name!r} not found under any prepared root: {[str(r) for r in existing_roots]}"
+            )
+        resolved.append(found)
+    return resolved
+
+
+def _parse_extra_dirs(spec: str | None) -> list[Path]:
+    if not spec:
+        return []
+    out: list[Path] = []
+    for chunk in spec.replace(",", ":").split(":"):
+        s = chunk.strip()
+        if s:
+            out.append(Path(s))
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.worker:
@@ -3503,7 +3554,11 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("--device cuda requested without available CUDA GPU")
 
     case_names = bench_driver.parse_csv_strings(args.cases, flag_name="--cases")
-    case_specs = bench_driver.discover_cases(prepared_dir=args.prepared_dir, cases_filter=case_names)
+    case_specs = discover_cases_multi_root(
+        args.prepared_dir,
+        case_names,
+        extra_prepared_dirs=_parse_extra_dirs(args.extra_prepared_dirs),
+    )
 
     if args.stage == "telemetry":
         doc = run_stage_telemetry(args, models, case_specs, device)
