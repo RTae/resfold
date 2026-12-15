@@ -137,6 +137,12 @@ case "$G75_TRIAL" in
     if [[ -n "${G75_STRETCH_SECONDS:-}" ]]; then
       CMD+=(--stretch-seconds "$G75_STRETCH_SECONDS")
     fi
+    if [[ -n "${G75_MIN_REPEATS:-}" ]]; then
+      CMD+=(--min-repeats "$G75_MIN_REPEATS")
+    fi
+    if [[ -n "${G75_WARMUP:-}" ]]; then
+      CMD+=(--warmup "$G75_WARMUP")
+    fi
     if [[ -n "$WEIGHTS_ARG" ]]; then
       CMD+=(--weights "$WEIGHTS_ARG")
     fi
@@ -168,6 +174,12 @@ case "$G75_TRIAL" in
     fi
     if [[ -n "${G75_STRETCH_SECONDS:-}" ]]; then
       CMD+=(--stretch-seconds "$G75_STRETCH_SECONDS")
+    fi
+    if [[ -n "${G75_MIN_REPEATS:-}" ]]; then
+      CMD+=(--min-repeats "$G75_MIN_REPEATS")
+    fi
+    if [[ -n "${G75_WARMUP:-}" ]]; then
+      CMD+=(--warmup "$G75_WARMUP")
     fi
     if [[ -n "$WEIGHTS_ARG" ]]; then
       CMD+=(--weights "$WEIGHTS_ARG")

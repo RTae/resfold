@@ -684,13 +684,39 @@ def evaluate_trial_b2_verdict(report: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------------ Main Benchmark Driver
 
 
+def _log(msg: str) -> None:
+    """Emit immediately flushed progress lines for Slurm log visibility."""
+    print(f"[gate75-b2] {msg}", flush=True)
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Write report JSON atomically so partial runs preserve completed rows."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
 def run_trial_b2(args: argparse.Namespace) -> dict[str, Any]:
+    t_run0 = time.perf_counter()
     device = torch.device(args.device)
     torch.cuda.set_device(device)
     card_info = _validate_card_pin(args.node, args.card, device)
+    _log(f"card={card_info['device_name']} bus={card_info['pci_bus_id']} sm={card_info['sm']}")
+
+    t0 = time.perf_counter()
+    _log("running child precheck...")
     precheck = _spawn_child_precheck(args.device)
+    _log(
+        f"precheck passed={precheck.get('passed')} elapsed={time.perf_counter() - t0:.1f}s "
+        f"sf_layout={precheck.get('nvfp4_sf_layout')}"
+    )
+
+    t0 = time.perf_counter()
     ext, ext_meta = triattn_cuda.compile_triattn_sm120a_extension()
     sf_layout = int(ext_meta["nvfp4_sf_layout"])
+    sass_ops = (ext_meta.get("sass_audit") or {}).get("all_mma_opcodes")
+    _log(f"extension ready in {time.perf_counter() - t0:.1f}s sf_layout={sf_layout} mma_opcodes={sass_ops}")
 
     cases = [c.strip() for c in args.cases.split(",") if c.strip()]
     orientations = [o.strip() for o in args.orientations.split(",") if o.strip()]
@@ -703,6 +729,7 @@ def run_trial_b2(args: argparse.Namespace) -> dict[str, Any]:
     l2_bytes = max(int(card_info["l2_cache_bytes"]), 1)
 
     for case_name in cases:
+        t_case0 = time.perf_counter()
         case_dir = Path(args.prepared_dir) / case_name
         use_real = (not args.synthetic) and case_dir.is_dir()
         if use_real:
@@ -716,6 +743,7 @@ def run_trial_b2(args: argparse.Namespace) -> dict[str, Any]:
             origin = "synthetic"
 
         n_tok = int(act_cpu.shape[0])
+        _log(f"loaded case={case_name} tokens={n_tok} origin={origin} in {time.perf_counter() - t_case0:.1f}s")
         act_saved_pin = act_cpu.pin_memory()
         del act_cpu
         act_work = torch.empty((n_tok, n_tok, 128), device=device, dtype=torch.bfloat16)
@@ -768,6 +796,8 @@ def run_trial_b2(args: argparse.Namespace) -> dict[str, Any]:
                     rows_out.append({"case": case_name, "orientation": orient, "arm": arm, "ncu_target_executed": True})
                     continue
 
+                t_arm0 = time.perf_counter()
+                _log(f"start {case_name}/{orient}/{arm} (n={n_tok})")
                 det_ok = _check_determinism_5x(run_fn, act_saved_pin, act_work, device)
                 act_work.copy_(act_saved_pin, non_blocking=False)
                 run_fn()
@@ -788,7 +818,7 @@ def run_trial_b2(args: argparse.Namespace) -> dict[str, Any]:
                 if arm == "bf16_cute":
                     base_ms = float(t_rec["median_ms"])
                 spd = round(base_ms / t_rec["median_ms"], 4) if (base_ms and t_rec["median_ms"] > 0.0) else None
-                rows_out.append({
+                row = {
                     "case": case_name,
                     "tokens": n_tok,
                     "orientation": orient,
@@ -801,7 +831,28 @@ def run_trial_b2(args: argparse.Namespace) -> dict[str, Any]:
                     "speedup_vs_bf16_cute": spd,
                     "accuracy": acc_metrics,
                     **t_rec,
-                })
+                }
+                rows_out.append(row)
+                _log(
+                    f"done  {case_name}/{orient}/{arm}: med={t_rec['median_ms']:.2f}ms "
+                    f"spd={spd}x spread={t_rec['spread_pct']:.2f}% rmse={acc_metrics.get('rel_rmse')} "
+                    f"det5={det_ok} peak={t_rec['peak_alloc_gib']:.2f}GiB wall={time.perf_counter() - t_arm0:.1f}s"
+                )
+                if args.out is not None:
+                    _write_json_atomic(
+                        args.out,
+                        {
+                            "trial": "gate75_trial_b2_diagtile_triattn_sm120a",
+                            "partial": True,
+                            "git_head": _git_head(),
+                            "card": card_info,
+                            "smem_bytes": triattn_cuda.compute_triattn_smem_bytes(),
+                            "nvfp4_sf_layout": sf_layout,
+                            "sass_audit": ext_meta.get("sass_audit"),
+                            "precheck": precheck,
+                            "rows": rows_out,
+                        },
+                    )
 
             del ref_out_cpu
         del act_saved_pin, act_work, pair_mask, w_start, w_end, runner
@@ -810,6 +861,8 @@ def run_trial_b2(args: argparse.Namespace) -> dict[str, Any]:
 
     report: dict[str, Any] = {
         "trial": "gate75_trial_b2_diagtile_triattn_sm120a",
+        "partial": False,
+        "wall_total_s": round(time.perf_counter() - t_run0, 2),
         "git_head": _git_head(),
         "card": card_info,
         "smem_bytes": triattn_cuda.compute_triattn_smem_bytes(),
@@ -819,6 +872,7 @@ def run_trial_b2(args: argparse.Namespace) -> dict[str, Any]:
         "rows": rows_out,
     }
     report["verdict"] = evaluate_trial_b2_verdict(report)
+    _log(f"finished wall={report['wall_total_s']:.1f}s verdict={report['verdict']['status']}")
     return report
 
 

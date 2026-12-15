@@ -208,3 +208,17 @@ def test_smooth_k_incompatible_modes_raise_and_bulk_fp8_passes() -> None:
 def test_cli_check_syntax_exits_zero() -> None:
     rc = b2_trial.main(["--check-syntax"])
     assert rc == 0
+
+
+def test_atomic_json_checkpoint_and_progress_log(tmp_path, capsys) -> None:
+    import json
+
+    out = tmp_path / "sub" / "b2_partial.json"
+    b2_trial._write_json_atomic(out, {"partial": True, "rows": [{"arm": "bf16_cute"}]})
+    loaded = json.loads(out.read_text(encoding="utf-8"))
+    assert loaded["partial"] is True
+    assert loaded["rows"][0]["arm"] == "bf16_cute"
+    assert not (tmp_path / "sub" / "b2_partial.json.tmp").exists()
+
+    b2_trial._log("probe ok")
+    assert "[gate75-b2] probe ok" in capsys.readouterr().out
