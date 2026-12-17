@@ -628,12 +628,16 @@ def run_worker_fold(args: argparse.Namespace) -> int:
     """Isolated single ``(model, arm, case, seed)`` L3 fold subprocess."""
     arm_obj = GATE83_ARM_MAP[args.worker_arm]
     model_name = args.worker_model
+    validate_models((model_name,))
     dir_arm = _dir_arm_label(arm_obj.name)
+    args.model = model_name
     cell_dir = Path(args.worker_cell_dir)
     cell_dir.mkdir(parents=True, exist_ok=True)
     record_path = cell_dir / "record.json"
     status_path = cell_dir / "status.json"
     device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("--device cuda requested without available CUDA GPU")
 
     sig = {
         "gate": "gate83_l3",
@@ -708,26 +712,24 @@ def run_worker_fold(args: argparse.Namespace) -> int:
         tracker.start_run()
 
         with patch_gate83_trunk(arm_obj, counts=counts, chunk_rows=int(args.chunk_rows)):
-            out = gate79._run_resident_bf16_model(
-                model_name=model_name,
-                params=params,
-                config=config,
-                batch=batch,
+            out = gate79._run_fold_forward(
+                model_name,
+                params,
+                config,
+                batch,
+                args,
                 recycles=int(args.recycles),
                 steps=int(args.steps),
                 samples=int(args.samples),
-                band_rows=int(args.band_rows),
-                trimul_band=int(args.trimul_band),
-                backend=args.backend,
-                seed=int(args.seed),
-                device=device,
-                phase_hook=tracker.hook,
+                tracker=tracker,
             )
 
         if device.type == "cuda":
             torch.cuda.synchronize(device)
-        wall = time.perf_counter() - t0
-        tracker.finish_run()
+        wall = tracker.wall_seconds() if device.type == "cuda" else round(time.perf_counter() - t0, 6)
+        coords = e2e_driver._extract_coords(model_name, out)
+        if not bool(coords.isfinite().all().item()):
+            raise ValueError("nonfinite coordinates produced in Gate 83 L3 forward")
 
         struct_info = bench_driver.write_predicted_structures(
             model_name=model_name,
@@ -778,7 +780,7 @@ def run_worker_fold(args: argparse.Namespace) -> int:
         status = fclass if fclass in ("oom", "host_oom", "timeout", "nonfinite", "setup") else "error"
         bench_driver._write_json_atomic(
             record_path,
-            {**base_record, "status": status, "failure_class": fclass, "first_error_line": fline},
+            {**base_record, "status": status, "failure_class": fclass, "first_error_line": fline, "coords_finite": False},
         )
         bench_driver._write_json_atomic(
             status_path,
@@ -790,6 +792,7 @@ def run_worker_fold(args: argparse.Namespace) -> int:
                 "config_signature": sig,
             },
         )
+        print(f"GATE83_WORKER_FAILED [{status}] {model_name}/{arm_obj.name}: {fline}", file=sys.stderr)
         return 3 if fclass == "oom" else 1
 
 
@@ -968,14 +971,16 @@ def run_stage_score(
         arms=dir_arms,
         cases=cases,
         seeds=tuple(int(s) for s in seeds),
-        usalign_bin=args.usalign,
+        usalign_bin=str(args.usalign),
         monlib_dir=args.monlib,
         ceilings=None,
         score_workers=int(args.score_workers),
         use_score_cache=True,
     )
     enriched = gate70.augment_rows_with_records_and_dockq(
-        payload["rows"], dockq_bin=args.dockq_bin, dockq_n_cpu=args.dockq_n_cpu
+        payload["rows"],
+        dockq_bin=None if args.dockq_bin is None else str(args.dockq_bin),
+        dockq_n_cpu=args.dockq_n_cpu,
     )
     kept_rows: list[dict[str, Any]] = []
     for row in enriched:
@@ -1172,7 +1177,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         else []
     )
     case_names = bench_driver.parse_csv_strings(args.cases, flag_name="--cases")
-    case_specs = gate79._resolve_cases_multi_root([args.prepared_dir, *extra_dirs], case_names)
+    case_specs = gate79.discover_cases_multi_root(
+        args.prepared_dir, case_names, extra_prepared_dirs=extra_dirs
+    )
 
     if args.stage == "fold":
         manifest = run_stage_fold(args, models, case_specs, arms, seeds)

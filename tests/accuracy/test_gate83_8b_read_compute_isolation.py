@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import ast
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from benchmarks.accuracy import gate70_diag_excised_l3_e2e_gate as gate70
+from benchmarks.accuracy import gate79_sg_pairformer_probe as gate79
 from benchmarks.accuracy import gate80_2d_outlier_anatomy as gate80
 from benchmarks.accuracy import gate83_8b_read_compute_isolation as gate83
+from benchmarks.run import resfold_benchmark as bench_driver
+from benchmarks.run import resfold_e2e as e2e_driver
 from src.models.af3.fast_trunk import AF3_TRUNK_CONVENTIONS
 from src.runtime.policy import FastPolicy
 from src.stacks import gpu as trunk_gpu
@@ -144,3 +150,201 @@ def test_validate_arms_normalizes_and_rejects_unknown() -> None:
     ]
     with pytest.raises(ValueError, match="unsupported arm"):
         gate83.validate_arms(["bogus_arm"])
+
+
+def test_gate83_all_external_module_attributes_exist() -> None:
+    """Guard against misspelled helper references across benchmark modules."""
+    mods = {
+        "gate70": gate70,
+        "gate79": gate79,
+        "gate80": gate80,
+        "bench_driver": bench_driver,
+        "e2e_driver": e2e_driver,
+        "trunk_gpu": trunk_gpu,
+    }
+    tree = ast.parse(Path(gate83.__file__).read_text(encoding="utf-8"))
+    missing: list[tuple[int, str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in mods:
+            if not hasattr(mods[node.value.id], node.attr):
+                missing.append((node.lineno, node.value.id, node.attr))
+    assert missing == [], f"missing referenced attributes: {missing}"
+
+
+def test_run_worker_fold_and_resume_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify worker sets args.model, calls gate79._run_fold_forward, writes record/status, and resumes."""
+    cell_dir = tmp_path / "cell"
+    batch_file = tmp_path / "batch.pkl.zst"
+    batch_file.write_bytes(b"stub")
+    weights_file = tmp_path / "weights.bin"
+    weights_file.write_bytes(b"stub")
+
+    seen: dict[str, object] = {}
+
+    monkeypatch.setattr(e2e_driver, "_resolve_weights_path", lambda m, w: weights_file)
+
+    def _fake_load_params(a, dev, wp):
+        seen["args_model"] = a.model
+        return {"w": 1}, {"cfg": 1}
+
+    monkeypatch.setattr(e2e_driver, "_load_model_params", _fake_load_params)
+    monkeypatch.setattr(e2e_driver, "_load_batch_from_path", lambda m, p, d: ({"x": torch.zeros(1)}, 3802, "stub"))
+
+    def _fake_forward(model_name, params, config, batch, a, *, recycles, steps, samples, tracker=None):
+        seen["patched_pf"] = trunk_gpu.pairformer_stack is not orig_pf
+        seen["forward_args"] = (model_name, recycles, steps, samples, a.backend, a.seed)
+        if tracker is not None:
+            tracker.mark("trunk")
+            tracker.mark("diffusion")
+            tracker.mark("heads")
+        return {"coords": torch.zeros((1, 4, 3))}
+
+    orig_pf = trunk_gpu.pairformer_stack
+    monkeypatch.setattr(gate79, "_run_fold_forward", _fake_forward)
+    monkeypatch.setattr(e2e_driver, "_extract_coords", lambda m, out: out["coords"])
+    monkeypatch.setattr(
+        bench_driver,
+        "write_predicted_structures",
+        lambda **kw: {"real_atoms": 4, "top_sample": 0, "ranking_score": 0.91, "structure_root": str(cell_dir)},
+    )
+
+    argv = [
+        "--worker",
+        "--worker-model", "af3",
+        "--worker-arm", "r8_mxfp8_direct_nvfp4_fp8",
+        "--worker-case", "4k_10fd",
+        "--worker-pdb-id", "10FD",
+        "--worker-tokens", "3802",
+        "--worker-batch", str(batch_file),
+        "--worker-cell-dir", str(cell_dir),
+        "--seed", "2",
+        "--recycles", "10",
+        "--steps", "200",
+        "--samples", "5",
+        "--backend", "cute",
+        "--device", "cpu",
+        "--resume",
+        "--out", str(tmp_path),
+    ]
+    rc1 = gate83.main(argv)
+    assert rc1 == 0
+    assert seen["args_model"] == "af3"
+    assert seen["patched_pf"] is True
+    assert seen["forward_args"] == ("af3", 10, 200, 5, "cute", 2)
+    rec = json.loads((cell_dir / "record.json").read_text(encoding="utf-8"))
+    assert rec["status"] == "fit"
+    assert rec["gate83_arm"] == "r8_mxfp8_direct_nvfp4_fp8"
+    assert rec["backend"] == "cute"
+    assert rec["coords_finite"] is True
+
+    # Second call with --resume and matching signature skips forward cleanly.
+    seen.clear()
+    rc2 = gate83.main(argv)
+    assert rc2 == 0
+    assert seen == {}
+
+
+def test_main_fold_and_score_cli_single_seed_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise main() --stage fold and --stage score for seed=2 with mocked subprocess/scoring."""
+    batch_file = tmp_path / "4k_10fd.pkl.zst"
+    batch_file.write_bytes(b"stub")
+    case = SimpleNamespace(
+        name="4k_10fd",
+        pdb_id="10FD",
+        tokens=3802,
+        fold_input=None,
+        reference_cif=None,
+        batch_for=lambda m: batch_file,
+    )
+    monkeypatch.setattr(gate79, "discover_cases_multi_root", lambda p, c, extra_prepared_dirs=(): [case])
+
+    out_dir = tmp_path / "out"
+    ctrl_dir = tmp_path / "ctrl_folds"
+    launched_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **kw):
+        if "--worker" not in cmd:
+            return SimpleNamespace(returncode=0, stdout="deadbeef\n", stderr="")
+        launched_cmds.append(list(cmd))
+        cdir = Path(cmd[cmd.index("--worker-cell-dir") + 1])
+        arm = cmd[cmd.index("--worker-arm") + 1]
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "record.json").write_text(
+            json.dumps({"gate83_arm": arm, "structures": {"top_sample": 0, "ranking_score": 0.85}}),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(gate83.subprocess, "run", _fake_run)
+    rc_fold = gate83.main(
+        [
+            "--stage", "fold",
+            "--models", "af3,boltz2",
+            "--cases", "4k_10fd",
+            "--arms", "r12_int4_i8lo_nvfp4_fp8,r8_mxfp8_direct_nvfp4_fp8",
+            "--seeds", "2",
+            "--backend", "cute",
+            "--device", "cpu",
+            "--out", str(out_dir),
+        ]
+    )
+    assert rc_fold == 0
+    assert len(launched_cmds) == 4
+    assert all("--backend" in c and c[c.index("--backend") + 1] == "cute" for c in launched_cmds)
+
+    # Seed ctrl_folds for control_bf16 reuse and test single-seed --stage score.
+    for m in ("af3", "boltz2"):
+        cd = ctrl_dir / m / "control_bf16" / "4k_10fd" / "seed-2"
+        cd.mkdir(parents=True)
+        (cd / "record.json").write_text(
+            json.dumps({"gate79_arm": "ctrl_bf16", "structures": {"top_sample": 0, "ranking_score": 0.88}}),
+            encoding="utf-8",
+        )
+
+    def _fake_score_agg(**kw):
+        assert isinstance(kw["usalign_bin"], str)
+        rows = []
+        for m in kw["models"]:
+            for da in kw["arms"]:
+                rows.append(
+                    {
+                        "model": m,
+                        "arm": da,
+                        "case": "4k_10fd",
+                        "seed": 2,
+                        "status": "fit",
+                        "coords_finite": True,
+                        "geometry_status": "ok",
+                        "tm_score": 0.82,
+                        "lddt": 0.85,
+                        "dockq_status": "ok",
+                        "dockq_global": 0.72,
+                        "clashes_top": 80,
+                        "bond_outliers_top": 1 if m == "af3" else 20,
+                        "angle_outliers_top": 1,
+                    }
+                )
+        return {"rows": rows}
+
+    monkeypatch.setattr(bench_driver, "_score_and_aggregate", _fake_score_agg)
+    monkeypatch.setattr(
+        gate70,
+        "augment_rows_with_records_and_dockq",
+        lambda rows, *, dockq_bin=None, dockq_n_cpu=None: rows,
+    )
+
+    rc_score = gate83.main(
+        [
+            "--stage", "score",
+            "--models", "af3,boltz2",
+            "--cases", "4k_10fd",
+            "--arms", "r12_int4_i8lo_nvfp4_fp8,r8_mxfp8_direct_nvfp4_fp8",
+            "--seeds", "2",
+            "--ctrl-folds-dir", str(ctrl_dir),
+            "--out", str(out_dir),
+        ]
+    )
+    assert rc_score == 0
+    summary = json.loads((out_dir / "gate83_isolation_summary.json").read_text(encoding="utf-8"))
+    assert summary["gate83_diagnosis"]["diagnosis"] == "GO_ZERO_H2D_8B_AND_12B"
+    assert (out_dir / "gate83_isolation_report.md").is_file()
