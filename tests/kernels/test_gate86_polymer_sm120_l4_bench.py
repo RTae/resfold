@@ -115,3 +115,91 @@ def test_gate86_probe_c_c_abi_format_matches_call_and_launch() -> None:
     expected_fmt = "".join(call_types)
     assert expected_fmt == gate86._PROBE_C_ABI_FMT
     assert launch_arg_count == len(gate86._PROBE_C_ABI_FMT)
+
+
+def test_gate86_chunked_accuracy_metrics_matches_dense_f64() -> None:
+    """Chunked OOM-free accuracy_metrics_f64 must match unchunked float64 on masked & unmasked tensors."""
+    gen = torch.Generator(device="cpu").manual_seed(8621)
+    ref = torch.randn((37, 37, 16), generator=gen, dtype=torch.float32)
+    cand = (ref + 0.03 * torch.randn((37, 37, 16), generator=gen)).to(torch.bfloat16)
+    mask2d = torch.zeros((37, 37), dtype=torch.bool)
+    mask2d[:31, :31] = True
+    for m in (None, mask2d):
+        m_full = gate86.accuracy_metrics_f64(cand, ref, m, chunk_rows=1024)
+        m_chunk = gate86.accuracy_metrics_f64(cand, ref, m, chunk_rows=7)
+        assert m_chunk == m_full
+
+
+def test_gate86_rc_from_partials_and_u_identity_exact() -> None:
+    """Verify O(CN) prefix-sum (r, c, s, far_amax_ub) and fused u = X@c_other - gamma identities across tiny & padded N."""
+    gen = torch.Generator(device="cpu").manual_seed(8629)
+    for n, n_valid in ((12, 10), (20, 17), (53, 47)):
+        m1d = torch.zeros((n,), dtype=torch.bool)
+        m1d[:n_valid] = True
+        valid2d = m1d[:, None] & m1d[None, :]
+        _, far_mask = gate84._band_and_far_masks(n, m1d, 16)
+        a = torch.where(valid2d.unsqueeze(0), (torch.randn((4, n, n), generator=gen) * 2.5).to(torch.bfloat16), 0.0)
+        b = torch.where(valid2d.unsqueeze(0), (torch.randn((4, n, n), generator=gen) * 2.5).to(torch.bfloat16), 0.0)
+
+        st_a = gate86.polymer_compute_rc_and_stats_torch(a, m1d, band_w=16)
+        st_b = gate86.polymer_compute_rc_and_stats_torch(b, m1d, band_w=16, c_other=st_a["c"])
+        st_a = gate86.polymer_compute_rc_and_stats_torch(a, m1d, band_w=16, c_other=st_b["c"])
+
+        af = a.float()
+        bf = b.float()
+        neg_big = torch.full_like(af, -3.0e38)
+        pos_big = torch.full_like(af, 3.0e38)
+        r_a, c_a, s_a, ub_a = gate86._polymer_rc_from_partials_torch(
+            torch.where(far_mask, af, 0.0).sum(dim=-1),
+            af.sum(dim=-1),
+            torch.where(far_mask, af, 0.0).sum(dim=-2),
+            af.sum(dim=-2),
+            torch.where(far_mask, af, neg_big).amax(dim=-1),
+            torch.where(far_mask, af, pos_big).amin(dim=-1),
+            m1d,
+            band_w=16,
+        )
+        r_b, c_b, s_b, ub_b = gate86._polymer_rc_from_partials_torch(
+            torch.where(far_mask, bf, 0.0).sum(dim=-1),
+            bf.sum(dim=-1),
+            torch.where(far_mask, bf, 0.0).sum(dim=-2),
+            bf.sum(dim=-2),
+            torch.where(far_mask, bf, neg_big).amax(dim=-1),
+            torch.where(far_mask, bf, pos_big).amin(dim=-1),
+            m1d,
+            band_w=16,
+        )
+        assert float((r_a - st_a["r"]).abs().max().item()) < 1e-5
+        assert float((c_a - st_a["c"]).abs().max().item()) < 1e-5
+        assert float((s_a - st_a["s"]).abs().max().item()) < 1e-4
+        assert float((r_b - st_b["r"]).abs().max().item()) < 1e-5
+        assert float((c_b - st_b["c"]).abs().max().item()) < 1e-5
+        assert float((s_b - st_b["s"]).abs().max().item()) < 1e-4
+        assert bool((ub_a >= st_a["far_amax"] - 1e-5).all().item())
+        assert bool((ub_b >= st_b["far_amax"] - 1e-5).all().item())
+        assert bool(torch.isfinite(ub_a).all().item() and torch.isfinite(ub_b).all().item())
+
+        gamma = (c_a * c_b).sum(dim=-1)
+        u_a_fused = torch.where(m1d, torch.einsum("cik,ck->ci", af, c_b) - gamma.unsqueeze(-1), 0.0)
+        v_b_fused = torch.where(m1d, torch.einsum("cik,ck->ci", bf, c_a) - gamma.unsqueeze(-1), 0.0)
+        assert float((u_a_fused - st_a["u"]).abs().max().item()) < 1e-4
+        assert float((v_b_fused - st_b["u"]).abs().max().item()) < 1e-4
+
+
+def test_gate86_precomputed_pairbias_stats_bit_identical() -> None:
+    """Hoisting bias_tmax/diag_bias outside the band loop must match inline computation bit-for-bit."""
+    gen = torch.Generator(device="cpu").manual_seed(8633)
+    q = torch.randn((4, 4, 150, 32), generator=gen, dtype=torch.bfloat16)
+    k = torch.randn((4, 4, 150, 32), generator=gen, dtype=torch.bfloat16)
+    bias = (torch.randn((4, 150, 150), generator=gen) * 5.0 - 8.0).to(torch.bfloat16)
+    km = torch.ones((4, 150), dtype=torch.bool)
+    km[:, -5:] = False
+
+    ki0, kc0, st0 = gate86.build_pairbias_active_tiles_torch(q, k, bias, km, bq=64, bk=64, rows=2, delta_cut=16.0)
+    bmax, bdiag = gate86.precompute_pairbias_tile_stats_torch(bias, bq=64, bk=64)
+    ki1, kc1, st1 = gate86.build_pairbias_active_tiles_torch(
+        q, k, bias, km, bq=64, bk=64, rows=2, delta_cut=16.0, bias_tmax=bmax, diag_bias=bdiag
+    )
+    assert torch.equal(ki0, ki1)
+    assert torch.equal(kc0, kc1)
+    assert st0 == st1

@@ -123,25 +123,54 @@ def _ratio(num: float, den: float) -> float | None:
 # ------------------------------------------------------------------ Exact Accuracy & Timing Helpers
 
 
-def accuracy_metrics_f64(cand: torch.Tensor, ref: torch.Tensor, mask2d: torch.Tensor | None = None) -> dict[str, float]:
-    """Compute exact float64 ``rel_rmse``, ``max_abs``, and ``cosine_sim`` against float32 reference."""
-    cf = cand.detach().to(torch.float64)
-    rf = ref.detach().to(torch.float64)
-    if mask2d is not None:
-        m = mask2d.to(device=cf.device, dtype=torch.bool)
-        if m.ndim == 2 and cf.ndim == 3:
-            cf = cf[m]
-            rf = rf[m]
-        elif m.ndim == cf.ndim:
-            cf = cf[m]
-            rf = rf[m]
-    diff = cf - rf
-    ref_norm = float(torch.linalg.vector_norm(rf).item())
-    diff_norm = float(torch.linalg.vector_norm(diff).item())
-    cand_norm = float(torch.linalg.vector_norm(cf).item())
+def accuracy_metrics_f64(
+    cand: torch.Tensor,
+    ref: torch.Tensor,
+    mask2d: torch.Tensor | None = None,
+    *,
+    chunk_rows: int = 256,
+) -> dict[str, float]:
+    """Compute exact float64 ``rel_rmse``, ``max_abs``, and ``cosine_sim`` chunked along dim 0 (OOM-free at 4k+)."""
+    c_det = cand.detach()
+    r_det = ref.detach()
+    n0 = int(c_det.shape[0]) if c_det.ndim >= 1 else 0
+    if n0 == 0 or c_det.numel() == 0:
+        return {"rel_rmse": 0.0, "max_abs": 0.0, "cosine_sim": 1.0}
+
+    m_dev = mask2d.to(device=c_det.device, dtype=torch.bool) if mask2d is not None else None
+    step = max(1, int(chunk_rows))
+    ref_sq = 0.0
+    diff_sq = 0.0
+    cand_sq = 0.0
+    dot = 0.0
+    max_abs = 0.0
+    for i0 in range(0, n0, step):
+        i1 = min(i0 + step, n0)
+        cf = c_det[i0:i1].to(torch.float64)
+        rf = r_det[i0:i1].to(torch.float64)
+        if m_dev is not None:
+            mc = m_dev[i0:i1]
+            if mc.ndim == 2 and cf.ndim == 3:
+                cf = cf[mc]
+                rf = rf[mc]
+            elif mc.ndim == cf.ndim:
+                cf = cf[mc]
+                rf = rf[mc]
+        if cf.numel() == 0:
+            continue
+        diff = cf - rf
+        ref_sq += float((rf * rf).sum().item())
+        cand_sq += float((cf * cf).sum().item())
+        diff_sq += float((diff * diff).sum().item())
+        dot += float((cf * rf).sum().item())
+        c_max = float(diff.abs().max().item())
+        if c_max > max_abs:
+            max_abs = c_max
+    ref_norm = math.sqrt(ref_sq)
+    diff_norm = math.sqrt(diff_sq)
+    cand_norm = math.sqrt(cand_sq)
     rel_rmse = diff_norm / max(ref_norm, 1e-12)
-    max_abs = float(diff.abs().max().item()) if diff.numel() else 0.0
-    cos = float((cf * rf).sum().item() / max(cand_norm * ref_norm, 1e-12))
+    cos = dot / max(cand_norm * ref_norm, 1e-12)
     return {
         "rel_rmse": round(rel_rmse, 6),
         "max_abs": round(max_abs, 6),
@@ -390,6 +419,73 @@ def polymer_band_epilogue_torch(
     return out.to(torch.bfloat16).contiguous()
 
 
+def _polymer_rc_from_partials_torch(
+    row_far: torch.Tensor,
+    row_val: torch.Tensor,
+    col_far: torch.Tensor,
+    col_val: torch.Tensor,
+    row_fmax: torch.Tensor,
+    row_fmin: torch.Tensor,
+    m1d: torch.Tensor,
+    *,
+    band_w: int,
+    row_cnt_far: torch.Tensor | None = None,
+    col_cnt_far: torch.Tensor | None = None,
+    row_cnt_val: torch.Tensor | None = None,
+    col_cnt_val: torch.Tensor | None = None,
+    m_count: float | None = None,
+    band_lo: torch.Tensor | None = None,
+    band_hi: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact O(CN) deterministic recovery of ``(r, c, s, far_amax_ub)`` from 1-pass row/col partials."""
+    cc, n = row_far.shape
+    dev = row_far.device
+    m_f = m1d.to(device=dev, dtype=torch.float32)
+    if m_count is None:
+        m_count = float(m_f.sum().item())
+    if band_lo is None or band_hi is None:
+        idx = torch.arange(n, device=dev, dtype=torch.long)
+        band_lo = (idx - int(band_w)).clamp(min=0)
+        band_hi = (idx + int(band_w) + 1).clamp(max=n)
+    if row_cnt_far is None or col_cnt_far is None or row_cnt_val is None or col_cnt_val is None:
+        m_pref = torch.zeros((n + 1,), device=dev, dtype=torch.float32)
+        m_pref[1:] = torch.cumsum(m_f, dim=0)
+        band_cnt = (m_pref[band_hi] - m_pref[band_lo]) * m_f
+        cnt_far = (m_count - band_cnt) * m_f
+        cnt_val = torch.full((n,), max(m_count, 1.0), device=dev, dtype=torch.float32)
+        row_cnt_far = col_cnt_far = cnt_far
+        row_cnt_val = col_cnt_val = cnt_val
+
+    use_fr = row_cnt_far > 0
+    use_fc = col_cnt_far > 0
+    r = torch.where(m1d, torch.where(use_fr, row_far, row_val) / torch.where(use_fr, row_cnt_far, row_cnt_val), 0.0)
+
+    # Exact O(CN) 1D prefix-sum window replacing [C, N] @ [N, N] FP32 matmuls.
+    r_pref = torch.zeros((cc, n + 1), device=dev, dtype=torch.float32)
+    r_pref[:, 1:] = torch.cumsum(r, dim=-1)
+    r_total = r_pref[:, n : n + 1]
+    r_band_col = r_pref[:, band_hi] - r_pref[:, band_lo]
+    r_far_col = (r_total - r_band_col) * m_f.unsqueeze(0)
+    r_val_col = r_total * m_f.unsqueeze(0)
+    c = torch.where(
+        m1d,
+        torch.where(use_fc, col_far - r_far_col, col_val - r_val_col) / torch.where(use_fc, col_cnt_far, col_cnt_val),
+        0.0,
+    )
+
+    c_sum = c.sum(dim=-1, keepdim=True)
+    s_vec = torch.where(m1d, row_val - m_count * r - c_sum, 0.0)
+
+    has_far_row = m1d & use_fr
+    row_fmax_safe = torch.where(has_far_row, row_fmax, r)
+    row_fmin_safe = torch.where(has_far_row, row_fmin, r)
+    r_span = torch.maximum((row_fmax_safe - r).abs(), (row_fmin_safe - r).abs())
+    has_any_far = has_far_row.any()
+    c_absmax = c.abs().amax(dim=-1)
+    far_amax_ub = torch.where(has_any_far, r_span.amax(dim=-1) + c_absmax, torch.zeros_like(c_absmax))
+    return r.contiguous(), c.contiguous(), s_vec.contiguous(), far_amax_ub.contiguous()
+
+
 # ------------------------------------------------------------------ Part A: Fused Triton Kernels (CUDA)
 
 if _HAS_TRITON:
@@ -422,105 +518,82 @@ if _HAS_TRITON:
         return tl.where((code & 8) != 0, -val, val)
 
     @triton.jit
-    def _polymer_rc_sum_kernel(
+    def _polymer_rc_partials_kernel(
         X_ptr,
         M1D_ptr,
-        ROW_FAR_ptr,
-        COL_FAR_ptr,
-        ROW_VAL_ptr,
-        COL_VAL_ptr,
+        ROW_FAR_PART_ptr,
+        ROW_VAL_PART_ptr,
+        ROW_FMAX_PART_ptr,
+        ROW_FMIN_PART_ptr,
+        COL_FAR_PART_ptr,
+        COL_VAL_PART_ptr,
         N,
+        N_KB,
+        N_IB,
         BAND_W: tl.constexpr,
         BM: tl.constexpr,
         BN: tl.constexpr,
+        STEPS_M: tl.constexpr,
     ):
-        """1-pass 64x64 tiled reduction accumulating row/col sums for both far-field and all valid entries."""
-        c = tl.program_id(0).to(tl.int64)
-        ib = tl.program_id(1)
-        kb = tl.program_id(2)
-        i_offs = ib * BM + tl.arange(0, BM)
-        k_offs = kb * BN + tl.arange(0, BN)
-        i_in = i_offs < N
-        k_in = k_offs < N
-        mi = (tl.load(M1D_ptr + i_offs.to(tl.int64), mask=i_in, other=0) != 0) & i_in
-        mk = (tl.load(M1D_ptr + k_offs.to(tl.int64), mask=k_in, other=0) != 0) & k_in
-        valid = mi[:, None] & mk[None, :]
-        dist = tl.abs(i_offs[:, None] - k_offs[None, :])
-        is_far = valid & (dist > BAND_W)
-
+        """Deterministic 0-atomic 1-pass partial reductions (C outermost -> L2-resident channel)."""
+        kb = tl.program_id(0).to(tl.int64)
+        ib = tl.program_id(1).to(tl.int64)
+        c = tl.program_id(2).to(tl.int64)
         n64 = tl.full((), N, tl.int64)
-        base = c * n64 * n64
-        ptrs = X_ptr + base + i_offs[:, None].to(tl.int64) * n64 + k_offs[None, :].to(tl.int64)
-        xv = tl.load(ptrs, mask=valid, other=0.0).to(tl.float32)
-        xf = tl.where(is_far, xv, 0.0)
+        nkb64 = tl.full((), N_KB, tl.int64)
+        nib64 = tl.full((), N_IB, tl.int64)
 
-        r_far = tl.sum(xf, axis=1)
-        c_far = tl.sum(xf, axis=0)
-        r_val = tl.sum(xv, axis=1)
-        c_val = tl.sum(xv, axis=0)
+        k_offs = kb * BN + tl.arange(0, BN).to(tl.int64)
+        k_in = k_offs < n64
+        mk = (tl.load(M1D_ptr + k_offs, mask=k_in, other=0) != 0) & k_in
 
-        off_c = c * n64
-        tl.atomic_add(ROW_FAR_ptr + off_c + i_offs.to(tl.int64), r_far, mask=mi)
-        tl.atomic_add(COL_FAR_ptr + off_c + k_offs.to(tl.int64), c_far, mask=mk)
-        tl.atomic_add(ROW_VAL_ptr + off_c + i_offs.to(tl.int64), r_val, mask=mi)
-        tl.atomic_add(COL_VAL_ptr + off_c + k_offs.to(tl.int64), c_val, mask=mk)
+        c_far = tl.zeros((BN,), dtype=tl.float32)
+        c_val = tl.zeros((BN,), dtype=tl.float32)
+
+        x_c_base = c * n64 * n64
+        r_part_base = (c * nkb64 + kb) * n64
+        neg_big = tl.full((BM, BN), -3.0e38, dtype=tl.float32)
+        pos_big = tl.full((BM, BN), 3.0e38, dtype=tl.float32)
+
+        for step in range(STEPS_M):
+            i_offs = (ib * STEPS_M + step) * BM + tl.arange(0, BM).to(tl.int64)
+            i_in = i_offs < n64
+            mi = (tl.load(M1D_ptr + i_offs, mask=i_in, other=0) != 0) & i_in
+            valid = mi[:, None] & mk[None, :]
+            dist = tl.abs(i_offs[:, None] - k_offs[None, :])
+            is_far = valid & (dist > BAND_W)
+
+            xv = tl.load(X_ptr + x_c_base + i_offs[:, None] * n64 + k_offs[None, :], mask=valid, other=0.0).to(tl.float32)
+            xf = tl.where(is_far, xv, 0.0)
+
+            r_far = tl.sum(xf, axis=1)
+            r_val = tl.sum(xv, axis=1)
+            r_fmax = tl.max(tl.where(is_far, xv, neg_big), axis=1)
+            r_fmin = tl.min(tl.where(is_far, xv, pos_big), axis=1)
+
+            tl.store(ROW_FAR_PART_ptr + r_part_base + i_offs, r_far, mask=i_in)
+            tl.store(ROW_VAL_PART_ptr + r_part_base + i_offs, r_val, mask=i_in)
+            tl.store(ROW_FMAX_PART_ptr + r_part_base + i_offs, r_fmax, mask=i_in)
+            tl.store(ROW_FMIN_PART_ptr + r_part_base + i_offs, r_fmin, mask=i_in)
+
+            c_far += tl.sum(xf, axis=0)
+            c_val += tl.sum(xv, axis=0)
+
+        c_part_base = (c * nib64 + ib) * n64
+        tl.store(COL_FAR_PART_ptr + c_part_base + k_offs, c_far, mask=k_in)
+        tl.store(COL_VAL_PART_ptr + c_part_base + k_offs, c_val, mask=k_in)
 
     @triton.jit
-    def _polymer_amax_epilogue_vecs_kernel(
+    def _polymer_pack_swizzle_46_u_kernel(
         X_ptr,
         R_ptr,
         C_ptr,
         C_OTHER_ptr,
-        M1D_ptr,
-        ROW_AMAX_ptr,
-        S_OUT_ptr,
-        U_OUT_ptr,
-        N,
-        BAND_W: tl.constexpr,
-        BLOCK_K: tl.constexpr,
-    ):
-        """1-pass per-(c, i) streaming kernel: computes row_far_amax, s[c,i]=sum(e), u_raw[c,i]=sum(e*c_other)."""
-        row_id = tl.program_id(0).to(tl.int64)
-        n64 = tl.full((), N, tl.int64)
-        c = row_id // n64
-        i = row_id - c * n64
-        mi = tl.load(M1D_ptr + i) != 0
-        r_val = tl.load(R_ptr + row_id).to(tl.float32)
-
-        amax_acc = tl.full((), 0.0, tl.float32)
-        s_acc = tl.full((), 0.0, tl.float32)
-        u_acc = tl.full((), 0.0, tl.float32)
-
-        x_row_base = row_id * n64
-        c_base = c * n64
-        if mi:
-            for k0 in range(0, N, BLOCK_K):
-                k_offs = k0 + tl.arange(0, BLOCK_K)
-                k_in = k_offs < N
-                k64 = k_offs.to(tl.int64)
-                mk = (tl.load(M1D_ptr + k64, mask=k_in, other=0) != 0) & k_in
-                xv = tl.load(X_ptr + x_row_base + k64, mask=mk, other=0.0).to(tl.float32)
-                cv = tl.load(C_ptr + c_base + k64, mask=mk, other=0.0).to(tl.float32)
-                co = tl.load(C_OTHER_ptr + c_base + k64, mask=mk, other=0.0).to(tl.float32)
-                ev = tl.where(mk, xv - r_val - cv, 0.0)
-                is_far = mk & (tl.abs(i.to(tl.int32) - k_offs) > BAND_W)
-                amax_acc = tl.maximum(amax_acc, tl.max(tl.where(is_far, tl.abs(ev), 0.0), axis=0))
-                s_acc += tl.sum(ev, axis=0)
-                u_acc += tl.sum(ev * co, axis=0)
-
-        tl.store(ROW_AMAX_ptr + row_id, amax_acc)
-        tl.store(S_OUT_ptr + row_id, s_acc)
-        tl.store(U_OUT_ptr + row_id, u_acc)
-
-    @triton.jit
-    def _polymer_pack_swizzle_46_kernel(
-        X_ptr,
-        R_ptr,
-        C_ptr,
         G_SCALE_ptr,
         M1D_ptr,
         Q_OUT_ptr,
         S_SWIZ_ptr,
+        U_RAW_ptr,
         N,
         N_PAD,
         K_PAD,
@@ -528,86 +601,103 @@ if _HAS_TRITON:
         BAND_W: tl.constexpr,
         BLOCK_KB: tl.constexpr,
     ):
-        """1-pass 0-SMEM Polymer 4/6 NVFP4 nibble pack + direct cuBLASLt 128x4 UE4M3 scale swizzle."""
-        c = tl.program_id(0).to(tl.int64)
-        r = tl.program_id(1).to(tl.int64)
-        kb_blk = tl.program_id(2).to(tl.int64)
+        """1-CTA-per-row (C outermost) Polymer 4/6 NVFP4 pack + 128x4 swizzle + fused exact u_raw=sum_k(x*c_other)."""
+        r = tl.program_id(0).to(tl.int64)
+        c = tl.program_id(1).to(tl.int64)
+        n64 = tl.full((), N, tl.int64)
+        np64 = tl.full((), N_PAD, tl.int64)
+        kp64 = tl.full((), K_PAD, tl.int64)
+        kbp64 = tl.full((), KB_PAD, tl.int64)
 
-        n_cb = KB_PAD // 4
-        kb_offs = kb_blk * BLOCK_KB + tl.arange(0, BLOCK_KB).to(tl.int64)  # [BLOCK_KB]
-        kb_valid = kb_offs < KB_PAD
+        n_cb = kbp64 // 4
         offs8 = tl.arange(0, 8).to(tl.int64)
-        ke = kb_offs[:, None] * 16 + offs8[None, :] * 2  # [BLOCK_KB, 8]
-        ko = ke + 1
-
-        row_ok = r < N
+        row_ok = r < n64
         mi = tl.load(M1D_ptr + r, mask=row_ok, other=0) != 0
         row_valid = row_ok & mi
 
-        mke = (tl.load(M1D_ptr + ke, mask=(ke < N), other=0) != 0) & (ke < N)
-        mko = (tl.load(M1D_ptr + ko, mask=(ko < N), other=0) != 0) & (ko < N)
-        fe = row_valid & mke & (tl.abs(r - ke) > BAND_W)
-        fo = row_valid & mko & (tl.abs(r - ko) > BAND_W)
-
-        row_base = (c * N + r) * N
-        c_base = c * N
-        rv = tl.load(R_ptr + c * N + r, mask=row_ok, other=0.0).to(tl.float32)
-        xe_raw = tl.load(X_ptr + row_base + ke, mask=fe, other=0.0).to(tl.float32)
-        xo_raw = tl.load(X_ptr + row_base + ko, mask=fo, other=0.0).to(tl.float32)
-        ce_vec = tl.load(C_ptr + c_base + ke, mask=fe, other=0.0).to(tl.float32)
-        co_vec = tl.load(C_ptr + c_base + ko, mask=fo, other=0.0).to(tl.float32)
-
-        xe = tl.where(fe, xe_raw - rv - ce_vec, 0.0)
-        xo = tl.where(fo, xo_raw - rv - co_vec, 0.0)
+        row_base = (c * n64 + r) * n64
+        c_base = c * n64
+        rv = tl.load(R_ptr + c_base + r, mask=row_ok, other=0.0).to(tl.float32)
 
         g_scale = tl.load(G_SCALE_ptr + c).to(tl.float32)
         gs_v = tl.full((BLOCK_KB,), 1.0, tl.float32) * g_scale
         gs_pos = gs_v > 0.0
         safe_gs = tl.where(gs_pos, gs_v, 1.0)
+        ones_blk = tl.full((BLOCK_KB,), 1.0, tl.float32)
+        inv_6gs = tl.where(gs_pos, tl.div_rn(ones_blk, tl.full((BLOCK_KB,), 6.0, tl.float32) * safe_gs), 0.0)
+        inv_4gs = tl.where(gs_pos, tl.div_rn(ones_blk, tl.full((BLOCK_KB,), 4.0, tl.float32) * safe_gs), 0.0)
 
-        amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))  # [BLOCK_KB]
-        nz_blk = row_valid & ((kb_offs * 16) < N) & (amax > 0.0) & gs_pos
-
-        # Candidate 6 (6.0)
-        s6_raw = tl.where(nz_blk, tl.div_rn(amax, tl.full((BLOCK_KB,), 6.0, tl.float32) * safe_gs), 0.0)
-        s6_fp8 = tl.minimum(tl.maximum(s6_raw, 0.0), 448.0).to(tl.float8e4nv)
-        eff6 = gs_v * s6_fp8.to(tl.float32)
-        safe6 = tl.where(eff6 > 0.0, eff6, 1.0)
-        ce6 = tl.where((eff6 > 0.0)[:, None], _t_encode_e2m1(tl.div_rn(xe, safe6[:, None])), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
-        co6 = tl.where((eff6 > 0.0)[:, None], _t_encode_e2m1(tl.div_rn(xo, safe6[:, None])), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
-        de6 = xe - _t_decode_e2m1(ce6) * eff6[:, None]
-        do6 = xo - _t_decode_e2m1(co6) * eff6[:, None]
-        mse6 = tl.sum(de6 * de6 + do6 * do6, axis=1)
-
-        # Candidate 4 (4.0)
-        s4_raw = tl.where(nz_blk, tl.div_rn(amax, tl.full((BLOCK_KB,), 4.0, tl.float32) * safe_gs), 0.0)
-        s4_fp8 = tl.minimum(tl.maximum(s4_raw, 0.0), 448.0).to(tl.float8e4nv)
-        eff4 = gs_v * s4_fp8.to(tl.float32)
-        safe4 = tl.where(eff4 > 0.0, eff4, 1.0)
-        ce4 = tl.where((eff4 > 0.0)[:, None], _t_encode_e2m1(tl.div_rn(xe, safe4[:, None])), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
-        co4 = tl.where((eff4 > 0.0)[:, None], _t_encode_e2m1(tl.div_rn(xo, safe4[:, None])), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
-        de4 = xe - _t_decode_e2m1(ce4) * eff4[:, None]
-        do4 = xo - _t_decode_e2m1(co4) * eff4[:, None]
-        mse4 = tl.sum(de4 * de4 + do4 * do4, axis=1)
-
-        pick4 = mse4 < mse6
-        ce = tl.where(pick4[:, None], ce4, ce6)
-        co = tl.where(pick4[:, None], co4, co6)
-        s_clean = tl.where(nz_blk, tl.where(pick4, s4_fp8.to(tl.float32), s6_fp8.to(tl.float32)), 0.0).to(tl.float8e4nv)
-        packed = tl.where(nz_blk[:, None], (ce | (co << 4)).to(tl.uint8), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
-
-        q_stride_r = K_PAD // 2
-        q_stride_c = N_PAD * q_stride_r
-        q_mask = (r < N_PAD) & ((kb_offs[:, None] * 16) < K_PAD)
-        tl.store(Q_OUT_ptr + c * q_stride_c + r * q_stride_r + kb_offs[:, None] * 8 + offs8[None, :], packed, mask=q_mask)
-
-        # Direct cuBLASLt 128x4 swizzled offset: (r//128, kb//4, r%32, (r%128)//32, kb%4)
+        q_stride_r = kp64 // 2
+        q_row_base = c * np64 * q_stride_r + r * q_stride_r
+        s_c_base = c * np64 * kbp64
         tile_r = r // 128
-        tile_c = kb_offs // 4
         r_in = r % 128
-        swiz_off = ((tile_r * n_cb + tile_c) * 32 + (r_in % 32)) * 16 + (r_in // 32) * 4 + (kb_offs % 4)
-        s_stride_c = N_PAD * KB_PAD
-        tl.store(S_SWIZ_ptr + c * s_stride_c + swiz_off, s_clean, mask=(r < N_PAD) & kb_valid)
+        r_swiz_const = (r_in % 32) * 16 + (r_in // 32) * 4
+
+        u_acc = tl.full((), 0.0, tl.float32)
+        for kb0 in range(0, KB_PAD, BLOCK_KB):
+            kb_offs = kb0 + tl.arange(0, BLOCK_KB).to(tl.int64)
+            kb_valid = kb_offs < kbp64
+            ke = kb_offs[:, None] * 16 + offs8[None, :] * 2
+            ko = ke + 1
+
+            mke = (tl.load(M1D_ptr + ke, mask=(ke < n64), other=0) != 0) & (ke < n64)
+            mko = (tl.load(M1D_ptr + ko, mask=(ko < n64), other=0) != 0) & (ko < n64)
+            ve = row_valid & mke
+            vo = row_valid & mko
+            fe = ve & (tl.abs(r - ke) > BAND_W)
+            fo = vo & (tl.abs(r - ko) > BAND_W)
+
+            xe_raw = tl.load(X_ptr + row_base + ke, mask=ve, other=0.0).to(tl.float32)
+            xo_raw = tl.load(X_ptr + row_base + ko, mask=vo, other=0.0).to(tl.float32)
+            co_e = tl.load(C_OTHER_ptr + c_base + ke, mask=ve, other=0.0).to(tl.float32)
+            co_o = tl.load(C_OTHER_ptr + c_base + ko, mask=vo, other=0.0).to(tl.float32)
+            u_acc += tl.sum(tl.sum(xe_raw * co_e + xo_raw * co_o, axis=1), axis=0)
+
+            ce_vec = tl.load(C_ptr + c_base + ke, mask=fe, other=0.0).to(tl.float32)
+            co_vec = tl.load(C_ptr + c_base + ko, mask=fo, other=0.0).to(tl.float32)
+            xe = tl.where(fe, xe_raw - rv - ce_vec, 0.0)
+            xo = tl.where(fo, xo_raw - rv - co_vec, 0.0)
+
+            amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
+            nz_blk = row_valid & ((kb_offs * 16) < n64) & (amax > 0.0) & gs_pos
+
+            # Candidate 6 (max = 6.0)
+            s6_raw = tl.where(nz_blk, amax * inv_6gs, 0.0)
+            s6_fp8 = tl.minimum(tl.maximum(s6_raw, 0.0), 448.0).to(tl.float8e4nv)
+            eff6 = gs_v * s6_fp8.to(tl.float32)
+            inv_eff6 = tl.where(eff6 > 0.0, tl.div_rn(ones_blk, tl.where(eff6 > 0.0, eff6, 1.0)), 0.0)
+            ce6 = tl.where((eff6 > 0.0)[:, None], _t_encode_e2m1(xe * inv_eff6[:, None]), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
+            co6 = tl.where((eff6 > 0.0)[:, None], _t_encode_e2m1(xo * inv_eff6[:, None]), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
+            de6 = xe - _t_decode_e2m1(ce6) * eff6[:, None]
+            do6 = xo - _t_decode_e2m1(co6) * eff6[:, None]
+            mse6 = tl.sum(de6 * de6 + do6 * do6, axis=1)
+
+            # Candidate 4 (max = 4.0)
+            s4_raw = tl.where(nz_blk, amax * inv_4gs, 0.0)
+            s4_fp8 = tl.minimum(tl.maximum(s4_raw, 0.0), 448.0).to(tl.float8e4nv)
+            eff4 = gs_v * s4_fp8.to(tl.float32)
+            inv_eff4 = tl.where(eff4 > 0.0, tl.div_rn(ones_blk, tl.where(eff4 > 0.0, eff4, 1.0)), 0.0)
+            ce4 = tl.where((eff4 > 0.0)[:, None], _t_encode_e2m1(xe * inv_eff4[:, None]), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
+            co4 = tl.where((eff4 > 0.0)[:, None], _t_encode_e2m1(xo * inv_eff4[:, None]), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
+            de4 = xe - _t_decode_e2m1(ce4) * eff4[:, None]
+            do4 = xo - _t_decode_e2m1(co4) * eff4[:, None]
+            mse4 = tl.sum(de4 * de4 + do4 * do4, axis=1)
+
+            pick4 = mse4 < mse6
+            ce = tl.where(pick4[:, None], ce4, ce6)
+            co = tl.where(pick4[:, None], co4, co6)
+            s_clean = tl.where(nz_blk, tl.where(pick4, s4_fp8.to(tl.float32), s6_fp8.to(tl.float32)), 0.0).to(tl.float8e4nv)
+            packed = tl.where(nz_blk[:, None], (ce | (co << 4)).to(tl.uint8), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
+
+            q_mask = (r < np64) & ((kb_offs[:, None] * 16) < kp64)
+            tl.store(Q_OUT_ptr + q_row_base + kb_offs[:, None] * 8 + offs8[None, :], packed, mask=q_mask)
+
+            tile_c = kb_offs // 4
+            swiz_off = (tile_r * n_cb + tile_c) * 512 + r_swiz_const + (kb_offs % 4)
+            tl.store(S_SWIZ_ptr + s_c_base + swiz_off, s_clean, mask=(r < np64) & kb_valid)
+
+        tl.store(U_RAW_ptr + c_base + r, tl.where(row_valid, u_acc, 0.0), mask=row_ok)
 
     @triton.jit
     def _polymer_band_w16_epilogue_kernel(
@@ -632,11 +722,19 @@ if _HAS_TRITON:
         BAND_W: tl.constexpr,
         BM: tl.constexpr,
         BN: tl.constexpr,
+        GROUP_M: tl.constexpr,
     ):
-        """Fused SM120 Tensor-Core W=16 banded correction (2x2 tl.dot) + O(N^2) rank-5 FP32 epilogue."""
-        c = tl.program_id(0).to(tl.int64)
-        ib = tl.program_id(1)
-        jb = tl.program_id(2)
+        """Fused SM120 Tensor-Core W=16 banded correction (2x2 tl.dot) + rank-5 FP32 epilogue (C outermost + L2 swizzle)."""
+        pid = tl.program_id(0)
+        c = tl.program_id(1).to(tl.int64)
+        num_ib = tl.cdiv(N, BM)
+        num_jb = tl.cdiv(N, BN)
+        num_pid_in_group = GROUP_M * num_jb
+        group_id = pid // num_pid_in_group
+        first_ib = group_id * GROUP_M
+        group_size_m = tl.minimum(num_ib - first_ib, GROUP_M)
+        ib = first_ib + ((pid % num_pid_in_group) % group_size_m)
+        jb = (pid % num_pid_in_group) // group_size_m
         i0 = ib * BM
         j0 = jb * BN
         i_offs = i0 + tl.arange(0, BM)
@@ -786,56 +884,78 @@ def _polymer_rc_triton(
     m1d_u8: torch.Tensor,
     *,
     band_w: int,
-    far_f: torch.Tensor,
-    val_f: torch.Tensor,
     row_cnt_far: torch.Tensor,
     col_cnt_far: torch.Tensor,
     row_cnt_val: torch.Tensor,
     col_cnt_val: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    m_count: float,
+    band_lo: torch.Tensor,
+    band_hi: torch.Tensor,
+    scratch: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Deterministic 0-atomic 1-pass Triton (r, c, s, far_amax_ub) with C outermost."""
     cc, n, _ = x_cnn.shape
-    row_far = torch.zeros((cc, n), device=x_cnn.device, dtype=torch.float32)
-    col_far = torch.zeros((cc, n), device=x_cnn.device, dtype=torch.float32)
-    row_val = torch.zeros((cc, n), device=x_cnn.device, dtype=torch.float32)
-    col_val = torch.zeros((cc, n), device=x_cnn.device, dtype=torch.float32)
-    grid = (cc, ceil_div(n, 64), ceil_div(n, 64))
-    _polymer_rc_sum_kernel[grid](
-        x_cnn, m1d_u8, row_far, col_far, row_val, col_val, n, BAND_W=int(band_w), BM=64, BN=64, num_warps=4
+    bm, bn, steps_m = 32, 128, 8
+    n_kb = ceil_div(n, bn)
+    n_ib = ceil_div(n, bm * steps_m)
+    dev = x_cnn.device
+    if scratch is not None:
+        row_far_p = scratch["row_far_p"]
+        row_val_p = scratch["row_val_p"]
+        row_fmax_p = scratch["row_fmax_p"]
+        row_fmin_p = scratch["row_fmin_p"]
+        col_far_p = scratch["col_far_p"]
+        col_val_p = scratch["col_val_p"]
+    else:
+        row_far_p = torch.empty((cc, n_kb, n), device=dev, dtype=torch.float32)
+        row_val_p = torch.empty((cc, n_kb, n), device=dev, dtype=torch.float32)
+        row_fmax_p = torch.empty((cc, n_kb, n), device=dev, dtype=torch.float32)
+        row_fmin_p = torch.empty((cc, n_kb, n), device=dev, dtype=torch.float32)
+        col_far_p = torch.empty((cc, n_ib, n), device=dev, dtype=torch.float32)
+        col_val_p = torch.empty((cc, n_ib, n), device=dev, dtype=torch.float32)
+
+    grid = (n_kb, n_ib, cc)
+    _polymer_rc_partials_kernel[grid](
+        x_cnn,
+        m1d_u8,
+        row_far_p,
+        row_val_p,
+        row_fmax_p,
+        row_fmin_p,
+        col_far_p,
+        col_val_p,
+        n,
+        n_kb,
+        n_ib,
+        BAND_W=int(band_w),
+        BM=bm,
+        BN=bn,
+        STEPS_M=steps_m,
+        num_warps=4,
     )
-    use_fr = row_cnt_far > 0
-    use_fc = col_cnt_far > 0
-    r = torch.where(m1d, torch.where(use_fr, row_far, row_val) / torch.where(use_fr, row_cnt_far, row_cnt_val), 0.0)
-    r_far_col = r @ far_f
-    r_val_col = r @ val_f
-    c = torch.where(
+    row_far = row_far_p.sum(dim=1)
+    row_val = row_val_p.sum(dim=1)
+    col_far = col_far_p.sum(dim=1)
+    col_val = col_val_p.sum(dim=1)
+    row_fmax = row_fmax_p.amax(dim=1)
+    row_fmin = row_fmin_p.amin(dim=1)
+    return _polymer_rc_from_partials_torch(
+        row_far,
+        row_val,
+        col_far,
+        col_val,
+        row_fmax,
+        row_fmin,
         m1d,
-        torch.where(use_fc, col_far - r_far_col, col_val - r_val_col) / torch.where(use_fc, col_cnt_far, col_cnt_val),
-        0.0,
+        band_w=band_w,
+        row_cnt_far=row_cnt_far,
+        col_cnt_far=col_cnt_far,
+        row_cnt_val=row_cnt_val,
+        col_cnt_val=col_cnt_val,
+        m_count=m_count,
+        band_lo=band_lo,
+        band_hi=band_hi,
     )
-    return r.contiguous(), c.contiguous()
-
-
-def _polymer_amax_vecs_triton(
-    x_cnn: torch.Tensor,
-    r: torch.Tensor,
-    c: torch.Tensor,
-    c_other: torch.Tensor,
-    m1d: torch.Tensor,
-    m1d_u8: torch.Tensor,
-    *,
-    band_w: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    cc, n, _ = x_cnn.shape
-    row_amax = torch.empty((cc, n), device=x_cnn.device, dtype=torch.float32)
-    s_vec = torch.empty((cc, n), device=x_cnn.device, dtype=torch.float32)
-    u_raw = torch.empty((cc, n), device=x_cnn.device, dtype=torch.float32)
-    _polymer_amax_epilogue_vecs_kernel[(cc * n,)](
-        x_cnn, r, c, c_other, m1d_u8, row_amax, s_vec, u_raw, n, BAND_W=int(band_w), BLOCK_K=256, num_warps=4
-    )
-    far_amax = row_amax.amax(dim=-1).contiguous()
-    mc_other = (m1d.to(torch.float32) * c_other).sum(dim=-1)
-    u_vec = (u_raw + mc_other.unsqueeze(-1) * r).contiguous()
-    return far_amax, s_vec, u_vec
 
 
 class PolymerNVFP4TriMulRunner:
@@ -869,15 +989,33 @@ class PolymerNVFP4TriMulRunner:
 
         self.m1d = gate84._valid_1d_mask(pair_mask.to(device=self.device))
         self.m1d_u8 = self.m1d.to(torch.uint8).contiguous()
-        self.m_count = float(self.m1d.to(torch.float32).sum().item())
-        valid2d = self.m1d[:, None] & self.m1d[None, :]
-        _, far_mask = gate84._band_and_far_masks(self.n, self.m1d, self.band_w)
-        self.far_f = far_mask.to(torch.float32)
-        self.val_f = valid2d.to(torch.float32)
-        self.row_cnt_far = self.far_f.sum(dim=-1)
-        self.col_cnt_far = self.far_f.sum(dim=-2)
-        self.row_cnt_val = self.val_f.sum(dim=-1).clamp(min=1.0)
-        self.col_cnt_val = self.val_f.sum(dim=-2).clamp(min=1.0)
+        m_f = self.m1d.to(torch.float32)
+        self.m_count = float(m_f.sum().item())
+        idx = torch.arange(self.n, device=self.device, dtype=torch.long)
+        self.band_lo = (idx - self.band_w).clamp(min=0)
+        self.band_hi = (idx + self.band_w + 1).clamp(max=self.n)
+        m_pref = torch.zeros((self.n + 1,), device=self.device, dtype=torch.float32)
+        m_pref[1:] = torch.cumsum(m_f, dim=0)
+        band_cnt = (m_pref[self.band_hi] - m_pref[self.band_lo]) * m_f
+        cnt_far = (self.m_count - band_cnt) * m_f
+        cnt_val = torch.full((self.n,), max(self.m_count, 1.0), device=self.device, dtype=torch.float32)
+        self.row_cnt_far = cnt_far
+        self.col_cnt_far = cnt_far
+        self.row_cnt_val = cnt_val
+        self.col_cnt_val = cnt_val
+
+        n_kb = ceil_div(self.n, 128)
+        n_ib = ceil_div(self.n, 256)
+        self._rc_scratch = {
+            "row_far_p": torch.empty((self.c, n_kb, self.n), device=self.device, dtype=torch.float32),
+            "row_val_p": torch.empty((self.c, n_kb, self.n), device=self.device, dtype=torch.float32),
+            "row_fmax_p": torch.empty((self.c, n_kb, self.n), device=self.device, dtype=torch.float32),
+            "row_fmin_p": torch.empty((self.c, n_kb, self.n), device=self.device, dtype=torch.float32),
+            "col_far_p": torch.empty((self.c, n_ib, self.n), device=self.device, dtype=torch.float32),
+            "col_val_p": torch.empty((self.c, n_ib, self.n), device=self.device, dtype=torch.float32),
+        }
+        self._u_raw_a = torch.empty((self.c, self.n), device=self.device, dtype=torch.float32)
+        self._u_raw_b = torch.empty((self.c, self.n), device=self.device, dtype=torch.float32)
 
         self.stages = TriangleMultiplicationStages(
             w, act_template, contraction="cublas", fast_variance=fast_variance, backend="cute"
@@ -960,49 +1098,54 @@ class PolymerNVFP4TriMulRunner:
         else:
             lhs = b_raw.transpose(1, 2).contiguous()
             rhs = a_raw.transpose(1, 2).contiguous()
+            del a_raw, b_raw
         e1 = _mark()
 
-        r_a, c_a = _polymer_rc_triton(
+        r_a, c_a, s_a, amax_a = _polymer_rc_triton(
             lhs,
             self.m1d,
             self.m1d_u8,
             band_w=self.band_w,
-            far_f=self.far_f,
-            val_f=self.val_f,
             row_cnt_far=self.row_cnt_far,
             col_cnt_far=self.col_cnt_far,
             row_cnt_val=self.row_cnt_val,
             col_cnt_val=self.col_cnt_val,
+            m_count=self.m_count,
+            band_lo=self.band_lo,
+            band_hi=self.band_hi,
+            scratch=self._rc_scratch,
         )
-        r_b, c_b = _polymer_rc_triton(
+        r_b, c_b, s_b, amax_b = _polymer_rc_triton(
             rhs,
             self.m1d,
             self.m1d_u8,
             band_w=self.band_w,
-            far_f=self.far_f,
-            val_f=self.val_f,
             row_cnt_far=self.row_cnt_far,
             col_cnt_far=self.col_cnt_far,
             row_cnt_val=self.row_cnt_val,
             col_cnt_val=self.col_cnt_val,
+            m_count=self.m_count,
+            band_lo=self.band_lo,
+            band_hi=self.band_hi,
+            scratch=self._rc_scratch,
         )
-        amax_a, s_a, u_a = _polymer_amax_vecs_triton(lhs, r_a, c_a, c_b, self.m1d, self.m1d_u8, band_w=self.band_w)
-        amax_b, s_b, v_b = _polymer_amax_vecs_triton(rhs, r_b, c_b, c_a, self.m1d, self.m1d_u8, band_w=self.band_w)
         g_a = (amax_a / (E2M1_MAX * E4M3_MAX)).contiguous()
         g_b = (amax_b / (E2M1_MAX * E4M3_MAX)).contiguous()
         g_ab = (g_a * g_b).contiguous()
         gamma = (c_a * c_b).sum(dim=-1).contiguous()
+        e1b = _mark()
 
-        block_kb = 4
-        pack_grid = (self.c, self.n_pad, ceil_div(self.kb_pad, block_kb))
-        _polymer_pack_swizzle_46_kernel[pack_grid](
-            lhs, r_a, c_a, g_a, self.m1d_u8, self.a_q, self.a_s.view(torch.float8_e4m3fn),
-            self.n, self.n_pad, self.k_pad, self.kb_pad, BAND_W=self.band_w, BLOCK_KB=block_kb, num_warps=2,
+        pack_grid = (self.n_pad, self.c)
+        _polymer_pack_swizzle_46_u_kernel[pack_grid](
+            lhs, r_a, c_a, c_b, g_a, self.m1d_u8, self.a_q, self.a_s.view(torch.float8_e4m3fn), self._u_raw_a,
+            self.n, self.n_pad, self.k_pad, self.kb_pad, BAND_W=self.band_w, BLOCK_KB=32, num_warps=4,
         )
-        _polymer_pack_swizzle_46_kernel[pack_grid](
-            rhs, r_b, c_b, g_b, self.m1d_u8, self.b_q, self.b_s.view(torch.float8_e4m3fn),
-            self.n, self.n_pad, self.k_pad, self.kb_pad, BAND_W=self.band_w, BLOCK_KB=block_kb, num_warps=2,
+        _polymer_pack_swizzle_46_u_kernel[pack_grid](
+            rhs, r_b, c_b, c_a, g_b, self.m1d_u8, self.b_q, self.b_s.view(torch.float8_e4m3fn), self._u_raw_b,
+            self.n, self.n_pad, self.k_pad, self.kb_pad, BAND_W=self.band_w, BLOCK_KB=32, num_warps=4,
         )
+        u_a = torch.where(self.m1d, self._u_raw_a - gamma.unsqueeze(-1), 0.0).contiguous()
+        v_b = torch.where(self.m1d, self._u_raw_b - gamma.unsqueeze(-1), 0.0).contiguous()
         e2 = _mark()
 
         if self._plan_id is not None:
@@ -1032,10 +1175,11 @@ class PolymerNVFP4TriMulRunner:
             self._torch_disp.run(self.a_q, self.b_q, self.a_s, self.b_s, self.o_far_pad)
         e3 = _mark()
 
-        epi_grid = (self.c, ceil_div(self.n, 64), ceil_div(self.n, 64))
+        epi_grid = (ceil_div(self.n, 64) * ceil_div(self.n, 64), self.c)
         _polymer_band_w16_epilogue_kernel[epi_grid](
             self.o_far_pad, lhs, rhs, r_a, c_a, r_b, c_b, s_a, s_b, u_a, v_b, g_ab, gamma,
-            self.m1d_u8, self.cij_buf, self.n, self.n_pad, self.m_count, BAND_W=self.band_w, BM=64, BN=64, num_warps=4,
+            self.m1d_u8, self.cij_buf, self.n, self.n_pad, self.m_count,
+            BAND_W=self.band_w, BM=64, BN=64, GROUP_M=8, num_warps=4,
         )
         e4 = _mark()
 
@@ -1046,6 +1190,8 @@ class PolymerNVFP4TriMulRunner:
         if use_ev and stage_ms_out is not None:
             torch.cuda.synchronize(self.device)
             stage_ms_out["stage1_proj_ms"] = round(float(e0.elapsed_time(e1)), 4)
+            stage_ms_out["stage2a_rc_ms"] = round(float(e1.elapsed_time(e1b)), 4)
+            stage_ms_out["stage2b_pack_u_ms"] = round(float(e1b.elapsed_time(e2)), 4)
             stage_ms_out["stage2_rc_pack_ms"] = round(float(e1.elapsed_time(e2)), 4)
             stage_ms_out["stage3_nvfp4_gemm_ms"] = round(float(e2.elapsed_time(e3)), 4)
             stage_ms_out["stage4_band_epilogue_ms"] = round(float(e3.elapsed_time(e4)), 4)
@@ -1054,6 +1200,26 @@ class PolymerNVFP4TriMulRunner:
 
 
 # ------------------------------------------------------------------ Part B: Probe C Pair-Bias Contact Tile Skip
+
+
+@torch.no_grad()
+def precompute_pairbias_tile_stats_torch(
+    bias_log2_hnn: torch.Tensor,
+    *,
+    bq: int = 128,
+    bk: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute per-tile ``bias_tmax [H, NQ, NK]`` and diagonal ``diag_bias [H, min(TQ, TK)]`` once per layer."""
+    h, tq, tk = (int(s) for s in bias_log2_hnn.shape)
+    nq = ceil_div(tq, bq)
+    nk = ceil_div(tk, bk)
+    dev = bias_log2_hnn.device
+    b_pad = torch.full((h, nq * bq, nk * bk), float("-inf"), device=dev, dtype=torch.float32)
+    b_pad[:, :tq, :tk] = bias_log2_hnn.to(torch.float32)
+    bias_tmax = b_pad.view(h, nq, bq, nk, bk).amax(dim=(2, 4)).contiguous()
+    n_diag = min(tq, tk)
+    diag_bias = torch.diagonal(bias_log2_hnn[:, :n_diag, :n_diag].float(), dim1=-2, dim2=-1).contiguous()
+    return bias_tmax, diag_bias
 
 
 @torch.no_grad()
@@ -1067,6 +1233,8 @@ def build_pairbias_active_tiles_torch(
     bk: int = 64,
     rows: int = 2,
     delta_cut: float | None = 16.0,
+    bias_tmax: torch.Tensor | None = None,
+    diag_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     """Build exact CTA-uniform compact CSR active K-tile lists ``(k_idx_i32, k_cnt_i32)`` via Cauchy-Schwarz + pair bias.
 
@@ -1099,13 +1267,8 @@ def build_pairbias_active_tiles_torch(
     pad_q = nq * bq - tq
     pad_k = nk * bk - tk
 
-    # Exact per-tile bias max: [H, NQ, NK] (masking out-of-bounds tokens to -inf).
-    b_pad = torch.full((h, nq * bq, nk * bk), float("-inf"), device=dev, dtype=torch.float32)
-    b_pad[:, :tq, :tk] = bias_log2_hnn.to(torch.float32)
-    bias_tmax = b_pad.view(h, nq, bq, nk, bk).amax(dim=(2, 4))  # [H, NQ, NK]
-    # Exact per-tile bias min over valid entries gives a lower bound on the diagonal tile's worst row max.
-    b_diag_pad = torch.full((h, nq * bq, nk * bk), float("inf"), device=dev, dtype=torch.float32)
-    b_diag_pad[:, :tq, :tk] = bias_log2_hnn.to(torch.float32)
+    if bias_tmax is None or diag_bias is None:
+        bias_tmax, diag_bias = precompute_pairbias_tile_stats_torch(bias_log2_hnn, bq=bq, bk=bk)
 
     q_norm = q_bh.float().norm(dim=-1)  # [B, H, TQ]
     k_norm = k_bh.float().norm(dim=-1)  # [B, H, TK]
@@ -1126,7 +1289,6 @@ def build_pairbias_active_tiles_torch(
     # For every valid query token q < min(tq, tk), s(q, q) = (q_vec . k_vec) * scale_log2 + bias[h, q, q] <= m_exact(q).
     n_diag = min(tq, tk)
     diag_dot = (q_bh[:, :, :n_diag, :].float() * k_bh[:, :, :n_diag, :].float()).sum(dim=-1) * scale_log2
-    diag_bias = torch.diagonal(bias_log2_hnn[:, :n_diag, :n_diag].float(), dim1=-2, dim2=-1)  # [H, n_diag]
     diag_score = diag_dot + diag_bias.unsqueeze(0)  # [B, H, n_diag]
     if key_mask_bn is not None:
         km_d = key_mask_bn[:, :n_diag].to(device=dev, dtype=torch.bool)
@@ -1871,6 +2033,10 @@ class ProbeCFP8TriAttnRunner:
 
         out = act if residual else torch.empty_like(act)
         act_fracs: list[float] = []
+        bias_tmax: torch.Tensor | None = None
+        diag_bias: torch.Tensor | None = None
+        if self.delta_cut is not None:
+            bias_tmax, diag_bias = precompute_pairbias_tile_stats_torch(staged_bias, bq=self.bq, bk=64)
         for r0 in range(0, n, self.band_rows):
             rb = min(self.band_rows, n - r0)
             rows_in = act[:, r0 : r0 + rb] if self.transpose else act[r0 : r0 + rb]
@@ -1917,6 +2083,7 @@ class ProbeCFP8TriAttnRunner:
                 k_idx, k_cnt, st = build_pairbias_active_tiles_torch(
                     q_norm_in, k_norm_in, staged_bias, key_mask[r0 : r0 + rb, :n],
                     bq=self.bq, bk=64, rows=self.rows, delta_cut=self.delta_cut,
+                    bias_tmax=bias_tmax, diag_bias=diag_bias,
                 )
                 act_fracs.append(float(st["active_frac"]))
                 flash_fwd_fp8_probe_c_cute(
@@ -1955,48 +2122,71 @@ def verify_triton_polymer_parity_cuda(device: torch.device) -> dict[str, Any]:
     a = torch.where((m1d[:, None] & m1d[None, :]).unsqueeze(0), a, torch.zeros_like(a))
     b = torch.where((m1d[:, None] & m1d[None, :]).unsqueeze(0), b, torch.zeros_like(b))
 
-    valid2d = m1d[:, None] & m1d[None, :]
     _, far_mask = gate84._band_and_far_masks(n, m1d, 16)
-    far_f, val_f = far_mask.to(torch.float32), valid2d.to(torch.float32)
+    m_f = m1d.to(torch.float32)
+    m_count = float(m_f.sum().item())
+    idx = torch.arange(n, device=device, dtype=torch.long)
+    band_lo = (idx - 16).clamp(min=0)
+    band_hi = (idx + 17).clamp(max=n)
+    m_pref = torch.zeros((n + 1,), device=device, dtype=torch.float32)
+    m_pref[1:] = torch.cumsum(m_f, dim=0)
+    cnt_far = (m_count - (m_pref[band_hi] - m_pref[band_lo]) * m_f) * m_f
+    cnt_val = torch.full((n,), max(m_count, 1.0), device=device, dtype=torch.float32)
 
     st_a = polymer_compute_rc_and_stats_torch(a, m1d, band_w=16)
     st_b = polymer_compute_rc_and_stats_torch(b, m1d, band_w=16, c_other=st_a["c"])
     st_a = polymer_compute_rc_and_stats_torch(a, m1d, band_w=16, c_other=st_b["c"])
 
-    r_a, c_a = _polymer_rc_triton(
-        a, m1d, m1d_u8, band_w=16, far_f=far_f, val_f=val_f,
-        row_cnt_far=far_f.sum(-1), col_cnt_far=far_f.sum(-2),
-        row_cnt_val=val_f.sum(-1).clamp(min=1.0), col_cnt_val=val_f.sum(-2).clamp(min=1.0),
+    r_a, c_a, s_a, amax_a = _polymer_rc_triton(
+        a, m1d, m1d_u8, band_w=16,
+        row_cnt_far=cnt_far, col_cnt_far=cnt_far, row_cnt_val=cnt_val, col_cnt_val=cnt_val,
+        m_count=m_count, band_lo=band_lo, band_hi=band_hi,
     )
-    r_b, c_b = _polymer_rc_triton(
-        b, m1d, m1d_u8, band_w=16, far_f=far_f, val_f=val_f,
-        row_cnt_far=far_f.sum(-1), col_cnt_far=far_f.sum(-2),
-        row_cnt_val=val_f.sum(-1).clamp(min=1.0), col_cnt_val=val_f.sum(-2).clamp(min=1.0),
+    r_b, c_b, s_b, amax_b = _polymer_rc_triton(
+        b, m1d, m1d_u8, band_w=16,
+        row_cnt_far=cnt_far, col_cnt_far=cnt_far, row_cnt_val=cnt_val, col_cnt_val=cnt_val,
+        m_count=m_count, band_lo=band_lo, band_hi=band_hi,
     )
     rc_err = max(
         float((r_a - st_a["r"]).abs().max().item()),
         float((c_a - st_a["c"]).abs().max().item()),
         float((r_b - st_b["r"]).abs().max().item()),
         float((c_b - st_b["c"]).abs().max().item()),
-    )
-
-    amax_a, s_a, u_a = _polymer_amax_vecs_triton(a, r_a, c_a, c_b, m1d, m1d_u8, band_w=16)
-    amax_b, s_b, v_b = _polymer_amax_vecs_triton(b, r_b, c_b, c_a, m1d, m1d_u8, band_w=16)
-    vec_err = max(
-        float((amax_a - st_a["far_amax"]).abs().max().item()),
         float((s_a - st_a["s"]).abs().max().item()),
-        float((u_a - st_a["u"]).abs().max().item()),
+        float((s_b - st_b["s"]).abs().max().item()),
+    )
+    ub_ok = bool(
+        (amax_a >= st_a["far_amax"] - 1e-4).all().item()
+        and (amax_b >= st_b["far_amax"] - 1e-4).all().item()
     )
 
     k_pad = round_up(n, 32)
     n_pad, kb_pad = nvfp4_scale_shape(n, k_pad)
     g_a = (amax_a / (E2M1_MAX * E4M3_MAX)).contiguous()
+    g_b = (amax_b / (E2M1_MAX * E4M3_MAX)).contiguous()
+    gamma = (c_a * c_b).sum(dim=-1).contiguous()
     aq_ref, as_ref = polymer_pack_swizzle_46_torch(a, r_a, c_a, g_a, m1d, band_w=16)
     aq_tri = torch.empty((cc, n_pad, k_pad // 2), device=device, dtype=torch.uint8)
     as_tri = torch.empty((cc, n_pad, kb_pad), device=device, dtype=torch.uint8)
-    _polymer_pack_swizzle_46_kernel[(cc, n_pad, ceil_div(kb_pad, 4))](
-        a, r_a, c_a, g_a, m1d_u8, aq_tri, as_tri.view(torch.float8_e4m3fn), n, n_pad, k_pad, kb_pad, BAND_W=16, BLOCK_KB=4, num_warps=2
+    bq_tri = torch.empty((cc, n_pad, k_pad // 2), device=device, dtype=torch.uint8)
+    bs_tri = torch.empty((cc, n_pad, kb_pad), device=device, dtype=torch.uint8)
+    u_raw_a = torch.empty((cc, n), device=device, dtype=torch.float32)
+    u_raw_b = torch.empty((cc, n), device=device, dtype=torch.float32)
+    _polymer_pack_swizzle_46_u_kernel[(n_pad, cc)](
+        a, r_a, c_a, c_b, g_a, m1d_u8, aq_tri, as_tri.view(torch.float8_e4m3fn), u_raw_a,
+        n, n_pad, k_pad, kb_pad, BAND_W=16, BLOCK_KB=32, num_warps=4,
     )
+    _polymer_pack_swizzle_46_u_kernel[(n_pad, cc)](
+        b, r_b, c_b, c_a, g_b, m1d_u8, bq_tri, bs_tri.view(torch.float8_e4m3fn), u_raw_b,
+        n, n_pad, k_pad, kb_pad, BAND_W=16, BLOCK_KB=32, num_warps=4,
+    )
+    u_a = torch.where(m1d, u_raw_a - gamma.unsqueeze(-1), 0.0).contiguous()
+    v_b = torch.where(m1d, u_raw_b - gamma.unsqueeze(-1), 0.0).contiguous()
+    vec_err = max(
+        float((u_a - st_a["u"]).abs().max().item()),
+        float((v_b - st_b["u"]).abs().max().item()),
+    )
+
     dq_ref = dequantize_nvfp4_packed_torch(aq_ref, as_ref, g_a, n_pad, k_pad)[:, :n, :n]
     dq_tri = dequantize_nvfp4_packed_torch(aq_tri, as_tri, g_a, n_pad, k_pad)[:, :n, :n]
     pack_rel = float((dq_ref - dq_tri).norm().item() / max(float(dq_ref.norm().item()), 1e-6))
@@ -2007,19 +2197,20 @@ def verify_triton_polymer_parity_cuda(device: torch.device) -> dict[str, Any]:
     ofar_exact = torch.zeros((cc, n_pad, n_pad), device=device, dtype=torch.bfloat16)
     ofar_exact[:, :n, :n] = torch.bmm(ea, eb.transpose(-1, -2)).to(torch.bfloat16)
     ones_c = torch.ones((cc,), device=device, dtype=torch.float32)
-    gamma = (c_a * c_b).sum(dim=-1).contiguous()
     o_tri = torch.empty((cc, n, n), device=device, dtype=torch.bfloat16)
-    _polymer_band_w16_epilogue_kernel[(cc, ceil_div(n, 64), ceil_div(n, 64))](
+    _polymer_band_w16_epilogue_kernel[(ceil_div(n, 64) * ceil_div(n, 64), cc)](
         ofar_exact, a, b, r_a, c_a, r_b, c_b, s_a, s_b, u_a, v_b, ones_c, gamma,
-        m1d_u8, o_tri, n, n_pad, float(m1d.float().sum().item()), BAND_W=16, BM=64, BN=64, num_warps=4,
+        m1d_u8, o_tri, n, n_pad, m_count, BAND_W=16, BM=64, BN=64, GROUP_M=8, num_warps=4,
     )
     o_exact = torch.bmm(a.float(), b.float().transpose(-1, -2))
     epi_rel = float((o_tri.float() - o_exact).norm().item() / max(float(o_exact.norm().item()), 1e-6))
 
-    ok = rc_err < 1e-3 and vec_err < 1e-2 and pack_rel < 1e-2 and epi_rel < 1e-2
+    ok = ub_ok and rc_err < 1e-3 and vec_err < 1e-2 and pack_rel < 1e-2 and epi_rel < 1e-2
     if not ok:
-        raise RuntimeError(f"Gate 86 CUDA Triton parity failed: rc={rc_err} vec={vec_err} pack={pack_rel} epi={epi_rel}")
-    return {"ok": True, "rc_err": rc_err, "vec_err": vec_err, "pack_rel": pack_rel, "epi_identity_rel": epi_rel}
+        raise RuntimeError(
+            f"Gate 86 CUDA Triton parity failed: ub_ok={ub_ok} rc={rc_err} vec={vec_err} pack={pack_rel} epi={epi_rel}"
+        )
+    return {"ok": True, "ub_ok": ub_ok, "rc_err": rc_err, "vec_err": vec_err, "pack_rel": pack_rel, "epi_identity_rel": epi_rel}
 
 
 def run_stage_check(device_str: str = "cpu") -> dict[str, Any]:
@@ -2163,15 +2354,19 @@ def run_trimul_bench(
         def _run_poly(_r=poly_runner) -> torch.Tensor:
             return _r.run(act, pair_mask, residual=False)
 
-        # Accuracy & 5x determinism checks before timing.
+        # Accuracy & 5x determinism checks sequentially (avoid holding multiple 4k outputs concurrently).
         out_bf16 = _run_bf16()
-        out_raw = _run_raw()
-        out_poly = _run_poly()
         acc_bf16 = accuracy_metrics_f64(out_bf16, ref_fp32, pair_mask)
+        del out_bf16
+        out_raw = _run_raw()
         acc_raw = accuracy_metrics_f64(out_raw, ref_fp32, pair_mask)
+        del out_raw
+        out_poly = _run_poly()
         acc_poly = accuracy_metrics_f64(out_poly, ref_fp32, pair_mask)
+        del out_poly, ref_fp32
+        gc.collect()
+        torch.cuda.empty_cache()
         det_poly = _check_det_5x(_run_poly, device)
-        del out_bf16, out_raw, out_poly, ref_fp32
 
         # Sub-stage timing breakdown (untimed warm-up + 1 measured breakdown pass).
         stage_ms: dict[str, float] = {}
@@ -2280,11 +2475,14 @@ def run_triattn_bench(
 
         out_bf16 = _run_bf16()
         out_dense = _run_fp8_dense()
-        out_skip = _run_fp8_skip()
         acc_dense = accuracy_metrics_f64(out_dense, out_bf16, pair_mask)
+        del out_dense
+        out_skip = _run_fp8_skip()
         acc_skip = accuracy_metrics_f64(out_skip, out_bf16, pair_mask)
+        del out_bf16, out_skip
+        gc.collect()
+        torch.cuda.empty_cache()
         det_skip = _check_det_5x(_run_fp8_skip, device)
-        del out_bf16, out_dense, out_skip
 
         t_bf16, tel_bf16, mem_bf16 = time_steady_stretch_cuda(_run_bf16, warmup=warmup, repeats=repeats, device=device)
         t_dense, tel_dense, mem_dense = time_steady_stretch_cuda(_run_fp8_dense, warmup=warmup, repeats=repeats, device=device)
@@ -2367,6 +2565,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             case=args.case, prepared_dir=args.prepared_dir, weights=args.weights,
             device=device, orientations=orients, warmup=int(args.warmup), repeats=int(args.repeats),
         )
+        if args.out is not None:
+            args.out.mkdir(parents=True, exist_ok=True)
+            (args.out / f"gate86_l4_{args.case}.json").write_text(
+                json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+        gc.collect()
+        torch.cuda.empty_cache()
     if "triattn" in ops:
         orients = [x.strip() for x in args.triattn_orientations.split(",") if x.strip()]
         doc["results"]["triattn"] = run_triattn_bench(
