@@ -86,3 +86,32 @@ def test_gate86_all_external_module_attributes_exist() -> None:
             if node.attr not in mods[node.value.id]:
                 missing.append((node.lineno, node.value.id, node.attr))
     assert missing == [], f"missing referenced attributes: {missing}"
+
+
+def test_gate86_probe_c_c_abi_format_matches_call_and_launch() -> None:
+    """Verify _PROBE_C_ABI_FMT matches _FlashFwdFp8TileSkipKernel.__call__ types and launch_compiled arg count."""
+    tree = ast.parse(Path(gate86.__file__).read_text(encoding="utf-8"))
+    call_types: list[str] = []
+    launch_arg_count: int | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "_FlashFwdFp8TileSkipKernel":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "__call__":
+                    for arg in item.args.args[1:]:
+                        ann = ast.unparse(arg.annotation) if arg.annotation is not None else "stream"
+                        if ann == "cutlass.Int64":
+                            call_types.append("q")
+                        elif ann == "cutlass.Int32":
+                            call_types.append("i")
+                        elif ann == "cutlass.Float32":
+                            call_types.append("f")
+                        else:
+                            call_types.append("Q")
+        elif isinstance(node, ast.FunctionDef) and node.name == "flash_fwd_fp8_probe_c_cute":
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "launch_compiled":
+                    # First 4 positional args are (cache, key, builder, abi_fmt); rest are ABI args.
+                    launch_arg_count = len(sub.args) - 4
+    expected_fmt = "".join(call_types)
+    assert expected_fmt == gate86._PROBE_C_ABI_FMT
+    assert launch_arg_count == len(gate86._PROBE_C_ABI_FMT)

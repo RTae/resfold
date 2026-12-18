@@ -1212,6 +1212,8 @@ def attention_with_active_tiles_ref_torch(
 
 # ------------------------------------------------------------------ Part B: CuTe DSL SM120 Compact-Skip FP8 Kernel
 
+_PROBE_C_ABI_FMT = "q" * 9 + "i" * 8 + "f" * 2 + "q" * 25 + "qqi" + "iiQ"  # 50 args matching __call__
+
 if is_cute_dsl_available():
     import cutlass
     import cutlass.cute as cute
@@ -1230,8 +1232,6 @@ if is_cute_dsl_available():
         st_elem_f32,
         st_global_b32,
     )
-
-    _PROBE_C_ABI_FMT = gate78._FLASH_FP8_ABI_FMT + "QQI"  # + k_idx_ptr, k_cnt_ptr, nk_stride
 
     class _FlashFwdFp8TileSkipKernel(gate78._FlashFwdFp8Kernel):
         """Double-buffered SM120 CuTe FP8 FlashAttention iterating only active K-tiles from compact CSR list."""
@@ -2124,14 +2124,14 @@ def run_trimul_bench(
     _log(f"[trimul] loaded {case}: N={n}, C={c}; running mandatory cuBLASLt & Triton parity gates...")
 
     verify_triton_polymer_parity_cuda(device)
-    ext = load_gate72_cublaslt_extension()
+    ext, ext_info = load_gate72_cublaslt_extension()
     workspace = torch.empty((64 * 1024 * 1024,), device=device, dtype=torch.uint8)
     nv_chk = verify_nvfp4_nonuniform_scales(ext, device, workspace)
-    if not nv_chk.get("passed", False):
-        raise RuntimeError(f"cuBLASLt NVFP4 non-uniform scale verification failed: {nv_chk}")
+    if nv_chk.get("cublaslt", {}).get("status") != "verified":
+        raise RuntimeError(f"cuBLASLt NVFP4 non-uniform scale verification failed: {nv_chk} (ext_info={ext_info})")
     batch_chk = verify_cublaslt_batched_per_channel_scales(ext, device, workspace)
-    dispatch_mode = "nvfp4_cublaslt_batched" if batch_chk.get("passed", False) else "nvfp4_cublaslt_4stream"
-    _log(f"[trimul] selected cuBLASLt NVFP4 dispatch_mode={dispatch_mode} (batched_check={batch_chk.get('passed')})")
+    dispatch_mode = "nvfp4_cublaslt_batched" if batch_chk.get("status") == "verified" else "nvfp4_cublaslt_4stream"
+    _log(f"[trimul] selected cuBLASLt NVFP4 dispatch_mode={dispatch_mode} (batched_status={batch_chk.get('status')})")
 
     results: dict[str, Any] = {
         "case": case, "tokens": n, "channels": c, "dispatch_mode": dispatch_mode, "orientations": {}
@@ -2181,6 +2181,9 @@ def run_trimul_bench(
         t_raw, tel_raw, mem_raw = time_steady_stretch_cuda(_run_raw, warmup=warmup, repeats=repeats, device=device)
         t_poly, tel_poly, mem_poly = time_steady_stretch_cuda(_run_poly, warmup=warmup, repeats=repeats, device=device)
         poly_runner.close()
+        del poly_runner, raw_runner
+        gc.collect()
+        torch.cuda.empty_cache()
 
         sp_poly_vs_bf16 = _ratio(t_bf16["median_ms"], t_poly["median_ms"])
         sp_raw_vs_bf16 = _ratio(t_bf16["median_ms"], t_raw["median_ms"])
@@ -2286,12 +2289,16 @@ def run_triattn_bench(
         t_bf16, tel_bf16, mem_bf16 = time_steady_stretch_cuda(_run_bf16, warmup=warmup, repeats=repeats, device=device)
         t_dense, tel_dense, mem_dense = time_steady_stretch_cuda(_run_fp8_dense, warmup=warmup, repeats=repeats, device=device)
         t_skip, tel_skip, mem_skip = time_steady_stretch_cuda(_run_fp8_skip, warmup=warmup, repeats=repeats, device=device)
+        last_active_frac = round(runner_skip.last_active_frac, 5)
+        del runner_dense, runner_skip
+        gc.collect()
+        torch.cuda.empty_cache()
 
         sp_dense = _ratio(t_bf16["median_ms"], t_dense["median_ms"])
         sp_skip = _ratio(t_bf16["median_ms"], t_skip["median_ms"])
         _log(
             f"[triattn/{orient}] bf16={t_bf16['median_ms']:.2f}ms fp8_g81b={t_dense['median_ms']:.2f}ms ({sp_dense}x) "
-            f"probe_c_skip={t_skip['median_ms']:.2f}ms ({sp_skip}x, active={runner_skip.last_active_frac:.3f}, "
+            f"probe_c_skip={t_skip['median_ms']:.2f}ms ({sp_skip}x, active={last_active_frac:.3f}, "
             f"rmse_vs_bf16={acc_skip['rel_rmse']}, det5x={det_skip}) audit={sparsity_audit}"
         )
         results["orientations"][orient] = {
@@ -2304,7 +2311,7 @@ def run_triattn_bench(
             "fp8_cute_probe_c_skip": {
                 "timing": t_skip, "memory": mem_skip, "accuracy_vs_bf16": acc_skip,
                 "telemetry": tel_skip, "determinism_5x": det_skip,
-                "active_tile_frac": round(runner_skip.last_active_frac, 5),
+                "active_tile_frac": last_active_frac,
                 "speedup_vs_bf16": sp_skip,
             },
         }
