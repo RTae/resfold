@@ -76,6 +76,7 @@ SUPPORTED_MODELS: tuple[str, ...] = ("af3", "boltz2")
 VALID_STAGES: tuple[str, ...] = ("check", "fold", "score")
 MAIN_TRUNK_MIN_BLOCKS: int = gate79.MAIN_TRUNK_MIN_BLOCKS
 INT4_QMAX: float = 7.0
+INT8_QMAX: float = 127.0
 SCALE_FLOOR_LO: float = 1e-7
 FP16_MAX: float = 65504.0
 
@@ -84,14 +85,19 @@ FP16_MAX: float = 65504.0
 class Gate85Arm:
     name: str
     band_w: int
-    epilogue_residual: bool
+    epilogue_bits: int = 0
     is_ctrl: bool = False
+
+    @property
+    def epilogue_residual(self) -> bool:
+        return self.epilogue_bits > 0
 
 
 GATE85_ARMS: tuple[Gate85Arm, ...] = (
-    Gate85Arm("ctrl_bf16", band_w=16, epilogue_residual=False, is_ctrl=True),
-    Gate85Arm("polymer_4b_gpu_only_w16", band_w=16, epilogue_residual=False),
-    Gate85Arm("polymer_4b_epilogue_w16", band_w=16, epilogue_residual=True),
+    Gate85Arm("ctrl_bf16", band_w=16, epilogue_bits=0, is_ctrl=True),
+    Gate85Arm("polymer_4b_gpu_only_w16", band_w=16, epilogue_bits=0),
+    Gate85Arm("polymer_4b_epilogue_w16", band_w=16, epilogue_bits=4),
+    Gate85Arm("polymer_4b_epilogue_i8_w16", band_w=16, epilogue_bits=8),
 )
 GATE85_ARM_MAP: dict[str, Gate85Arm] = {a.name: a for a in GATE85_ARMS}
 
@@ -161,8 +167,18 @@ def _compute_rc_and_far_amax(
     return r.contiguous(), c.contiguous(), far_amax.contiguous()
 
 
-def _quantize_int4_1x16_torch(rem: torch.Tensor) -> torch.Tensor:
-    """Exact 1x16 INT4 ([-7, 7] + FP16 scale) quantization of far-field residual ``rem[..., N]``."""
+def _epilogue_qmax(epilogue_bits: int) -> float:
+    if epilogue_bits == 0:
+        return 0.0
+    if epilogue_bits == 4:
+        return INT4_QMAX
+    if epilogue_bits == 8:
+        return INT8_QMAX
+    raise ValueError(f"unsupported epilogue_bits={epilogue_bits}; expected 0, 4, or 8")
+
+
+def _quantize_int_1x16_torch(rem: torch.Tensor, *, qmax: float) -> torch.Tensor:
+    """Exact 1x16 symmetric INT4/INT8 ([-qmax, qmax] + FP16 scale) on far-field residual ``rem[..., N]``."""
     orig_k = int(rem.shape[-1])
     pad_k = (16 - (orig_k % 16)) % 16
     rf = rem.to(torch.float32)
@@ -171,11 +187,11 @@ def _quantize_int4_1x16_torch(rem: torch.Tensor) -> torch.Tensor:
     nb = rf.shape[-1] // 16
     rb = rf.reshape(*rf.shape[:-1], nb, 16)
     amax = rb.abs().amax(dim=-1)
-    s_f16 = (amax / INT4_QMAX).clamp(min=SCALE_FLOOR_LO, max=FP16_MAX).to(torch.float16).to(torch.float32)
+    s_f16 = (amax / qmax).clamp(min=SCALE_FLOOR_LO, max=FP16_MAX).to(torch.float16).to(torch.float32)
     safe_s = torch.where(s_f16 > 0.0, s_f16, torch.ones_like(s_f16))
     q = torch.where(
         (amax > 0.0).unsqueeze(-1),
-        torch.round(rb / safe_s.unsqueeze(-1)).clamp(-INT4_QMAX, INT4_QMAX),
+        torch.round(rb / safe_s.unsqueeze(-1)).clamp(-qmax, qmax),
         torch.zeros_like(rb),
     )
     dq = (q * s_f16.unsqueeze(-1)).reshape(*rf.shape[:-1], nb * 16)
@@ -190,10 +206,11 @@ def _polymer_46_pack_torch(
     m1d: torch.Tensor,
     *,
     band_w: int,
-    epilogue_residual: bool,
+    epilogue_bits: int,
     strip_rc: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Exact PyTorch reference for polymer ``L + B(W) + 4/6 NVFP4`` (+ optional 1x16 INT4 epilogue)."""
+    """Exact PyTorch reference for polymer ``L + B(W) + 4/6 NVFP4`` (+ optional 1x16 INT4/INT8 epilogue)."""
+    qmax = _epilogue_qmax(epilogue_bits)
     n = int(x_cnn.shape[-1])
     xf = x_cnn.to(torch.float32)
     valid2d = m1d[:, None] & m1d[None, :]
@@ -213,29 +230,29 @@ def _polymer_46_pack_torch(
         fwd_f = torch.where(band_mask, xf, torch.where(far_mask, rc + far_q, torch.zeros_like(xf)))
     fwd_bf16 = torch.where(valid2d, fwd_f, torch.zeros_like(fwd_f)).to(torch.bfloat16)
 
-    if not epilogue_residual:
+    if epilogue_bits == 0:
         return fwd_bf16, None
 
     far_rem = torch.where(far_mask, far_r - far_q, torch.zeros_like(far_r))
-    far_lo = torch.where(far_mask, _quantize_int4_1x16_torch(far_rem), torch.zeros_like(far_rem))
+    far_lo = torch.where(far_mask, _quantize_int_1x16_torch(far_rem, qmax=qmax), torch.zeros_like(far_rem))
     if strip_rc:
         comp_f = torch.where(band_mask, band_d.to(torch.bfloat16).to(torch.float32), far_q + far_lo)
     else:
         comp_f = torch.where(band_mask, xf, torch.where(far_mask, rc + far_q + far_lo, torch.zeros_like(xf)))
-    comp_bf16 = torch.where(valid2d, comp_f, torch.zeros_like(comp_f)).to(torch.bfloat16)
-    return fwd_bf16, comp_bf16
+    comp_fp32 = torch.where(valid2d, comp_f, torch.zeros_like(comp_f)).to(torch.float32)
+    return fwd_bf16, comp_fp32
 
 
 if _HAS_TRITON:
 
     @triton.jit
-    def _t_round_even_i4(x):
+    def _t_round_even_sym(x, QMAX: tl.constexpr):
         ax = tl.abs(x)
         f = tl.floor(ax)
         frac = ax - f
         is_odd = (f.to(tl.int32) & 1) != 0
         r = tl.where((frac > 0.5) | ((frac == 0.5) & is_odd), f + 1.0, f)
-        r = tl.minimum(r, 7.0)
+        r = tl.minimum(r, QMAX)
         return tl.where(x < 0.0, -r, r)
 
     @triton.jit
@@ -263,6 +280,7 @@ if _HAS_TRITON:
         N,
         BAND_W: tl.constexpr,
         COMPUTE_COMP: tl.constexpr,
+        EPILOGUE_QMAX: tl.constexpr,
         STRIP_RC: tl.constexpr,
     ):
         """Fused 0-SMEM 1-pass kernel: 4 groups of 16 elements (64 cols) per program."""
@@ -333,19 +351,21 @@ if _HAS_TRITON:
             rb = tl.reshape(rem, (4, 16))
             r_amax = tl.max(tl.abs(rb), axis=1)
             s_lo = (
-                tl.minimum(tl.maximum(tl.div_rn(r_amax, tl.full((4,), 7.0, tl.float32)), 1e-7), 65504.0)
+                tl.minimum(tl.maximum(tl.div_rn(r_amax, tl.full((4,), EPILOGUE_QMAX, tl.float32)), 1e-7), 65504.0)
                 .to(tl.float16)
                 .to(tl.float32)
             )
             safe_slo = tl.where(s_lo > 0.0, s_lo, 1.0)
-            q_lo = tl.where((r_amax > 0.0)[:, None], _t_round_even_i4(tl.div_rn(rb, safe_slo[:, None])), 0.0)
+            q_lo = tl.where(
+                (r_amax > 0.0)[:, None], _t_round_even_sym(tl.div_rn(rb, safe_slo[:, None]), EPILOGUE_QMAX), 0.0
+            )
             far_lo = tl.where(is_far, tl.reshape(q_lo * s_lo[:, None], (64,)), 0.0)
             if STRIP_RC:
                 band_bf2 = tl.where(is_band, e_val, 0.0).to(tl.bfloat16).to(tl.float32)
                 comp_out = tl.where(is_band, band_bf2, far_q + far_lo)
             else:
                 comp_out = tl.where(is_band, x_val, tl.where(is_far, rc_val + far_q + far_lo, 0.0))
-            tl.store(OUT_COMP_ptr + row_base + k_offs_64, comp_out.to(tl.bfloat16), mask=k_in)
+            tl.store(OUT_COMP_ptr + row_base + k_offs_64, comp_out.to(tl.float32), mask=k_in)
 
 
 def polymer_46_pack(
@@ -356,26 +376,28 @@ def polymer_46_pack(
     m1d: torch.Tensor,
     *,
     band_w: int,
-    epilogue_residual: bool,
+    epilogue_bits: int = 0,
     strip_rc: bool,
     use_triton: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Dispatch polymer ``L + B(W) + 4/6 NVFP4`` pack to Triton (CUDA) or exact PyTorch reference."""
+    qmax = _epilogue_qmax(epilogue_bits)
+    compute_comp = epilogue_bits > 0
     if not use_triton:
         return _polymer_46_pack_torch(
-            x_cnn, r, c, far_amax, m1d, band_w=band_w, epilogue_residual=epilogue_residual, strip_rc=strip_rc
+            x_cnn, r, c, far_amax, m1d, band_w=band_w, epilogue_bits=epilogue_bits, strip_rc=strip_rc
         )
     if not (_HAS_TRITON and x_cnn.is_cuda):
         raise RuntimeError(f"Triton polymer_46_pack requested without CUDA+Triton (device={x_cnn.device})")
     cc, n, _ = x_cnn.shape
-    x_bf = x_cnn.to(torch.bfloat16).contiguous()
+    x_in = x_cnn.to(torch.float32).contiguous()
     alpha = (far_amax.to(torch.float32) / (gate84.E2M1_MAX * gate84.UE4M3_MAX)).contiguous()
     m1d_u8 = m1d.to(torch.uint8).contiguous()
-    out_fwd = torch.empty_like(x_bf)
-    out_comp = torch.empty_like(x_bf) if epilogue_residual else out_fwd
+    out_fwd = torch.empty((cc, n, n), device=x_cnn.device, dtype=torch.bfloat16)
+    out_comp = torch.empty((cc, n, n), device=x_cnn.device, dtype=torch.float32) if compute_comp else out_fwd
     grid = (cc * n, (n + 63) // 64)
     _polymer_46_pack_triton_kernel[grid](
-        x_bf,
+        x_in,
         r.contiguous(),
         c.contiguous(),
         alpha,
@@ -384,11 +406,12 @@ def polymer_46_pack(
         out_comp,
         N=n,
         BAND_W=int(band_w),
-        COMPUTE_COMP=bool(epilogue_residual),
+        COMPUTE_COMP=bool(compute_comp),
+        EPILOGUE_QMAX=float(qmax if compute_comp else INT4_QMAX),
         STRIP_RC=bool(strip_rc),
         num_warps=2,
     )
-    return out_fwd, (out_comp if epilogue_residual else None)
+    return out_fwd, (out_comp if compute_comp else None)
 
 
 # ------------------------------------------------------------------ Persistent Polymer 4-Bit State Manager
@@ -407,14 +430,16 @@ class _PolymerPairStateManager:
         pair_mask: torch.Tensor | None,
         *,
         band_w: int,
-        epilogue_residual: bool,
+        epilogue_bits: int,
         use_triton: bool,
         c_chunk: int = 16,
     ) -> None:
+        _epilogue_qmax(epilogue_bits)
         self.n, _, self.c = (int(s) for s in pair_nnc.shape)
         self.device = pair_nnc.device
         self.band_w = int(band_w)
-        self.epilogue_residual = bool(epilogue_residual)
+        self.epilogue_bits = int(epilogue_bits)
+        self.epilogue_residual = self.epilogue_bits > 0
         self.use_triton = bool(use_triton and pair_nnc.is_cuda)
         self.c_chunk = int(c_chunk)
         self.m1d = self._extract_m1d(pair_mask)
@@ -422,7 +447,7 @@ class _PolymerPairStateManager:
         _, self.far_mask = gate84._band_and_far_masks(self.n, self.m1d, self.band_w)
         self.z_fwd_nnc = torch.empty((self.n, self.n, self.c), device=self.device, dtype=torch.bfloat16)
         self.z_comp_nnc: torch.Tensor | None = (
-            torch.empty((self.n, self.n, self.c), device=self.device, dtype=torch.bfloat16)
+            torch.empty((self.n, self.n, self.c), device=self.device, dtype=torch.float32)
             if self.epilogue_residual
             else None
         )
@@ -451,7 +476,7 @@ class _PolymerPairStateManager:
                 far_amax,
                 self.m1d,
                 band_w=self.band_w,
-                epilogue_residual=self.epilogue_residual,
+                epilogue_bits=self.epilogue_bits,
                 strip_rc=False,
                 use_triton=self.use_triton,
             )
@@ -486,7 +511,7 @@ class _PolymerPairStateManager:
                 far_amax,
                 self.m1d,
                 band_w=self.band_w,
-                epilogue_residual=self.epilogue_residual,
+                epilogue_bits=self.epilogue_bits,
                 strip_rc=False,
                 use_triton=self.use_triton,
             )
@@ -539,10 +564,10 @@ def polymer_nvfp4_trimul_delta(
 
         # Strip (r, c) -> E_eff = D_bf16(|i-k|<=W) + Q_46_nvfp4(far) directly in BF16.
         ea_eff, _ = polymer_46_pack(
-            ac, r_a, c_a, amax_a, m1d, band_w=band_w, epilogue_residual=False, strip_rc=True, use_triton=use_triton
+            ac, r_a, c_a, amax_a, m1d, band_w=band_w, epilogue_bits=0, strip_rc=True, use_triton=use_triton
         )
         eb_eff, _ = polymer_46_pack(
-            bc, r_b, c_b, amax_b, m1d, band_w=band_w, epilogue_residual=False, strip_rc=True, use_triton=use_triton
+            bc, r_b, c_b, amax_b, m1d, band_w=band_w, epilogue_bits=0, strip_rc=True, use_triton=use_triton
         )
 
         # Single fast Tensor Core BMM for far-field NVFP4 + banded BF16 cross-terms.
@@ -641,7 +666,7 @@ def patch_gate85_trunk(
             pair_buf,
             pair_mask,
             band_w=arm_obj.band_w,
-            epilogue_residual=arm_obj.epilogue_residual,
+            epilogue_bits=arm_obj.epilogue_bits,
             use_triton=use_triton,
             c_chunk=c_chunk,
         )
@@ -740,15 +765,20 @@ def diagnose_gate85_polymer_l3(agg: Mapping[str, Any]) -> dict[str, Any]:
         return bool(entry.get("passes_all_cells", False))
 
     gpu_only = _status("polymer_4b_gpu_only_w16")
-    epilogue = _status("polymer_4b_epilogue_w16")
-    arm_pass = {"polymer_4b_gpu_only_w16": gpu_only, "polymer_4b_epilogue_w16": epilogue}
+    epilogue_i4 = _status("polymer_4b_epilogue_w16")
+    epilogue_i8 = _status("polymer_4b_epilogue_i8_w16")
+    arm_pass = {
+        "polymer_4b_gpu_only_w16": gpu_only,
+        "polymer_4b_epilogue_w16": epilogue_i4,
+        "polymer_4b_epilogue_i8_w16": epilogue_i8,
+    }
 
     if gpu_only is True:
         diagnosis = "GO_PURE_GPU_4B_NO_OFFLOAD"
         go = True
         winner = "polymer_4b_gpu_only_w16"
         reason = "Pure GPU 4-bit L+B(W=16)+4/6 passes all cells with zero host residual offload"
-    elif epilogue is True:
+    elif epilogue_i4 is True:
         diagnosis = "GO_POLYMER_4B_EPILOGUE_OFFLOAD"
         go = True
         winner = "polymer_4b_epilogue_w16"
@@ -756,7 +786,12 @@ def diagnose_gate85_polymer_l3(agg: Mapping[str, Any]) -> dict[str, Any]:
             "Zero-H2D 4-bit GPU forward read + async 4-bit epilogue residual passes all cells"
             + (" while pure GPU-only 4-bit drifts over 2,640 sublayers" if gpu_only is False else "")
         )
-    elif gpu_only is False or epilogue is False:
+    elif epilogue_i8 is True:
+        diagnosis = "GO_POLYMER_4B_EPILOGUE_I8_OFFLOAD"
+        go = True
+        winner = "polymer_4b_epilogue_i8_w16"
+        reason = "Zero-H2D 4-bit GPU forward read + async 8-bit CPU epilogue residual (12b accum) passes all cells"
+    elif gpu_only is False or epilogue_i4 is False or epilogue_i8 is False:
         diagnosis = "KILL_POLYMER_4B_L3"
         go = False
         winner = None
@@ -788,20 +823,23 @@ def _verify_triton_parity_on_cuda(device: torch.device) -> None:
         m1d = torch.zeros((n,), device=device, dtype=torch.bool)
         m1d[:n_valid] = True
         r, c, far_amax = _compute_rc_and_far_amax(x, m1d, band_w=8)
-        for epi, strip in ((False, False), (True, False), (False, True)):
+        # Pass float32 x directly into _verify_triton_parity_on_cuda as well as bf16.
+        for epi_bits, strip in ((0, False), (4, False), (8, False), (0, True)):
             f_ref, c_ref = polymer_46_pack(
-                x, r, c, far_amax, m1d, band_w=8, epilogue_residual=epi, strip_rc=strip, use_triton=False
+                x, r, c, far_amax, m1d, band_w=8, epilogue_bits=epi_bits, strip_rc=strip, use_triton=False
             )
             f_tri, c_tri = polymer_46_pack(
-                x, r, c, far_amax, m1d, band_w=8, epilogue_residual=epi, strip_rc=strip, use_triton=True
+                x, r, c, far_amax, m1d, band_w=8, epilogue_bits=epi_bits, strip_rc=strip, use_triton=True
             )
             err_f = float((f_ref.float() - f_tri.float()).abs().max().item())
             if err_f > 0.05:
-                raise RuntimeError(f"Triton polymer_46_pack fwd mismatch on n={n} epi={epi} strip={strip}: max={err_f}")
-            if epi and c_ref is not None and c_tri is not None:
+                raise RuntimeError(
+                    f"Triton polymer_46_pack fwd mismatch on n={n} epi={epi_bits} strip={strip}: max={err_f}"
+                )
+            if epi_bits > 0 and c_ref is not None and c_tri is not None:
                 err_c = float((c_ref.float() - c_tri.float()).abs().max().item())
-                if err_c > 0.05:
-                    raise RuntimeError(f"Triton polymer_46_pack comp mismatch on n={n}: max={err_c}")
+                if err_c > 0.02:
+                    raise RuntimeError(f"Triton polymer_46_pack comp mismatch on n={n} epi={epi_bits}: max={err_c}")
 
 
 def run_worker_fold(args: argparse.Namespace) -> int:
@@ -818,7 +856,7 @@ def run_worker_fold(args: argparse.Namespace) -> int:
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("--device cuda requested without available CUDA GPU")
 
-    sig = {
+    sig: dict[str, Any] = {
         "gate": "gate85_polymer_4bit_l3",
         "model": model_name,
         "arm": arm_obj.name,
@@ -832,6 +870,9 @@ def run_worker_fold(args: argparse.Namespace) -> int:
         "samples": int(args.samples),
         "backend": args.backend,
     }
+    if arm_obj.epilogue_bits > 0:
+        sig["epilogue_bits"] = int(arm_obj.epilogue_bits)
+        sig["comp_dtype"] = "fp32"
     if args.resume and status_path.is_file() and record_path.is_file():
         st = json.loads(status_path.read_text(encoding="utf-8"))
         if st.get("status") == "fit" and st.get("config_signature") == sig:
@@ -848,6 +889,7 @@ def run_worker_fold(args: argparse.Namespace) -> int:
         "gate85_arm": arm_obj.name,
         "gate85_band_w": arm_obj.band_w,
         "gate85_epilogue_residual": arm_obj.epilogue_residual,
+        "gate85_epilogue_bits": arm_obj.epilogue_bits,
         "emulated_precision_only": True,
         "backend": args.backend,
         "case": args.worker_case,
@@ -1161,25 +1203,32 @@ def run_stage_check(device_str: str = "cpu") -> dict[str, Any]:
     z0 = (z0 * pm.unsqueeze(-1)).to(torch.bfloat16)
 
     use_tri = bool(device.type == "cuda" and _HAS_TRITON)
-    mgr_gpu = _PolymerPairStateManager(z0, pm, band_w=4, epilogue_residual=False, use_triton=use_tri, c_chunk=32)
-    mgr_epi = _PolymerPairStateManager(z0, pm, band_w=4, epilogue_residual=True, use_triton=use_tri, c_chunk=32)
+    mgr_gpu = _PolymerPairStateManager(z0, pm, band_w=4, epilogue_bits=0, use_triton=use_tri, c_chunk=32)
+    mgr_i4 = _PolymerPairStateManager(z0, pm, band_w=4, epilogue_bits=4, use_triton=use_tri, c_chunk=32)
+    mgr_i8 = _PolymerPairStateManager(z0, pm, band_w=4, epilogue_bits=8, use_triton=use_tri, c_chunk=32)
     z_ref = z0.to(torch.float32).clone()
     for _ in range(12):
-        # Small 1% directional delta triggers swamping in 4-bit GPU-only while epilogue tracks it.
+        # Small directional delta triggers swamping in 4-bit GPU-only while INT4/INT8 epilogues track it.
         d = (torch.full((n, n, c), 0.015, device=device) * pm.unsqueeze(-1)).to(torch.bfloat16)
         z_ref = z_ref + d.to(torch.float32)
         mgr_gpu.integrate_delta(d)
-        mgr_epi.integrate_delta(d)
+        mgr_i4.integrate_delta(d)
+        mgr_i8.integrate_delta(d)
 
-    out_gpu = torch.empty_like(z0)
-    out_epi = torch.empty_like(z0)
+    out_gpu = torch.empty((n, n, c), device=device, dtype=torch.float32)
+    out_i4 = torch.empty((n, n, c), device=device, dtype=torch.float32)
+    out_i8 = torch.empty((n, n, c), device=device, dtype=torch.float32)
     mgr_gpu.reconstruct_comp_into(out_gpu)
-    mgr_epi.reconstruct_comp_into(out_epi)
+    mgr_i4.reconstruct_comp_into(out_i4)
+    mgr_i8.reconstruct_comp_into(out_i8)
     valid2d = m1d_d[:, None] & m1d_d[None, :]
-    err_gpu = float((out_gpu[valid2d].float() - z_ref[valid2d]).norm().item() / z_ref[valid2d].norm().item())
-    err_epi = float((out_epi[valid2d].float() - z_ref[valid2d]).norm().item() / z_ref[valid2d].norm().item())
+    z_ref_norm = z_ref[valid2d].norm().item()
+    err_gpu = float((out_gpu[valid2d].float() - z_ref[valid2d]).norm().item() / z_ref_norm)
+    err_i4 = float((out_i4[valid2d].float() - z_ref[valid2d]).norm().item() / z_ref_norm)
+    err_i8 = float((out_i8[valid2d].float() - z_ref[valid2d]).norm().item() / z_ref_norm)
     mgr_gpu.close()
-    mgr_epi.close()
+    mgr_i4.close()
+    mgr_i8.close()
 
     # 2. Verify fast 1-BMM polymer_nvfp4_trimul_delta matches Gate 84 4-BMM contraction closely.
     block = gate80._make_synthetic_pf_block(c_pair=c, c_single=64, heads=4, seed=8503)
@@ -1218,14 +1267,15 @@ def run_stage_check(device_str: str = "cpu") -> dict[str, Any]:
     diag_ok = {
         "pure_gpu": diagnose_gate85_polymer_l3({"paired_median_verdict": {"arm_summaries": {"polymer_4b_gpu_only_w16": {"cells_present": 2, "cells_total": 2, "passes_all_cells": True}}}})["diagnosis"] == "GO_PURE_GPU_4B_NO_OFFLOAD",
         "epilogue": diagnose_gate85_polymer_l3(_mock({"polymer_4b_gpu_only_w16": False, "polymer_4b_epilogue_w16": True}))["diagnosis"] == "GO_POLYMER_4B_EPILOGUE_OFFLOAD",
-        "kill": diagnose_gate85_polymer_l3(_mock({"polymer_4b_gpu_only_w16": False, "polymer_4b_epilogue_w16": False}))["diagnosis"] == "KILL_POLYMER_4B_L3",
+        "epilogue_i8": diagnose_gate85_polymer_l3(_mock({"polymer_4b_gpu_only_w16": False, "polymer_4b_epilogue_w16": False, "polymer_4b_epilogue_i8_w16": True}))["diagnosis"] == "GO_POLYMER_4B_EPILOGUE_I8_OFFLOAD",
+        "kill": diagnose_gate85_polymer_l3(_mock({"polymer_4b_gpu_only_w16": False, "polymer_4b_epilogue_w16": False, "polymer_4b_epilogue_i8_w16": False}))["diagnosis"] == "KILL_POLYMER_4B_L3",
     }
 
-    passed = bool(err_epi < err_gpu and trimul_rel < 0.02 and triton_parity_ok and all(diag_ok.values()))
+    passed = bool(err_i8 < err_i4 < err_gpu and trimul_rel < 0.02 and triton_parity_ok and all(diag_ok.values()))
     return {
         "gate": "gate85_check",
         "passed": passed,
-        "drift_12step_gpu_only_vs_epilogue": [round(err_gpu, 6), round(err_epi, 6)],
+        "drift_12step_gpu_i4_i8": [round(err_gpu, 6), round(err_i4, 6), round(err_i8, 6)],
         "trimul_1bmm_vs_gate84_rel": round(trimul_rel, 6),
         "triton_parity_checked": use_tri,
         "diagnosis_checks": diag_ok,

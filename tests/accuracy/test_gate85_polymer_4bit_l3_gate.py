@@ -26,7 +26,8 @@ from src.stacks import gpu as trunk_gpu
 def test_gate85_stage_check_passes() -> None:
     res = gate85.run_stage_check("cpu")
     assert res["passed"] is True
-    assert res["drift_12step_gpu_only_vs_epilogue"][1] < res["drift_12step_gpu_only_vs_epilogue"][0]
+    g, i4, i8 = res["drift_12step_gpu_i4_i8"]
+    assert i8 < i4 < g
     assert res["trimul_1bmm_vs_gate84_rel"] < 0.02
     assert all(res["diagnosis_checks"].values())
 
@@ -49,12 +50,13 @@ def test_patch_gate85_trunk_routes_all_arms_and_restores_on_error() -> None:
     assert c_small == {"pf_bypassed_small": 1}
     assert trunk_gpu.pairformer_stack is orig_fn
 
-    # All 3 arms run cleanly with expected call counts.
+    # All 4 arms run cleanly with expected call counts.
     outputs: dict[str, torch.Tensor] = {}
     for arm_name, req in (
         ("ctrl_bf16", ("ctrl_blocks",)),
         ("polymer_4b_gpu_only_w16", ("fwd_4b_reads", "state_pack_calls", "trimul_polymer_46_calls", "triattn_fp8_calls")),
         ("polymer_4b_epilogue_w16", ("fwd_4b_reads", "state_pack_calls", "trimul_polymer_46_calls", "triattn_fp8_calls")),
+        ("polymer_4b_epilogue_i8_w16", ("fwd_4b_reads", "state_pack_calls", "trimul_polymer_46_calls", "triattn_fp8_calls")),
     ):
         counts: dict[str, int] = {}
         with gate85.patch_gate85_trunk(arm_name, counts=counts, c_chunk=32, min_blocks=1):
