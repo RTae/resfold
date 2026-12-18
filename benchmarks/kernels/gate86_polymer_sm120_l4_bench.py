@@ -996,11 +996,11 @@ class PolymerNVFP4TriMulRunner:
         block_kb = 4
         pack_grid = (self.c, self.n_pad, ceil_div(self.kb_pad, block_kb))
         _polymer_pack_swizzle_46_kernel[pack_grid](
-            lhs, r_a, c_a, g_a, self.m1d_u8, self.a_q, self.a_s,
+            lhs, r_a, c_a, g_a, self.m1d_u8, self.a_q, self.a_s.view(torch.float8_e4m3fn),
             self.n, self.n_pad, self.k_pad, self.kb_pad, BAND_W=self.band_w, BLOCK_KB=block_kb, num_warps=2,
         )
         _polymer_pack_swizzle_46_kernel[pack_grid](
-            rhs, r_b, c_b, g_b, self.m1d_u8, self.b_q, self.b_s,
+            rhs, r_b, c_b, g_b, self.m1d_u8, self.b_q, self.b_s.view(torch.float8_e4m3fn),
             self.n, self.n_pad, self.k_pad, self.kb_pad, BAND_W=self.band_w, BLOCK_KB=block_kb, num_warps=2,
         )
         e2 = _mark()
@@ -1995,7 +1995,7 @@ def verify_triton_polymer_parity_cuda(device: torch.device) -> dict[str, Any]:
     aq_tri = torch.empty((cc, n_pad, k_pad // 2), device=device, dtype=torch.uint8)
     as_tri = torch.empty((cc, n_pad, kb_pad), device=device, dtype=torch.uint8)
     _polymer_pack_swizzle_46_kernel[(cc, n_pad, ceil_div(kb_pad, 4))](
-        a, r_a, c_a, g_a, m1d_u8, aq_tri, as_tri, n, n_pad, k_pad, kb_pad, BAND_W=16, BLOCK_KB=4, num_warps=2
+        a, r_a, c_a, g_a, m1d_u8, aq_tri, as_tri.view(torch.float8_e4m3fn), n, n_pad, k_pad, kb_pad, BAND_W=16, BLOCK_KB=4, num_warps=2
     )
     dq_ref = dequantize_nvfp4_packed_torch(aq_ref, as_ref, g_a, n_pad, k_pad)[:, :n, :n]
     dq_tri = dequantize_nvfp4_packed_torch(aq_tri, as_tri, g_a, n_pad, k_pad)[:, :n, :n]
