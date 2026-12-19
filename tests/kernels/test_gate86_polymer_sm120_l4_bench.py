@@ -434,6 +434,8 @@ def test_gate86_triton_kernel_call_arg_counts_match_defs() -> None:
         "_polymer_rc_partials_kernel",
         "_polymer_pack_swizzle_46_u_kernel",
         "_polymer_band_w16_epilogue_kernel",
+        "_polymer_band_w0_epilogue_kernel",
+        "_polymer_epilogue_rank5_stage5_kernel",
     }
     triton_meta_kwargs = {"num_warps", "num_stages", "num_ctas", "maxnreg"}
     checked = 0
@@ -451,4 +453,94 @@ def test_gate86_triton_kernel_call_arg_counts_match_defs() -> None:
                 assert unknown == set(), f"{kname} call at line {node.lineno}: unknown kwargs {unknown}"
                 assert missing == set(), f"{kname} call at line {node.lineno}: missing constexpr kwargs {missing}"
                 checked += 1
-    assert checked >= 6, f"expected >= 6 kernel launch call sites checked, got {checked}"
+    assert checked >= 9, f"expected >= 9 kernel launch call sites checked, got {checked}"
+
+
+def test_gate86_w_minus1_and_w0_match_gate84_and_rc_partials() -> None:
+    """Verify band_w=-1 (L+4/6) and band_w=0 (self-pair diag) rc partials, D extraction, and Stage 4 vs Gate 84."""
+    from benchmarks.kernels._gate72_cublaslt_nvfp4 import (
+        E2M1_MAX,
+        E4M3_MAX,
+        dequantize_nvfp4_packed_torch,
+        nvfp4_scale_shape,
+        round_up,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(8661)
+    for n, n_valid in ((45, 39), (150, 141)):
+        cc = 3
+        m1d = torch.zeros((n,), dtype=torch.bool)
+        m1d[:n_valid] = True
+        valid2d = m1d[:, None] & m1d[None, :]
+        a = (torch.randn((cc, n, n), generator=gen) * 1.5).to(torch.bfloat16)
+        b = (torch.randn((cc, n, n), generator=gen) * 1.5).to(torch.bfloat16)
+        diag = torch.arange(n)
+        a[:, diag, diag] += 20.0
+        b[:, diag, diag] -= 18.0
+        a = torch.where(valid2d.unsqueeze(0), a, 0.0)
+        b = torch.where(valid2d.unsqueeze(0), b, 0.0)
+        af, bf = a.float(), b.float()
+        neg_big = torch.full_like(af, -3.0e38)
+        pos_big = torch.full_like(af, 3.0e38)
+
+        for bw in (-1, 0):
+            _, far_mask = gate84._band_and_far_masks(n, m1d, bw)
+            st_a = gate86.polymer_compute_rc_and_stats_torch(a, m1d, band_w=bw)
+            st_b = gate86.polymer_compute_rc_and_stats_torch(b, m1d, band_w=bw, c_other=st_a["c"])
+            st_a = gate86.polymer_compute_rc_and_stats_torch(a, m1d, band_w=bw, c_other=st_b["c"])
+
+            r_a, c_a, s_a, ub_a = gate86._polymer_rc_from_partials_torch(
+                torch.where(far_mask, af, 0.0).sum(dim=-1),
+                af.sum(dim=-1),
+                torch.where(far_mask, af, 0.0).sum(dim=-2),
+                af.sum(dim=-2),
+                torch.where(far_mask, af, neg_big).amax(dim=-1),
+                torch.where(far_mask, af, pos_big).amin(dim=-1),
+                m1d,
+                band_w=bw,
+            )
+            r_b, c_b, s_b, ub_b = gate86._polymer_rc_from_partials_torch(
+                torch.where(far_mask, bf, 0.0).sum(dim=-1),
+                bf.sum(dim=-1),
+                torch.where(far_mask, bf, 0.0).sum(dim=-2),
+                bf.sum(dim=-2),
+                torch.where(far_mask, bf, neg_big).amax(dim=-1),
+                torch.where(far_mask, bf, pos_big).amin(dim=-1),
+                m1d,
+                band_w=bw,
+            )
+            assert float((r_a - st_a["r"]).abs().max().item()) < 1e-5
+            assert float((c_a - st_a["c"]).abs().max().item()) < 1e-5
+            assert float((s_a - st_a["s"]).abs().max().item()) < 1e-4
+            assert bool((ub_a >= st_a["far_amax"] - 1e-5).all().item())
+            assert bool((ub_b >= st_b["far_amax"] - 1e-5).all().item())
+
+            g_a = (st_a["far_amax"] / (E2M1_MAX * E4M3_MAX)).contiguous()
+            g_b = (st_b["far_amax"] / (E2M1_MAX * E4M3_MAX)).contiguous()
+            g_ab = (g_a * g_b).contiguous()
+            da = gate86.polymer_extract_band_torch(a, r_a, c_a, m1d, band_w=0) if bw == 0 else None
+            db = gate86.polymer_extract_band_torch(b, r_b, c_b, m1d, band_w=0) if bw == 0 else None
+            if bw == 0:
+                assert da is not None and db is not None and da.shape == (cc, n)
+                _, _, da_g84, _ = gate84.polymer_split_2d(a, m1d, use_rc=True, band_w=0)
+                assert torch.equal(da, torch.diagonal(da_g84, dim1=-2, dim2=-1).to(torch.bfloat16))
+
+            aq, a_s = gate86.polymer_pack_swizzle_46_torch(a, r_a, c_a, g_a, m1d, band_w=bw)
+            bq, b_s = gate86.polymer_pack_swizzle_46_torch(b, r_b, c_b, g_b, m1d, band_w=bw)
+            k_pad = round_up(n, 32)
+            n_pad, _ = nvfp4_scale_shape(n, k_pad)
+            dq_a_u = dequantize_nvfp4_packed_torch(aq, a_s, torch.ones_like(g_a), n_pad, k_pad)[:, :n, :n]
+            dq_b_u = dequantize_nvfp4_packed_torch(bq, b_s, torch.ones_like(g_b), n_pad, k_pad)[:, :n, :n]
+            ofar = torch.zeros((cc, n_pad, n_pad), dtype=torch.bfloat16)
+            ofar[:, :n, :n] = torch.bmm(dq_a_u, dq_b_u.transpose(-1, -2)).to(torch.bfloat16)
+
+            o_v5 = gate86.polymer_band_epilogue_q_torch(
+                ofar, aq, a_s, bq, b_s, da, db,
+                r_a, c_a, r_b, c_b, s_a, s_b, st_a["u"], st_b["u"], g_a, g_b, g_ab, m1d, band_w=bw,
+            )
+            o_g84, _ = gate84.polymer_bilinear_contract_chunk(
+                a, b, m1d, use_rc=True, band_w=bw, quantize_far=True, per_channel=True,
+                a_global_amax=1.0, b_global_amax=1.0, four_over_six=True, rht16=None,
+            )
+            rel_vs_g84 = gate86.accuracy_metrics_f64(o_v5, o_g84, valid2d)["rel_rmse"]
+            assert rel_vs_g84 < 4e-3, f"n={n}, bw={bw}: Stage 4 drifted from Gate 84: rel_rmse={rel_vs_g84}"
