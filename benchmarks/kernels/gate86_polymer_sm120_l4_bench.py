@@ -197,11 +197,20 @@ def summarize_timings_ms(vals: Sequence[float]) -> dict[str, Any]:
     }
 
 
-def _check_det_5x(fn: Callable[[], torch.Tensor], device: torch.device) -> bool:
+def _check_det_5x(
+    fn: Callable[[], torch.Tensor],
+    device: torch.device,
+    *,
+    before_call: Callable[[], None] | None = None,
+) -> bool:
     """Run ``fn()`` 5 times on CUDA and require exact bit-identity across all 5 runs."""
+    if before_call is not None:
+        before_call()
     ref = fn().detach().clone()
     torch.cuda.synchronize(device)
     for _ in range(4):
+        if before_call is not None:
+            before_call()
         cur = fn()
         torch.cuda.synchronize(device)
         if not torch.equal(ref, cur):
@@ -215,15 +224,21 @@ def time_steady_stretch_cuda(
     warmup: int,
     repeats: int,
     device: torch.device,
+    before_call: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, float]]:
     """Warm up and time a single kernel in a steady stretch with SM clock/power and peak VRAM."""
     for _ in range(warmup):
+        if before_call is not None:
+            before_call()
         out = fn()
         del out
     torch.cuda.synchronize(device)
 
     gc.collect()
     torch.cuda.empty_cache()
+    if before_call is not None:
+        before_call()
+        torch.cuda.synchronize(device)
     torch.cuda.reset_peak_memory_stats(device)
     out_mem = fn()
     torch.cuda.synchronize(device)
@@ -235,6 +250,8 @@ def time_steady_stretch_cuda(
     tel_before = _query_gpu_telemetry(bus_id)
     times_ms: list[float] = []
     for _ in range(repeats):
+        if before_call is not None:
+            before_call()
         ev0 = torch.cuda.Event(enable_timing=True)
         ev1 = torch.cuda.Event(enable_timing=True)
         torch.cuda.synchronize(device)
@@ -2469,34 +2486,47 @@ def run_triattn_bench(
             sparsity_audit[f"delta_{int(dc)}"] = st
         del q_deq, k_deq, staged_bias, attn_bands
 
-        # 2. Full-op SM120 CuTe timing & accuracy.
-        def _run_bf16(_w=w, _tr=transpose) -> torch.Tensor:
+        # 2. Full-op SM120 CuTe timing & accuracy (all 3 arms in-place on ``work`` refreshed outside timing).
+        work = torch.empty_like(act)
+
+        def _reset_work(_w=work) -> None:
+            _w.copy_(act)
+
+        def _run_bf16(_w=w, _tr=transpose, _buf=work) -> torch.Tensor:
             return triangle_attention(
-                act, pair_mask, _w, transpose=_tr, band_rows=64, backend="cute", residual=False, **ta_conv
+                _buf, pair_mask, _w, transpose=_tr, band_rows=64, backend="cute", **ta_conv
             )
 
-        def _run_fp8_dense(_r=runner_dense) -> torch.Tensor:
-            return _r.run(act, pair_mask, residual=False)
+        def _run_fp8_dense(_r=runner_dense, _buf=work) -> torch.Tensor:
+            return _r.run(_buf, pair_mask, residual=True)
 
-        def _run_fp8_skip(_r=runner_skip) -> torch.Tensor:
-            return _r.run(act, pair_mask, residual=False)
+        def _run_fp8_skip(_r=runner_skip, _buf=work) -> torch.Tensor:
+            return _r.run(_buf, pair_mask, residual=True)
 
-        out_bf16 = _run_bf16()
-        out_dense = _run_fp8_dense()
-        acc_dense = accuracy_metrics_f64(out_dense, out_bf16, pair_mask)
-        del out_dense
-        out_skip = _run_fp8_skip()
-        acc_skip = accuracy_metrics_f64(out_skip, out_bf16, pair_mask)
-        del out_bf16, out_skip
+        _reset_work()
+        out_bf16 = _run_bf16().detach().clone()
+        _reset_work()
+        _run_fp8_dense()
+        acc_dense = accuracy_metrics_f64(work, out_bf16, pair_mask)
+        _reset_work()
+        _run_fp8_skip()
+        acc_skip = accuracy_metrics_f64(work, out_bf16, pair_mask)
+        del out_bf16
         gc.collect()
         torch.cuda.empty_cache()
-        det_skip = _check_det_5x(_run_fp8_skip, device)
+        det_skip = _check_det_5x(_run_fp8_skip, device, before_call=_reset_work)
 
-        t_bf16, tel_bf16, mem_bf16 = time_steady_stretch_cuda(_run_bf16, warmup=warmup, repeats=repeats, device=device)
-        t_dense, tel_dense, mem_dense = time_steady_stretch_cuda(_run_fp8_dense, warmup=warmup, repeats=repeats, device=device)
-        t_skip, tel_skip, mem_skip = time_steady_stretch_cuda(_run_fp8_skip, warmup=warmup, repeats=repeats, device=device)
+        t_bf16, tel_bf16, mem_bf16 = time_steady_stretch_cuda(
+            _run_bf16, warmup=warmup, repeats=repeats, device=device, before_call=_reset_work
+        )
+        t_dense, tel_dense, mem_dense = time_steady_stretch_cuda(
+            _run_fp8_dense, warmup=warmup, repeats=repeats, device=device, before_call=_reset_work
+        )
+        t_skip, tel_skip, mem_skip = time_steady_stretch_cuda(
+            _run_fp8_skip, warmup=warmup, repeats=repeats, device=device, before_call=_reset_work
+        )
         last_active_frac = round(runner_skip.last_active_frac, 5)
-        del runner_dense, runner_skip
+        del work, runner_dense, runner_skip
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -2567,6 +2597,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "ops": ops,
         "results": {},
     }
+    out_suffix = "" if ops == ["trimul", "triattn"] else ("_" + "_".join(ops))
     if "trimul" in ops:
         orients = [x.strip() for x in args.trimul_orientations.split(",") if x.strip()]
         doc["results"]["trimul"] = run_trimul_bench(
@@ -2575,7 +2606,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if args.out is not None:
             args.out.mkdir(parents=True, exist_ok=True)
-            (args.out / f"gate86_l4_{args.case}.json").write_text(
+            (args.out / f"gate86_l4_{args.case}{out_suffix}.json").write_text(
                 json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
         gc.collect()
@@ -2589,7 +2620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.out is not None:
         args.out.mkdir(parents=True, exist_ok=True)
-        out_path = args.out / f"gate86_l4_{args.case}.json"
+        out_path = args.out / f"gate86_l4_{args.case}{out_suffix}.json"
         out_path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         _log(f"wrote {out_path}")
     else:

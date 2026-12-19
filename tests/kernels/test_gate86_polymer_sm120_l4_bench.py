@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 from pathlib import Path
 
 import torch
@@ -203,3 +204,29 @@ def test_gate86_precomputed_pairbias_stats_bit_identical() -> None:
     assert torch.equal(ki0, ki1)
     assert torch.equal(kc0, kc1)
     assert st0 == st1
+
+
+def test_gate86_op_call_kwargs_match_signatures() -> None:
+    """Guard against unknown keyword args in calls to src/ ops (e.g., residual=False on triangle_attention)."""
+    from src.kernels.fused_linear import gated_projection, layer_norm_linear
+    from src.kernels.triangle_multiplication import triangle_multiplication
+    from src.ops.triangle import triangle_attention
+
+    targets = {
+        "triangle_attention": inspect.signature(triangle_attention),
+        "triangle_multiplication": inspect.signature(triangle_multiplication),
+        "layer_norm_linear": inspect.signature(layer_norm_linear),
+        "gated_projection": inspect.signature(gated_projection),
+    }
+    tree = ast.parse(Path(gate86.__file__).read_text(encoding="utf-8"))
+    bad: list[tuple[int, str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in targets:
+            sig = targets[node.func.id]
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if has_varkw:
+                continue
+            for kw in node.keywords:
+                if kw.arg is not None and kw.arg not in sig.parameters:
+                    bad.append((node.lineno, node.func.id, kw.arg))
+    assert bad == [], f"invalid keyword arguments in Gate 86 calls: {bad}"
