@@ -766,7 +766,7 @@ if _HAS_TRITON:
 
         # 1. Far-field NVFP4 GEMM output * g_ab + exact rank-5 FP32 epilogue.
         ofar_ptrs = OFAR_ptr + c * np64 * np64 + i64[:, None] * np64 + j64[None, :]
-        acc = tl.load(ofar_ptrs, mask=valid_ij, other=0.0).to(tl.float32) * gab
+        acc = tl.load(ofar_ptrs, mask=valid_ij, other=0.0, eviction_policy="evict_first").to(tl.float32) * gab
         acc += (
             M_COUNT * (ra[:, None] * rb[None, :])
             + sa[:, None] * rb[None, :]
@@ -787,14 +787,14 @@ if _HAS_TRITON:
         mb_0 = mj_b[:, None] & mk_0[None, :]
         da_0 = tl.where(
             ma_0,
-            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_0[None, :], mask=ma_0, other=0.0).to(tl.float32)
+            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_0[None, :], mask=ma_0, other=0.0, eviction_policy="evict_last").to(tl.float32)
             - ra[:, None]
             - ca_0[None, :],
             0.0,
         ).to(tl.bfloat16)
         eb_0 = tl.where(
             mb_0,
-            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_0[None, :], mask=mb_0, other=0.0).to(tl.float32)
+            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_0[None, :], mask=mb_0, other=0.0, eviction_policy="evict_last").to(tl.float32)
             - rb[:, None]
             - cb_0[None, :],
             0.0,
@@ -811,14 +811,14 @@ if _HAS_TRITON:
         mb_1 = mj_b[:, None] & mk_1[None, :]
         da_1 = tl.where(
             ma_1,
-            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_1[None, :], mask=ma_1, other=0.0).to(tl.float32)
+            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_1[None, :], mask=ma_1, other=0.0, eviction_policy="evict_last").to(tl.float32)
             - ra[:, None]
             - ca_1[None, :],
             0.0,
         ).to(tl.bfloat16)
         eb_1 = tl.where(
             mb_1,
-            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_1[None, :], mask=mb_1, other=0.0).to(tl.float32)
+            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_1[None, :], mask=mb_1, other=0.0, eviction_policy="evict_last").to(tl.float32)
             - rb[:, None]
             - cb_1[None, :],
             0.0,
@@ -836,14 +836,14 @@ if _HAS_TRITON:
         mb_2 = mj_b[:, None] & mk_2[None, :] & (tl.abs(j_offs[:, None] - k_t3_0[None, :]) <= BAND_W)
         af_0 = tl.where(
             ma_2,
-            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_2[None, :], mask=ma_2, other=0.0).to(tl.float32)
+            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_2[None, :], mask=ma_2, other=0.0, eviction_policy="evict_last").to(tl.float32)
             - ra[:, None]
             - ca_2[None, :],
             0.0,
         ).to(tl.bfloat16)
         db_0 = tl.where(
             mb_2,
-            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_2[None, :], mask=mb_2, other=0.0).to(tl.float32)
+            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_2[None, :], mask=mb_2, other=0.0, eviction_policy="evict_last").to(tl.float32)
             - rb[:, None]
             - cb_2[None, :],
             0.0,
@@ -860,14 +860,14 @@ if _HAS_TRITON:
         mb_3 = mj_b[:, None] & mk_3[None, :] & (tl.abs(j_offs[:, None] - k_t3_1[None, :]) <= BAND_W)
         af_1 = tl.where(
             ma_3,
-            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_3[None, :], mask=ma_3, other=0.0).to(tl.float32)
+            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_3[None, :], mask=ma_3, other=0.0, eviction_policy="evict_last").to(tl.float32)
             - ra[:, None]
             - ca_3[None, :],
             0.0,
         ).to(tl.bfloat16)
         db_1 = tl.where(
             mb_3,
-            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_3[None, :], mask=mb_3, other=0.0).to(tl.float32)
+            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_3[None, :], mask=mb_3, other=0.0, eviction_policy="evict_last").to(tl.float32)
             - rb[:, None]
             - cb_3[None, :],
             0.0,
@@ -875,7 +875,12 @@ if _HAS_TRITON:
         acc = tl.dot(af_1, tl.trans(db_1), acc)
 
         out_val = tl.where(valid_ij, acc, 0.0).to(tl.bfloat16)
-        tl.store(OUT_ptr + c_mat_base + i64[:, None] * n64 + j64[None, :], out_val, mask=i_in[:, None] & j_in[None, :])
+        tl.store(
+            OUT_ptr + c_mat_base + i64[:, None] * n64 + j64[None, :],
+            out_val,
+            mask=i_in[:, None] & j_in[None, :],
+            eviction_policy="evict_first",
+        )
 
 
 def _polymer_rc_triton(
@@ -1091,14 +1096,15 @@ class PolymerNVFP4TriMulRunner:
 
         e0 = _mark()
         mask_t = pair_mask.to(act.dtype)
-        a_raw = self.stages.operand_a(act, mask_t).view(self.c, self.n, self.n)
-        b_raw = self.stages.operand(act, mask_t).view(self.c, self.n, self.n)
         if self.outgoing:
-            lhs, rhs = a_raw, b_raw
+            lhs = self.stages.operand_a(act, mask_t).view(self.c, self.n, self.n)
+            rhs = self.stages.operand(act, mask_t).view(self.c, self.n, self.n)
         else:
-            lhs = b_raw.transpose(1, 2).contiguous()
-            rhs = a_raw.transpose(1, 2).contiguous()
-            del a_raw, b_raw
+            # Zero-copy transposed Stage 1: _trimul_cute.project reads transposed (stride(0), stride(1)) directly!
+            act_t = act.transpose(0, 1)
+            mask_tr = mask_t.transpose(0, 1)
+            lhs = self.stages.operand(act_t, mask_tr).view(self.c, self.n, self.n)
+            rhs = self.stages.operand_a(act_t, mask_tr).view(self.c, self.n, self.n)
         e1 = _mark()
 
         r_a, c_a, s_a, amax_a = _polymer_rc_triton(
@@ -2414,7 +2420,9 @@ def run_triattn_bench(
 ) -> dict[str, Any]:
     """Paired Level-4 SM120 TriAttn benchmark + real-data Probe C pair-bias contact-sparsity audit."""
     _log(f"[triattn] loading real AF3 block-0 input for {case}...")
-    act, pair_mask, w_start, w_end = gate75.load_real_af3_block0_triattn_input(prepared_dir / case, weights, device)
+    act_cpu, pair_mask, w_start, w_end = gate75.load_real_af3_block0_triattn_input(prepared_dir / case, weights, device)
+    act = act_cpu.to(device=device, non_blocking=False)
+    del act_cpu
     n, _, c = (int(s) for s in act.shape)
     results: dict[str, Any] = {"case": case, "tokens": n, "channels": c, "delta_cut": float(delta_cut), "orientations": {}}
 
