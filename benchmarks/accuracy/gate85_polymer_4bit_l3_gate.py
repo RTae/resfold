@@ -87,10 +87,15 @@ class Gate85Arm:
     band_w: int
     epilogue_bits: int = 0
     is_ctrl: bool = False
+    trimul_band_w: int | None = None
 
     @property
     def epilogue_residual(self) -> bool:
         return self.epilogue_bits > 0
+
+    @property
+    def effective_trimul_band_w(self) -> int:
+        return self.band_w if self.trimul_band_w is None else int(self.trimul_band_w)
 
 
 GATE85_ARMS: tuple[Gate85Arm, ...] = (
@@ -98,6 +103,8 @@ GATE85_ARMS: tuple[Gate85Arm, ...] = (
     Gate85Arm("polymer_4b_gpu_only_w16", band_w=16, epilogue_bits=0),
     Gate85Arm("polymer_4b_epilogue_w16", band_w=16, epilogue_bits=4),
     Gate85Arm("polymer_4b_epilogue_i8_w16", band_w=16, epilogue_bits=8),
+    Gate85Arm("polymer_4b_epilogue_i8_z16_tmrc", band_w=16, epilogue_bits=8, trimul_band_w=-1),
+    Gate85Arm("polymer_4b_epilogue_i8_z16_tmw0", band_w=16, epilogue_bits=8, trimul_band_w=0),
 )
 GATE85_ARM_MAP: dict[str, Gate85Arm] = {a.name: a for a in GATE85_ARMS}
 
@@ -678,7 +685,8 @@ def patch_gate85_trunk(
                 counts["fwd_4b_reads"] = counts.get("fwd_4b_reads", 0) + 1
                 delta = polymer_nvfp4_trimul_delta(
                     pair_buf, pair_mask, w.pair.triangle_multiplication_outgoing,
-                    outgoing=True, fast_variance=fv, band_w=arm_obj.band_w, use_triton=use_triton, c_chunk=c_chunk,
+                    outgoing=True, fast_variance=fv, band_w=arm_obj.effective_trimul_band_w,
+                    use_triton=use_triton, c_chunk=c_chunk,
                 )
                 counts["trimul_polymer_46_calls"] = counts.get("trimul_polymer_46_calls", 0) + 1
                 mgr.integrate_delta(delta)
@@ -690,7 +698,8 @@ def patch_gate85_trunk(
                 counts["fwd_4b_reads"] = counts.get("fwd_4b_reads", 0) + 1
                 delta = polymer_nvfp4_trimul_delta(
                     pair_buf, pair_mask, w.pair.triangle_multiplication_incoming,
-                    outgoing=False, fast_variance=fv, band_w=arm_obj.band_w, use_triton=use_triton, c_chunk=c_chunk,
+                    outgoing=False, fast_variance=fv, band_w=arm_obj.effective_trimul_band_w,
+                    use_triton=use_triton, c_chunk=c_chunk,
                 )
                 counts["trimul_polymer_46_calls"] = counts.get("trimul_polymer_46_calls", 0) + 1
                 mgr.integrate_delta(delta)
@@ -766,10 +775,14 @@ def diagnose_gate85_polymer_l3(agg: Mapping[str, Any]) -> dict[str, Any]:
 
     gpu_only = _status("polymer_4b_gpu_only_w16")
     epilogue_i4 = _status("polymer_4b_epilogue_w16")
+    epilogue_i8_tmrc = _status("polymer_4b_epilogue_i8_z16_tmrc")
+    epilogue_i8_tmw0 = _status("polymer_4b_epilogue_i8_z16_tmw0")
     epilogue_i8 = _status("polymer_4b_epilogue_i8_w16")
     arm_pass = {
         "polymer_4b_gpu_only_w16": gpu_only,
         "polymer_4b_epilogue_w16": epilogue_i4,
+        "polymer_4b_epilogue_i8_z16_tmrc": epilogue_i8_tmrc,
+        "polymer_4b_epilogue_i8_z16_tmw0": epilogue_i8_tmw0,
         "polymer_4b_epilogue_i8_w16": epilogue_i8,
     }
 
@@ -786,12 +799,22 @@ def diagnose_gate85_polymer_l3(agg: Mapping[str, Any]) -> dict[str, Any]:
             "Zero-H2D 4-bit GPU forward read + async 4-bit epilogue residual passes all cells"
             + (" while pure GPU-only 4-bit drifts over 2,640 sublayers" if gpu_only is False else "")
         )
+    elif epilogue_i8_tmrc is True:
+        diagnosis = "GO_POLYMER_4B_DECOUPLED_TMRC"
+        go = True
+        winner = "polymer_4b_epilogue_i8_z16_tmrc"
+        reason = "Decoupled Z(W=16 + INT8 epilogue) + TriMul(L+4/6 W=-1) + TriAttn(FP8) passes all cells"
+    elif epilogue_i8_tmw0 is True:
+        diagnosis = "GO_POLYMER_4B_DECOUPLED_TMW0"
+        go = True
+        winner = "polymer_4b_epilogue_i8_z16_tmw0"
+        reason = "Decoupled Z(W=16 + INT8 epilogue) + TriMul(W=0 diag + 4/6) + TriAttn(FP8) passes all cells"
     elif epilogue_i8 is True:
         diagnosis = "GO_POLYMER_4B_EPILOGUE_I8_OFFLOAD"
         go = True
         winner = "polymer_4b_epilogue_i8_w16"
         reason = "Zero-H2D 4-bit GPU forward read + async 8-bit CPU epilogue residual (12b accum) passes all cells"
-    elif gpu_only is False or epilogue_i4 is False or epilogue_i8 is False:
+    elif any(v is False for v in arm_pass.values()):
         diagnosis = "KILL_POLYMER_4B_L3"
         go = False
         winner = None
@@ -822,24 +845,27 @@ def _verify_triton_parity_on_cuda(device: torch.device) -> None:
         x = (torch.randn((2, n, n), generator=gen) * 5.0).to(device=device, dtype=torch.bfloat16)
         m1d = torch.zeros((n,), device=device, dtype=torch.bool)
         m1d[:n_valid] = True
-        r, c, far_amax = _compute_rc_and_far_amax(x, m1d, band_w=8)
-        # Pass float32 x directly into _verify_triton_parity_on_cuda as well as bf16.
-        for epi_bits, strip in ((0, False), (4, False), (8, False), (0, True)):
-            f_ref, c_ref = polymer_46_pack(
-                x, r, c, far_amax, m1d, band_w=8, epilogue_bits=epi_bits, strip_rc=strip, use_triton=False
-            )
-            f_tri, c_tri = polymer_46_pack(
-                x, r, c, far_amax, m1d, band_w=8, epilogue_bits=epi_bits, strip_rc=strip, use_triton=True
-            )
-            err_f = float((f_ref.float() - f_tri.float()).abs().max().item())
-            if err_f > 0.05:
-                raise RuntimeError(
-                    f"Triton polymer_46_pack fwd mismatch on n={n} epi={epi_bits} strip={strip}: max={err_f}"
+        for bw in (-1, 0, 8):
+            r, c, far_amax = _compute_rc_and_far_amax(x, m1d, band_w=bw)
+            combos = ((0, True),) if bw < 8 else ((0, False), (4, False), (8, False), (0, True))
+            for epi_bits, strip in combos:
+                f_ref, c_ref = polymer_46_pack(
+                    x, r, c, far_amax, m1d, band_w=bw, epilogue_bits=epi_bits, strip_rc=strip, use_triton=False
                 )
-            if epi_bits > 0 and c_ref is not None and c_tri is not None:
-                err_c = float((c_ref.float() - c_tri.float()).abs().max().item())
-                if err_c > 0.02:
-                    raise RuntimeError(f"Triton polymer_46_pack comp mismatch on n={n} epi={epi_bits}: max={err_c}")
+                f_tri, c_tri = polymer_46_pack(
+                    x, r, c, far_amax, m1d, band_w=bw, epilogue_bits=epi_bits, strip_rc=strip, use_triton=True
+                )
+                err_f = float((f_ref.float() - f_tri.float()).abs().max().item())
+                if err_f > 0.05:
+                    raise RuntimeError(
+                        f"Triton polymer_46_pack fwd mismatch on n={n} bw={bw} epi={epi_bits} strip={strip}: max={err_f}"
+                    )
+                if epi_bits > 0 and c_ref is not None and c_tri is not None:
+                    err_c = float((c_ref.float() - c_tri.float()).abs().max().item())
+                    if err_c > 0.02:
+                        raise RuntimeError(
+                            f"Triton polymer_46_pack comp mismatch on n={n} bw={bw} epi={epi_bits}: max={err_c}"
+                        )
 
 
 def run_worker_fold(args: argparse.Namespace) -> int:
@@ -873,6 +899,8 @@ def run_worker_fold(args: argparse.Namespace) -> int:
     if arm_obj.epilogue_bits > 0:
         sig["epilogue_bits"] = int(arm_obj.epilogue_bits)
         sig["comp_dtype"] = "fp32"
+    if arm_obj.trimul_band_w is not None:
+        sig["trimul_band_w"] = int(arm_obj.effective_trimul_band_w)
     if args.resume and status_path.is_file() and record_path.is_file():
         st = json.loads(status_path.read_text(encoding="utf-8"))
         if st.get("status") == "fit" and st.get("config_signature") == sig:
@@ -888,6 +916,7 @@ def run_worker_fold(args: argparse.Namespace) -> int:
         "gate79_arm": arm_obj.name,
         "gate85_arm": arm_obj.name,
         "gate85_band_w": arm_obj.band_w,
+        "gate85_trimul_band_w": arm_obj.effective_trimul_band_w,
         "gate85_epilogue_residual": arm_obj.epilogue_residual,
         "gate85_epilogue_bits": arm_obj.epilogue_bits,
         "emulated_precision_only": True,

@@ -50,13 +50,15 @@ def test_patch_gate85_trunk_routes_all_arms_and_restores_on_error() -> None:
     assert c_small == {"pf_bypassed_small": 1}
     assert trunk_gpu.pairformer_stack is orig_fn
 
-    # All 4 arms run cleanly with expected call counts.
+    # All 6 arms run cleanly with expected call counts.
     outputs: dict[str, torch.Tensor] = {}
     for arm_name, req in (
         ("ctrl_bf16", ("ctrl_blocks",)),
         ("polymer_4b_gpu_only_w16", ("fwd_4b_reads", "state_pack_calls", "trimul_polymer_46_calls", "triattn_fp8_calls")),
         ("polymer_4b_epilogue_w16", ("fwd_4b_reads", "state_pack_calls", "trimul_polymer_46_calls", "triattn_fp8_calls")),
         ("polymer_4b_epilogue_i8_w16", ("fwd_4b_reads", "state_pack_calls", "trimul_polymer_46_calls", "triattn_fp8_calls")),
+        ("polymer_4b_epilogue_i8_z16_tmrc", ("fwd_4b_reads", "state_pack_calls", "trimul_polymer_46_calls", "triattn_fp8_calls")),
+        ("polymer_4b_epilogue_i8_z16_tmw0", ("fwd_4b_reads", "state_pack_calls", "trimul_polymer_46_calls", "triattn_fp8_calls")),
     ):
         counts: dict[str, int] = {}
         with gate85.patch_gate85_trunk(arm_name, counts=counts, c_chunk=32, min_blocks=1):
@@ -233,3 +235,52 @@ def test_run_worker_fold_and_cli_score_wiring(tmp_path: Path, monkeypatch: pytes
     summary = json.loads((out_dir / "gate85_polymer_l3_summary.json").read_text(encoding="utf-8"))
     assert summary["gate85_diagnosis"]["diagnosis"] == "GO_PURE_GPU_4B_NO_OFFLOAD"
     assert (out_dir / "gate85_polymer_l3_report.md").is_file()
+
+
+def test_gate85_decoupled_trimul_w_minus1_and_w0_match_gate84() -> None:
+    """Decoupled TriMul band_w=-1 (L+4/6) and band_w=0 (diag+4/6) must match Gate 84 and diagnose cleanly."""
+    from src.kernels.primitives import layer_norm, linear
+
+    gen = torch.Generator(device="cpu").manual_seed(8571)
+    n, n_valid, c = 24, 19, 128
+    m1d = torch.zeros(n, dtype=torch.bool)
+    m1d[:n_valid] = True
+    valid2d = m1d[:, None] & m1d[None, :]
+    pm = valid2d.to(torch.float32)
+    z = (torch.randn((n, n, c), generator=gen) * 0.5).to(torch.bfloat16)
+    diag = torch.arange(n)
+    z[diag, diag, :] += 20.0
+    z = (z * pm.unsqueeze(-1)).to(torch.bfloat16)
+    block = gate80._make_synthetic_pf_block(c_pair=c, c_single=64, heads=4, seed=8573)
+
+    for bw in (-1, 0):
+        for outgoing, w in (
+            (True, block.pair.triangle_multiplication_outgoing),
+            (False, block.pair.triangle_multiplication_incoming),
+        ):
+            d_fast = gate85.polymer_nvfp4_trimul_delta(
+                z, pm, w, outgoing=outgoing, fast_variance=True, band_w=bw, use_triton=False, c_chunk=32, row_chunk=16
+            )
+            a_cnn, b_cnn = gate84.project_trimul_operands(z, pm, w, outgoing=outgoing, fast_variance=True, row_chunk=16)
+            oc_g84, _ = gate84.polymer_bilinear_contract_chunk(
+                a_cnn, b_cnn, m1d, use_rc=True, band_w=bw, quantize_far=True, per_channel=True,
+                a_global_amax=1.0, b_global_amax=1.0, four_over_six=True, rht16=None,
+            )
+            x_ln = layer_norm(z, w.ln_scale, w.ln_offset, fast_variance=True)
+            cn_g84 = layer_norm(oc_g84.movedim(0, -1).to(torch.bfloat16), w.center_scale, w.center_offset, fast_variance=True)
+            d_g84 = (linear(cn_g84, w.w_output) * torch.sigmoid(linear(x_ln, w.w_gating))).to(z.dtype)
+            rel = float((d_fast[valid2d].float() - d_g84[valid2d].float()).norm().item() / max(float(d_g84[valid2d].float().norm().item()), 1e-6))
+            assert rel < 0.02, f"bw={bw} outgoing={outgoing} mismatch vs Gate 84: rel={rel}"
+
+    # Verify diagnosis routing for the two new decoupled arms.
+    assert gate85.GATE85_ARM_MAP["polymer_4b_epilogue_i8_z16_tmrc"].effective_trimul_band_w == -1
+    assert gate85.GATE85_ARM_MAP["polymer_4b_epilogue_i8_z16_tmw0"].effective_trimul_band_w == 0
+    assert gate85.GATE85_ARM_MAP["polymer_4b_epilogue_i8_w16"].effective_trimul_band_w == 16
+    diag_rc = gate85.diagnose_gate85_polymer_l3(
+        {"paired_median_verdict": {"arm_summaries": {"polymer_4b_epilogue_i8_z16_tmrc": {"cells_present": 2, "cells_total": 2, "passes_all_cells": True}}}}
+    )
+    assert diag_rc["diagnosis"] == "GO_POLYMER_4B_DECOUPLED_TMRC" and diag_rc["winner"] == "polymer_4b_epilogue_i8_z16_tmrc"
+    diag_w0 = gate85.diagnose_gate85_polymer_l3(
+        {"paired_median_verdict": {"arm_summaries": {"polymer_4b_epilogue_i8_z16_tmrc": {"cells_present": 2, "cells_total": 2, "passes_all_cells": False}, "polymer_4b_epilogue_i8_z16_tmw0": {"cells_present": 2, "cells_total": 2, "passes_all_cells": True}}}}
+    )
+    assert diag_w0["diagnosis"] == "GO_POLYMER_4B_DECOUPLED_TMW0" and diag_w0["winner"] == "polymer_4b_epilogue_i8_z16_tmw0"
