@@ -309,3 +309,146 @@ def test_gate86_e2m1_mag_thresholds_match_encoder() -> None:
     assert torch.equal(fused_code, ref_code)
     ref_mag = e2m1_lut[(ref_code & 7).long()]
     assert torch.equal(val, ref_mag)
+
+
+def test_gate86_e2m1_bitwise_decode_exact_all_16_codes() -> None:
+    """Branchless IEEE-754 bitwise E2M1 decode must match unpack_e2m1_nibbles on all 16 codes (0..15)."""
+    from benchmarks.kernels._gate72_cublaslt_nvfp4 import unpack_e2m1_nibbles
+
+    codes = torch.arange(16, dtype=torch.int64)
+    mag = codes & 7
+    sign_bits = (codes & 8) << 28
+    bits = torch.where(mag >= 2, (mag << 22) + 0x3F000000, torch.where(mag == 1, 0x3F000000, 0)) | sign_bits
+    decoded = bits.to(torch.uint32).view(torch.float32)
+
+    # Pack pairs (0,1), (2,3), ..., (14,15) and unpack via reference LUT.
+    packed = (codes[0::2] | (codes[1::2] << 4)).to(torch.uint8).view(1, 8)
+    ref = unpack_e2m1_nibbles(packed).view(16)
+    assert torch.equal(decoded, ref)
+    # Also check -0.0 sign bit is preserved on code 8 and value equals 0.0.
+    assert float(decoded[8].item()) == 0.0
+    assert int(bits[8].item()) == 0x80000000
+
+
+def test_gate86_compact_band_and_4bit_stage4_matches_gate84() -> None:
+    """Compact D_A/D_B + 4-bit Stage 4 must match Gate 84 polymer contraction and keep D_A@D_B^T inside |ib-jb|<=1."""
+    from benchmarks.kernels._gate72_cublaslt_nvfp4 import (
+        E2M1_MAX,
+        E4M3_MAX,
+        dequantize_nvfp4_packed_torch,
+        nvfp4_scale_shape,
+        round_up,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(8651)
+    for n, n_valid in ((45, 39), (150, 141)):
+        cc = 3
+        m1d = torch.zeros((n,), dtype=torch.bool)
+        m1d[:n_valid] = True
+        valid2d = m1d[:, None] & m1d[None, :]
+        a = (torch.randn((cc, n, n), generator=gen) * 1.5).to(torch.bfloat16)
+        b = (torch.randn((cc, n, n), generator=gen) * 1.5).to(torch.bfloat16)
+        diag = torch.arange(n)
+        a[:, diag, diag] += 20.0
+        b[:, diag, diag] -= 18.0
+        a = torch.where(valid2d.unsqueeze(0), a, 0.0)
+        b = torch.where(valid2d.unsqueeze(0), b, 0.0)
+
+        st_a = gate86.polymer_compute_rc_and_stats_torch(a, m1d, band_w=16)
+        st_b = gate86.polymer_compute_rc_and_stats_torch(b, m1d, band_w=16, c_other=st_a["c"])
+        st_a = gate86.polymer_compute_rc_and_stats_torch(a, m1d, band_w=16, c_other=st_b["c"])
+
+        r_a, c_a, s_a = st_a["r"], st_a["c"], st_a["s"]
+        r_b, c_b, s_b = st_b["r"], st_b["c"], st_b["s"]
+        g_a = (st_a["far_amax"] / (E2M1_MAX * E4M3_MAX)).contiguous()
+        g_b = (st_b["far_amax"] / (E2M1_MAX * E4M3_MAX)).contiguous()
+        g_ab = (g_a * g_b).contiguous()
+
+        da = gate86.polymer_extract_band_torch(a, r_a, c_a, m1d, band_w=16)
+        db = gate86.polymer_extract_band_torch(b, r_b, c_b, m1d, band_w=16)
+        assert da.shape == (cc, n, gate86.POLYMER_BAND_STRIDE)
+
+        # Verify compact D_A matches exact Gate 84 band residual bit-for-bit, and D_A@D_B^T lives inside |ib-jb|<=1.
+        band_mask, _ = gate84._band_and_far_masks(n, m1d, 16)
+        ea_band_ref = torch.where(band_mask, a.float() - r_a.unsqueeze(-1) - c_a.unsqueeze(-2), 0.0).to(torch.bfloat16)
+        eb_band_ref = torch.where(band_mask, b.float() - r_b.unsqueeze(-1) - c_b.unsqueeze(-2), 0.0).to(torch.bfloat16)
+        for off in range(33):
+            k_shift = off - 16
+            i_lo, i_hi = max(0, -k_shift), min(n, n - k_shift)
+            idx_i = torch.arange(i_lo, i_hi)
+            assert torch.equal(da[:, idx_i, off], ea_band_ref[:, idx_i, idx_i + k_shift])
+            assert torch.equal(db[:, idx_i, off], eb_band_ref[:, idx_i, idx_i + k_shift])
+        dadb = torch.bmm(ea_band_ref.float(), eb_band_ref.float().transpose(-1, -2))
+        tile_i = torch.arange(n) // 128
+        far_tile_mask = (tile_i[:, None] - tile_i[None, :]).abs() > 1
+        assert float(dadb[:, far_tile_mask].abs().max().item() if far_tile_mask.any() else 0.0) == 0.0
+
+        # Pack 4/6 far-field, run unscaled far BMM, then v4 4-bit Stage 4 epilogue vs Gate 84 contraction.
+        aq, a_s = gate86.polymer_pack_swizzle_46_torch(a, r_a, c_a, g_a, m1d, band_w=16)
+        bq, b_s = gate86.polymer_pack_swizzle_46_torch(b, r_b, c_b, g_b, m1d, band_w=16)
+        k_pad = round_up(n, 32)
+        n_pad, _ = nvfp4_scale_shape(n, k_pad)
+        dq_a_u = dequantize_nvfp4_packed_torch(aq, a_s, torch.ones_like(g_a), n_pad, k_pad)[:, :n, :n]
+        dq_b_u = dequantize_nvfp4_packed_torch(bq, b_s, torch.ones_like(g_b), n_pad, k_pad)[:, :n, :n]
+        ofar = torch.zeros((cc, n_pad, n_pad), dtype=torch.bfloat16)
+        ofar[:, :n, :n] = torch.bmm(dq_a_u, dq_b_u.transpose(-1, -2)).to(torch.bfloat16)
+
+        o_v4 = gate86.polymer_band_epilogue_q_torch(
+            ofar, aq, a_s, bq, b_s, da, db,
+            r_a, c_a, r_b, c_b, s_a, s_b, st_a["u"], st_b["u"], g_a, g_b, g_ab, m1d, band_w=16,
+        )
+        o_g84, _ = gate84.polymer_bilinear_contract_chunk(
+            a,
+            b,
+            m1d,
+            use_rc=True,
+            band_w=16,
+            quantize_far=True,
+            per_channel=True,
+            a_global_amax=1.0,
+            b_global_amax=1.0,
+            four_over_six=True,
+            rht16=None,
+        )
+        # Theoretical BF16 output rounding floor vs FP32 o_g84 is 2^-7 / sqrt(12) ~= 0.00226.
+        rel_vs_g84 = gate86.accuracy_metrics_f64(o_v4, o_g84, valid2d)["rel_rmse"]
+        assert rel_vs_g84 < 4e-3, f"n={n}: v4 Stage 4 drifted from Gate 84: rel_rmse={rel_vs_g84}"
+
+
+def test_gate86_triton_kernel_call_arg_counts_match_defs() -> None:
+    """Every Triton kernel[grid](...) call in Gate 86 must match its @triton.jit positional & constexpr signature."""
+    tree = ast.parse(Path(gate86.__file__).read_text(encoding="utf-8"))
+    kernel_sigs: dict[str, tuple[list[str], set[str]]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_polymer_") and node.name.endswith("_kernel"):
+            pos_args: list[str] = []
+            kw_constexpr: set[str] = set()
+            for arg in node.args.args:
+                if arg.annotation is not None and "constexpr" in ast.unparse(arg.annotation):
+                    kw_constexpr.add(arg.arg)
+                else:
+                    pos_args.append(arg.arg)
+            kernel_sigs[node.name] = (pos_args, kw_constexpr)
+
+    assert set(kernel_sigs) == {
+        "_polymer_rc_partials_kernel",
+        "_polymer_pack_swizzle_46_u_kernel",
+        "_polymer_band_w16_epilogue_kernel",
+    }
+    triton_meta_kwargs = {"num_warps", "num_stages", "num_ctas", "maxnreg"}
+    checked = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+            if isinstance(node.func.value, ast.Name) and node.func.value.id in kernel_sigs:
+                kname = node.func.value.id
+                pos_args, kw_constexpr = kernel_sigs[kname]
+                assert len(node.args) == len(pos_args), (
+                    f"{kname} call at line {node.lineno}: expected {len(pos_args)} positional args, got {len(node.args)}"
+                )
+                passed_kw = {kw.arg for kw in node.keywords if kw.arg is not None}
+                unknown = passed_kw - kw_constexpr - triton_meta_kwargs
+                missing = kw_constexpr - passed_kw
+                assert unknown == set(), f"{kname} call at line {node.lineno}: unknown kwargs {unknown}"
+                assert missing == set(), f"{kname} call at line {node.lineno}: missing constexpr kwargs {missing}"
+                checked += 1
+    assert checked >= 6, f"expected >= 6 kernel launch call sites checked, got {checked}"
