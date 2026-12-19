@@ -2494,7 +2494,7 @@ def run_trimul_bench(
         t_raw, tel_raw, mem_raw = time_steady_stretch_cuda(_run_raw, warmup=warmup, repeats=repeats, device=device)
         if hasattr(raw_runner, "close"):
             raw_runner.close()
-        del raw_runner
+        del _run_raw, raw_runner
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -2515,10 +2515,13 @@ def run_trimul_bench(
         det_poly = _check_det_5x(_run_poly, device)
 
         stage_ms: dict[str, float] = {}
-        _ = poly_runner.run(act, pair_mask, residual=False, stage_ms_out=stage_ms)
+        stage_out = poly_runner.run(act, pair_mask, residual=False, stage_ms_out=stage_ms)
+        del stage_out
+        gc.collect()
+        torch.cuda.empty_cache()
         t_poly, tel_poly, mem_poly = time_steady_stretch_cuda(_run_poly, warmup=warmup, repeats=repeats, device=device)
         poly_runner.close()
-        del poly_runner, ref_cpu
+        del _run_poly, poly_runner, ref_cpu, _score_out
         gc.collect()
         torch.cuda.empty_cache()
 
