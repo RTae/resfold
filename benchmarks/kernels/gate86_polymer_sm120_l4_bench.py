@@ -85,6 +85,7 @@ from src.kernels._cute_common import (  # noqa: E402
 )
 from src.kernels.flash_attention import reference_attention  # noqa: E402
 from src.kernels.fused_linear import gated_projection, layer_norm_linear  # noqa: E402
+from src.kernels.primitives import gated_linear_unit, layer_norm, linear  # noqa: E402
 from src.kernels.triangle_multiplication import (  # noqa: E402
     TriangleMultiplicationStages,
     TriangleMultiplicationWeights,
@@ -204,19 +205,96 @@ def _check_det_5x(
     *,
     before_call: Callable[[], None] | None = None,
 ) -> bool:
-    """Run ``fn()`` 5 times on CUDA and require exact bit-identity across all 5 runs."""
+    """Run ``fn()`` 5 times on CUDA and require exact bit-identity across all 5 runs (CPU offload for >5 GiB)."""
     if before_call is not None:
         before_call()
-    ref = fn().detach().clone()
+    ref0 = fn().detach()
     torch.cuda.synchronize(device)
+    offload = ref0.nbytes > (5 * 1024**3)
+    ref = ref0.cpu() if offload else ref0.clone()
+    del ref0
     for _ in range(4):
         if before_call is not None:
             before_call()
-        cur = fn()
+        cur0 = fn().detach()
         torch.cuda.synchronize(device)
+        cur = cur0.cpu() if offload else cur0
+        del cur0
         if not torch.equal(ref, cur):
             return False
+        del cur
     return True
+
+
+@torch.no_grad()
+def reference_trimul_fp32_subset(
+    act: torch.Tensor,
+    pair_mask: torch.Tensor,
+    w: TriangleMultiplicationWeights,
+    *,
+    outgoing: bool,
+    fast_variance: bool = True,
+    max_rows: int = 256,
+    band_cols: int = 512,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact float32 ``TriMul`` reference on ``<= max_rows`` sampled rows ``row_idx`` (OOM-free at 8k+)."""
+    n, _, c = (int(s) for s in act.shape)
+    dev = act.device
+    if n <= max_rows:
+        row_idx = torch.arange(n, device=dev, dtype=torch.long)
+    else:
+        half = max_rows // 2
+        r_mid = max(half, n // 2 - half // 2)
+        row_idx = torch.cat(
+            [
+                torch.arange(0, half, device=dev, dtype=torch.long),
+                torch.arange(r_mid, min(r_mid + (max_rows - half), n), device=dev, dtype=torch.long),
+            ]
+        )
+    s_rows = int(row_idx.numel())
+    ln_s = w.ln_scale.to(device=dev, dtype=torch.float32)
+    ln_o = w.ln_offset.to(device=dev, dtype=torch.float32)
+    cen_s = w.center_scale.to(device=dev, dtype=torch.float32)
+    cen_o = w.center_offset.to(device=dev, dtype=torch.float32)
+    w_out_f = w.w_output.to(device=dev, dtype=torch.float32)
+    w_gate_f = w.w_gating.to(device=dev, dtype=torch.float32)
+    glu_a = torch.stack([w.w_gate[:, 0::2], w.w_projection[:, 0::2]], dim=1).to(device=dev, dtype=torch.float32)
+    glu_b = torch.stack([w.w_gate[:, 1::2], w.w_projection[:, 1::2]], dim=1).to(device=dev, dtype=torch.float32)
+
+    x_rows = layer_norm(act[row_idx].float(), ln_s, ln_o, fast_variance=fast_variance)
+    out_cij = torch.empty((c, s_rows, n), device=dev, dtype=torch.float32)
+    if outgoing:
+        m_rows = pair_mask[row_idx].float()
+        a_sub = gated_linear_unit(x_rows, glu_a, "sigmoid").permute(2, 0, 1) * m_rows[None]
+        for j0 in range(0, n, band_cols):
+            j1 = min(j0 + band_cols, n)
+            x_b = layer_norm(act[j0:j1].float(), ln_s, ln_o, fast_variance=fast_variance)
+            m_b = pair_mask[j0:j1].float()
+            b_band = gated_linear_unit(x_b, glu_b, "sigmoid").permute(2, 0, 1) * m_b[None]
+            out_cij[:, :, j0:j1] = torch.bmm(a_sub, b_band.transpose(1, 2))
+            del x_b, m_b, b_band
+        del a_sub, m_rows
+    else:
+        x_cols_i = layer_norm(act[:, row_idx].float(), ln_s, ln_o, fast_variance=fast_variance)
+        m_cols_i = pair_mask[:, row_idx].float()
+        b_sub = (
+            (gated_linear_unit(x_cols_i, glu_b, "sigmoid").permute(2, 0, 1) * m_cols_i[None])
+            .transpose(1, 2)
+            .contiguous()
+        )
+        del x_cols_i, m_cols_i
+        for j0 in range(0, n, band_cols):
+            j1 = min(j0 + band_cols, n)
+            x_c = layer_norm(act[:, j0:j1].float(), ln_s, ln_o, fast_variance=fast_variance)
+            m_c = pair_mask[:, j0:j1].float()
+            a_band = gated_linear_unit(x_c, glu_a, "sigmoid").permute(2, 0, 1) * m_c[None]
+            out_cij[:, :, j0:j1] = torch.bmm(b_sub, a_band)
+            del x_c, m_c, a_band
+        del b_sub
+
+    out_ln = layer_norm(out_cij.movedim(0, -1), cen_s, cen_o, fast_variance=fast_variance)
+    upd = linear(out_ln, w_out_f) * torch.sigmoid(linear(x_rows, w_gate_f))
+    return upd.contiguous(), row_idx
 
 
 def time_steady_stretch_cuda(
@@ -509,31 +587,32 @@ def _polymer_rc_from_partials_torch(
 if _HAS_TRITON:
 
     @triton.jit
-    def _t_encode_e2m1(x):
-        ax = tl.abs(x)
+    def _t_quant_e2m1_mag(ax):
+        """Fused E2M1 magnitude quantize + dequantize in one 7-threshold chain (exact parity with encode+decode)."""
         code = tl.zeros_like(ax).to(tl.int32) + 6
-        code = tl.where(ax > 5.0, 7, code)
-        code = tl.where(ax < 3.5, 5, code)
-        code = tl.where(ax <= 2.5, 4, code)
-        code = tl.where(ax < 1.75, 3, code)
-        code = tl.where(ax <= 1.25, 2, code)
-        code = tl.where(ax < 0.75, 1, code)
-        code = tl.where(ax <= 0.25, 0, code)
-        sign = tl.where(x < 0.0, 8, tl.zeros_like(code))
-        return (code | sign).to(tl.uint8)
-
-    @triton.jit
-    def _t_decode_e2m1(code):
-        mag = (code & 7).to(tl.int32)
-        val = tl.zeros_like(mag).to(tl.float32) + 6.0
-        val = tl.where(mag == 0, 0.0, val)
-        val = tl.where(mag == 1, 0.5, val)
-        val = tl.where(mag == 2, 1.0, val)
-        val = tl.where(mag == 3, 1.5, val)
-        val = tl.where(mag == 4, 2.0, val)
-        val = tl.where(mag == 5, 3.0, val)
-        val = tl.where(mag == 6, 4.0, val)
-        return tl.where((code & 8) != 0, -val, val)
+        val = tl.zeros_like(ax).to(tl.float32) + 4.0
+        gt5 = ax > 5.0
+        code = tl.where(gt5, 7, code)
+        val = tl.where(gt5, 6.0, val)
+        lt35 = ax < 3.5
+        code = tl.where(lt35, 5, code)
+        val = tl.where(lt35, 3.0, val)
+        le25 = ax <= 2.5
+        code = tl.where(le25, 4, code)
+        val = tl.where(le25, 2.0, val)
+        lt175 = ax < 1.75
+        code = tl.where(lt175, 3, code)
+        val = tl.where(lt175, 1.5, val)
+        le125 = ax <= 1.25
+        code = tl.where(le125, 2, code)
+        val = tl.where(le125, 1.0, val)
+        lt075 = ax < 0.75
+        code = tl.where(lt075, 1, code)
+        val = tl.where(lt075, 0.5, val)
+        le025 = ax <= 0.25
+        code = tl.where(le025, 0, code)
+        val = tl.where(le025, 0.0, val)
+        return code.to(tl.uint8), val
 
     @triton.jit
     def _polymer_rc_partials_kernel(
@@ -553,7 +632,7 @@ if _HAS_TRITON:
         BN: tl.constexpr,
         STEPS_M: tl.constexpr,
     ):
-        """Deterministic 0-atomic 1-pass partial reductions (C outermost -> L2-resident channel)."""
+        """Deterministic 0-atomic 1-pass partial reductions (C outermost, streaming eviction)."""
         kb = tl.program_id(0).to(tl.int64)
         ib = tl.program_id(1).to(tl.int64)
         c = tl.program_id(2).to(tl.int64)
@@ -581,7 +660,13 @@ if _HAS_TRITON:
             dist = tl.abs(i_offs[:, None] - k_offs[None, :])
             is_far = valid & (dist > BAND_W)
 
-            xv = tl.load(X_ptr + x_c_base + i_offs[:, None] * n64 + k_offs[None, :], mask=valid, other=0.0).to(tl.float32)
+            xv = tl.load(
+                X_ptr + x_c_base + i_offs[:, None] * n64 + k_offs[None, :],
+                mask=i_in[:, None] & k_in[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            xv = tl.where(valid, xv, 0.0)
             xf = tl.where(is_far, xv, 0.0)
 
             r_far = tl.sum(xf, axis=1)
@@ -589,17 +674,17 @@ if _HAS_TRITON:
             r_fmax = tl.max(tl.where(is_far, xv, neg_big), axis=1)
             r_fmin = tl.min(tl.where(is_far, xv, pos_big), axis=1)
 
-            tl.store(ROW_FAR_PART_ptr + r_part_base + i_offs, r_far, mask=i_in)
-            tl.store(ROW_VAL_PART_ptr + r_part_base + i_offs, r_val, mask=i_in)
-            tl.store(ROW_FMAX_PART_ptr + r_part_base + i_offs, r_fmax, mask=i_in)
-            tl.store(ROW_FMIN_PART_ptr + r_part_base + i_offs, r_fmin, mask=i_in)
+            tl.store(ROW_FAR_PART_ptr + r_part_base + i_offs, r_far, mask=i_in, eviction_policy="evict_first")
+            tl.store(ROW_VAL_PART_ptr + r_part_base + i_offs, r_val, mask=i_in, eviction_policy="evict_first")
+            tl.store(ROW_FMAX_PART_ptr + r_part_base + i_offs, r_fmax, mask=i_in, eviction_policy="evict_first")
+            tl.store(ROW_FMIN_PART_ptr + r_part_base + i_offs, r_fmin, mask=i_in, eviction_policy="evict_first")
 
             c_far += tl.sum(xf, axis=0)
             c_val += tl.sum(xv, axis=0)
 
         c_part_base = (c * nib64 + ib) * n64
-        tl.store(COL_FAR_PART_ptr + c_part_base + k_offs, c_far, mask=k_in)
-        tl.store(COL_VAL_PART_ptr + c_part_base + k_offs, c_val, mask=k_in)
+        tl.store(COL_FAR_PART_ptr + c_part_base + k_offs, c_far, mask=k_in, eviction_policy="evict_first")
+        tl.store(COL_VAL_PART_ptr + c_part_base + k_offs, c_val, mask=k_in, eviction_policy="evict_first")
 
     @triton.jit
     def _polymer_pack_swizzle_46_u_kernel(
@@ -619,7 +704,7 @@ if _HAS_TRITON:
         BAND_W: tl.constexpr,
         BLOCK_KB: tl.constexpr,
     ):
-        """1-CTA-per-row (C outermost) Polymer 4/6 NVFP4 pack + 128x4 swizzle + fused exact u_raw=sum_k(x*c_other)."""
+        """1-CTA-per-row (C outermost) fused 4/6 NVFP4 pack + 128x4 swizzle + exact u_raw=sum_k(x*c_other)."""
         r = tl.program_id(0).to(tl.int64)
         c = tl.program_id(1).to(tl.int64)
         n64 = tl.full((), N, tl.int64)
@@ -666,54 +751,73 @@ if _HAS_TRITON:
             fe = ve & (tl.abs(r - ke) > BAND_W)
             fo = vo & (tl.abs(r - ko) > BAND_W)
 
-            xe_raw = tl.load(X_ptr + row_base + ke, mask=ve, other=0.0).to(tl.float32)
-            xo_raw = tl.load(X_ptr + row_base + ko, mask=vo, other=0.0).to(tl.float32)
-            co_e = tl.load(C_OTHER_ptr + c_base + ke, mask=ve, other=0.0).to(tl.float32)
-            co_o = tl.load(C_OTHER_ptr + c_base + ko, mask=vo, other=0.0).to(tl.float32)
+            xe_raw = tl.load(X_ptr + row_base + ke, mask=ve, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            xo_raw = tl.load(X_ptr + row_base + ko, mask=vo, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            co_e = tl.load(C_OTHER_ptr + c_base + ke, mask=ve, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            co_o = tl.load(C_OTHER_ptr + c_base + ko, mask=vo, other=0.0, eviction_policy="evict_last").to(tl.float32)
             u_acc += tl.sum(tl.sum(xe_raw * co_e + xo_raw * co_o, axis=1), axis=0)
 
-            ce_vec = tl.load(C_ptr + c_base + ke, mask=fe, other=0.0).to(tl.float32)
-            co_vec = tl.load(C_ptr + c_base + ko, mask=fo, other=0.0).to(tl.float32)
+            ce_vec = tl.load(C_ptr + c_base + ke, mask=fe, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            co_vec = tl.load(C_ptr + c_base + ko, mask=fo, other=0.0, eviction_policy="evict_last").to(tl.float32)
             xe = tl.where(fe, xe_raw - rv - ce_vec, 0.0)
             xo = tl.where(fo, xo_raw - rv - co_vec, 0.0)
 
-            amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
+            axe = tl.abs(xe)
+            axo = tl.abs(xo)
+            sign_e = tl.where(xe < 0.0, 8, 0).to(tl.uint8)
+            sign_o = tl.where(xo < 0.0, 8, 0).to(tl.uint8)
+            amax = tl.maximum(tl.max(axe, axis=1), tl.max(axo, axis=1))
             nz_blk = row_valid & ((kb_offs * 16) < n64) & (amax > 0.0) & gs_pos
 
-            # Candidate 6 (max = 6.0)
+            # Candidate 6 (max = 6.0): fused 1-pass quant+dequant on magnitude.
             s6_raw = tl.where(nz_blk, amax * inv_6gs, 0.0)
             s6_fp8 = tl.minimum(tl.maximum(s6_raw, 0.0), 448.0).to(tl.float8e4nv)
             eff6 = gs_v * s6_fp8.to(tl.float32)
-            inv_eff6 = tl.where(eff6 > 0.0, tl.div_rn(ones_blk, tl.where(eff6 > 0.0, eff6, 1.0)), 0.0)
-            ce6 = tl.where((eff6 > 0.0)[:, None], _t_encode_e2m1(xe * inv_eff6[:, None]), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
-            co6 = tl.where((eff6 > 0.0)[:, None], _t_encode_e2m1(xo * inv_eff6[:, None]), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
-            de6 = xe - _t_decode_e2m1(ce6) * eff6[:, None]
-            do6 = xo - _t_decode_e2m1(co6) * eff6[:, None]
+            pos6 = eff6 > 0.0
+            inv_eff6 = tl.where(pos6, tl.div_rn(ones_blk, tl.where(pos6, eff6, 1.0)), 0.0)
+            ce6_m, ve6 = _t_quant_e2m1_mag(axe * inv_eff6[:, None])
+            co6_m, vo6 = _t_quant_e2m1_mag(axo * inv_eff6[:, None])
+            de6 = axe - tl.where(pos6[:, None], ve6 * eff6[:, None], 0.0)
+            do6 = axo - tl.where(pos6[:, None], vo6 * eff6[:, None], 0.0)
             mse6 = tl.sum(de6 * de6 + do6 * do6, axis=1)
 
-            # Candidate 4 (max = 4.0)
+            # Candidate 4 (max = 4.0): fused 1-pass quant+dequant on magnitude.
             s4_raw = tl.where(nz_blk, amax * inv_4gs, 0.0)
             s4_fp8 = tl.minimum(tl.maximum(s4_raw, 0.0), 448.0).to(tl.float8e4nv)
             eff4 = gs_v * s4_fp8.to(tl.float32)
-            inv_eff4 = tl.where(eff4 > 0.0, tl.div_rn(ones_blk, tl.where(eff4 > 0.0, eff4, 1.0)), 0.0)
-            ce4 = tl.where((eff4 > 0.0)[:, None], _t_encode_e2m1(xe * inv_eff4[:, None]), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
-            co4 = tl.where((eff4 > 0.0)[:, None], _t_encode_e2m1(xo * inv_eff4[:, None]), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
-            de4 = xe - _t_decode_e2m1(ce4) * eff4[:, None]
-            do4 = xo - _t_decode_e2m1(co4) * eff4[:, None]
+            pos4 = eff4 > 0.0
+            inv_eff4 = tl.where(pos4, tl.div_rn(ones_blk, tl.where(pos4, eff4, 1.0)), 0.0)
+            ce4_m, ve4 = _t_quant_e2m1_mag(axe * inv_eff4[:, None])
+            co4_m, vo4 = _t_quant_e2m1_mag(axo * inv_eff4[:, None])
+            de4 = axe - tl.where(pos4[:, None], ve4 * eff4[:, None], 0.0)
+            do4 = axo - tl.where(pos4[:, None], vo4 * eff4[:, None], 0.0)
             mse4 = tl.sum(de4 * de4 + do4 * do4, axis=1)
 
             pick4 = mse4 < mse6
-            ce = tl.where(pick4[:, None], ce4, ce6)
-            co = tl.where(pick4[:, None], co4, co6)
+            ce = tl.where(
+                pick4[:, None],
+                tl.where(pos4[:, None], ce4_m | sign_e, 0),
+                tl.where(pos6[:, None], ce6_m | sign_e, 0),
+            ).to(tl.uint8)
+            co = tl.where(
+                pick4[:, None],
+                tl.where(pos4[:, None], co4_m | sign_o, 0),
+                tl.where(pos6[:, None], co6_m | sign_o, 0),
+            ).to(tl.uint8)
             s_clean = tl.where(nz_blk, tl.where(pick4, s4_fp8.to(tl.float32), s6_fp8.to(tl.float32)), 0.0).to(tl.float8e4nv)
             packed = tl.where(nz_blk[:, None], (ce | (co << 4)).to(tl.uint8), tl.zeros([BLOCK_KB, 8], dtype=tl.uint8))
 
             q_mask = (r < np64) & ((kb_offs[:, None] * 16) < kp64)
-            tl.store(Q_OUT_ptr + q_row_base + kb_offs[:, None] * 8 + offs8[None, :], packed, mask=q_mask)
+            tl.store(
+                Q_OUT_ptr + q_row_base + kb_offs[:, None] * 8 + offs8[None, :],
+                packed,
+                mask=q_mask,
+                eviction_policy="evict_first",
+            )
 
             tile_c = kb_offs // 4
             swiz_off = (tile_r * n_cb + tile_c) * 512 + r_swiz_const + (kb_offs % 4)
-            tl.store(S_SWIZ_ptr + s_c_base + swiz_off, s_clean, mask=(r < np64) & kb_valid)
+            tl.store(S_SWIZ_ptr + s_c_base + swiz_off, s_clean, mask=(r < np64) & kb_valid, eviction_policy="evict_first")
 
         tl.store(U_RAW_ptr + c_base + r, tl.where(row_valid, u_acc, 0.0), mask=row_ok)
 
@@ -736,13 +840,17 @@ if _HAS_TRITON:
         OUT_ptr,
         N,
         N_PAD,
+        OUT_S0,
+        OUT_S1,
         M_COUNT,
         BAND_W: tl.constexpr,
         BM: tl.constexpr,
         BN: tl.constexpr,
+        BK: tl.constexpr,
+        K_STEPS: tl.constexpr,
         GROUP_M: tl.constexpr,
     ):
-        """Fused SM120 Tensor-Core W=16 banded correction (2x2 tl.dot) + rank-5 FP32 epilogue (C outermost + L2 swizzle)."""
+        """Fused vectorized SM120 Tensor-Core W=16 banded correction + rank-5 FP32 epilogue (in-place safe)."""
         pid = tl.program_id(0)
         c = tl.program_id(1).to(tl.int64)
         num_ib = tl.cdiv(N, BM)
@@ -770,6 +878,8 @@ if _HAS_TRITON:
 
         n64 = tl.full((), N, tl.int64)
         np64 = tl.full((), N_PAD, tl.int64)
+        os0 = tl.full((), OUT_S0, tl.int64)
+        os1 = tl.full((), OUT_S1, tl.int64)
         c_vec_base = c * n64
         c_mat_base = c * n64 * n64
 
@@ -784,7 +894,8 @@ if _HAS_TRITON:
 
         # 1. Far-field NVFP4 GEMM output * g_ab + exact rank-5 FP32 epilogue.
         ofar_ptrs = OFAR_ptr + c * np64 * np64 + i64[:, None] * np64 + j64[None, :]
-        acc = tl.load(ofar_ptrs, mask=valid_ij, other=0.0, eviction_policy="evict_first").to(tl.float32) * gab
+        acc = tl.load(ofar_ptrs, mask=i_in[:, None] & j_in[None, :], other=0.0, eviction_policy="evict_first").to(tl.float32)
+        acc = tl.where(valid_ij, acc * gab, 0.0)
         acc += (
             M_COUNT * (ra[:, None] * rb[None, :])
             + sa[:, None] * rb[None, :]
@@ -794,107 +905,61 @@ if _HAS_TRITON:
             + gamma * (mi_f[:, None] * mj_f[None, :])
         )
 
-        # 2. Term 2: D_A @ E_B^T over k in [i0 - W, i0 + BM + W) (for BM=64, W=16 -> 96 cols = 64 + 32).
-        k_t2_0 = (i0 - BAND_W) + tl.arange(0, 64)
-        k_ok_0 = (k_t2_0 >= 0) & (k_t2_0 < N)
-        k64_0 = tl.where(k_ok_0, k_t2_0, 0).to(tl.int64)
-        mk_0 = (tl.load(M1D_ptr + k64_0, mask=k_ok_0, other=0) != 0) & k_ok_0
-        ca_0 = tl.load(CA_ptr + c_vec_base + k64_0, mask=mk_0, other=0.0).to(tl.float32)
-        cb_0 = tl.load(CB_ptr + c_vec_base + k64_0, mask=mk_0, other=0.0).to(tl.float32)
-        ma_0 = mi_b[:, None] & mk_0[None, :] & (tl.abs(i_offs[:, None] - k_t2_0[None, :]) <= BAND_W)
-        mb_0 = mj_b[:, None] & mk_0[None, :]
-        da_0 = tl.where(
-            ma_0,
-            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_0[None, :], mask=ma_0, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            - ra[:, None]
-            - ca_0[None, :],
-            0.0,
-        ).to(tl.bfloat16)
-        eb_0 = tl.where(
-            mb_0,
-            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_0[None, :], mask=mb_0, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            - rb[:, None]
-            - cb_0[None, :],
-            0.0,
-        ).to(tl.bfloat16)
-        acc = tl.dot(da_0, tl.trans(eb_0), acc)
+        # 2. Term 2: D_A @ E_B^T over k in [i0 - W, i0 + BM + W) (128-bit vectorized loads, band mask in regs).
+        for ks in tl.static_range(K_STEPS):
+            k_t2 = (i0 - BAND_W + ks * BK) + tl.arange(0, BK)
+            k_ok = (k_t2 >= 0) & (k_t2 < N)
+            k64 = tl.where(k_ok, k_t2, 0).to(tl.int64)
+            mk = (tl.load(M1D_ptr + k64, mask=k_ok, other=0) != 0) & k_ok
+            ca = tl.load(CA_ptr + c_vec_base + k64, mask=mk, other=0.0).to(tl.float32)
+            cb = tl.load(CB_ptr + c_vec_base + k64, mask=mk, other=0.0).to(tl.float32)
+            ma = mi_b[:, None] & mk[None, :] & (tl.abs(i_offs[:, None] - k_t2[None, :]) <= BAND_W)
+            mb = mj_b[:, None] & mk[None, :]
+            a_v = tl.load(
+                A_ptr + c_mat_base + i64[:, None] * n64 + k64[None, :],
+                mask=i_in[:, None] & k_ok[None, :],
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(tl.float32)
+            b_v = tl.load(
+                B_ptr + c_mat_base + j64[:, None] * n64 + k64[None, :],
+                mask=j_in[:, None] & k_ok[None, :],
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(tl.float32)
+            da = tl.where(ma, a_v - ra[:, None] - ca[None, :], 0.0).to(tl.bfloat16)
+            eb = tl.where(mb, b_v - rb[:, None] - cb[None, :], 0.0).to(tl.bfloat16)
+            acc = tl.dot(da, tl.trans(eb), acc)
 
-        k_t2_1 = (i0 - BAND_W + 64) + tl.arange(0, 32)
-        k_ok_1 = (k_t2_1 >= 0) & (k_t2_1 < N)
-        k64_1 = tl.where(k_ok_1, k_t2_1, 0).to(tl.int64)
-        mk_1 = (tl.load(M1D_ptr + k64_1, mask=k_ok_1, other=0) != 0) & k_ok_1
-        ca_1 = tl.load(CA_ptr + c_vec_base + k64_1, mask=mk_1, other=0.0).to(tl.float32)
-        cb_1 = tl.load(CB_ptr + c_vec_base + k64_1, mask=mk_1, other=0.0).to(tl.float32)
-        ma_1 = mi_b[:, None] & mk_1[None, :] & (tl.abs(i_offs[:, None] - k_t2_1[None, :]) <= BAND_W)
-        mb_1 = mj_b[:, None] & mk_1[None, :]
-        da_1 = tl.where(
-            ma_1,
-            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_1[None, :], mask=ma_1, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            - ra[:, None]
-            - ca_1[None, :],
-            0.0,
-        ).to(tl.bfloat16)
-        eb_1 = tl.where(
-            mb_1,
-            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_1[None, :], mask=mb_1, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            - rb[:, None]
-            - cb_1[None, :],
-            0.0,
-        ).to(tl.bfloat16)
-        acc = tl.dot(da_1, tl.trans(eb_1), acc)
-
-        # 3. Term 3: A_far @ D_B^T over k in [j0 - W, j0 + BN + W) (64 + 32 cols, |i-k| > W prevents double count).
-        k_t3_0 = (j0 - BAND_W) + tl.arange(0, 64)
-        k_ok_2 = (k_t3_0 >= 0) & (k_t3_0 < N)
-        k64_2 = tl.where(k_ok_2, k_t3_0, 0).to(tl.int64)
-        mk_2 = (tl.load(M1D_ptr + k64_2, mask=k_ok_2, other=0) != 0) & k_ok_2
-        ca_2 = tl.load(CA_ptr + c_vec_base + k64_2, mask=mk_2, other=0.0).to(tl.float32)
-        cb_2 = tl.load(CB_ptr + c_vec_base + k64_2, mask=mk_2, other=0.0).to(tl.float32)
-        ma_2 = mi_b[:, None] & mk_2[None, :] & (tl.abs(i_offs[:, None] - k_t3_0[None, :]) > BAND_W)
-        mb_2 = mj_b[:, None] & mk_2[None, :] & (tl.abs(j_offs[:, None] - k_t3_0[None, :]) <= BAND_W)
-        af_0 = tl.where(
-            ma_2,
-            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_2[None, :], mask=ma_2, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            - ra[:, None]
-            - ca_2[None, :],
-            0.0,
-        ).to(tl.bfloat16)
-        db_0 = tl.where(
-            mb_2,
-            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_2[None, :], mask=mb_2, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            - rb[:, None]
-            - cb_2[None, :],
-            0.0,
-        ).to(tl.bfloat16)
-        acc = tl.dot(af_0, tl.trans(db_0), acc)
-
-        k_t3_1 = (j0 - BAND_W + 64) + tl.arange(0, 32)
-        k_ok_3 = (k_t3_1 >= 0) & (k_t3_1 < N)
-        k64_3 = tl.where(k_ok_3, k_t3_1, 0).to(tl.int64)
-        mk_3 = (tl.load(M1D_ptr + k64_3, mask=k_ok_3, other=0) != 0) & k_ok_3
-        ca_3 = tl.load(CA_ptr + c_vec_base + k64_3, mask=mk_3, other=0.0).to(tl.float32)
-        cb_3 = tl.load(CB_ptr + c_vec_base + k64_3, mask=mk_3, other=0.0).to(tl.float32)
-        ma_3 = mi_b[:, None] & mk_3[None, :] & (tl.abs(i_offs[:, None] - k_t3_1[None, :]) > BAND_W)
-        mb_3 = mj_b[:, None] & mk_3[None, :] & (tl.abs(j_offs[:, None] - k_t3_1[None, :]) <= BAND_W)
-        af_1 = tl.where(
-            ma_3,
-            tl.load(A_ptr + c_mat_base + i64[:, None] * n64 + k64_3[None, :], mask=ma_3, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            - ra[:, None]
-            - ca_3[None, :],
-            0.0,
-        ).to(tl.bfloat16)
-        db_1 = tl.where(
-            mb_3,
-            tl.load(B_ptr + c_mat_base + j64[:, None] * n64 + k64_3[None, :], mask=mb_3, other=0.0, eviction_policy="evict_last").to(tl.float32)
-            - rb[:, None]
-            - cb_3[None, :],
-            0.0,
-        ).to(tl.bfloat16)
-        acc = tl.dot(af_1, tl.trans(db_1), acc)
+        # 3. Term 3: A_far @ D_B^T over k in [j0 - W, j0 + BN + W) (|i-k| > W prevents double count).
+        for ks in tl.static_range(K_STEPS):
+            k_t3 = (j0 - BAND_W + ks * BK) + tl.arange(0, BK)
+            k_ok = (k_t3 >= 0) & (k_t3 < N)
+            k64 = tl.where(k_ok, k_t3, 0).to(tl.int64)
+            mk = (tl.load(M1D_ptr + k64, mask=k_ok, other=0) != 0) & k_ok
+            ca = tl.load(CA_ptr + c_vec_base + k64, mask=mk, other=0.0).to(tl.float32)
+            cb = tl.load(CB_ptr + c_vec_base + k64, mask=mk, other=0.0).to(tl.float32)
+            ma = mi_b[:, None] & mk[None, :] & (tl.abs(i_offs[:, None] - k_t3[None, :]) > BAND_W)
+            mb = mj_b[:, None] & mk[None, :] & (tl.abs(j_offs[:, None] - k_t3[None, :]) <= BAND_W)
+            a_v = tl.load(
+                A_ptr + c_mat_base + i64[:, None] * n64 + k64[None, :],
+                mask=i_in[:, None] & k_ok[None, :],
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(tl.float32)
+            b_v = tl.load(
+                B_ptr + c_mat_base + j64[:, None] * n64 + k64[None, :],
+                mask=j_in[:, None] & k_ok[None, :],
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(tl.float32)
+            af = tl.where(ma, a_v - ra[:, None] - ca[None, :], 0.0).to(tl.bfloat16)
+            db = tl.where(mb, b_v - rb[:, None] - cb[None, :], 0.0).to(tl.bfloat16)
+            acc = tl.dot(af, tl.trans(db), acc)
 
         out_val = tl.where(valid_ij, acc, 0.0).to(tl.bfloat16)
         tl.store(
-            OUT_ptr + c_mat_base + i64[:, None] * n64 + j64[None, :],
+            OUT_ptr + c * os0 + i64[:, None] * os1 + j64[None, :],
             out_val,
             mask=i_in[:, None] & j_in[None, :],
             eviction_policy="evict_first",
@@ -918,7 +983,7 @@ def _polymer_rc_triton(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Deterministic 0-atomic 1-pass Triton (r, c, s, far_amax_ub) with C outermost."""
     cc, n, _ = x_cnn.shape
-    bm, bn, steps_m = 32, 128, 8
+    bm, bn, steps_m = 32, 256, 16
     n_kb = ceil_div(n, bn)
     n_ib = ceil_div(n, bm * steps_m)
     dev = x_cnn.device
@@ -954,7 +1019,7 @@ def _polymer_rc_triton(
         BM=bm,
         BN=bn,
         STEPS_M=steps_m,
-        num_warps=4,
+        num_warps=8,
     )
     row_far = row_far_p.sum(dim=1)
     row_val = row_val_p.sum(dim=1)
@@ -1027,8 +1092,8 @@ class PolymerNVFP4TriMulRunner:
         self.row_cnt_val = cnt_val
         self.col_cnt_val = cnt_val
 
-        n_kb = ceil_div(self.n, 128)
-        n_ib = ceil_div(self.n, 256)
+        n_kb = ceil_div(self.n, 256)
+        n_ib = ceil_div(self.n, 512)
         self._rc_scratch = {
             "row_far_p": torch.empty((self.c, n_kb, self.n), device=self.device, dtype=torch.float32),
             "row_val_p": torch.empty((self.c, n_kb, self.n), device=self.device, dtype=torch.float32),
@@ -1050,7 +1115,6 @@ class PolymerNVFP4TriMulRunner:
         self.b_q = torch.empty((self.c, self.n_pad, self.k_pad // 2), device=self.device, dtype=torch.uint8)
         self.b_s = torch.empty((self.c, self.n_pad, self.kb_pad), device=self.device, dtype=torch.uint8)
         self.o_far_pad = torch.empty((self.c, self.n_pad, self.n_pad), device=self.device, dtype=torch.bfloat16)
-        self.cij_buf = torch.empty((self.c, self.n, self.n), device=self.device, dtype=torch.bfloat16)
 
         self._plan_id: int | None = None
         self._n_streams: int = 1
@@ -1199,16 +1263,26 @@ class PolymerNVFP4TriMulRunner:
             self._torch_disp.run(self.a_q, self.b_q, self.a_s, self.b_s, self.o_far_pad)
         e3 = _mark()
 
-        epi_grid = (ceil_div(self.n, 64) * ceil_div(self.n, 64), self.c)
+        # In-place Stage 4 into o_far_pad (disjoint [128, 128] tiles -> race-free, eliminates cij_buf).
+        epi_grid = (ceil_div(self.n, 128) * ceil_div(self.n, 128), self.c)
         _polymer_band_w16_epilogue_kernel[epi_grid](
             self.o_far_pad, lhs, rhs, r_a, c_a, r_b, c_b, s_a, s_b, u_a, v_b, g_ab, gamma,
-            self.m1d_u8, self.cij_buf, self.n, self.n_pad, self.m_count,
-            BAND_W=self.band_w, BM=64, BN=64, GROUP_M=8, num_warps=4,
+            self.m1d_u8, self.o_far_pad, self.n, self.n_pad, self.n_pad * self.n_pad, self.n_pad, self.m_count,
+            BAND_W=self.band_w, BM=128, BN=128, BK=32, K_STEPS=5, GROUP_M=4, num_warps=8, num_stages=2,
         )
+        del lhs, rhs
         e4 = _mark()
 
         dest = act if residual else torch.empty_like(act)
-        self.stages._epilogue(self.cij_buf, act, dest, residual)
+        if self.n == self.n_pad:
+            self.stages._epilogue(self.o_far_pad, act, dest, residual)
+        else:
+            band_epi = 512
+            for r0 in range(0, self.n, band_epi):
+                rb = min(band_epi, self.n - r0)
+                cij_band = self.o_far_pad[:, r0 : r0 + rb, : self.n].contiguous()
+                self.stages._epilogue(cij_band, act[r0 : r0 + rb], dest[r0 : r0 + rb], residual)
+                del cij_band
         e5 = _mark()
 
         if use_ev and stage_ms_out is not None:
@@ -2217,19 +2291,19 @@ def verify_triton_polymer_parity_cuda(device: torch.device) -> dict[str, Any]:
     dq_tri = dequantize_nvfp4_packed_torch(aq_tri, as_tri, g_a, n_pad, k_pad)[:, :n, :n]
     pack_rel = float((dq_ref - dq_tri).norm().item() / max(float(dq_ref.norm().item()), 1e-6))
 
-    # Banded W=16 + rank-5 epilogue parity (using exact unquantized o_far -> must reconstruct A @ B^T!).
+    # Banded W=16 + rank-5 epilogue parity IN-PLACE on padded o_far_pad (tests n < n_pad & BM=128, BN=128!).
     ea = torch.where(far_mask, a.float() - r_a.unsqueeze(-1) - c_a.unsqueeze(-2), 0.0)
     eb = torch.where(far_mask, b.float() - r_b.unsqueeze(-1) - c_b.unsqueeze(-2), 0.0)
     ofar_exact = torch.zeros((cc, n_pad, n_pad), device=device, dtype=torch.bfloat16)
     ofar_exact[:, :n, :n] = torch.bmm(ea, eb.transpose(-1, -2)).to(torch.bfloat16)
     ones_c = torch.ones((cc,), device=device, dtype=torch.float32)
-    o_tri = torch.empty((cc, n, n), device=device, dtype=torch.bfloat16)
-    _polymer_band_w16_epilogue_kernel[(ceil_div(n, 64) * ceil_div(n, 64), cc)](
+    _polymer_band_w16_epilogue_kernel[(ceil_div(n, 128) * ceil_div(n, 128), cc)](
         ofar_exact, a, b, r_a, c_a, r_b, c_b, s_a, s_b, u_a, v_b, ones_c, gamma,
-        m1d_u8, o_tri, n, n_pad, m_count, BAND_W=16, BM=64, BN=64, GROUP_M=8, num_warps=4,
+        m1d_u8, ofar_exact, n, n_pad, n_pad * n_pad, n_pad, m_count,
+        BAND_W=16, BM=128, BN=128, BK=32, K_STEPS=5, GROUP_M=4, num_warps=8, num_stages=2,
     )
     o_exact = torch.bmm(a.float(), b.float().transpose(-1, -2))
-    epi_rel = float((o_tri.float() - o_exact).norm().item() / max(float(o_exact.norm().item()), 1e-6))
+    epi_rel = float((ofar_exact[:, :n, :n].float() - o_exact).norm().item() / max(float(o_exact.norm().item()), 1e-6))
 
     ok = ub_ok and rc_err < 1e-3 and vec_err < 1e-2 and pack_rel < 1e-2 and epi_rel < 1e-2
     if not ok:
@@ -2356,53 +2430,95 @@ def run_trimul_bench(
     for orient in orientations:
         outgoing = orient == "outgoing"
         w = w_out if outgoing else w_in
-        _log(f"[trimul/{orient}] computing exact float32 reference...")
-        ref_fp32 = gate72.reference_trimul_fp32(act, pair_mask, w, outgoing=outgoing, fast_variance=True, residual=False)
+        sampled_ref = n > 4096
+        if sampled_ref:
+            _log(f"[trimul/{orient}] computing exact float32 subset reference (256 rows, OOM-free at N={n})...")
+            ref_sub_gpu, row_idx = reference_trimul_fp32_subset(
+                act, pair_mask, w, outgoing=outgoing, fast_variance=True, max_rows=256
+            )
+            ref_cpu = ref_sub_gpu.cpu()
+            mask_sub = pair_mask[row_idx]
+            del ref_sub_gpu
+            gc.collect()
+            torch.cuda.empty_cache()
 
-        poly_runner = PolymerNVFP4TriMulRunner(
-            w, act, pair_mask, outgoing=outgoing, band_w=16, fast_variance=True,
-            dispatch_mode=dispatch_mode, ext=ext, workspace=workspace,
-        )
-        raw_runner = gate72.NVFP4TriMulRunner(
-            w, act, dispatch_mode=dispatch_mode, band_rows=256, outgoing=outgoing,
-            ext=ext, workspace=workspace, fast_variance=True, excise_w1=False, fused_stages=True,
-        )
+            def _score_out(out_t: torch.Tensor, _ref=ref_cpu, _ridx=row_idx, _m=mask_sub) -> dict[str, float]:
+                ref_dev = _ref.to(device=out_t.device)
+                res = accuracy_metrics_f64(out_t[_ridx], ref_dev, _m)
+                del ref_dev
+                return res
+        else:
+            _log(f"[trimul/{orient}] computing exact float32 reference...")
+            ref_fp32 = gate72.reference_trimul_fp32(
+                act, pair_mask, w, outgoing=outgoing, fast_variance=True, residual=False
+            )
+            ref_cpu = ref_fp32.cpu()
+            del ref_fp32
+            gc.collect()
+            torch.cuda.empty_cache()
 
+            def _score_out(out_t: torch.Tensor, _ref=ref_cpu) -> dict[str, float]:
+                ref_dev = _ref.to(device=out_t.device)
+                res = accuracy_metrics_f64(out_t, ref_dev, pair_mask)
+                del ref_dev
+                return res
+
+        # 1. BF16 shipping arm (accuracy + timing, isolated from NVFP4 workspaces).
         def _run_bf16(_w=w, _out=outgoing) -> torch.Tensor:
             return triangle_multiplication(
                 act, pair_mask, _w, outgoing=_out, fast_variance=True,
                 backend="cute", residual=False, band_rows=256, contraction="cublas",
             )
 
+        out_bf16 = _run_bf16()
+        acc_bf16 = _score_out(out_bf16)
+        del out_bf16
+        gc.collect()
+        torch.cuda.empty_cache()
+        t_bf16, tel_bf16, mem_bf16 = time_steady_stretch_cuda(_run_bf16, warmup=warmup, repeats=repeats, device=device)
+
+        # 2. Gate 72 raw NVFP4 arm (instantiated & freed alone so 8k never holds 2 NVFP4 runners concurrently).
+        raw_runner = gate72.NVFP4TriMulRunner(
+            w, act, dispatch_mode=dispatch_mode, band_rows=256, outgoing=outgoing,
+            ext=ext, workspace=workspace, fast_variance=True, excise_w1=False, fused_stages=True,
+        )
+
         def _run_raw(_r=raw_runner) -> torch.Tensor:
             return _r.run(act, pair_mask, residual=False)
+
+        out_raw = _run_raw()
+        acc_raw = _score_out(out_raw)
+        del out_raw
+        gc.collect()
+        torch.cuda.empty_cache()
+        t_raw, tel_raw, mem_raw = time_steady_stretch_cuda(_run_raw, warmup=warmup, repeats=repeats, device=device)
+        if hasattr(raw_runner, "close"):
+            raw_runner.close()
+        del raw_runner
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        # 3. Polymer NVFP4 (L + B(W=16) + 4/6) arm (isolated lifecycle).
+        poly_runner = PolymerNVFP4TriMulRunner(
+            w, act, pair_mask, outgoing=outgoing, band_w=16, fast_variance=True,
+            dispatch_mode=dispatch_mode, ext=ext, workspace=workspace,
+        )
 
         def _run_poly(_r=poly_runner) -> torch.Tensor:
             return _r.run(act, pair_mask, residual=False)
 
-        # Accuracy & 5x determinism checks sequentially (avoid holding multiple 4k outputs concurrently).
-        out_bf16 = _run_bf16()
-        acc_bf16 = accuracy_metrics_f64(out_bf16, ref_fp32, pair_mask)
-        del out_bf16
-        out_raw = _run_raw()
-        acc_raw = accuracy_metrics_f64(out_raw, ref_fp32, pair_mask)
-        del out_raw
         out_poly = _run_poly()
-        acc_poly = accuracy_metrics_f64(out_poly, ref_fp32, pair_mask)
-        del out_poly, ref_fp32
+        acc_poly = _score_out(out_poly)
+        del out_poly
         gc.collect()
         torch.cuda.empty_cache()
         det_poly = _check_det_5x(_run_poly, device)
 
-        # Sub-stage timing breakdown (untimed warm-up + 1 measured breakdown pass).
         stage_ms: dict[str, float] = {}
         _ = poly_runner.run(act, pair_mask, residual=False, stage_ms_out=stage_ms)
-
-        t_bf16, tel_bf16, mem_bf16 = time_steady_stretch_cuda(_run_bf16, warmup=warmup, repeats=repeats, device=device)
-        t_raw, tel_raw, mem_raw = time_steady_stretch_cuda(_run_raw, warmup=warmup, repeats=repeats, device=device)
         t_poly, tel_poly, mem_poly = time_steady_stretch_cuda(_run_poly, warmup=warmup, repeats=repeats, device=device)
         poly_runner.close()
-        del poly_runner, raw_runner
+        del poly_runner, ref_cpu
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -2414,6 +2530,7 @@ def run_trimul_bench(
             f"({sp_poly_vs_bf16}x, rmse={acc_poly['rel_rmse']}, det5x={det_poly}) stages={stage_ms}"
         )
         results["orientations"][orient] = {
+            "reference_mode": "subset_256_rows_exact_fp32" if sampled_ref else "full_grid_exact_fp32",
             "bf16_shipping": {"timing": t_bf16, "memory": mem_bf16, "accuracy": acc_bf16, "telemetry": tel_bf16},
             "nvfp4_raw_gate72": {
                 "timing": t_raw, "memory": mem_raw, "accuracy": acc_raw, "telemetry": tel_raw,

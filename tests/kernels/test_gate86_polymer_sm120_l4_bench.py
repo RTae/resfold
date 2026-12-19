@@ -261,3 +261,51 @@ def test_gate86_probe_c_kernel_self_attrs_match_parent() -> None:
 
     missing = sorted(used - defined)
     assert missing == [], f"undefined self.<attr> in _FlashFwdFp8TileSkipKernel: {missing}"
+
+
+def test_gate86_reference_trimul_fp32_subset_exact() -> None:
+    """Banded subset FP32 reference for 8k+ must match full reference_trimul_fp32 to FP32 precision."""
+    n, n_valid, c = 45, 39, 16
+    act, pair_mask, w_out, w_in = gate72.make_synthetic_trimul_input(n, torch.device("cpu"), c=c, seed=8641)
+    pair_mask = torch.zeros((n, n), dtype=torch.bool)
+    pair_mask[:n_valid, :n_valid] = True
+    for outgoing, w in ((True, w_out), (False, w_in)):
+        ref_full = gate72.reference_trimul_fp32(act, pair_mask, w, outgoing=outgoing, fast_variance=True, residual=False)
+        ref_sub, row_idx = gate86.reference_trimul_fp32_subset(
+            act, pair_mask, w, outgoing=outgoing, fast_variance=True, max_rows=16, band_cols=11
+        )
+        assert row_idx.shape == (16,)
+        diff = float((ref_sub - ref_full[row_idx]).abs().max().item())
+        assert diff < 1e-5, f"subset ref mismatch (outgoing={outgoing}): max_abs={diff}"
+
+
+def test_gate86_e2m1_mag_thresholds_match_encoder() -> None:
+    """Verify fused 1-pass E2M1 magnitude thresholds match _gate72 encode_e2m1_codes + E2M1 levels bit-for-bit."""
+    from benchmarks.kernels._gate72_cublaslt_nvfp4 import encode_e2m1_codes
+
+    e2m1_lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
+    xs = torch.tensor(
+        [-7.0, -5.01, -5.0, -4.99, -3.51, -3.5, -2.51, -2.5, -1.75, -1.25, -0.75, -0.25, -0.01,
+         0.0, 0.01, 0.25, 0.26, 0.74, 0.75, 1.25, 1.26, 1.74, 1.75, 2.5, 2.51, 3.49, 3.5, 5.0, 5.01, 8.0],
+        dtype=torch.float32,
+    )
+    ax = xs.abs()
+    code = torch.full_like(ax, 6, dtype=torch.int32)
+    val = torch.full_like(ax, 4.0, dtype=torch.float32)
+    for mask, c_v, f_v in (
+        (ax > 5.0, 7, 6.0),
+        (ax < 3.5, 5, 3.0),
+        (ax <= 2.5, 4, 2.0),
+        (ax < 1.75, 3, 1.5),
+        (ax <= 1.25, 2, 1.0),
+        (ax < 0.75, 1, 0.5),
+        (ax <= 0.25, 0, 0.0),
+    ):
+        code = torch.where(mask, c_v, code)
+        val = torch.where(mask, f_v, val)
+    sign = torch.where(xs < 0.0, 8, 0).to(torch.uint8)
+    fused_code = code.to(torch.uint8) | sign
+    ref_code = encode_e2m1_codes(xs)
+    assert torch.equal(fused_code, ref_code)
+    ref_mag = e2m1_lut[(ref_code & 7).long()]
+    assert torch.equal(val, ref_mag)
