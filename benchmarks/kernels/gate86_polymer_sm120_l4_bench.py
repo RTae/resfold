@@ -80,6 +80,7 @@ from src.kernels._cute_common import (  # noqa: E402
     dtype_code,
     is_cute_dsl_available,
     launch_compiled,
+    make_aligned_smem_struct,
     raw_cuda_stream,
 )
 from src.kernels.flash_attention import reference_attention  # noqa: E402
@@ -1400,6 +1401,7 @@ def attention_with_active_tiles_ref_torch(
 _PROBE_C_ABI_FMT = "q" * 9 + "i" * 8 + "f" * 2 + "q" * 25 + "qqi" + "iiQ"  # 50 args matching __call__
 
 if is_cute_dsl_available():
+    import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
     import cutlass.utils as cute_utils
@@ -1473,8 +1475,9 @@ if is_cute_dsl_available():
             NK_STRIDE: cutlass.Int32,
             grid_x: cutlass.Int32,
             grid_y: cutlass.Int32,
-            stream,
+            stream: cuda_driver.CUstream,
         ):
+            self.storage = make_aligned_smem_struct(self.words)
             self.kernel(
                 q_ptr, k_ptr, v_ptr, sq_scale_ptr, sk_scale_ptr, sv_scale_ptr,
                 bias_ptr, mask_ptr, out_ptr,
@@ -1483,7 +1486,7 @@ if is_cute_dsl_available():
                 ssq0, ssq1, ssk0, ssk1, ssv0, ssv1,
                 sb0, sb1, sb2, sb3, sm0, sm1, so0, so1, so2, so3,
                 k_idx_ptr, k_cnt_ptr, NK_STRIDE,
-            ).launch(grid=[grid_x, grid_y, 1], block=[self.threads, 1, 1], smem=self.smem_bytes, stream=stream)
+            ).launch(grid=[grid_x, grid_y, 1], block=[self.threads, 1, 1], stream=stream)
 
         @cute.kernel
         def kernel(

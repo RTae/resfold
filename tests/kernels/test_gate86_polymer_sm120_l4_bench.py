@@ -230,3 +230,34 @@ def test_gate86_op_call_kwargs_match_signatures() -> None:
                 if kw.arg is not None and kw.arg not in sig.parameters:
                     bad.append((node.lineno, node.func.id, kw.arg))
     assert bad == [], f"invalid keyword arguments in Gate 86 calls: {bad}"
+
+
+def test_gate86_probe_c_kernel_self_attrs_match_parent() -> None:
+    """Every self.<attr> accessed in _FlashFwdFp8TileSkipKernel must be defined in gate78._FlashFwdFp8Kernel or itself."""
+    parent_tree = ast.parse(Path(gate78.__file__).read_text(encoding="utf-8"))
+    child_tree = ast.parse(Path(gate86.__file__).read_text(encoding="utf-8"))
+
+    defined: set[str] = set()
+    for node in ast.walk(parent_tree):
+        if isinstance(node, ast.ClassDef) and node.name == "_FlashFwdFp8Kernel":
+            for sub in ast.walk(node):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defined.add(sub.name)
+                elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
+                    if isinstance(sub.ctx, ast.Store):
+                        defined.add(sub.attr)
+
+    used: set[str] = set()
+    for node in ast.walk(child_tree):
+        if isinstance(node, ast.ClassDef) and node.name == "_FlashFwdFp8TileSkipKernel":
+            for sub in ast.walk(node):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defined.add(sub.name)
+                elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
+                    if isinstance(sub.ctx, ast.Store):
+                        defined.add(sub.attr)
+                    elif isinstance(sub.ctx, ast.Load):
+                        used.add(sub.attr)
+
+    missing = sorted(used - defined)
+    assert missing == [], f"undefined self.<attr> in _FlashFwdFp8TileSkipKernel: {missing}"
