@@ -70,7 +70,8 @@ from tools.official_baseline._common import timing_summary  # noqa: E402
 
 SUPPORTED_MODELS: tuple[str, ...] = ("af3", "boltz2")
 VALID_STAGES: tuple[str, ...] = ("check", "fold", "score")
-VALID_SELECT_MODES: tuple[str, ...] = ("dense", "top_p", "event_ratio")
+VALID_SELECT_MODES: tuple[str, ...] = ("dense", "top_p", "event_ratio", "drift_ratio")
+VALID_D2H_MODES: tuple[str, ...] = ("dense", "top_p")
 VALID_TRIMUL_MODES: tuple[str, ...] = ("raw_nvfp4", "rc46_nvfp4", "w16_nvfp4", "bf16")
 MAIN_TRUNK_MIN_BLOCKS: int = gate79.MAIN_TRUNK_MIN_BLOCKS
 DEFAULT_TILE_SIZE: int = 16
@@ -86,6 +87,9 @@ class Gate88Arm:
     band_w: int = 16
     host_bits: int = 8
     tile_size: int = DEFAULT_TILE_SIZE
+    d2h_mode: str = "dense"
+    d2h_param: float = 1.0
+    d2h_bits: int = 0
     is_ctrl: bool = False
 
     def __post_init__(self) -> None:
@@ -95,14 +99,22 @@ class Gate88Arm:
             raise ValueError(f"invalid select_mode={self.select_mode!r}")
         if self.select_mode == "top_p" and not (0.0 < self.select_param <= 1.0):
             raise ValueError(f"top_p select_param must lie in (0, 1], got {self.select_param}")
-        if self.select_mode == "event_ratio" and self.select_param <= 0.0:
-            raise ValueError(f"event_ratio select_param must be > 0, got {self.select_param}")
+        if self.select_mode in ("event_ratio", "drift_ratio") and self.select_param <= 0.0:
+            raise ValueError(f"{self.select_mode} select_param must be > 0, got {self.select_param}")
         if self.trimul_mode not in VALID_TRIMUL_MODES:
             raise ValueError(f"invalid trimul_mode={self.trimul_mode!r}")
+        if self.band_w < -1:
+            raise ValueError(f"band_w must be >= -1, got {self.band_w}")
         if self.host_bits not in (4, 8, 32):
             raise ValueError(f"host_bits must be 4, 8, or 32, got {self.host_bits}")
         if self.tile_size <= 0:
             raise ValueError(f"tile_size must be > 0, got {self.tile_size}")
+        if self.d2h_mode not in VALID_D2H_MODES:
+            raise ValueError(f"invalid d2h_mode={self.d2h_mode!r}")
+        if self.d2h_mode == "top_p" and not (0.0 < self.d2h_param <= 1.0):
+            raise ValueError(f"top_p d2h_param must lie in (0, 1], got {self.d2h_param}")
+        if self.d2h_bits not in (0, 4, 8, 32):
+            raise ValueError(f"d2h_bits must be 0, 4, 8, or 32, got {self.d2h_bits}")
 
 
 GATE88_ARMS: tuple[Gate88Arm, ...] = (
@@ -114,14 +126,29 @@ GATE88_ARMS: tuple[Gate88Arm, ...] = (
     Gate88Arm("fb_d1_p20_raw_tm", lag=1, select_mode="top_p", select_param=0.20, trimul_mode="raw_nvfp4"),
     Gate88Arm("fb_d1_p10_raw_tm", lag=1, select_mode="top_p", select_param=0.10, trimul_mode="raw_nvfp4"),
     Gate88Arm("fb_d1_p05_raw_tm", lag=1, select_mode="top_p", select_param=0.05, trimul_mode="raw_nvfp4"),
-    # Scale-invariant event-driven drift threshold (pushes tiles with rms(E_cpu) >= 1.25 * mean_rem_rms)
+    # Scale-invariant event-driven drift triggers (legacy ev125 + unit-consistent drift_ratio dr150)
     Gate88Arm("fb_d1_ev125_raw_tm", lag=1, select_mode="event_ratio", select_param=1.25, trimul_mode="raw_nvfp4"),
+    Gate88Arm("fb_d1_dr150_raw_tm", lag=1, select_mode="drift_ratio", select_param=1.50, trimul_mode="raw_nvfp4"),
     # Longer async lags (2 sublayers and 5 sublayers = 1 full Pairformer block)
     Gate88Arm("fb_d2_p20_raw_tm", lag=2, select_mode="top_p", select_param=0.20, trimul_mode="raw_nvfp4"),
     Gate88Arm("fb_d5_p20_raw_tm", lag=5, select_mode="top_p", select_param=0.20, trimul_mode="raw_nvfp4"),
     # TriMul A/B under identical d=1, p=20% async sparse feedback: (r,c)+4/6 (W=-1) and W=16
     Gate88Arm("fb_d1_p20_rc46_tm", lag=1, select_mode="top_p", select_param=0.20, trimul_mode="rc46_nvfp4"),
     Gate88Arm("fb_d1_p20_w16_tm", lag=1, select_mode="top_p", select_param=0.20, trimul_mode="w16_nvfp4"),
+    # Gate 88B: Z_hat band-heuristic removal (pure uniform 4-bit band_w=-1; 1D self-diagonal band_w=0)
+    Gate88Arm("fb_d1_p20_znone_raw_tm", lag=1, select_mode="top_p", select_param=0.20, trimul_mode="raw_nvfp4", band_w=-1),
+    Gate88Arm("fb_d1_p20_zdiag_raw_tm", lag=1, select_mode="top_p", select_param=0.20, trimul_mode="raw_nvfp4", band_w=0),
+    # Gate 88B: Bidirectional PCIe sparsity (INT4 compressed D2H 2x cut; sparse top-25% D2H 4x cut)
+    Gate88Arm("fb_d1_p20_d2hi4_raw_tm", lag=1, select_mode="top_p", select_param=0.20, trimul_mode="raw_nvfp4", d2h_bits=4),
+    Gate88Arm(
+        "fb_d1_p20_d2hp25_raw_tm",
+        lag=1,
+        select_mode="top_p",
+        select_param=0.20,
+        trimul_mode="raw_nvfp4",
+        d2h_mode="top_p",
+        d2h_param=0.25,
+    ),
 )
 GATE88_ARM_MAP: dict[str, Gate88Arm] = {a.name: a for a in GATE88_ARMS}
 DEFAULT_SCREEN_ARMS: tuple[str, ...] = (
@@ -129,6 +156,13 @@ DEFAULT_SCREEN_ARMS: tuple[str, ...] = (
     "fb_d1_p20_raw_tm",
     "fb_d1_p10_raw_tm",
     "fb_d1_ev125_raw_tm",
+)
+GATE88B_SCREEN_ARMS: tuple[str, ...] = (
+    "fb_d1_p20_znone_raw_tm",
+    "fb_d1_p20_zdiag_raw_tm",
+    "fb_d1_p20_d2hi4_raw_tm",
+    "fb_d1_p20_d2hp25_raw_tm",
+    "fb_d1_dr150_raw_tm",
 )
 
 
@@ -185,7 +219,7 @@ def _select_tile_mask(
         sel = sel.view_as(valid_tile_mask) & valid_tile_mask
         return sel
 
-    # select_mode == "event_ratio": push every valid tile whose accumulated CPU drift RMS >= tau * step_rem_rms_mean.
+    # select_mode in ("event_ratio", "drift_ratio"): push valid tiles whose score >= tau * step_rem_rms_mean.
     thresh = float(select_param) * max(float(step_rem_rms_mean), 1e-7)
     return valid_tile_mask & (tile_rms >= thresh)
 
@@ -215,6 +249,9 @@ class _AsyncCPUFeedbackStateManager:
         tile_size: int,
         use_triton: bool,
         c_chunk: int = 16,
+        d2h_mode: str = "dense",
+        d2h_param: float = 1.0,
+        d2h_bits: int = 0,
     ) -> None:
         self.n, _, self.c = (int(s) for s in pair_nnc.shape)
         self.device = pair_nnc.device
@@ -226,6 +263,10 @@ class _AsyncCPUFeedbackStateManager:
         self.tile_size = int(tile_size)
         self.use_triton = bool(use_triton and pair_nnc.is_cuda)
         self.c_chunk = int(c_chunk)
+        self.d2h_mode = str(d2h_mode)
+        self.d2h_param = float(d2h_param)
+        self.d2h_bits = int(d2h_bits)
+        self.eff_d2h_bits = self.host_bits if self.d2h_bits == 0 else self.d2h_bits
 
         self.nt = (self.n + self.tile_size - 1) // self.tile_size
         self.n_pad = self.nt * self.tile_size
@@ -266,6 +307,7 @@ class _AsyncCPUFeedbackStateManager:
         self.sum_h2d_tile_frac: float = 0.0
         self.sum_h2d_elem_frac: float = 0.0
         self.sum_d2h_tile_frac: float = 0.0
+        self.sum_d2h_sent_tile_frac: float = 0.0
         self.sum_cov_refresh_frac: float = 0.0
         self.sum_far_refresh_frac: float = 0.0
         self.sum_e_cpu_rms: float = 0.0
@@ -273,6 +315,11 @@ class _AsyncCPUFeedbackStateManager:
         self.max_tile_drift_rms: float = 0.0
 
         self._init_pack_from_nnc(pair_nnc)
+
+    def _tile_mask_to_pixel_mask(self, tile_mask: torch.Tensor) -> torch.Tensor:
+        """Expand ``[nt, nt]`` tile boolean mask to ``[n, n]`` valid pixel mask."""
+        expanded = tile_mask.repeat_interleave(self.tile_size, dim=0).repeat_interleave(self.tile_size, dim=1)
+        return expanded[: self.n, : self.n] & self.valid2d
 
     def _pad_2d(self, x_nn: torch.Tensor, val: Any) -> torch.Tensor:
         if self.pad == 0:
@@ -405,6 +452,31 @@ class _AsyncCPUFeedbackStateManager:
             corr_full = torch.zeros((self.n, self.n, self.c), device=self.device, dtype=self.host_dtype)
             self._apply_packet_to_nnc(corr_full, arrived_pkt)
 
+        # Optional sparse D2H tile gating: score tiles by injected perturbation RMS (delta + corr_arrived)
+        # before packing so quiet tiles skip PCIe D2H transfer and CPU RAM writes completely.
+        d2h_sel_mask: torch.Tensor | None = None
+        d2h_pixel_mask: torch.Tensor | None = None
+        if self.d2h_mode == "top_p":
+            pert_sq_sum = torch.zeros((self.nt, self.nt), device=self.device, dtype=torch.float32)
+            for c0 in range(0, self.c, self.c_chunk):
+                c1 = min(c0 + self.c_chunk, self.c)
+                p_c = torch.where(self.valid2d.unsqueeze(-1), delta_nnc[:, :, c0:c1].to(torch.float32), 0.0)
+                if corr_full is not None:
+                    p_c = p_c + torch.where(self.valid2d.unsqueeze(-1), corr_full[:, :, c0:c1].to(torch.float32), 0.0)
+                if self.pad > 0:
+                    p_c = torch.nn.functional.pad(p_c, (0, 0, 0, self.pad, 0, self.pad), value=0.0)
+                pert_sq_sum.add_(p_c.view(self.nt, self.tile_size, self.nt, self.tile_size, c1 - c0).pow(2).sum(dim=(1, 3, 4)))
+            pert_denom = (self.tile_valid_counts * float(self.c)).clamp(min=1.0)
+            pert_tile_rms = torch.where(self.valid_tile_mask, torch.sqrt(pert_sq_sum / pert_denom), torch.zeros_like(pert_sq_sum))
+            d2h_sel_mask = _select_tile_mask(
+                pert_tile_rms,
+                self.valid_tile_mask,
+                select_mode="top_p",
+                select_param=self.d2h_param,
+                step_rem_rms_mean=0.0,
+            )
+            d2h_pixel_mask = self._tile_mask_to_pixel_mask(d2h_sel_mask)
+
         for c0 in range(0, self.c, self.c_chunk):
             c1 = min(c0 + self.c_chunk, self.c)
             d_c = torch.where(self.valid2d.unsqueeze(-1), delta_nnc[:, :, c0:c1].to(torch.float32), 0.0)
@@ -422,9 +494,16 @@ class _AsyncCPUFeedbackStateManager:
             rem_c = torch.where(self.valid2d, xc - fwd_c.to(torch.float32), 0.0)
             self.z_fwd_nnc[:, :, c0:c1].copy_(fwd_c.permute(1, 2, 0))
 
-            # Async CPU accumulation: E_new = Q_host(E_cpu + r_t) on all valid2d pairs (covers band BF16 too).
+            # Optional D2H packet compression (e.g., INT4 1x16 packet = 2x smaller PCIe D2H) and tile gating.
+            rem_d2h = rem_c
+            if d2h_pixel_mask is not None:
+                rem_d2h = torch.where(d2h_pixel_mask, rem_d2h, 0.0)
+            if self.d2h_bits != 0:
+                rem_d2h = torch.where(self.valid2d, _quantize_host_residual(rem_d2h, host_bits=self.d2h_bits), 0.0)
+
+            # Async CPU accumulation: E_new = Q_host(E_cpu + r_d2h) on all valid2d pairs (covers band BF16 too).
             e_prev_c = self.e_cpu_nnc[:, :, c0:c1].permute(2, 0, 1).to(torch.float32)
-            e_new_c = torch.where(self.valid2d, _quantize_host_residual(e_prev_c + rem_c, host_bits=self.host_bits), 0.0)
+            e_new_c = torch.where(self.valid2d, _quantize_host_residual(e_prev_c + rem_d2h, host_bits=self.host_bits), 0.0)
             self.e_cpu_nnc[:, :, c0:c1].copy_(e_new_c.permute(1, 2, 0).to(self.host_dtype))
 
             # Accumulate tile energy for delta activity, D2H remainder, and post-update CPU residual.
@@ -446,10 +525,13 @@ class _AsyncCPUFeedbackStateManager:
         self.tile_accum_delta.add_(delta_tile_rms)
 
         # Step C: For async lag >= 1, CPU drift estimator selects sparse feedback packet C_t for step t + lag.
-        # Activity-gated drift score (harmonic blend of E_cpu RMS and accumulated delta RMS since last push)
-        # prevents sub-bin ping-pong on quiet tiles whose static remainder cannot cross a 4-bit boundary.
+        # Activity-gated drift score prevents sub-bin ping-pong on quiet tiles.
+        # Note: drift_ratio omits the factor of 2 so e_eff = e*d/(e+d) <= min(e, d) shares exact units with rem_rms.
         if self.lag >= 1:
-            drift_score = (2.0 * e_tile_rms * self.tile_accum_delta) / (e_tile_rms + self.tile_accum_delta + 1e-7)
+            if self.select_mode == "drift_ratio":
+                drift_score = (e_tile_rms * self.tile_accum_delta) / (e_tile_rms + self.tile_accum_delta + 1e-7)
+            else:
+                drift_score = (2.0 * e_tile_rms * self.tile_accum_delta) / (e_tile_rms + self.tile_accum_delta + 1e-7)
             mean_rem_rms = float(rem_tile_rms[self.valid_tile_mask].mean().item()) if self.n_valid_tiles > 0 else 0.0
             sel_mask = _select_tile_mask(
                 drift_score,
@@ -471,6 +553,10 @@ class _AsyncCPUFeedbackStateManager:
             self.sum_h2d_elem_frac += sel_elems / float(max(self.n_valid_elems, 1))
             d2h_active = int((self.valid_tile_mask & (rem_tile_rms > 1e-7)).sum().item())
             self.sum_d2h_tile_frac += float(d2h_active) / float(self.n_valid_tiles)
+            if d2h_sel_mask is not None:
+                self.sum_d2h_sent_tile_frac += float(d2h_sel_mask.sum().item()) / float(self.n_valid_tiles)
+            else:
+                self.sum_d2h_sent_tile_frac += float(d2h_active) / float(self.n_valid_tiles)
             if self.n_cov_tiles > 0:
                 self.sum_cov_refresh_frac += float((h2d_sel_mask & self.cov_tile_mask).sum().item()) / float(self.n_cov_tiles)
             if self.n_far_tiles > 0:
@@ -484,11 +570,18 @@ class _AsyncCPUFeedbackStateManager:
     def telemetry_summary(self) -> dict[str, Any]:
         s = max(self.steps, 1)
         h2d_frac = self.sum_h2d_tile_frac / s
+        d2h_sent_frac = self.sum_d2h_sent_tile_frac / s
+        d2h_rel_bytes = d2h_sent_frac * (float(self.eff_d2h_bits) / 8.0)
+        h2d_rel_bytes = h2d_frac * (float(self.host_bits) / 8.0)
         return {
             "sublayer_steps": self.steps,
             "lag": self.lag,
+            "band_w": self.band_w,
             "select_mode": self.select_mode,
             "select_param": self.select_param,
+            "d2h_mode": self.d2h_mode,
+            "d2h_param": self.d2h_param,
+            "d2h_bits": self.eff_d2h_bits,
             "host_bits": self.host_bits,
             "tile_size": self.tile_size,
             "n_valid_tiles": self.n_valid_tiles,
@@ -496,6 +589,9 @@ class _AsyncCPUFeedbackStateManager:
             "mean_h2d_elem_frac": round(self.sum_h2d_elem_frac / s, 6),
             "h2d_reduction_vs_dense": round(1.0 / max(h2d_frac, 1e-6), 3),
             "mean_d2h_nonzero_tile_frac": round(self.sum_d2h_tile_frac / s, 6),
+            "mean_d2h_tile_frac": round(d2h_sent_frac, 6),
+            "d2h_bytes_reduction_vs_i8_dense": round(1.0 / max(d2h_rel_bytes, 1e-6), 3),
+            "bidir_pcie_reduction_vs_i8_dense": round(2.0 / max(d2h_rel_bytes + h2d_rel_bytes, 1e-6), 3),
             "mean_cov_tile_refresh_frac": round(self.sum_cov_refresh_frac / s, 6),
             "mean_far_tile_refresh_frac": round(self.sum_far_refresh_frac / s, 6),
             "cov_to_far_refresh_ratio": round(
@@ -625,6 +721,9 @@ def patch_gate88_trunk(
             tile_size=arm_obj.tile_size,
             use_triton=use_triton,
             c_chunk=c_chunk,
+            d2h_mode=arm_obj.d2h_mode,
+            d2h_param=arm_obj.d2h_param,
+            d2h_bits=arm_obj.d2h_bits,
         )
         counts["state_init_packs"] = counts.get("state_init_packs", 0) + 1
         try:
@@ -709,21 +808,33 @@ def _aggregate_telemetry(per_pass: Sequence[Mapping[str, Any]]) -> dict[str, Any
         "mean_h2d_tile_frac",
         "mean_h2d_elem_frac",
         "mean_d2h_nonzero_tile_frac",
+        "mean_d2h_tile_frac",
         "mean_cov_tile_refresh_frac",
         "mean_far_tile_refresh_frac",
         "mean_e_cpu_rms",
     )
+    eff_d2h_bits = int(per_pass[0].get("d2h_bits", per_pass[0]["host_bits"]))
+    host_bits = int(per_pass[0]["host_bits"])
     out: dict[str, Any] = {
         "passes": len(per_pass),
         "total_sublayer_steps": sum(int(p["sublayer_steps"]) for p in per_pass),
         "lag": per_pass[0]["lag"],
+        "band_w": int(per_pass[0].get("band_w", 16)),
         "select_mode": per_pass[0]["select_mode"],
         "select_param": per_pass[0]["select_param"],
-        "host_bits": per_pass[0]["host_bits"],
+        "d2h_mode": str(per_pass[0].get("d2h_mode", "dense")),
+        "d2h_param": float(per_pass[0].get("d2h_param", 1.0)),
+        "d2h_bits": eff_d2h_bits,
+        "host_bits": host_bits,
     }
     for k in keys_mean:
-        out[k] = round(sum(float(p[k]) for p in per_pass) / len(per_pass), 6)
+        fallback = "mean_d2h_nonzero_tile_frac" if k == "mean_d2h_tile_frac" else k
+        out[k] = round(sum(float(p.get(k, p.get(fallback, 0.0))) for p in per_pass) / len(per_pass), 6)
     out["h2d_reduction_vs_dense"] = round(1.0 / max(out["mean_h2d_tile_frac"], 1e-6), 3)
+    d2h_rel = out["mean_d2h_tile_frac"] * (float(eff_d2h_bits) / 8.0)
+    h2d_rel = out["mean_h2d_tile_frac"] * (float(host_bits) / 8.0)
+    out["d2h_bytes_reduction_vs_i8_dense"] = round(1.0 / max(d2h_rel, 1e-6), 3)
+    out["bidir_pcie_reduction_vs_i8_dense"] = round(2.0 / max(d2h_rel + h2d_rel, 1e-6), 3)
     out["cov_to_far_refresh_ratio"] = round(
         out["mean_cov_tile_refresh_frac"] / max(out["mean_far_tile_refresh_frac"], 1e-6), 3
     )
@@ -749,6 +860,11 @@ def diagnose_gate88_feedback_l3(agg: Mapping[str, Any]) -> dict[str, Any]:
         return bool(entry.get("passes_all_cells", False))
 
     preference: tuple[tuple[str, str, str], ...] = (
+        ("fb_d1_p20_znone_raw_tm", "GO_PURE_UNIFORM_4B_ASYNC_RAW_NVFP4", "Zero-band uniform 4-bit Z + async lag=1 top-20% feedback + raw NVFP4 TriMul passes all cells"),
+        ("fb_d1_p20_zdiag_raw_tm", "GO_DIAG1D_4B_ASYNC_RAW_NVFP4", "1D self-diagonal Z (no 2D band) + async lag=1 top-20% feedback + raw NVFP4 TriMul passes all cells"),
+        ("fb_d1_p20_d2hp25_raw_tm", "GO_BIDIR_SPARSE_ASYNC_RAW_NVFP4", "Bidirectional sparse D2H (25%) + H2D (20%) async feedback + raw NVFP4 TriMul passes all cells"),
+        ("fb_d1_p20_d2hi4_raw_tm", "GO_INT4_D2H_SPARSE_H2D_ASYNC_RAW_NVFP4", "INT4 D2H (2x cut) + top-20% H2D (5x cut) async feedback + raw NVFP4 TriMul passes all cells"),
+        ("fb_d1_dr150_raw_tm", "GO_DRIFT_RATIO_ASYNC_RAW_NVFP4", "Unit-consistent drift-ratio async feedback + raw NVFP4 TriMul passes all cells"),
         ("fb_d1_ev125_raw_tm", "GO_EVENT_DRIVEN_ASYNC_RAW_NVFP4", "Event-driven async CPU feedback + raw NVFP4 TriMul passes all cells"),
         ("fb_d1_p05_raw_tm", "GO_SPARSE_P05_ASYNC_RAW_NVFP4", "Async lag=1 top-5% sparse CPU feedback + raw NVFP4 TriMul passes all cells"),
         ("fb_d1_p10_raw_tm", "GO_SPARSE_P10_ASYNC_RAW_NVFP4", "Async lag=1 top-10% sparse CPU feedback + raw NVFP4 TriMul passes all cells"),
@@ -826,6 +942,10 @@ def run_worker_fold(args: argparse.Namespace) -> int:
         "samples": int(args.samples),
         "backend": args.backend,
     }
+    if arm_obj.d2h_mode != "dense" or arm_obj.d2h_bits != 0:
+        sig["d2h_mode"] = arm_obj.d2h_mode
+        sig["d2h_param"] = arm_obj.d2h_param
+        sig["d2h_bits"] = arm_obj.d2h_bits
     if args.resume and status_path.is_file() and record_path.is_file():
         st = json.loads(status_path.read_text(encoding="utf-8"))
         if st.get("status") == "fit" and st.get("config_signature") == sig:
@@ -848,6 +968,9 @@ def run_worker_fold(args: argparse.Namespace) -> int:
             "band_w": arm_obj.band_w,
             "host_bits": arm_obj.host_bits,
             "tile_size": arm_obj.tile_size,
+            "d2h_mode": arm_obj.d2h_mode,
+            "d2h_param": arm_obj.d2h_param,
+            "d2h_bits": arm_obj.d2h_bits,
         },
         "emulated_precision_only": True,
         "backend": args.backend,
@@ -1145,15 +1268,23 @@ def run_stage_score(
     report = gate80.render_multiseed_report(doc)
     if telemetry_rows:
         report += "\n## Gate 88 Async & Sparse Feedback Telemetry\n\n"
-        report += "| Cell | Seed | Arm | Lag | H2D Tile% (Cut) | D2H Active% | Cov Refresh% | Far Refresh% | Cov/Far | Mean E_cpu RMS |\n"
-        report += "| --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |\n"
+        report += "| Cell | Seed | Arm | W | Lag | H2D Tile% (Cut) | D2H Sent% (Bits, Cut) | Bidir Cut | Cov/Far | Mean E_cpu RMS |\n"
+        report += "| --- | ---: | --- | ---: | ---: | --- | --- | ---: | ---: | ---: |\n"
         for t in telemetry_rows:
+            d2h_sent = float(t.get("mean_d2h_tile_frac", t["mean_d2h_nonzero_tile_frac"]))
+            d2h_bits = int(t.get("d2h_bits", t.get("host_bits", 8)))
+            d2h_cut = float(t.get("d2h_bytes_reduction_vs_i8_dense", 1.0 / max(d2h_sent * (d2h_bits / 8.0), 1e-6)))
+            bidir_cut = float(
+                t.get(
+                    "bidir_pcie_reduction_vs_i8_dense",
+                    2.0 / max(d2h_sent * (d2h_bits / 8.0) + float(t["mean_h2d_tile_frac"]) * (float(t.get("host_bits", 8)) / 8.0), 1e-6),
+                )
+            )
             report += (
-                f"| `{t['model']}/{t['case']}` | {t['seed']} | `{t['arm']}` | {t['lag']} | "
+                f"| `{t['model']}/{t['case']}` | {t['seed']} | `{t['arm']}` | {t.get('band_w', 16)} | {t['lag']} | "
                 f"{100.0 * t['mean_h2d_tile_frac']:.1f}% ({t['h2d_reduction_vs_dense']:.1f}x) | "
-                f"{100.0 * t['mean_d2h_nonzero_tile_frac']:.1f}% | "
-                f"{100.0 * t['mean_cov_tile_refresh_frac']:.1f}% | "
-                f"{100.0 * t['mean_far_tile_refresh_frac']:.1f}% | "
+                f"{100.0 * d2h_sent:.1f}% ({d2h_bits}b, {d2h_cut:.1f}x) | "
+                f"{bidir_cut:.2f}x | "
                 f"{t['cov_to_far_refresh_ratio']:.2f}x | {t['mean_e_cpu_rms']:.4f} |\n"
             )
     report += (
@@ -1194,15 +1325,18 @@ def run_stage_check(device_str: str = "cpu") -> dict[str, Any]:
         z_ref = z_ref + d.to(torch.float32)
     z_ref_norm = float(z_ref[valid2d].norm().item())
 
-    for label, lag, mode, param in (
-        ("d0_dense", 0, "dense", 1.0),
-        ("d1_dense", 1, "dense", 1.0),
-        ("d1_top20", 1, "top_p", 0.20),
-        ("d2_top10", 2, "top_p", 0.10),
-        ("d5_ev125", 5, "event_ratio", 1.25),
+    for label, lag, mode, param, bw in (
+        ("d0_dense", 0, "dense", 1.0, 4),
+        ("d1_dense", 1, "dense", 1.0, 4),
+        ("d1_top20", 1, "top_p", 0.20, 4),
+        ("d1_top20_znone", 1, "top_p", 0.20, -1),
+        ("d1_top20_zdiag", 1, "top_p", 0.20, 0),
+        ("d2_top10", 2, "top_p", 0.10, 4),
+        ("d5_ev125", 5, "event_ratio", 1.25, 4),
+        ("d1_dr150", 1, "drift_ratio", 1.50, 4),
     ):
         mgr = _AsyncCPUFeedbackStateManager(
-            z0, pm, band_w=4, lag=lag, select_mode=mode, select_param=param,
+            z0, pm, band_w=bw, lag=lag, select_mode=mode, select_param=param,
             host_bits=32, tile_size=16, use_triton=use_tri, c_chunk=16,
         )
         for d in deltas:
@@ -1212,36 +1346,50 @@ def run_stage_check(device_str: str = "cpu") -> dict[str, Any]:
         conservation_errs[label] = round(float((out[valid2d] - z_ref[valid2d]).norm().item() / z_ref_norm), 7)
         mgr.close()
 
-    # 2. Verify INT8 delayed sparse feedback beats GPU-only 4-bit on directional small-delta swamping.
+    # 2. Verify INT8 delayed sparse feedback (and INT4 D2H compressed variant) beat GPU-only 4-bit on directional drift.
     mgr_gpu = gate85._PolymerPairStateManager(z0, pm, band_w=4, epilogue_bits=0, use_triton=use_tri, c_chunk=16)
     mgr_fb = _AsyncCPUFeedbackStateManager(
         z0, pm, band_w=4, lag=1, select_mode="top_p", select_param=0.25,
         host_bits=8, tile_size=16, use_triton=use_tri, c_chunk=16,
     )
+    mgr_i4 = _AsyncCPUFeedbackStateManager(
+        z0, pm, band_w=4, lag=1, select_mode="top_p", select_param=0.25,
+        host_bits=8, tile_size=16, use_triton=use_tri, c_chunk=16, d2h_bits=4,
+    )
     for d in deltas:
         mgr_gpu.integrate_delta(d)
         mgr_fb.integrate_delta(d)
+        mgr_i4.integrate_delta(d)
     out_gpu = torch.empty((n, n, c), device=device, dtype=torch.float32)
     out_fb = torch.empty((n, n, c), device=device, dtype=torch.float32)
+    out_i4 = torch.empty((n, n, c), device=device, dtype=torch.float32)
     mgr_gpu.reconstruct_comp_into(out_gpu)
     mgr_fb.reconstruct_total_conserved_into(out_fb)
+    mgr_i4.reconstruct_total_conserved_into(out_i4)
     err_gpu = float((out_gpu[valid2d] - z_ref[valid2d]).norm().item() / z_ref_norm)
     err_fb = float((out_fb[valid2d] - z_ref[valid2d]).norm().item() / z_ref_norm)
+    err_i4 = float((out_i4[valid2d] - z_ref[valid2d]).norm().item() / z_ref_norm)
     tel_fb = mgr_fb.telemetry_summary()
+    tel_i4 = mgr_i4.telemetry_summary()
     mgr_gpu.close()
     mgr_fb.close()
+    mgr_i4.close()
 
     passed = bool(
         all(e < 1e-4 for e in conservation_errs.values())
         and err_fb < 0.25 * err_gpu
+        and err_i4 < 0.25 * err_gpu
         and 0.15 <= tel_fb["mean_h2d_tile_frac"] <= 0.45
+        and tel_i4["bidir_pcie_reduction_vs_i8_dense"] >= 2.2
     )
     return {
         "gate": "gate88_check",
         "passed": passed,
         "conservation_rel_err": conservation_errs,
+        "drift_12step_gpu_only_vs_async_sparse_i8_vs_d2hi4": [round(err_gpu, 6), round(err_fb, 6), round(err_i4, 6)],
         "drift_12step_gpu_only_vs_async_sparse_i8": [round(err_gpu, 6), round(err_fb, 6)],
         "sample_telemetry": tel_fb,
+        "d2hi4_telemetry": tel_i4,
     }
 
 
