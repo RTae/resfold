@@ -1,0 +1,107 @@
+"""CPU unit tests for Gate 89 (Level-4 Real Async CPU-GPU Sparse Feedback Overlap Benchmark)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from benchmarks.kernels import gate89_async_sparse_feedback_l4_bench as gate89
+
+
+def test_gate89_state_and_pcie_traffic_math() -> None:
+    """Verify 4k/8k VRAM compression (~3.93x) and bidirectional PCIe cuts for dense/i4/p25 D2H."""
+    t_dense = gate89.compute_gate89_state_and_traffic(8256, h2d_top_p=0.20, d2h_top_p=1.0, d2h_bits=8)
+    t_i4 = gate89.compute_gate89_state_and_traffic(8256, h2d_top_p=0.20, d2h_top_p=1.0, d2h_bits=4)
+    t_p25 = gate89.compute_gate89_state_and_traffic(8256, h2d_top_p=0.20, d2h_top_p=0.25, d2h_bits=8)
+
+    assert t_dense["gpu_vram_compression"] > 3.9
+    assert t_dense["gpu_z_hat_gib"] < 4.3
+    assert t_dense["bidir_pcie_reduction_vs_dense_i8"] >= 1.65
+    assert t_i4["bidir_pcie_reduction_vs_dense_i8"] >= 2.80
+    assert t_p25["bidir_pcie_reduction_vs_dense_i8"] >= 4.35
+    assert t_p25["d2h_gib_per_sublayer"] < 0.30 * t_dense["d2h_gib_per_sublayer"]
+
+    smem = gate89._estimate_gate89_smem_bytes()
+    for k, v in smem.items():
+        if k != "rtx4090_smem_limit_bytes":
+            assert v <= gate89.RTX4090_SMEM_LIMIT_BYTES
+
+
+@pytest.mark.parametrize("d2h_bits", [8, 4])
+def test_gate89_cpu_accumulate_and_select_conserves_and_clears(d2h_bits: int) -> None:
+    """CPU worker must accumulate D2H packets into E_cpu, select top-k deterministically, and zero pushed tiles."""
+    gen = torch.Generator(device="cpu").manual_seed(8901 + d2h_bits)
+    n_tiles = 16
+    c = gate89.C_PAIR
+    p = gate89.TILE_PIXELS
+    e_q = torch.zeros((n_tiles, p, c), dtype=torch.int8)
+    e_s = torch.zeros((n_tiles, c), dtype=torch.float16)
+    e_rms = torch.zeros((n_tiles,), dtype=torch.float32)
+    accum_delta = torch.zeros((n_tiles,), dtype=torch.float32)
+    valid_counts = torch.full((n_tiles,), float(p), dtype=torch.float32)
+
+    # Inject strong remainder + delta ONLY on tiles [2, 5, 11].
+    hot = [2, 5, 11]
+    rem_f = torch.randn((n_tiles, p, c), generator=gen) * 0.05
+    for h in hot:
+        rem_f[h] += 1.5
+    qmax = gate89.INT8_QMAX if d2h_bits == 8 else gate89.INT4_QMAX
+    rem_s = (rem_f.abs().amax(dim=1) / qmax).clamp(max=gate89.FP16_MAX).to(torch.float16)
+    safe_s = torch.where(rem_s.float() > gate89.SCALE_FLOOR, rem_s.float(), torch.ones_like(rem_s.float()))
+    q_r = torch.round(rem_f / safe_s.unsqueeze(1)).clamp(-qmax, qmax)
+    if d2h_bits == 8:
+        rem_q = q_r.to(torch.int8)
+    else:
+        u4 = (q_r.to(torch.int32) + gate89.INT4_BIAS).view(n_tiles, p, gate89.HALF_C_PAIR, 2)
+        rem_q = (u4[..., 0] | (u4[..., 1] << 4)).to(torch.uint8)
+
+    d2h_ids = torch.arange(n_tiles, dtype=torch.int32)
+    delta_rms = torch.full((n_tiles,), 0.01, dtype=torch.float32)
+    for h in hot:
+        delta_rms[h] = 0.8
+
+    corr_q = torch.zeros((4, p, c), dtype=torch.int8)
+    corr_s = torch.zeros((4, c), dtype=torch.float16)
+    tile_slot = torch.full((n_tiles,), -1, dtype=torch.int32)
+
+    sel_k = gate89.cpu_accumulate_and_select_torch(
+        e_q, e_s, e_rms, accum_delta, valid_counts,
+        rem_q, rem_s, d2h_ids, delta_rms,
+        corr_q, corr_s, tile_slot,
+        k_d2h=n_tiles, k_h2d=3, d2h_bits=d2h_bits,
+    )
+    assert sel_k == 3
+    selected = sorted(torch.nonzero(tile_slot >= 0, as_tuple=False).squeeze(-1).tolist())
+    assert selected == hot, f"Expected hotspot tiles {hot}, got {selected}"
+    # Pushed tiles must be zeroed in E_cpu (exact conservation), unselected tiles retained.
+    for h in hot:
+        assert int(e_q[h].abs().max().item()) == 0
+        assert float(e_rms[h].item()) == 0.0
+        slot = int(tile_slot[h].item())
+        assert float(corr_s[slot].abs().max().item()) > 0.0
+    for tid in range(n_tiles):
+        if tid not in hot:
+            assert float(e_rms[tid].item()) > 0.0
+
+
+def test_gate89_arm_validation_and_rejections() -> None:
+    assert gate89.validate_arms(["bf16_resident", "g89_d1_p20_i4d2h"]) == ["bf16_resident", "g89_d1_p20_i4d2h"]
+    with pytest.raises(ValueError, match="unsupported arm"):
+        gate89.validate_arms(["missing_arm"])
+    with pytest.raises(ValueError, match="lag must be"):
+        gate89.Gate89Arm("bad", kind="feedback", lag=0)
+    with pytest.raises(ValueError, match="d2h_bits must be"):
+        gate89.Gate89Arm("bad", kind="feedback", d2h_bits=6)
+    with pytest.raises(ValueError, match="h2d_top_p must lie"):
+        gate89.Gate89Arm("bad", kind="feedback", h2d_top_p=1.5)
+
+
+def test_gate89_stage_check_passes_on_cpu() -> None:
+    """Full CPU check covers aligned N=48 and padded masked-tail N=50 across d=1/d=2 and INT8/INT4/sparse D2H."""
+    res = gate89.run_cpu_check()
+    assert res["passed"] is True, f"Gate 89 CPU check failed: {res}"
+    assert len(res["cases"]) == 8
+    for name, c in res["cases"].items():
+        assert c["sync_eq_async_bit_identical"] is True, name
+        assert c["det2x"] is True, name
+        assert c["pad_zero"] is True, name
