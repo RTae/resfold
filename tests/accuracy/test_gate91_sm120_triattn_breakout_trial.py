@@ -535,3 +535,35 @@ def test_spawn_child_precheck_preserves_json_on_nonzero_exit(monkeypatch: pytest
     assert out["returncode"] == 1
     assert out["nvfp4_sf_layout"] == 1
     assert out["checks"][0]["max_abs_vs_cpu_ref"] == 0.42
+
+
+def test_precheck_v_prequant_mul_inv_parity_and_where_mask_contract() -> None:
+    """CPU ref V prequant must mirror CUDA's reciprocal-multiply; where-masked rows match mean(v), not 0."""
+    c_tail = g91_trial.build_precheck_cases()[0]
+    q, k, v, bias, km = g91_trial._make_precheck_tensors(c_tail, torch.device("cpu"))
+
+    # Under AF3 mask_mode="where", an all-masked row produces uniform softmax = mean(v[0]) (nonzero here).
+    ref_where = reference_attention(
+        q, k, v,
+        bias=bias[None].expand(c_tail["rows"], 4, c_tail["n_tok"], c_tail["n_tok"]),
+        key_mask=km.bool(),
+        mask_mode="where",
+    )
+    assert bool(torch.isfinite(ref_where).all().item())
+    assert not bool((ref_where[0] == 0.0).all().item())
+    assert torch.allclose(ref_where[0].float(), v[0].float().mean(dim=1, keepdim=True).expand_as(ref_where[0]), atol=0.05)
+
+    # Confirm V FP8 and NVFP4 prequant helpers distinguish mul_inv=True (CUDA) vs direct division on midpoint ties.
+    v_pad = v[:, :, :64, :].float().transpose(-1, -2)
+    fp8_div = g91_cuda._qdq_fp8_e4m3_vec(v_pad, mul_inv=False)
+    fp8_mul = g91_cuda._qdq_fp8_e4m3_vec(v_pad, mul_inv=True)
+    nv4_div = g91_cuda._qdq_nvfp4_vec(v_pad, block_size=16, mul_inv=False)
+    nv4_mul = g91_cuda._qdq_nvfp4_vec(v_pad, block_size=16, mul_inv=True)
+    assert float((fp8_mul - fp8_div).abs().max().item()) > 0.05
+    assert float((nv4_mul - nv4_div).abs().max().item()) > 0.25
+
+    # Ensure warp-uniform quad_reduce_sum in Direct-NVFP4 P executes outside conditional branches.
+    cu_src = g91_cuda.GATE91_TRIATTN_SM120A_CU
+    assert "tile_l6_lo += quad_reduce_sum(p_sum_sg_lo) * pow2_lo;" in cu_src
+    assert "tile_l6_hi += quad_reduce_sum(p_sum_sg_hi) * pow2_hi;" in cu_src
+    assert "(out_bf1[0] == 0.0)" not in (REPO_ROOT / "benchmarks" / "kernels" / "gate91_sm120_triattn_breakout_trial.py").read_text(encoding="utf-8")

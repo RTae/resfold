@@ -985,7 +985,7 @@ def run_precheck_child(device: torch.device) -> dict[str, Any]:
         q_5d, _ = ensure_packed_5d_layout(q.permute(0, 2, 1, 3).unsqueeze(0))
         assert_packed_5d_layout(q_5d)
 
-        # Precheck shipping CuTe BF16 kernel (>= 2 calls).
+        # Precheck shipping CuTe BF16 kernel (>= 2 calls, checking exact mask_mode="where" parity).
         out_bf1 = flash_attention(
             q, k, v, bias=bias[None].expand(rows, 4, n_tok, n_tok),
             key_mask=km.bool(), mask_mode=AF3_TRUNK_CONVENTIONS.triangle_mask_mode,
@@ -997,9 +997,26 @@ def run_precheck_child(device: torch.device) -> dict[str, Any]:
             backend="cute", batch_group=constants.TRIANGLE_ATTENTION_BATCH_GROUP,
         )
         torch.cuda.synchronize(device)
-        bf_ok = bool(torch.equal(out_bf1, out_bf2) and torch.isfinite(out_bf1).all().item() and (out_bf1[0] == 0.0).all().item())
+        bf_ref_cpu = reference_attention(
+            q.detach().cpu(), k.detach().cpu(), v.detach().cpu(),
+            bias=bias.detach().cpu()[None].expand(rows, 4, n_tok, n_tok),
+            key_mask=km.detach().cpu().bool(),
+            mask_mode=AF3_TRUNK_CONVENTIONS.triangle_mask_mode,
+        )
+        bf_bit_match = bool(torch.equal(out_bf1, out_bf2))
+        bf_finite = bool(torch.isfinite(out_bf1).all().item())
+        bf_max_abs = float((out_bf1.detach().float().cpu() - bf_ref_cpu.float()).abs().max().item())
+        bf_ok = bool(bf_bit_match and bf_finite and bf_max_abs <= 0.05)
         all_ok = all_ok and bf_ok
-        checks.append({"case": c["name"], "arm": "ref_bf16_cute", "calls": 2, "bit_match_2x": bool(torch.equal(out_bf1, out_bf2)), "ok": bf_ok})
+        checks.append({
+            "case": c["name"],
+            "arm": "ref_bf16_cute",
+            "calls": 2,
+            "bit_match_2x": bf_bit_match,
+            "finite": bf_finite,
+            "max_abs_vs_ref": round(bf_max_abs, 5),
+            "ok": bf_ok,
+        })
 
         # Precheck Gate 91 modes (all active arm configs, >= 2 calls each, verifying 2nd cached call bit-match + CPU parity).
         for arm_name in ("fp8_fma_exp2_noskip", "fp8_fma_exp2_skip", "fp8qk_nvfp4pv_direct", "fp8qk_nvfp4pv_diagtile"):
@@ -1028,6 +1045,7 @@ def run_precheck_child(device: torch.device) -> dict[str, Any]:
             bit_match_2x = bool(torch.equal(o1, o2))
             finite = bool(torch.isfinite(g_cpu).all().item())
             all_masked_zero = bool((g_cpu[0] == 0.0).all().item())
+            m_vs_cpu = accuracy_metrics_f64(o2, r_cpu)
             max_abs = float((g_cpu - r_cpu).abs().max().item())
             tol = 0.09 if spec["mode"] == g91_cuda.MODE_FP8_QKVP else 0.16
             ok = bit_match_2x and finite and all_masked_zero and (max_abs <= tol)
@@ -1040,6 +1058,8 @@ def run_precheck_child(device: torch.device) -> dict[str, Any]:
                 "finite": finite,
                 "all_masked_zero": all_masked_zero,
                 "max_abs_vs_cpu_ref": round(max_abs, 5),
+                "rmse_vs_cpu_ref": m_vs_cpu["rmse"],
+                "cos_f64_vs_cpu_ref": m_vs_cpu["cos_f64"],
                 "ok": ok,
             })
 

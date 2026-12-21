@@ -1129,6 +1129,8 @@ __global__ void __launch_bounds__(kThreads) triattn_breakout_sm120a_kernel(
                         const float sg_max_lo = quad_reduce_max(
                             fmaxf(fmaxf(s_reg[kb0][0], s_reg[kb0][1]), fmaxf(s_reg[kb1][0], s_reg[kb1][1]))
                         );
+                        float p_sum_sg_lo = 0.0f;
+                        float pow2_lo = 0.0f;
                         if (sg_max_lo <= kMaskThresh) {
                             if (t_in_g == 0) smem.p_ue[r_lo][sg] = 0u;
                             smem_p_q[r_lo][b0] = 0u;
@@ -1149,15 +1151,17 @@ __global__ void __launch_bounds__(kThreads) triattn_breakout_sm120a_kernel(
                                 ? eval_exp2<kExpMode, 1>((s_reg[kb1][1] - m_lo) + shift_lo) : 0.0f;
                             smem_p_q[r_lo][b0] = ptx_cvt_e2m1x2_f32(pq1, pq0);
                             smem_p_q[r_lo][b1] = ptx_cvt_e2m1x2_f32(pq3, pq2);
-                            const float sub_rsum_lo = quad_reduce_sum(pq0 + pq1 + pq2 + pq3);
-                            const float pow2_lo = __uint_as_float(static_cast<uint32_t>(127 - sh_lo) << 23);
-                            tile_l6_lo += sub_rsum_lo * pow2_lo;
+                            p_sum_sg_lo = pq0 + pq1 + pq2 + pq3;
+                            pow2_lo = __uint_as_float(static_cast<uint32_t>(127 - sh_lo) << 23);
                         }
+                        tile_l6_lo += quad_reduce_sum(p_sum_sg_lo) * pow2_lo;
 
                         // Hi row sub-group sg (16 keys across quad)
                         const float sg_max_hi = quad_reduce_max(
                             fmaxf(fmaxf(s_reg[kb0][2], s_reg[kb0][3]), fmaxf(s_reg[kb1][2], s_reg[kb1][3]))
                         );
+                        float p_sum_sg_hi = 0.0f;
+                        float pow2_hi = 0.0f;
                         if (sg_max_hi <= kMaskThresh) {
                             if (t_in_g == 0) smem.p_ue[r_hi][sg] = 0u;
                             smem_p_q[r_hi][b0] = 0u;
@@ -1178,10 +1182,10 @@ __global__ void __launch_bounds__(kThreads) triattn_breakout_sm120a_kernel(
                                 ? eval_exp2<kExpMode, 1>((s_reg[kb1][3] - m_hi) + shift_hi) : 0.0f;
                             smem_p_q[r_hi][b0] = ptx_cvt_e2m1x2_f32(pq1, pq0);
                             smem_p_q[r_hi][b1] = ptx_cvt_e2m1x2_f32(pq3, pq2);
-                            const float sub_rsum_hi = quad_reduce_sum(pq0 + pq1 + pq2 + pq3);
-                            const float pow2_hi = __uint_as_float(static_cast<uint32_t>(127 - sh_hi) << 23);
-                            tile_l6_hi += sub_rsum_hi * pow2_hi;
+                            p_sum_sg_hi = pq0 + pq1 + pq2 + pq3;
+                            pow2_hi = __uint_as_float(static_cast<uint32_t>(127 - sh_hi) << 23);
                         }
+                        tile_l6_hi += quad_reduce_sum(p_sum_sg_hi) * pow2_hi;
                     }
                     l_lo += tile_l6_lo * kInvSix;
                     l_hi += tile_l6_hi * kInvSix;
@@ -1632,16 +1636,21 @@ def quantize_e2m1_torch(x: torch.Tensor) -> torch.Tensor:
     return sign * levels[idx]
 
 
-def _qdq_fp8_e4m3_vec(x: torch.Tensor) -> torch.Tensor:
-    """Per-last-dim FP8 E4M3FN quantize-dequantize matching ``triattn_prequant_breakout_kernel``."""
+def _qdq_fp8_e4m3_vec(x: torch.Tensor, *, mul_inv: bool = False) -> torch.Tensor:
+    """Per-last-dim FP8 E4M3FN quantize-dequantize matching ``triattn_prequant_breakout_kernel``.
+
+    CUDA uses direct division ``x / sf`` for Q/K and hoisted reciprocal multiply ``x * (1 / sf)``
+    for tile-transposed V; set ``mul_inv=True`` for V so tie-boundary rounding matches bit-for-bit.
+    """
     xf = x.float()
     amax = xf.abs().amax(dim=-1, keepdim=True)
     sf = (amax / FP8_E4M3_MAX).clamp(min=SCALE_FLOOR)
-    q = (xf / sf).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+    scaled = (xf * (1.0 / sf)) if mul_inv else (xf / sf)
+    q = scaled.clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
     return q.float() * sf
 
 
-def _qdq_nvfp4_vec(x: torch.Tensor, *, block_size: int = 16) -> torch.Tensor:
+def _qdq_nvfp4_vec(x: torch.Tensor, *, block_size: int = 16, mul_inv: bool = True) -> torch.Tensor:
     """Per-vector global FP32 + 1x16 UE4M3 + E2M1 quantize-dequantize matching CUDA V NVFP4 prequant."""
     xf = x.float()
     orig_shape = xf.shape
@@ -1657,7 +1666,11 @@ def _qdq_nvfp4_vec(x: torch.Tensor, *, block_size: int = 16) -> torch.Tensor:
     pos_ue = raw_ue.clamp(min=NVFP4_UE4M3_MIN_POS, max=FP8_E4M3_MAX).to(torch.float8_e4m3fn).float()
     ue = torch.where(sub_amax > 0.0, pos_ue, torch.zeros_like(pos_ue))
     denom = gsf.unsqueeze(-1) * ue
-    norm = torch.where(denom > 0.0, blocks / denom.clamp(min=1e-30), torch.zeros_like(blocks))
+    if mul_inv:
+        inv = torch.where(denom > 0.0, 1.0 / denom.clamp(min=1e-30), torch.zeros_like(denom))
+        norm = blocks * inv
+    else:
+        norm = torch.where(denom > 0.0, blocks / denom.clamp(min=1e-30), torch.zeros_like(blocks))
     q = quantize_e2m1_torch(norm)
     out = (q * denom).reshape(*orig_shape[:-1], -1)
     return out[..., :last]
@@ -1867,9 +1880,9 @@ def triattn_breakout_cpu_ref(
                     else:
                         v_pad = torch.nn.functional.pad(vf[b, h, ks:ke].t(), (0, TRIATTN_BK - rk))  # [32, 64]
                         if mode == MODE_FP8_QKVP:
-                            v_eff = _qdq_fp8_e4m3_vec(v_pad)[:, :rk].t()
+                            v_eff = _qdq_fp8_e4m3_vec(v_pad, mul_inv=True)[:, :rk].t()
                         else:
-                            v_eff = _qdq_nvfp4_vec(v_pad, block_size=16)[:, :rk].t()
+                            v_eff = _qdq_nvfp4_vec(v_pad, block_size=16, mul_inv=True)[:, :rk].t()
 
                     for w_idx in range(n_active_warps):
                         if warp_skipped[w_idx]:
