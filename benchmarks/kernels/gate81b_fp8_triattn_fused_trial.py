@@ -380,7 +380,12 @@ def ln_qkvg_fp8_triton(
     s_q = out_bufs["s_q"][:b]
     k_fp8 = out_bufs["k_fp8"][:b]
     v_fp8_perm = out_bufs["v_fp8_perm"][:b]
-    gate = out_bufs["gate"][:, :b] if transpose else out_bufs["gate"][:b]
+    hd = heads * dim
+    gate = (
+        out_bufs["gate"].view(-1)[: n * b * hd].view(n, b, hd)
+        if transpose
+        else out_bufs["gate"][:b]
+    )
     sg_b, sg_t, sg_c = (gate.stride(1), gate.stride(0), gate.stride(2)) if transpose else gate.stride()
 
     n_t64 = ceil_div(tk_pad, 64)
@@ -797,7 +802,11 @@ class FusedFP8CuteTriAttnRunner:
                 fast_variance=AF3_TRUNK_CONVENTIONS.triangle_attention_fast_variance,
                 out_bufs=bufs,
             )
-            out_band = bufs["out"][:, :band] if transpose else bufs["out"][:band]
+            out_band = (
+                bufs["out"].view(-1)[: n * band * heads * dim].view(n, band, heads * dim)
+                if transpose
+                else bufs["out"][:band]
+            )
             out_bh = (
                 out_band.unflatten(-1, (heads, dim)).permute(1, 2, 0, 3)
                 if transpose

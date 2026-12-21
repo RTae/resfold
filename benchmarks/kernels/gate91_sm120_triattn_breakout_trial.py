@@ -925,7 +925,11 @@ class Gate91TriAttnRunner:
                 u = t.unflatten(-1, (heads, dim))
                 return u.permute(1, 2, 0, 3) if transpose else u.permute(0, 2, 1, 3)
 
-            out_band = self.out_col[:, :band] if transpose else self.out_row[:band]
+            out_band = (
+                self.out_col.view(-1)[: n * band * hd].view(n, band, hd)
+                if transpose
+                else self.out_row[:band]
+            )
             out_bh = _view_bh(out_band)
             self.run_band_attention(
                 _view_bh(q), _view_bh(k), _view_bh(v),

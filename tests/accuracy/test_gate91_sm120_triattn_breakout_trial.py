@@ -496,3 +496,25 @@ def test_cluster_job_script_syntax_executable_and_guards() -> None:
         "gate91_sm120_triattn_breakout_trial.py",
     ):
         assert required in text, f"Missing {required!r} in {JOB_SCRIPT.name}"
+
+
+def test_partial_tail_column_band_buffers_support_view_2d() -> None:
+    """Partial tail column bands (transpose=True, band < band_rows) must support fused_linear's .view(-1, hd)."""
+    n_tok, band_rows, tail_band, hd = 95, 37, 21, 128
+    buf_col = torch.empty((n_tok, band_rows, hd), dtype=torch.bfloat16)
+    out_tail = buf_col.view(-1)[: n_tok * tail_band * hd].view(n_tok, tail_band, hd)
+    assert out_tail.shape == (n_tok, tail_band, hd)
+    assert out_tail.is_contiguous()
+    assert out_tail.view(-1, hd).shape == (n_tok * tail_band, hd)
+    assert out_tail.data_ptr() == buf_col.data_ptr()
+
+    out_full = buf_col.view(-1)[: n_tok * band_rows * hd].view(n_tok, band_rows, hd)
+    assert out_full.shape == (n_tok, band_rows, hd)
+    assert out_full.is_contiguous()
+    assert out_full.view(-1, hd).shape == (n_tok * band_rows, hd)
+
+    src_g91 = (REPO_ROOT / "benchmarks" / "kernels" / "gate91_sm120_triattn_breakout_trial.py").read_text(encoding="utf-8")
+    src_g81b = (REPO_ROOT / "benchmarks" / "kernels" / "gate81b_fp8_triattn_fused_trial.py").read_text(encoding="utf-8")
+    assert "self.out_col[:, :band]" not in src_g91
+    assert 'bufs["out"][:, :band]' not in src_g81b
+    assert 'out_bufs["gate"][:, :b]' not in src_g81b
