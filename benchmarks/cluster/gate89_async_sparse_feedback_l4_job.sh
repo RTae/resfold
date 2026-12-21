@@ -15,7 +15,7 @@ case "$G89_STAGE" in
   *) echo "ERROR: invalid G89_STAGE='$G89_STAGE' (expected check or all)" >&2; exit 2 ;;
 esac
 
-export BACKEND="${G89_BACKEND:-triton}"
+export BACKEND="${G89_BACKEND:-cute}"
 if [[ -z "${SF_REQUIRE_PCI_BUS:-}" ]]; then
   export SF_NODE="${SF_NODE:-${SLURMD_NODENAME:-fuse3}}"
   export SF_CARD="${SF_CARD:-${SF_CARD_ROLE:-pro6000-any}}"

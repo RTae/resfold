@@ -33,9 +33,14 @@ if __name__ == "__main__" and not any(name in os.environ for name in VARIABLES):
 import argparse  # noqa: E402
 import concurrent.futures  # noqa: E402
 import gc  # noqa: E402
+import importlib.util  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
+import shutil  # noqa: E402
 import socket  # noqa: E402
+import subprocess  # noqa: E402
+import sysconfig  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
 from collections.abc import Callable, Sequence  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
@@ -777,25 +782,77 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 
 def load_gate89_cpu_omp_extension(build_dir: Path | None = None) -> Any | None:
-    """Lazily compile the OpenMP host CPU feedback kernel (returns None cleanly if unavailable)."""
+    """Lazily compile the OpenMP host CPU feedback kernel (direct g++ fallback when ninja is absent)."""
     key = str(build_dir or "default")
     if key in _CPU_OMP_EXT_CACHE:
         return _CPU_OMP_EXT_CACHE[key]
     try:
-        from torch.utils.cpp_extension import load_inline
+        from torch.utils.cpp_extension import include_paths, library_paths, load_inline
 
-        extra_cflags = ["-O3", "-fopenmp"] if sys.platform.startswith("linux") else ["-O3"]
+        mod_name = "gate89_cpu_feedback_omp_ext"
+        extra_cflags = ["-O3", "-std=c++17", "-fopenmp"] if sys.platform.startswith("linux") else ["-O3", "-std=c++17"]
         extra_ldflags = ["-fopenmp"] if sys.platform.startswith("linux") else []
         if build_dir is not None:
-            build_dir.mkdir(parents=True, exist_ok=True)
-        ext = load_inline(
-            name="gate89_cpu_feedback_omp_ext",
-            cpp_sources=[_CPU_OMP_CPP_SOURCE],
-            extra_cflags=extra_cflags,
-            extra_ldflags=extra_ldflags,
-            build_directory=str(build_dir) if build_dir is not None else None,
-            verbose=False,
-        )
+            bdir_path = Path(build_dir)
+            bdir_path.mkdir(parents=True, exist_ok=True)
+        else:
+            bdir_path = Path(tempfile.mkdtemp(prefix="gate89_cpu_omp_ext_"))
+
+        if shutil.which("ninja"):
+            ext = load_inline(
+                name=mod_name,
+                cpp_sources=[_CPU_OMP_CPP_SOURCE],
+                extra_cflags=extra_cflags,
+                extra_ldflags=extra_ldflags,
+                build_directory=str(bdir_path),
+                verbose=False,
+            )
+        else:
+            compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+            if not compiler:
+                _CPU_OMP_EXT_CACHE[key] = None
+                return None
+            ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+            cpp_path = bdir_path / f"{mod_name}.cpp"
+            so_path = bdir_path / f"{mod_name}{ext_suffix}"
+            cpp_path.write_text(f"#define TORCH_EXTENSION_NAME {mod_name}\n" + _CPU_OMP_CPP_SOURCE, encoding="utf-8")
+            inc_dirs: list[str] = []
+            py_inc = sysconfig.get_path("include")
+            if py_inc and Path(py_inc).is_dir():
+                inc_dirs.append(py_inc)
+            for p in include_paths(cuda=False):
+                if Path(p).is_dir() and p not in inc_dirs:
+                    inc_dirs.append(p)
+            lib_dirs = [p for p in library_paths(cuda=False) if Path(p).is_dir()]
+            abi_flag = 1 if bool(getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", True)) else 0
+            cmd = [
+                compiler,
+                "-shared",
+                "-fPIC",
+                *extra_cflags,
+                f"-D_GLIBCXX_USE_CXX11_ABI={abi_flag}",
+                *[f"-I{d}" for d in inc_dirs],
+                str(cpp_path),
+                "-o",
+                str(so_path),
+                *[f"-L{lp}" for lp in lib_dirs],
+                *[f"-Wl,-rpath,{lp}" for lp in lib_dirs],
+                "-lc10",
+                "-ltorch",
+                "-ltorch_cpu",
+                "-ltorch_python",
+                *extra_ldflags,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
+            if proc.returncode != 0:
+                _CPU_OMP_EXT_CACHE[key] = None
+                return None
+            spec = importlib.util.spec_from_file_location(mod_name, str(so_path))
+            if spec is None or spec.loader is None:
+                _CPU_OMP_EXT_CACHE[key] = None
+                return None
+            ext = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ext)
         _CPU_OMP_EXT_CACHE[key] = ext
         return ext
     except Exception:
@@ -2140,19 +2197,21 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     ext_dir = Path(args.ext_build_dir) if args.ext_build_dir else None
 
     # Resolve SM120 NVFP4 cuBLASLt extension & dispatch mode (exact Gate 72 / 81A path).
-    ext = load_gate72_cublaslt_extension(build_dir=ext_dir)
-    workspace = torch.empty((64 * 1024 * 1024,), device=device, dtype=torch.uint8)
-    dispatch_mode = "nvfp4_cublaslt_batched"
-    use_out_kwarg = False
-    if ext is not None and verify_cublaslt_batched_per_channel_scales(ext, device, workspace):
-        dispatch_mode = "nvfp4_cublaslt_batched"
-    elif ext is not None:
-        dispatch_mode = "nvfp4_cublaslt_cached_loop"
-    else:
-        ok_mm, use_out_kwarg = verify_nvfp4_nonuniform_scales(device)
-        if not ok_mm:
-            raise RuntimeError("No working Blackwell SM120 NVFP4 GEMM dispatcher available on this GPU")
+    workspace = torch.empty((4 * 32 * 1024 * 1024,), device=device, dtype=torch.uint8)
+    ext, _ext_info = load_gate72_cublaslt_extension(build_dir=ext_dir)
+    nonuniform_verify = verify_nvfp4_nonuniform_scales(ext, device, workspace)
+    batched_verify = verify_cublaslt_batched_per_channel_scales(ext, device, workspace)
+    use_out_kwarg = bool(nonuniform_verify.get("torch_scaled_mm", {}).get("supports_out_kwarg", False))
+    if ext is not None and nonuniform_verify.get("cublaslt", {}).get("status") == "verified":
+        dispatch_mode = (
+            "nvfp4_cublaslt_batched"
+            if batched_verify.get("status") == "verified"
+            else "nvfp4_cublaslt_cached_loop"
+        )
+    elif nonuniform_verify.get("torch_scaled_mm", {}).get("status") == "verified":
         dispatch_mode = "nvfp4_torch_scaled_mm_loop"
+    else:
+        raise RuntimeError("No working Blackwell SM120 NVFP4 GEMM dispatcher available on this GPU")
 
     cpu_omp_ext = load_gate89_cpu_omp_extension(build_dir=ext_dir) if args.use_cpp_omp else None
     precheck = _run_gpu_precheck(device, ext, workspace, dispatch_mode, use_out_kwarg, cpu_omp_ext)
@@ -2171,14 +2230,16 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             del act_dev, mask_dev
             input_source = "generated_input_synthetic"
         else:
-            if not args.weights:
-                raise ValueError("--weights is required for real AF3 timing runs (or pass --synthetic)")
-            act_cpu, mask_cpu, w_out, w_in = load_real_af3_block0_input(
-                case_name,
-                prepared_dir=Path(args.prepared_dir),
-                weights_path=Path(args.weights),
-                device=device,
-            )
+            cdir = Path(args.prepared_dir) / case_name
+            if not cdir.is_dir():
+                raise FileNotFoundError(f"Prepared case dir not found: {cdir}")
+            w_path = Path(args.weights) if args.weights else None
+            act_dev, mask_dev, w_out, w_in = load_real_af3_block0_input(cdir, w_path, device)
+            act_cpu = act_dev.detach().cpu().contiguous()
+            mask_cpu = mask_dev.detach().cpu().contiguous()
+            del act_dev, mask_dev
+            gc.collect()
+            torch.cuda.empty_cache()
             input_source = "real_af3_block0"
 
         n_tok = int(act_cpu.shape[0])
@@ -2223,12 +2284,28 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             elif arm.kind == "nvfp4_bf16":
                 act_buf = act_cpu.to(device)
                 r_out = NVFP4TriMulRunner(
-                    w_out, n_tok, device, outgoing=True, band_rows=args.band_rows,
-                    dispatch_mode=dispatch_mode, ext=ext, workspace=workspace, use_out_kwarg=use_out_kwarg,
+                    w_out,
+                    act_buf,
+                    dispatch_mode=dispatch_mode,
+                    band_rows=args.band_rows,
+                    outgoing=True,
+                    ext=ext,
+                    workspace=workspace,
+                    use_out_kwarg=use_out_kwarg,
+                    excise_w1=False,
+                    fused_stages=True,
                 )
                 r_in = NVFP4TriMulRunner(
-                    w_in, n_tok, device, outgoing=False, band_rows=args.band_rows,
-                    dispatch_mode=dispatch_mode, ext=ext, workspace=workspace, use_out_kwarg=use_out_kwarg,
+                    w_in,
+                    act_buf,
+                    dispatch_mode=dispatch_mode,
+                    band_rows=args.band_rows,
+                    outgoing=False,
+                    ext=ext,
+                    workspace=workspace,
+                    use_out_kwarg=use_out_kwarg,
+                    excise_w1=False,
+                    fused_stages=True,
                 )
                 try:
                     def _run_nvfp4_seq() -> None:

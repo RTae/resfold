@@ -105,3 +105,27 @@ def test_gate89_stage_check_passes_on_cpu() -> None:
         assert c["sync_eq_async_bit_identical"] is True, name
         assert c["det2x"] is True, name
         assert c["pad_zero"] is True, name
+
+
+def test_gate89_gpu_driver_matches_gate72_extension_and_runner_signatures() -> None:
+    """Guard against tuple-unpack and signature drift between Gate 89 and Gate 72 helpers."""
+    import inspect
+    from pathlib import Path
+
+    from benchmarks.kernels import _gate72_cublaslt_nvfp4 as g72_ext
+    from benchmarks.kernels import gate72_nvfp4_trimul_trial as g72_tri
+
+    # Gate 72 loader returns (ext, ext_info) and verifiers accept (ext, device, workspace).
+    sig_verify = list(inspect.signature(g72_ext.verify_nvfp4_nonuniform_scales).parameters)
+    assert sig_verify[:3] == ["ext", "device", "workspace"]
+    sig_load = list(inspect.signature(g72_tri.load_real_af3_block0_input).parameters)
+    assert sig_load[:3] == ["case_dir", "weights_path", "device"]
+    sig_runner = list(inspect.signature(g72_tri.NVFP4TriMulRunner.__init__).parameters)
+    assert sig_runner[:3] == ["self", "w", "act_template"]
+
+    src = Path(gate89.__file__).read_text(encoding="utf-8")
+    assert "ext, _ext_info = load_gate72_cublaslt_extension(" in src
+    assert "verify_nvfp4_nonuniform_scales(ext, device, workspace)" in src
+    assert "load_real_af3_block0_input(cdir, w_path, device)" in src
+    assert "fused_stages=True" in src
+    assert "#define TORCH_EXTENSION_NAME" in src
