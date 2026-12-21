@@ -1083,10 +1083,27 @@ def _spawn_child_precheck(device_str: str, timeout_s: int = 120) -> dict[str, An
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_s)
     except subprocess.TimeoutExpired:
         return {"passed": False, "timed_out": True, "timeout_s": timeout_s, "error": f"precheck timed out after {timeout_s}s"}
-    if proc.returncode != 0:
-        return {"passed": False, "returncode": proc.returncode, "stderr": (proc.stderr or "")[-1200:]}
     lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
-    return json.loads(lines[-1])
+    if lines:
+        try:
+            parsed = json.loads(lines[-1])
+            if isinstance(parsed, dict):
+                if proc.returncode != 0:
+                    parsed["passed"] = False
+                    parsed["returncode"] = proc.returncode
+                    if proc.stderr:
+                        parsed["stderr"] = proc.stderr[-1200:]
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    if proc.returncode != 0:
+        return {
+            "passed": False,
+            "returncode": proc.returncode,
+            "stderr": (proc.stderr or "")[-1200:],
+            "stdout_tail": (proc.stdout or "")[-1200:],
+        }
+    return {"passed": False, "error": "precheck child produced no JSON output"}
 
 
 # ------------------------------------------------------------------ Warm Alternating Steady Stretches

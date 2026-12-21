@@ -518,3 +518,20 @@ def test_partial_tail_column_band_buffers_support_view_2d() -> None:
     assert "self.out_col[:, :band]" not in src_g91
     assert 'bufs["out"][:, :band]' not in src_g81b
     assert 'out_bufs["gate"][:, :b]' not in src_g81b
+
+
+def test_spawn_child_precheck_preserves_json_on_nonzero_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When --precheck-child exits 1 after printing a failing JSON summary, preserve its checks & audit."""
+    fake_payload = {"passed": False, "nvfp4_sf_layout": 1, "checks": [{"case": "x", "ok": False, "max_abs_vs_cpu_ref": 0.42}]}
+
+    class _Proc:
+        returncode = 1
+        stdout = "debug line\n" + json.dumps(fake_payload) + "\n"
+        stderr = ""
+
+    monkeypatch.setattr(g91_trial.subprocess, "run", lambda *a, **kw: _Proc())
+    out = g91_trial._spawn_child_precheck("cuda:0", timeout_s=30)
+    assert out["passed"] is False
+    assert out["returncode"] == 1
+    assert out["nvfp4_sf_layout"] == 1
+    assert out["checks"][0]["max_abs_vs_cpu_ref"] == 0.42
