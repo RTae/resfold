@@ -169,6 +169,16 @@ GATE96_PRESETS: dict[str, Gate96Config] = {
         diff_static_frac=0.20,
         diff_dtype="fp32",
     ),
+    "unified_20_20_full3d_bf16": Gate96Config(
+        "unified_20_20_full3d_bf16",
+        packed_cache="u2max-3d-tiered",
+        tier_int4_frac=0.15,
+        tier_u2_3d_frac=0.85,
+        triattn_fine_frac=0.20,
+        diff_static_frac=0.20,
+        diff_dtype="bf16",
+        lse_dtype="fp32",
+    ),
 }
 
 
