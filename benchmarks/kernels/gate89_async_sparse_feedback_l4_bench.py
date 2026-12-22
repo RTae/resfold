@@ -338,12 +338,12 @@ if triton_available():
     import triton
     import triton.language as tl
 
-    _T_INT4_QMAX: tl.constexpr = 7.0
-    _T_INT4_BIAS_F: tl.constexpr = 8.0
-    _T_INT4_BIAS_I: tl.constexpr = 8
-    _T_INT8_QMAX: tl.constexpr = 127.0
-    _T_FP16_MAX: tl.constexpr = 65504.0
-    _T_SCALE_FLOOR: tl.constexpr = 1e-7
+    _T_INT4_QMAX = tl.constexpr(7.0)
+    _T_INT4_BIAS_F = tl.constexpr(8.0)
+    _T_INT4_BIAS_I = tl.constexpr(8)
+    _T_INT8_QMAX = tl.constexpr(127.0)
+    _T_FP16_MAX = tl.constexpr(65504.0)
+    _T_SCALE_FLOOR = tl.constexpr(1e-7)
 
     @triton.jit
     def _t_round_even_g89(x, QMAX: tl.constexpr):

@@ -129,3 +129,6 @@ def test_gate89_gpu_driver_matches_gate72_extension_and_runner_signatures() -> N
     assert "load_real_af3_block0_input(cdir, w_path, device)" in src
     assert "fused_stages=True" in src
     assert "#define TORCH_EXTENSION_NAME" in src
+    # Triton 3.8 rejects annotated non-constexpr module globals (`x: tl.constexpr = val`).
+    assert ": tl.constexpr =" not in src
+    assert "tl.constexpr(8)" in src
