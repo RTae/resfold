@@ -71,6 +71,7 @@ except ImportError:  # macOS / CPU-only environments
 from benchmarks.accuracy import gate70_diag_excised_l3_e2e_gate as gate70  # noqa: E402
 from benchmarks.accuracy import gate79_sg_pairformer_probe as gate79  # noqa: E402
 from benchmarks.accuracy import gate80_2d_outlier_anatomy as gate80  # noqa: E402
+from benchmarks.accuracy import gate83_8b_read_compute_isolation as gate83  # noqa: E402
 from benchmarks.accuracy import gate92_nvfp4_compute_and_triattn_probe as gate92  # noqa: E402
 from benchmarks.accuracy import gate94_multipole_attention_l3_gate as gate94  # noqa: E402
 from benchmarks.accuracy import gate95_fast_multipole_gate as gate95  # noqa: E402
@@ -2039,8 +2040,18 @@ def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
     arm_name = f"g96_{preset.name}"
     dir_arms = ["control_bf16", arm_name]
     seeds = (int(args.seed),)
+    stage_root = out_dir / "_score_stage"
+    gate83._stage_merged_folds_readonly(
+        folds_dir=folds_root,
+        ctrl_folds_dir=None,
+        stage_root=stage_root,
+        models=models,
+        dir_arms=dir_arms,
+        cases=cases,
+        seeds=list(seeds),
+    )
     payload = bench_driver._score_and_aggregate(
-        out_dir=out_dir,
+        out_dir=stage_root,
         models=models,
         arms=dir_arms,
         cases=cases,
