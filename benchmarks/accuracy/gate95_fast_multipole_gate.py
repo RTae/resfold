@@ -115,6 +115,8 @@ class Gate95Arm:
     diff_r_cut: float = 12.0
     diff_noise_cutoff: float = 16.0
     diff_dtype: str = "fp32"  # "fp32" | "bf16"
+    diff_local_band_tiles: int = 0  # >=1 pins |tk-tq|<=b & protects covalent band with GPU O(N) INT4 LocalBandResidual
+    diff_tier_int4_frac: float = 0.0  # e.g. 0.15 upgrades top 15% high-residual heads from UINT2 to INT4 (P1 u2max-3d-tiered)
 
     def __post_init__(self) -> None:
         if self.triattn_mode not in ("exact", "drop", "multipole"):
@@ -135,6 +137,10 @@ class Gate95Arm:
             raise ValueError(f"invalid diff thresholds r_cut={self.diff_r_cut}, noise={self.diff_noise_cutoff}")
         if self.diff_dtype not in ("fp32", "bf16"):
             raise ValueError(f"unsupported diff_dtype {self.diff_dtype!r}")
+        if self.diff_local_band_tiles < 0:
+            raise ValueError(f"invalid diff_local_band_tiles {self.diff_local_band_tiles}")
+        if not (0.0 <= self.diff_tier_int4_frac <= 1.0):
+            raise ValueError(f"invalid diff_tier_int4_frac {self.diff_tier_int4_frac}")
 
     @property
     def is_ctrl(self) -> bool:
@@ -256,6 +262,93 @@ GATE95_ARMS: tuple[Gate95Arm, ...] = (
         diff_r_cut=12.0,
         diff_noise_cutoff=16.0,
         diff_dtype="bf16",
+    ),
+    Gate95Arm(
+        "multipole_triattn_lse15_q32_mxfp8",
+        triattn_mode="multipole",
+        triattn_q_blk=32,
+        triattn_k_blk=32,
+        triattn_fine_frac=0.15,
+        triattn_anchor_w=16,
+        triattn_z_hi_mxfp8=True,
+    ),
+    Gate95Arm(
+        "multipole_diff_tiered_lse12_3d_bf16",
+        diff_mode="multipole_hybrid_u2",
+        diff_q_blk=32,
+        diff_k_blk=16,
+        diff_static_frac=0.12,
+        diff_r_cut=12.0,
+        diff_noise_cutoff=16.0,
+        diff_dtype="bf16",
+        diff_local_band_tiles=1,
+        diff_tier_int4_frac=0.15,
+    ),
+    Gate95Arm(
+        "multipole_diff_tiered_lse20_3d_bf16",
+        diff_mode="multipole_hybrid_u2",
+        diff_q_blk=32,
+        diff_k_blk=16,
+        diff_static_frac=0.20,
+        diff_r_cut=12.0,
+        diff_noise_cutoff=16.0,
+        diff_dtype="bf16",
+        diff_local_band_tiles=1,
+        diff_tier_int4_frac=0.15,
+    ),
+    Gate95Arm(
+        "multipole_e2e_tiered_15_bf16",
+        triattn_mode="multipole",
+        triattn_q_blk=64,
+        triattn_k_blk=32,
+        triattn_fine_frac=0.15,
+        triattn_anchor_w=16,
+        triattn_z_hi_mxfp8=True,
+        diff_mode="multipole_hybrid_u2",
+        diff_q_blk=32,
+        diff_k_blk=16,
+        diff_static_frac=0.12,
+        diff_r_cut=12.0,
+        diff_noise_cutoff=16.0,
+        diff_dtype="bf16",
+        diff_local_band_tiles=1,
+        diff_tier_int4_frac=0.15,
+    ),
+    Gate95Arm(
+        "multipole_e2e_tiered_20_bf16",
+        triattn_mode="multipole",
+        triattn_q_blk=64,
+        triattn_k_blk=32,
+        triattn_fine_frac=0.20,
+        triattn_anchor_w=16,
+        triattn_z_hi_mxfp8=True,
+        diff_mode="multipole_hybrid_u2",
+        diff_q_blk=32,
+        diff_k_blk=16,
+        diff_static_frac=0.20,
+        diff_r_cut=12.0,
+        diff_noise_cutoff=16.0,
+        diff_dtype="bf16",
+        diff_local_band_tiles=1,
+        diff_tier_int4_frac=0.15,
+    ),
+    Gate95Arm(
+        "multipole_e2e_tiered_q32_15_bf16",
+        triattn_mode="multipole",
+        triattn_q_blk=32,
+        triattn_k_blk=32,
+        triattn_fine_frac=0.15,
+        triattn_anchor_w=16,
+        triattn_z_hi_mxfp8=True,
+        diff_mode="multipole_hybrid_u2",
+        diff_q_blk=32,
+        diff_k_blk=16,
+        diff_static_frac=0.20,
+        diff_r_cut=12.0,
+        diff_noise_cutoff=16.0,
+        diff_dtype="bf16",
+        diff_local_band_tiles=1,
+        diff_tier_int4_frac=0.15,
     ),
 )
 GATE95_ARM_MAP: dict[str, Gate95Arm] = {a.name: a for a in GATE95_ARMS}
@@ -1337,18 +1430,111 @@ def build_triattn_bias_from_mxfp8_z_hi(
 # ------------------------------------------------------------------ Hybrid Static LSE_L + 3D Diffusion Cache
 
 
+@torch.no_grad()
+def _quantize_sym_int4_1x32(bias_htt: torch.Tensor, valid_k: torch.Tensor | None) -> torch.Tensor:
+    """Exact signed symmetric ``INT4 (1x32)`` quantization matching ``src/kernels/packed_bias_attention.py``."""
+    heads, q_len, k_len = (int(s) for s in bias_htt.shape)
+    grp = 32
+    pad_k = (grp - (k_len % grp)) % grp
+    xf = bias_htt.float()
+    if pad_k:
+        xf = F.pad(xf, (0, pad_k), value=0.0)
+    if valid_k is not None:
+        vk = valid_k.to(device=bias_htt.device, dtype=torch.bool).reshape(k_len)
+        if pad_k:
+            vk = F.pad(vk, (0, pad_k), value=False)
+        xf = xf.masked_fill(~vk.view(1, 1, -1), 0.0)
+    g = xf.reshape(heads, q_len, (k_len + pad_k) // grp, grp)
+    amax = g.abs().amax(dim=-1, keepdim=True)
+    scale = (amax / 7.0).clamp_min(kconst.PACKED_BIAS_SCALE_FLOOR).to(torch.float16).to(torch.float32)
+    q = torch.clamp(torch.round(g / scale), -7.0, 7.0)
+    rec = (q * scale).reshape(heads, q_len, k_len + pad_k)[:, :, :k_len]
+    return rec
+
+
+@torch.no_grad()
+def _apply_local_band_int4_residual(
+    l_hi: torch.Tensor,
+    exact_f32: torch.Tensor,
+    valid_k: torch.Tensor | None,
+    *,
+    band_tiles: int,
+    tile: int = 16,
+) -> torch.Tensor:
+    """Apply GPU-resident ``O(N)`` ``16x16`` INT4 ``LocalBandResidual`` on ``|tk - tq| <= band_tiles`` in place."""
+    heads, q_len, k_len = (int(s) for s in l_hi.shape)
+    b = int(band_tiles)
+    if b <= 0:
+        return l_hi
+    nt_q = math.ceil(q_len / tile)
+    nt_k = math.ceil(k_len / tile)
+    nt_full = min(q_len, k_len) // tile
+    vk = None if valid_k is None else valid_k.to(device=l_hi.device, dtype=torch.bool).reshape(k_len)
+
+    # Vectorized O(N) pass over full interior 16x16 band tiles (2*b + 1 batched GPU ops instead of O(N) Python loops).
+    if nt_full > 0:
+        l_full = l_hi[:, : nt_full * tile, : nt_full * tile].view(heads, nt_full, tile, nt_full, tile)
+        e_full = exact_f32[:, : nt_full * tile, : nt_full * tile].view(heads, nt_full, tile, nt_full, tile)
+        vk_full = None if vk is None else vk[: nt_full * tile].view(nt_full, tile)
+        for d in range(-b, b + 1):
+            tq0 = max(0, -d)
+            tq1 = min(nt_full, nt_full - d)
+            if tq0 >= tq1:
+                continue
+            tq_idx = torch.arange(tq0, tq1, device=l_hi.device, dtype=torch.long)
+            tk_idx = tq_idx + d
+            rem = e_full[:, tq_idx, :, tk_idx, :] - l_full[:, tq_idx, :, tk_idx, :]  # [M_d, H, 16, 16]
+            if vk_full is not None:
+                rem = rem.masked_fill(~vk_full[tk_idx][:, None, None, :], 0.0)
+            amax = rem.abs().amax(dim=-1, keepdim=True)
+            scale = (amax / 7.0).clamp_min(kconst.PACKED_BIAS_SCALE_FLOOR).to(torch.float16).to(torch.float32)
+            q_rem = torch.clamp(torch.round(rem / scale), -7.0, 7.0)
+            l_full[:, tq_idx, :, tk_idx, :] = l_full[:, tq_idx, :, tk_idx, :] + q_rem * scale
+
+    # Exact tail handling for any partial boundary tiles (tq >= nt_full or tk >= nt_full).
+    for tq in range(nt_q):
+        q0 = tq * tile
+        q1 = min(q0 + tile, q_len)
+        tk0 = max(0, tq - b)
+        tk1 = min(nt_k - 1, tq + b)
+        for tk in range(tk0, tk1 + 1):
+            if tq < nt_full and tk < nt_full:
+                continue
+            k0 = tk * tile
+            k1 = min(k0 + tile, k_len)
+            rem = exact_f32[:, q0:q1, k0:k1] - l_hi[:, q0:q1, k0:k1]
+            if vk is not None:
+                rem = rem.masked_fill(~vk[None, None, k0:k1], 0.0)
+            amax = rem.abs().amax(dim=-1, keepdim=True)
+            scale = (amax / 7.0).clamp_min(kconst.PACKED_BIAS_SCALE_FLOOR).to(torch.float16).to(torch.float32)
+            q_rem = torch.clamp(torch.round(rem / scale), -7.0, 7.0)
+            l_hi[:, q0:q1, k0:k1].add_(q_rem * scale)
+    return l_hi
+
+
 class DiffusionHybridU2LseCache:
-    """Precomputed static diffusion cache: peak-anchored ``UINT2 L_hi``, exact FP32 ``LSE_L``, and static fine mask.
+    """Precomputed static diffusion cache: tiered ``P1`` GPU ``L_hi`` (``UINT2`` + optional ``15% INT4`` heads +
+    ``O(N) INT4 LocalBandResidual``), exact FP32 ``LSE_L`` from ``L_hi``, and static fine mask.
 
     High-noise steps (``t_hat > 16 A``) execute directly from ``static_fine_idx/cnt/cold_mask`` with ZERO
     per-step ``cdist`` and ZERO per-step routing; low-noise steps union static fine blocks with causal ``<= 12 A``
     3D contact blocks.
     """
 
-    def __init__(self, *, q_block_size: int, k_block_size: int, static_frac: float) -> None:
+    def __init__(
+        self,
+        *,
+        q_block_size: int,
+        k_block_size: int,
+        static_frac: float,
+        local_band_tiles: int = 0,
+        tier_int4_frac: float = 0.0,
+    ) -> None:
         self.q_block_size: int = int(q_block_size)
         self.k_block_size: int = int(k_block_size)
         self.static_frac: float = float(static_frac)
+        self.local_band_tiles: int = int(local_band_tiles)
+        self.tier_int4_frac: float = float(tier_int4_frac)
         self.lse_l: dict[int, torch.Tensor] = {}  # blk -> [1, H, N, M] float32
         self.l_u2: dict[int, torch.Tensor] = {}  # blk -> [H, N, N] bfloat16
         self.static_fine_mask: dict[int, torch.Tensor] = {}  # blk -> [H, M_q, M] bool
@@ -1372,7 +1558,7 @@ class DiffusionHybridU2LseCache:
 
     @torch.no_grad()
     def _populate_block(self, block_idx: int, bias_htt: torch.Tensor, valid_k: torch.Tensor | None) -> None:
-        _, q_len, k_len = (int(s) for s in bias_htt.shape)
+        heads, q_len, k_len = (int(s) for s in bias_htt.shape)
         m_cnt = math.ceil(k_len / self.k_block_size)
         if valid_k is None:
             vm_m = torch.ones((m_cnt,), device=bias_htt.device, dtype=torch.bool)
@@ -1383,8 +1569,27 @@ class DiffusionHybridU2LseCache:
             vm_m = vk_p.reshape(m_cnt, self.k_block_size).any(dim=-1)
         self.valid_m = vm_m
 
-        u2_f32 = gate93.quantize_u2max_1x32(bias_htt, valid_k=valid_k)
-        lse_blk = compute_block_lse_fast(u2_f32, valid_k=valid_k, block_size=self.k_block_size)
+        l_hi_f32 = gate93.quantize_u2max_1x32(bias_htt, valid_k=valid_k)
+        if self.tier_int4_frac > 0.0 or self.local_band_tiles > 0:
+            exact_f32 = bias_htt.float()
+            if self.tier_int4_frac > 0.0:
+                # Score off-band u2_max residual magnitude per head (matches shipping rank_head_tiers).
+                rem_abs = (exact_f32 - l_hi_f32).abs()
+                if valid_k is not None:
+                    vk_row = valid_k.to(device=bias_htt.device, dtype=torch.bool).reshape(1, 1, k_len)
+                    rem_abs = rem_abs.masked_fill(~vk_row, 0.0)
+                head_scores = rem_abs.mean(dim=(1, 2))
+                k_i4 = max(1, min(heads, int(math.ceil(self.tier_int4_frac * heads))))
+                i4_heads = torch.topk(head_scores, k=k_i4, largest=True).indices
+                l_hi_f32[i4_heads] = _quantize_sym_int4_1x32(bias_htt[i4_heads], valid_k=valid_k)
+                del rem_abs
+            if self.local_band_tiles > 0:
+                _apply_local_band_int4_residual(
+                    l_hi_f32, exact_f32, valid_k, band_tiles=self.local_band_tiles, tile=16
+                )
+            del exact_f32
+
+        lse_blk = compute_block_lse_fast(l_hi_f32, valid_k=valid_k, block_size=self.k_block_size)
         lse_qblk = compute_qblk_lse_fast(lse_blk, q_block_size=self.q_block_size)
         s_fi, s_fc, s_cm, s_fm, s_ff = route_lse_only_shared(
             lse_qblk,
@@ -1394,13 +1599,14 @@ class DiffusionHybridU2LseCache:
             q_block_size=self.q_block_size,
             k_block_size=self.k_block_size,
             fine_frac=max(self.static_frac, 1.0 / max(1, m_cnt)),
-            anchor_w=0,  # pin self-diagonal directly below
+            anchor_w=0,  # pin self-diagonal (+ local covalent band when configured) directly below
         )
-        # Always pin self-diagonal blocks overlapping qb with m.
+        # Always pin self-diagonal blocks overlapping qb with m, plus +-local_band_tiles adjacent covalent blocks.
         qb_idx = torch.arange(s_fm.shape[1], device=bias_htt.device, dtype=torch.long)
         kb_idx = torch.arange(m_cnt, device=bias_htt.device, dtype=torch.long)
-        q_lo = qb_idx * self.q_block_size
-        q_hi = torch.clamp((qb_idx + 1) * self.q_block_size - 1, max=max(0, q_len - 1))
+        margin = self.local_band_tiles * self.k_block_size
+        q_lo = torch.clamp(qb_idx * self.q_block_size - margin, min=0)
+        q_hi = torch.clamp((qb_idx + 1) * self.q_block_size - 1 + margin, max=max(0, q_len - 1))
         k_lo = kb_idx * self.k_block_size
         k_hi = torch.clamp((kb_idx + 1) * self.k_block_size - 1, max=max(0, k_len - 1))
         self_ov = (q_lo[:, None] <= k_hi[None, :]) & (k_lo[None, :] <= q_hi[:, None]) & vm_m[None, :]
@@ -1411,13 +1617,13 @@ class DiffusionHybridU2LseCache:
             s_ff = float(s_fc.float().mean().item() / max(1, int(vm_m.sum().item())))
 
         self.lse_l[int(block_idx)] = lse_blk
-        self.l_u2[int(block_idx)] = u2_f32.to(torch.bfloat16).contiguous()
+        self.l_u2[int(block_idx)] = l_hi_f32.to(torch.bfloat16).contiguous()
         self.static_fine_mask[int(block_idx)] = s_fm.contiguous()
         self.static_fine_idx[int(block_idx)] = s_fi
         self.static_fine_cnt[int(block_idx)] = s_fc
         self.static_cold_mask[int(block_idx)] = s_cm
         self.static_fine_frac[int(block_idx)] = s_ff
-        del u2_f32, lse_qblk
+        del l_hi_f32, lse_qblk
 
     @torch.no_grad()
     def add_block(self, block_idx: int, bias_htt: torch.Tensor, valid_k: torch.Tensor | None) -> None:
@@ -1742,6 +1948,8 @@ def patch_gate95_fast_multipole(
         q_block_size=arm_obj.diff_q_blk,
         k_block_size=arm_obj.diff_k_blk,
         static_frac=arm_obj.diff_static_frac,
+        local_band_tiles=arm_obj.diff_local_band_tiles,
+        tier_int4_frac=arm_obj.diff_tier_int4_frac,
     )
     diff_drop = arm_obj.diff_mode == "drop_hybrid_u2"
     diff_use_bf16 = arm_obj.diff_dtype == "bf16"

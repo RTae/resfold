@@ -108,6 +108,26 @@ def test_diffusion_hybrid_cache_and_3d_qblk_mask() -> None:
     assert bool(cache.static_fine_mask[0][:, 0, 0].all().item())
     assert bool(cache.static_fine_mask[0][:, 0, 1].all().item())
 
+    # Tiered INT4 heads + O(N) LocalBandResidual(band_tiles=1) must pin adjacent covalent blocks across 32-token seams
+    # and strictly reduce bias reconstruction error on the covalent diagonal and sensitive heads.
+    bias_spiky = bias.clone()
+    bias_spiky[2] *= 8.0
+    for idx in range(n_len - 1):
+        bias_spiky[:, idx, idx + 1] += 12.0
+        bias_spiky[:, idx + 1, idx] += 12.0
+    c_u2 = gate95.DiffusionHybridU2LseCache(q_block_size=32, k_block_size=16, static_frac=0.20)
+    c_u2.add_block(0, bias_spiky, valid_k=vk)
+    c_tiered = gate95.DiffusionHybridU2LseCache(
+        q_block_size=32, k_block_size=16, static_frac=0.20, local_band_tiles=1, tier_int4_frac=0.25
+    )
+    c_tiered.add_block(0, bias_spiky, valid_k=vk)
+    # Q-block 1 covers [32..63] -> must pin adjacent key block 1 ([16..31]) and block 4 ([64..76]) across block seams!
+    assert bool(c_tiered.static_fine_mask[0][:, 1, 1].all().item())
+    assert bool(c_tiered.static_fine_mask[0][:, 1, 4].all().item())
+    err_u2 = float((c_u2.l_u2[0].float()[:, :, :73] - bias_spiky[:, :, :73]).abs().mean().item())
+    err_tiered = float((c_tiered.l_u2[0].float()[:, :, :73] - bias_spiky[:, :, :73]).abs().mean().item())
+    assert err_tiered < 0.6 * err_u2
+
     cent = torch.randn((2, n_len, 3), generator=gen) * 30.0
     qmask = gate95.compute_3d_contact_qblk_mask(cent, vk, q_block_size=32, k_block_size=16, r_cut=12.0)
     assert qmask.shape == (2, math.ceil(n_len / 32), math.ceil(n_len / 16))
