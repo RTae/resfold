@@ -132,3 +132,24 @@ def test_gate89_gpu_driver_matches_gate72_extension_and_runner_signatures() -> N
     # Triton 3.8 rejects annotated non-constexpr module globals (`x: tl.constexpr = val`).
     assert ": tl.constexpr =" not in src
     assert "tl.constexpr(8)" in src
+
+
+def test_gate89_default_arms_and_precheck_mirror_requested_conserving_arms() -> None:
+    """Default GPU arms keep all conserving arms, exclude refuted lossy p25d2h, and precheck mirrors all timed feedback arms."""
+    assert gate89.DEFAULT_ARM_NAMES == (
+        "bf16_resident",
+        "nvfp4_bf16_state",
+        "g89_d1_p100_i8d2h",
+        "g89_d1_p20_i8d2h",
+        "g89_d1_p20_i4d2h",
+        "g89_d2_p20_i4d2h",
+    )
+    assert gate89.select_gpu_precheck_arms(gate89.DEFAULT_ARM_NAMES) == (
+        "g89_d1_p100_i8d2h",
+        "g89_d1_p20_i8d2h",
+        "g89_d1_p20_i4d2h",
+        "g89_d2_p20_i4d2h",
+    )
+    # Lossy p25d2h remains valid if explicitly requested and is then included in precheck.
+    explicit = gate89.validate_arms(["bf16_resident", "g89_d1_p20_p25d2h"])
+    assert gate89.select_gpu_precheck_arms(explicit) == ("g89_d1_p20_p25d2h",)

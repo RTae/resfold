@@ -142,7 +142,14 @@ GATE89_ARMS: tuple[Gate89Arm, ...] = (
     Gate89Arm("g89_d2_p20_p25d2h", kind="feedback", lag=2, h2d_top_p=0.20, d2h_mode="top_p", d2h_top_p=0.25, d2h_bits=8),
 )
 GATE89_ARM_MAP: dict[str, Gate89Arm] = {a.name: a for a in GATE89_ARMS}
-DEFAULT_ARM_NAMES: tuple[str, ...] = tuple(a.name for a in GATE89_ARMS)
+# Default GPU benchmark arms keep only mass-conserving D2H modes; lossy p25d2h failed Gate 88B accuracy
+# and remains selectable via --arms for explicit negative-control checks.
+DEFAULT_ARM_NAMES: tuple[str, ...] = tuple(a.name for a in GATE89_ARMS if a.d2h_mode == "dense")
+
+
+def select_gpu_precheck_arms(requested_arms: Sequence[str]) -> tuple[str, ...]:
+    """Return every requested feedback arm so GPU precheck mirrors all timed feedback calls."""
+    return tuple(a for a in requested_arms if GATE89_ARM_MAP[a].kind == "feedback")
 
 
 def validate_arms(arms: Sequence[str]) -> list[str]:
@@ -2079,11 +2086,14 @@ def _run_gpu_precheck(
     dispatch_mode: str,
     use_out_kwarg: bool,
     cpu_omp_ext: Any | None,
+    requested_arms: Sequence[str] = DEFAULT_ARM_NAMES,
 ) -> dict[str, Any]:
     """Mirror timed calls on GPU (aligned N=64 + padded tail N=50 with masked rows, 2 calls each)."""
     results: dict[str, Any] = {}
     all_ok = True
-    precheck_arms = ("g89_d1_p20_i8d2h", "g89_d1_p20_i4d2h", "g89_d1_p20_p25d2h", "g89_d2_p20_i4d2h")
+    precheck_arms = select_gpu_precheck_arms(requested_arms)
+    if not precheck_arms:
+        precheck_arms = ("g89_d1_p20_i8d2h",)
     for label, n_tok, b_rows in (("precheck_64_b32", 64, 32), ("precheck_tail_50_b32", 50, 32)):
         act_gpu, mask_gpu, w_out, w_in = _make_outlier_synthetic_input(n_tok, device, seed=891 + n_tok)
         if n_tok == 50:
@@ -2214,7 +2224,7 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError("No working Blackwell SM120 NVFP4 GEMM dispatcher available on this GPU")
 
     cpu_omp_ext = load_gate89_cpu_omp_extension(build_dir=ext_dir) if args.use_cpp_omp else None
-    precheck = _run_gpu_precheck(device, ext, workspace, dispatch_mode, use_out_kwarg, cpu_omp_ext)
+    precheck = _run_gpu_precheck(device, ext, workspace, dispatch_mode, use_out_kwarg, cpu_omp_ext, requested_arms=arms)
     if not precheck["passed"]:
         raise RuntimeError(f"Gate 89 GPU precheck failed: {json.dumps(precheck, indent=2)}")
 

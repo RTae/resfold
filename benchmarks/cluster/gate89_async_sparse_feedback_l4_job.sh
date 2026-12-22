@@ -47,7 +47,7 @@ mkdir -p "$OUT_DIR"
 DATA_DIR="${G89_DATA_DIR:-/home/tae/protein-sequence-input-data}"
 WEIGHTS_ARG="${G89_WEIGHTS:-${STREAMFOLD_AF3_WEIGHTS:-}}"
 G89_CASES="${G89_CASES:-4k_10fd+8k_8vb4}"
-G89_ARMS="${G89_ARMS:-bf16_resident+nvfp4_bf16_state+g89_d1_p100_i8d2h+g89_d1_p20_i8d2h+g89_d1_p20_i4d2h+g89_d1_p20_p25d2h+g89_d2_p20_i4d2h+g89_d2_p20_p25d2h}"
+G89_ARMS="${G89_ARMS:-bf16_resident+nvfp4_bf16_state+g89_d1_p100_i8d2h+g89_d1_p20_i8d2h+g89_d1_p20_i4d2h+g89_d2_p20_i4d2h}"
 OUT_JSON="$OUT_DIR/gate89_l4_${G89_STAGE}_${RUN_TAG}.json"
 
 echo "=== ResFold Gate 89 Level-4 Async Sparse CPU-Feedback Overlap ($G89_STAGE / $RUN_TAG) ==="
