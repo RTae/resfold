@@ -1060,69 +1060,80 @@ class Gate89FeedbackState:
             rb = r1 - r0
             nt_r = ceil_tiles(rb)
             tr0 = r0 // TILE_SPATIAL
+            pad_r = nt_r * TILE_SPATIAL - rb
+            pad_c = self.nt * TILE_SPATIAL - self.n
+            tid0 = tr0 * self.nt
+            tid1 = (tr0 + nt_r) * self.nt
+
             sub = act_cpu[r0:r1].float()
             mb = pair_mask_cpu[r0:r1] > 0.5
             res = torch.where(mb.unsqueeze(-1), sub - mu_f, 0.0).to(torch.bfloat16).float()
-            z_hi_band = torch.zeros((rb, self.n, HALF_C_PAIR), dtype=torch.uint8)
-            s_hi_band = torch.zeros((nt_r, self.nt, self.c), dtype=torch.float16)
 
-            for tr in range(nt_r):
-                rl0 = tr * TILE_SPATIAL
-                rl1 = min(rl0 + TILE_SPATIAL, rb)
-                rh = rl1 - rl0
-                g_rows = torch.arange(rl0, rl1) + r0
-                tr_g = tr0 + tr
-                for tc in range(self.nt):
-                    cl0 = tc * TILE_SPATIAL
-                    cl1 = min(cl0 + TILE_SPATIAL, self.n)
-                    cw = cl1 - cl0
-                    g_cols = torch.arange(cl0, cl1)
-                    tid = tr_g * self.nt + tc
+            diag_rows = torch.arange(r0, min(r1, self.n))
+            if int(diag_rows.numel()) > 0:
+                self.diag_1d[diag_rows] = res[diag_rows - r0, diag_rows].to(
+                    device=self.device, dtype=torch.bfloat16
+                )
 
-                    keep = mb[rl0:rl1, cl0:cl1]
-                    is_diag = g_rows[:, None] == g_cols[None, :]
-                    valid_off = keep & (~is_diag)
-                    vc = float(keep.sum().item())
-                    self.tile_valid_counts[tid] = vc
+            mb_p = torch.nn.functional.pad(mb, (0, pad_c, 0, pad_r), value=False) if (pad_r or pad_c) else mb
+            res_p = torch.nn.functional.pad(res, (0, 0, 0, pad_c, 0, pad_r), value=0.0) if (pad_r or pad_c) else res
 
-                    tile_res = res[rl0:rl1, cl0:cl1]
-                    if bool(is_diag.any().item()):
-                        d_idx = torch.nonzero(is_diag, as_tuple=False)
-                        gr = g_rows[d_idx[:, 0]]
-                        self.diag_1d[gr] = tile_res[d_idx[:, 0], d_idx[:, 1]].to(
-                            device=self.device, dtype=torch.bfloat16
-                        )
+            g_rows = torch.arange(r0, r0 + nt_r * TILE_SPATIAL)
+            g_cols = torch.arange(0, self.nt * TILE_SPATIAL)
+            is_diag_p = (g_rows[:, None] == g_cols[None, :]) & (g_rows[:, None] < r1) & (g_cols[None, :] < self.n)
+            valid_off_p = mb_p & (~is_diag_p)
 
-                    clean = torch.where(valid_off.unsqueeze(-1), tile_res, 0.0)
-                    amax_hi = clean.abs().amax(dim=(0, 1))
-                    s_hi_f16 = (amax_hi / INT4_QMAX).clamp(max=FP16_MAX).to(torch.float16)
-                    s_hi_f = s_hi_f16.float()
-                    act_hi = s_hi_f > SCALE_FLOOR
-                    safe_hi = torch.where(act_hi, s_hi_f, torch.ones_like(s_hi_f))
-                    q_hi = torch.where(act_hi, _round_even_sym(clean / safe_hi, INT4_QMAX), torch.zeros_like(clean))
-                    q_hi_u4 = (q_hi.to(torch.int32) + INT4_BIAS).view(rh, cw, HALF_C_PAIR, 2)
-                    z_hi_band[rl0:rl1, cl0:cl1].copy_((q_hi_u4[..., 0] | (q_hi_u4[..., 1] << 4)).to(torch.uint8))
-                    s_hi_band[tr, tc].copy_(s_hi_f16)
+            keep_t = mb_p.view(nt_r, TILE_SPATIAL, self.nt, TILE_SPATIAL).permute(0, 2, 1, 3)
+            vc_t = keep_t.sum(dim=(2, 3)).float()
+            self.tile_valid_counts[tid0:tid1].copy_(vc_t.reshape(-1))
 
-                    rem = torch.where(valid_off.unsqueeze(-1), clean - q_hi * s_hi_f, 0.0)
-                    amax_r = rem.abs().amax(dim=(0, 1))
-                    s_r_f16 = (amax_r / INT8_QMAX).clamp(max=FP16_MAX).to(torch.float16)
-                    s_r_f = s_r_f16.float()
-                    act_r = s_r_f > SCALE_FLOOR
-                    safe_r = torch.where(act_r, s_r_f, torch.ones_like(s_r_f))
-                    q_r = torch.where(act_r, _round_even_sym(rem / safe_r, INT8_QMAX), torch.zeros_like(rem))
+            valid_off_t = valid_off_p.view(nt_r, TILE_SPATIAL, self.nt, TILE_SPATIAL).permute(0, 2, 1, 3)
+            res_t = res_p.view(nt_r, TILE_SPATIAL, self.nt, TILE_SPATIAL, self.c).permute(0, 2, 1, 3, 4)
+            clean_t = torch.where(valid_off_t.unsqueeze(-1), res_t, 0.0)
 
-                    buf = torch.zeros((TILE_SPATIAL, TILE_SPATIAL, self.c), dtype=torch.int8)
-                    buf[:rh, :cw].copy_(q_r.to(torch.int8))
-                    self.e_q[tid].copy_(buf.view(TILE_PIXELS, self.c))
-                    self.e_s[tid].copy_(s_r_f16)
-                    if vc > 0.0:
-                        dq = q_r * s_r_f
-                        sq = float((dq * dq).sum(dtype=torch.float64).item())
-                        self.e_rms[tid] = math.sqrt(sq / (vc * float(self.c)))
-
+            amax_hi = clean_t.abs().amax(dim=(2, 3))
+            s_hi_f16 = (amax_hi / INT4_QMAX).clamp(max=FP16_MAX).to(torch.float16)
+            s_hi_f = s_hi_f16.float()
+            act_hi = s_hi_f > SCALE_FLOOR
+            safe_hi = torch.where(act_hi, s_hi_f, torch.ones_like(s_hi_f))
+            q_hi = torch.where(
+                act_hi[:, :, None, None, :],
+                _round_even_sym(clean_t / safe_hi[:, :, None, None, :], INT4_QMAX),
+                torch.zeros_like(clean_t),
+            )
+            q_hi_u4 = (q_hi.to(torch.int32) + INT4_BIAS).view(nt_r, self.nt, TILE_SPATIAL, TILE_SPATIAL, HALF_C_PAIR, 2)
+            packed_t = (q_hi_u4[..., 0] | (q_hi_u4[..., 1] << 4)).to(torch.uint8)
+            z_hi_band = (
+                packed_t.permute(0, 2, 1, 3, 4)
+                .reshape(nt_r * TILE_SPATIAL, self.nt * TILE_SPATIAL, HALF_C_PAIR)[:rb, : self.n]
+                .contiguous()
+            )
             self.z_hi[r0:r1].copy_(z_hi_band.to(self.device))
-            self.s_hi[tr0 : tr0 + nt_r].copy_(s_hi_band.to(self.device))
+            self.s_hi[tr0 : tr0 + nt_r].copy_(s_hi_f16.to(self.device))
+
+            rem_t = torch.where(valid_off_t.unsqueeze(-1), clean_t - q_hi * s_hi_f[:, :, None, None, :], 0.0)
+            amax_r = rem_t.abs().amax(dim=(2, 3))
+            s_r_f16 = (amax_r / INT8_QMAX).clamp(max=FP16_MAX).to(torch.float16)
+            s_r_f = s_r_f16.float()
+            act_r = s_r_f > SCALE_FLOOR
+            safe_r = torch.where(act_r, s_r_f, torch.ones_like(s_r_f))
+            q_r = torch.where(
+                act_r[:, :, None, None, :],
+                _round_even_sym(rem_t / safe_r[:, :, None, None, :], INT8_QMAX),
+                torch.zeros_like(rem_t),
+            )
+            self.e_q[tid0:tid1].copy_(q_r.to(torch.int8).reshape(-1, TILE_PIXELS, self.c))
+            self.e_s[tid0:tid1].copy_(s_r_f16.reshape(-1, self.c))
+
+            dq_r = q_r * s_r_f[:, :, None, None, :]
+            sq_flat = (dq_r * dq_r).sum(dim=(2, 3, 4), dtype=torch.float64).reshape(-1)
+            vc_flat = vc_t.reshape(-1)
+            rms_flat = torch.where(
+                vc_flat > 0.0,
+                torch.sqrt(sq_flat / (vc_flat.double() * float(self.c)).clamp(min=1.0)).float(),
+                torch.zeros_like(vc_flat),
+            )
+            self.e_rms[tid0:tid1].copy_(rms_flat)
 
     @torch.no_grad()
     def snapshot_cpu(self) -> dict[str, torch.Tensor]:
@@ -1166,35 +1177,62 @@ class Gate89FeedbackState:
         s_hi_c = self.s_hi.detach().cpu()
         diag_c = self.diag_1d.detach().cpu()
         mu_c = self.mu_stored.detach().cpu().float()
-        for tr in range(self.nt):
-            r0 = tr * TILE_SPATIAL
-            r1 = min(r0 + TILE_SPATIAL, self.n)
-            rh = r1 - r0
-            g_rows = torch.arange(r0, r1)
-            for tc in range(self.nt):
-                c0 = tc * TILE_SPATIAL
-                c1 = min(c0 + TILE_SPATIAL, self.n)
-                cw = c1 - c0
-                g_cols = torch.arange(c0, c1)
-                tid = tr * self.nt + tc
+        step = max(TILE_SPATIAL, (DEFAULT_BAND_ROWS // TILE_SPATIAL) * TILE_SPATIAL)
+        pad_c = self.nt * TILE_SPATIAL - self.n
 
-                p_hi = z_hi_c[r0:r1, c0:c1].to(torch.int32)
-                q_hi = torch.stack(((p_hi & 0x0F) - INT4_BIAS, ((p_hi >> 4) & 0x0F) - INT4_BIAS), dim=-1).reshape(
-                    rh, cw, self.c
-                ).float()
-                rec = (q_hi * s_hi_c[tr, tc].float()).to(torch.bfloat16)
-                is_diag = g_rows[:, None] == g_cols[None, :]
-                if bool(is_diag.any().item()):
-                    rec = torch.where(is_diag.unsqueeze(-1), diag_c[g_rows][:, None, :].expand(rh, cw, self.c), rec)
-                val = rec.float() + mu_c
-                if include_e_cpu:
-                    val = val + self.e_q[tid].view(TILE_SPATIAL, TILE_SPATIAL, self.c)[:rh, :cw].float() * self.e_s[tid].float()
-                for t_slot, cq, cs in inflight_packets:
-                    hs = int(t_slot[tid].item())
-                    if hs >= 0:
-                        val = val + cq[hs].view(TILE_SPATIAL, TILE_SPATIAL, self.c)[:rh, :cw].float() * cs[hs].float()
-                keep = pair_mask_cpu[r0:r1, c0:c1] > 0.5
-                out[r0:r1, c0:c1] = torch.where(keep.unsqueeze(-1), val, 0.0).to(torch.bfloat16)
+        for r0, r1 in band_bounds(self.n, step):
+            rb = r1 - r0
+            nt_r = ceil_tiles(rb)
+            tr0 = r0 // TILE_SPATIAL
+            pad_r = nt_r * TILE_SPATIAL - rb
+            tid0 = tr0 * self.nt
+            tid1 = (tr0 + nt_r) * self.nt
+
+            z_band = z_hi_c[r0:r1]
+            z_p = torch.nn.functional.pad(z_band, (0, 0, 0, pad_c, 0, pad_r), value=0) if (pad_r or pad_c) else z_band
+            pi = z_p.to(torch.int32)
+            q_hi_p = torch.stack(((pi & 0x0F) - INT4_BIAS, ((pi >> 4) & 0x0F) - INT4_BIAS), dim=-1).reshape(
+                nt_r, TILE_SPATIAL, self.nt, TILE_SPATIAL, self.c
+            ).permute(0, 2, 1, 3, 4).float()
+            rec_t = (q_hi_p * s_hi_c[tr0 : tr0 + nt_r].float()[:, :, None, None, :]).to(torch.bfloat16)
+            rec = (
+                rec_t.permute(0, 2, 1, 3, 4)
+                .reshape(nt_r * TILE_SPATIAL, self.nt * TILE_SPATIAL, self.c)[:rb, : self.n]
+                .clone()
+            )
+            diag_rows = torch.arange(r0, min(r1, self.n))
+            if int(diag_rows.numel()) > 0:
+                rec[diag_rows - r0, diag_rows] = diag_c[diag_rows]
+
+            val = rec.float() + mu_c
+            if include_e_cpu:
+                e_t = (
+                    self.e_q[tid0:tid1].view(nt_r, self.nt, TILE_SPATIAL, TILE_SPATIAL, self.c).float()
+                    * self.e_s[tid0:tid1].view(nt_r, self.nt, 1, 1, self.c).float()
+                )
+                val = val + e_t.permute(0, 2, 1, 3, 4).reshape(
+                    nt_r * TILE_SPATIAL, self.nt * TILE_SPATIAL, self.c
+                )[:rb, : self.n]
+
+            for t_slot, cq, cs in inflight_packets:
+                band_slots = t_slot[tid0:tid1]
+                active_local = torch.nonzero(band_slots >= 0, as_tuple=False).squeeze(-1)
+                if int(active_local.numel()) > 0:
+                    for loc in active_local.tolist():
+                        hs = int(band_slots[loc].item())
+                        tr_l = loc // self.nt
+                        tc_l = loc % self.nt
+                        rl0 = tr_l * TILE_SPATIAL
+                        rl1 = min(rl0 + TILE_SPATIAL, rb)
+                        cl0 = tc_l * TILE_SPATIAL
+                        cl1 = min(cl0 + TILE_SPATIAL, self.n)
+                        val[rl0:rl1, cl0:cl1] += (
+                            cq[hs].view(TILE_SPATIAL, TILE_SPATIAL, self.c)[: rl1 - rl0, : cl1 - cl0].float()
+                            * cs[hs].float()
+                        )
+
+            keep = pair_mask_cpu[r0:r1] > 0.5
+            out[r0:r1] = torch.where(keep.unsqueeze(-1), val, 0.0).to(torch.bfloat16)
         return out
 
 
@@ -2227,6 +2265,7 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     precheck = _run_gpu_precheck(device, ext, workspace, dispatch_mode, use_out_kwarg, cpu_omp_ext, requested_arms=arms)
     if not precheck["passed"]:
         raise RuntimeError(f"Gate 89 GPU precheck failed: {json.dumps(precheck, indent=2)}")
+    print(f"[gate89] GPU precheck passed ({len(precheck['cases'])} cases, dispatch={dispatch_mode}, omp={cpu_omp_ext is not None})", flush=True)
 
     pci_bus = _active_pci_bus_id(device)
     occupancy = _query_node_gpu_occupancy()
@@ -2258,6 +2297,8 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         arm_rows: dict[str, Any] = {}
         bf16_ref_cpu: torch.Tensor | None = None
         bf16_med_ms: float | None = None
+        shared_snap_init: dict[str, torch.Tensor] | None = None
+        print(f"[gate89] case={case_name} tokens={n_tok} source={input_source} arms={arms}", flush=True)
 
         for arm_name in arms:
             arm = GATE89_ARM_MAP[arm_name]
@@ -2291,6 +2332,10 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "telemetry_pre": tel_pre,
                     "telemetry_post": tel_post,
                 }
+                print(
+                    f"[gate89] {case_name}/{arm_name}: med={timing['median_ms']:.2f}ms sp=1.00x peak={peak_alloc / GIB:.2f}GiB",
+                    flush=True,
+                )
             elif arm.kind == "nvfp4_bf16":
                 act_buf = act_cpu.to(device)
                 r_out = NVFP4TriMulRunner(
@@ -2348,10 +2393,21 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "telemetry_pre": tel_pre,
                     "telemetry_post": tel_post,
                 }
+                sp_nv = arm_rows[arm_name]["speedup_vs_bf16"]
+                print(
+                    f"[gate89] {case_name}/{arm_name}: med={timing['median_ms']:.2f}ms sp={sp_nv}x peak={peak_alloc / GIB:.2f}GiB",
+                    flush=True,
+                )
             else:
                 st = Gate89FeedbackState(n_tok, C_PAIR, device, pin_host=True)
-                st.init_from_dense_cpu(act_cpu, mask_cpu, band_rows=args.band_rows)
-                snap_init = st.snapshot_cpu()
+                if shared_snap_init is None:
+                    t_init0 = time.perf_counter()
+                    st.init_from_dense_cpu(act_cpu, mask_cpu, band_rows=args.band_rows)
+                    shared_snap_init = st.snapshot_cpu()
+                    print(f"[gate89] {case_name} init_from_dense_cpu done in {time.perf_counter() - t_init0:.2f}s", flush=True)
+                else:
+                    st.restore_cpu(shared_snap_init)
+                snap_init = shared_snap_init
                 runner = Gate89AsyncFeedbackRunner(
                     w_out,
                     w_in,
@@ -2366,16 +2422,19 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     cpu_omp_ext=cpu_omp_ext,
                 )
                 try:
-                    # 5x determinism check on GPU before timing.
-                    det_snaps: list[dict[str, torch.Tensor]] = []
+                    # 5x determinism check on GPU before timing (streamed against det_ref to keep RAM bounded).
+                    det_ref: dict[str, torch.Tensor] | None = None
+                    det5x = True
                     for _ in range(5):
                         st.restore_cpu(snap_init)
                         runner.run_sequence(st, mask_gpu, n_sublayers=args.sublayers, async_overlap=True)
-                        det_snaps.append(st.snapshot_cpu())
-                    det5x = all(
-                        all(torch.equal(det_snaps[0][k], s[k]) for k in det_snaps[0]) for s in det_snaps[1:]
-                    )
-                    del det_snaps
+                        cur_snap = st.snapshot_cpu()
+                        if det_ref is None:
+                            det_ref = cur_snap
+                        else:
+                            det5x = det5x and all(torch.equal(det_ref[k], cur_snap[k]) for k in det_ref)
+                            del cur_snap
+                    del det_ref
 
                     # Timed steady stretch (resets outside timer).
                     torch.cuda.reset_peak_memory_stats(device)
@@ -2405,6 +2464,7 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         mask_cpu, include_e_cpu=True, inflight_packets=prof.pop("inflight_packets_cpu")
                     )
                     parity = _chunked_rel_rms(rec_cpu, bf16_ref_cpu, mask_cpu) if bf16_ref_cpu is not None else None
+                    del rec_cpu
                 finally:
                     runner.close()
                 tel_post = _query_gpu_telemetry(pci_bus)
@@ -2428,6 +2488,11 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "telemetry_pre": tel_pre,
                     "telemetry_post": tel_post,
                 }
+                print(
+                    f"[gate89] {case_name}/{arm_name}: med={timing['median_ms']:.2f}ms "
+                    f"sp={arm_rows[arm_name]['speedup_vs_bf16']}x peak={peak_alloc / GIB:.2f}GiB det5x={det5x}",
+                    flush=True,
+                )
 
         case_results[case_name] = {
             "tokens": n_tok,

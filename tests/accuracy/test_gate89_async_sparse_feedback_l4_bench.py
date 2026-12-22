@@ -153,3 +153,39 @@ def test_gate89_default_arms_and_precheck_mirror_requested_conserving_arms() -> 
     # Lossy p25d2h remains valid if explicitly requested and is then included in precheck.
     explicit = gate89.validate_arms(["bf16_resident", "g89_d1_p20_p25d2h"])
     assert gate89.select_gpu_precheck_arms(explicit) == ("g89_d1_p20_p25d2h",)
+
+
+@pytest.mark.parametrize("n_tok,n_valid", [(48, 48), (50, 48)])
+def test_gate89_vectorized_init_and_reconstruct_preserve_accuracy_and_masks(n_tok: int, n_valid: int) -> None:
+    """Vectorized init_from_dense_cpu and reconstruct_dense_cpu must accurately reconstruct valid entries and zero masked tail."""
+    gen = torch.Generator(device="cpu").manual_seed(8960 + n_tok)
+    act = (torch.randn((n_tok, n_tok, gate89.C_PAIR), generator=gen) * 1.5 + 0.5).to(torch.bfloat16)
+    idx = torch.arange(n_tok)
+    act[idx, idx] *= 25.0
+    m1d = torch.zeros(n_tok, dtype=torch.bool)
+    m1d[:n_valid] = True
+    mask2d = (m1d[:, None] & m1d[None, :]).to(torch.bfloat16)
+    act = torch.where(mask2d.bool().unsqueeze(-1), act, torch.zeros_like(act))
+
+    st = gate89.Gate89FeedbackState(n_tok, gate89.C_PAIR, torch.device("cpu"), pin_host=False)
+    st.init_from_dense_cpu(act, mask2d, band_rows=32)
+
+    # Inject one synthetic sparse inflight packet on tile 1 to exercise the sparse reconstruct path too.
+    t_slot = torch.full((st.n_tiles,), -1, dtype=torch.int32)
+    t_slot[1] = 0
+    cq = torch.zeros((1, gate89.TILE_PIXELS, gate89.C_PAIR), dtype=torch.int8)
+    cs = torch.zeros((1, gate89.C_PAIR), dtype=torch.float16)
+    cq[0] = st.e_q[1]
+    cs[0] = st.e_s[1]
+    st.e_q[1].zero_()
+    st.e_s[1].zero_()
+
+    rec = st.reconstruct_dense_cpu(mask2d, include_e_cpu=True, inflight_packets=[(t_slot, cq, cs)])
+    err = gate89._chunked_rel_rms(rec, act, mask2d)
+    assert err["rel_rms"] < 5e-3, f"Reconstructed dense state drifted: {err}"
+    # Diagonal entries are stored centered in BF16 (diag_1d = (act - mu).bf16), so reconstruct matches that exact bit pattern.
+    mu = st.mu_stored.float()
+    expected_diag = ((act[idx[:n_valid], idx[:n_valid]].float() - mu).to(torch.bfloat16).float() + mu).to(torch.bfloat16)
+    assert torch.equal(rec[idx[:n_valid], idx[:n_valid]], expected_diag)
+    if n_valid < n_tok:
+        assert float(rec[~mask2d.bool()].abs().max().item()) == 0.0
