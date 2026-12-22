@@ -119,17 +119,18 @@ class _StopAfterTrunk(Exception):
 @dataclass(frozen=True)
 class Gate90Arm:
     name: str
-    mode: str  # "ctrl" | "gpu_only" | "async_binx"
+    mode: str  # "ctrl" | "gpu_only" | "async_binx" | "async_rr"
     stochastic: bool = False
     band_w: int = -1
     lag: int = 0
     binx_tau: float = 0.50
+    rr_period: int = 0
     host_bits: int = 8
     tile_size: int = DEFAULT_TILE_SIZE
     trimul_mode: str = "raw_nvfp4"
 
     def __post_init__(self) -> None:
-        if self.mode not in ("ctrl", "gpu_only", "async_binx"):
+        if self.mode not in ("ctrl", "gpu_only", "async_binx", "async_rr"):
             raise ValueError(f"invalid mode={self.mode!r}")
         if self.band_w < -1:
             raise ValueError(f"band_w must be >= -1, got {self.band_w}")
@@ -137,6 +138,10 @@ class Gate90Arm:
             raise ValueError(f"lag must be >= 0, got {self.lag}")
         if self.mode == "async_binx" and self.binx_tau <= 0.0:
             raise ValueError(f"binx_tau must be > 0 for async_binx, got {self.binx_tau}")
+        if self.mode == "async_rr" and self.rr_period < 2:
+            raise ValueError(f"rr_period must be >= 2 for async_rr, got {self.rr_period}")
+        if self.mode != "async_rr" and self.rr_period != 0:
+            raise ValueError(f"rr_period must be 0 unless mode=='async_rr', got {self.rr_period}")
         if self.host_bits not in (0, 4, 8, 32):
             raise ValueError(f"host_bits must be 0, 4, 8, or 32, got {self.host_bits}")
         if self.tile_size <= 0:
@@ -153,8 +158,19 @@ GATE90_ARMS: tuple[Gate90Arm, ...] = (
     Gate90Arm("ctrl_bf16", mode="ctrl", stochastic=False, band_w=-1, lag=0, binx_tau=0.0, host_bits=0, trimul_mode="bf16"),
     Gate90Arm("gpu_4b_rtn_raw_tm", mode="gpu_only", stochastic=False, band_w=-1, lag=0, binx_tau=0.0, host_bits=0),
     Gate90Arm("gpu_4b_sr_raw_tm", mode="gpu_only", stochastic=True, band_w=-1, lag=0, binx_tau=0.0, host_bits=0),
+    Gate90Arm("gpu_4b_sr_z16_raw_tm", mode="gpu_only", stochastic=True, band_w=16, lag=0, binx_tau=0.0, host_bits=0),
     Gate90Arm("fb_d1_binx050_znone_raw_tm", mode="async_binx", stochastic=False, band_w=-1, lag=1, binx_tau=0.50, host_bits=8),
     Gate90Arm("fb_d1_binx050_z16_raw_tm", mode="async_binx", stochastic=False, band_w=16, lag=1, binx_tau=0.50, host_bits=8),
+    Gate90Arm(
+        "fb_d1_rr20_z16_raw_tm",
+        mode="async_rr",
+        stochastic=False,
+        band_w=16,
+        lag=1,
+        binx_tau=0.0,
+        rr_period=5,
+        host_bits=8,
+    ),
 )
 GATE90_ARM_MAP: dict[str, Gate90Arm] = {a.name: a for a in GATE90_ARMS}
 DEFAULT_SCREEN_ARMS: tuple[str, ...] = (
@@ -1560,6 +1576,7 @@ class _Gate90PairStateManager:
         lag: int,
         binx_tau: float,
         host_bits: int,
+        rr_period: int = 0,
         tile_size: int = DEFAULT_TILE_SIZE,
         c_chunk: int = 16,
         sr_seed: int = 9000,
@@ -1571,6 +1588,7 @@ class _Gate90PairStateManager:
         self.band_w = int(band_w)
         self.lag = int(lag)
         self.binx_tau = float(binx_tau)
+        self.rr_period = int(rr_period)
         self.host_bits = int(host_bits)
         self.tile_size = int(tile_size)
         self.c_chunk = max(NVFP4_GROUP, (int(c_chunk) // NVFP4_GROUP) * NVFP4_GROUP)
@@ -1602,9 +1620,11 @@ class _Gate90PairStateManager:
         self.far_tile_mask = self.valid_tile_mask & (t_dist > 1)
         self.n_cov_tiles = int(self.cov_tile_mask.sum().item())
         self.n_far_tiles = int(self.far_tile_mask.sum().item())
+        # Symmetric 2D cyclic phase (ti + tj) % rr_period refreshes 1/rr_period of every row and column per step.
+        self._tile_rr_phase = (t_idx[:, None] + t_idx[None, :]) % max(self.rr_period, 1)
 
         self.z_fwd_nnc = torch.empty((self.n, self.n, self.c), device=self.device, dtype=torch.bfloat16)
-        self.has_cpu = self.mode == "async_binx"
+        self.has_cpu = self.mode in ("async_binx", "async_rr")
         self.host_dtype = torch.float32 if self.host_bits == 32 else torch.float16
         self.e_cpu_nnc: torch.Tensor | None = (
             torch.zeros((self.n, self.n, self.c), device=self.device, dtype=self.host_dtype) if self.has_cpu else None
@@ -1761,8 +1781,14 @@ class _Gate90PairStateManager:
         dst_nnc.copy_(acc.to(dst_nnc.dtype))
         return dst_nnc
 
+    def _select_h2d_mask(self, e_far_rms: torch.Tensor, step_far_rms: torch.Tensor) -> torch.Tensor:
+        if self.mode == "async_rr":
+            phase = (self.steps - 1) % self.rr_period
+            return self.valid_tile_mask & (self._tile_rr_phase == phase)
+        return self.valid_tile_mask & (step_far_rms > 0.0) & (e_far_rms >= self.binx_tau * step_far_rms)
+
     def integrate_delta(self, delta_nnc: torch.Tensor) -> None:
-        """Execute one sublayer writeback (GPU-only RTN/SR, or async lag=1 physical bin-crossing carry)."""
+        """Execute one sublayer writeback (GPU-only RTN/SR, async bin-crossing, or cyclic round-robin carry)."""
         if tuple(delta_nnc.shape) != (self.n, self.n, self.c):
             raise ValueError(f"delta_nnc shape must be {(self.n, self.n, self.c)}, got {tuple(delta_nnc.shape)}")
         self.steps += 1
@@ -1772,7 +1798,7 @@ class _Gate90PairStateManager:
         if self.has_cpu:
             assert self.e_cpu_nnc is not None
             if self.lag == 0:
-                # Sync check path: select against last known NVFP4 local step before packing.
+                # Sync check path: select against last known NVFP4 local step (or cyclic RR phase) before packing.
                 e_sq_pre = torch.zeros((self.nt, self.nt), device=self.device, dtype=torch.float32)
                 fm3 = self.far_mask.unsqueeze(-1)
                 for c0 in range(0, self.c, self.c_chunk):
@@ -1781,11 +1807,7 @@ class _Gate90PairStateManager:
                     e_sq_pre.add_(ec.view(self.nt, self.tile_size, self.nt, self.tile_size, c1 - c0).square().sum(dim=(1, 3, 4)))
                 denom_f = (self.tile_far_counts * float(self.c)).clamp(min=1.0)
                 pre_rms = torch.where(self.tile_far_counts > 0, torch.sqrt(e_sq_pre / denom_f), 0.0)
-                sel_mask = (
-                    self.valid_tile_mask
-                    & (self._last_tile_step_rms > 0.0)
-                    & (pre_rms >= self.binx_tau * self._last_tile_step_rms)
-                )
+                sel_mask = self._select_h2d_mask(pre_rms, self._last_tile_step_rms)
                 arrived_pkt = self._extract_packet_and_clear_cpu(sel_mask)
                 h2d_sel_mask = sel_mask
             else:
@@ -1852,8 +1874,7 @@ class _Gate90PairStateManager:
             self._last_tile_step_rms = step_far_rms
 
             if self.lag >= 1:
-                # Physical bin-crossing carry trigger: push tile iff tile_rms(E_cpu) >= tau * tile_rms(local_nvfp4_step).
-                sel_mask = self.valid_tile_mask & (step_far_rms > 0.0) & (e_far_rms >= self.binx_tau * step_far_rms)
+                sel_mask = self._select_h2d_mask(e_far_rms, step_far_rms)
                 out_pkt = self._extract_packet_and_clear_cpu(sel_mask)
                 self.inflight_queue.append(out_pkt)
                 h2d_sel_mask = sel_mask
@@ -1890,6 +1911,7 @@ class _Gate90PairStateManager:
             "lag": self.lag,
             "band_w": self.band_w,
             "binx_tau": self.binx_tau,
+            "rr_period": self.rr_period,
             "host_bits": self.host_bits,
             "tile_size": self.tile_size,
             "n_valid_tiles": self.n_valid_tiles,
@@ -1990,6 +2012,7 @@ def patch_gate90_trunk(
             band_w=arm_obj.band_w,
             lag=arm_obj.lag,
             binx_tau=arm_obj.binx_tau,
+            rr_period=arm_obj.rr_period,
             host_bits=arm_obj.host_bits,
             tile_size=arm_obj.tile_size,
             c_chunk=c_chunk,
@@ -2099,7 +2122,7 @@ def _aggregate_gate90_telemetry(per_pass: Sequence[Mapping[str, Any]]) -> dict[s
     if not per_pass:
         return {}
     p0 = per_pass[0]
-    has_cpu = p0.get("mode") == "async_binx"
+    has_cpu = p0.get("mode") in ("async_binx", "async_rr")
     n = float(len(per_pass))
     h2d_frac = sum(float(p["mean_h2d_tile_frac"]) for p in per_pass) / n
     cov_ref = sum(float(p["mean_cov_tile_refresh_frac"]) for p in per_pass) / n
@@ -2112,6 +2135,7 @@ def _aggregate_gate90_telemetry(per_pass: Sequence[Mapping[str, Any]]) -> dict[s
         "lag": int(p0["lag"]),
         "band_w": int(p0["band_w"]),
         "binx_tau": float(p0["binx_tau"]),
+        "rr_period": int(p0.get("rr_period", 0)),
         "host_bits": int(p0["host_bits"]),
         "mean_h2d_tile_frac": round(h2d_frac, 6),
         "mean_h2d_elem_frac": round(sum(float(p["mean_h2d_elem_frac"]) for p in per_pass) / n, 6),
@@ -2143,12 +2167,19 @@ def diagnose_gate90_l3(agg: Mapping[str, Any]) -> dict[str, Any]:
     arm_pass = {
         "gpu_4b_rtn_raw_tm": _status("gpu_4b_rtn_raw_tm"),
         "gpu_4b_sr_raw_tm": _status("gpu_4b_sr_raw_tm"),
+        "gpu_4b_sr_z16_raw_tm": _status("gpu_4b_sr_z16_raw_tm"),
         "fb_d1_binx050_znone_raw_tm": _status("fb_d1_binx050_znone_raw_tm"),
         "fb_d1_binx050_z16_raw_tm": _status("fb_d1_binx050_z16_raw_tm"),
+        "fb_d1_rr20_z16_raw_tm": _status("fb_d1_rr20_z16_raw_tm"),
     }
     preference: tuple[tuple[str, str, str], ...] = (
         ("gpu_4b_rtn_raw_tm", "GO_GPU_ONLY_4B_RTN", "GPU-only 4-bit NVFP4 RTN passes all strict L3 cells with zero offload"),
         ("gpu_4b_sr_raw_tm", "GO_GPU_ONLY_4B_SR", "GPU-only 4-bit NVFP4 Stochastic Rounding passes all strict L3 cells with zero offload"),
+        (
+            "gpu_4b_sr_z16_raw_tm",
+            "GO_GPU_ONLY_4B_SR_Z16",
+            "GPU-only 4-bit NVFP4 Stochastic Rounding with W=16 BF16 band passes all strict L3 cells with zero offload",
+        ),
         (
             "fb_d1_binx050_znone_raw_tm",
             "GO_PURE_4B_BINX_CARRY",
@@ -2158,6 +2189,11 @@ def diagnose_gate90_l3(agg: Mapping[str, Any]) -> dict[str, Any]:
             "fb_d1_binx050_z16_raw_tm",
             "GO_Z16_BINX_CARRY",
             "Physical bin-crossing carry (tau=0.50, W=16) passes all strict L3 cells",
+        ),
+        (
+            "fb_d1_rr20_z16_raw_tm",
+            "GO_Z16_RR20_CARRY",
+            "Zero-heuristic cyclic 20% round-robin carry (rr_period=5, W=16) passes all strict L3 cells",
         ),
     )
     for arm_name, code, reason in preference:
@@ -2223,6 +2259,8 @@ def run_worker_fold(args: argparse.Namespace) -> int:
         "samples": int(args.samples),
         "backend": args.backend,
     }
+    if arm_obj.rr_period > 0:
+        sig["rr_period"] = arm_obj.rr_period
     if args.resume and status_path.is_file() and record_path.is_file():
         st = json.loads(status_path.read_text(encoding="utf-8"))
         if st.get("status") == "fit" and st.get("config_signature") == sig:
@@ -2243,6 +2281,7 @@ def run_worker_fold(args: argparse.Namespace) -> int:
             "band_w": arm_obj.band_w,
             "lag": arm_obj.lag,
             "binx_tau": arm_obj.binx_tau,
+            "rr_period": arm_obj.rr_period,
             "host_bits": arm_obj.host_bits,
             "tile_size": arm_obj.tile_size,
             "trimul_mode": arm_obj.trimul_mode,

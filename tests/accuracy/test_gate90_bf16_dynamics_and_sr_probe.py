@@ -233,8 +233,10 @@ def test_gate90_binx_exact_mass_conservation_and_adaptive_crossing(n: int, n_val
         "ctrl_bf16",
         "gpu_4b_rtn_raw_tm",
         "gpu_4b_sr_raw_tm",
+        "gpu_4b_sr_z16_raw_tm",
         "fb_d1_binx050_znone_raw_tm",
         "fb_d1_binx050_z16_raw_tm",
+        "fb_d1_rr20_z16_raw_tm",
     ],
 )
 def test_gate90_patched_synthetic_trunk_forward(arm_name: str) -> None:
@@ -271,8 +273,8 @@ def test_gate90_patched_synthetic_trunk_forward(arm_name: str) -> None:
         assert agg["total_sublayer_steps"] == 10
         assert 0.0 <= agg["mean_h2d_tile_frac"] <= 1.0
 
-    # SR arm must be bit-identical across repeated runs with identical sr_seed.
-    if arm_name == "gpu_4b_sr_raw_tm":
+    # SR arms must be bit-identical across repeated runs with identical sr_seed.
+    if arm_name in ("gpu_4b_sr_raw_tm", "gpu_4b_sr_z16_raw_tm"):
         c2: dict[str, int] = {}
         t2: list[dict] = []
         with gate90.patch_gate90_trunk(arm_name, counts=c2, telemetry_list=t2, c_chunk=16, min_blocks=2, sr_seed=9555):
@@ -280,6 +282,57 @@ def test_gate90_patched_synthetic_trunk_forward(arm_name: str) -> None:
                 blocks, pair, single, pm, m1d, policy=policy, conventions=AF3_TRUNK_CONVENTIONS, inplace=False
             )
         assert torch.equal(p_out, p_out2) and torch.equal(s_out, s_out2)
+
+
+@pytest.mark.parametrize("n,n_valid", [(32, 32), (37, 31)])
+def test_gate90_rr20_exact_conservation_symmetry_and_5step_coverage(n: int, n_valid: int) -> None:
+    """Zero-heuristic cyclic 20% round-robin carry must conserve FP32 mass, stay transpose-symmetric, and cover every tile once per 5 steps."""
+    gen = torch.Generator(device="cpu").manual_seed(9450 + n)
+    c = 32
+    m1d = torch.zeros(n, dtype=torch.bool)
+    m1d[:n_valid] = True
+    valid2d = m1d[:, None] & m1d[None, :]
+    pm = valid2d.to(torch.float32)
+
+    z0 = ((torch.randn((n, n, c), generator=gen) * 1.2 + 0.4) * pm.unsqueeze(-1)).to(torch.bfloat16)
+    deltas = [((torch.randn((n, n, c), generator=gen) * 0.04) * pm.unsqueeze(-1)).to(torch.bfloat16) for _ in range(10)]
+    z_ref = z0.float().clone()
+    for d in deltas:
+        z_ref = z_ref + d.float()
+    z_ref_norm = max(float(z_ref[valid2d].norm().item()), 1e-6)
+
+    mgr = gate90._Gate90PairStateManager(
+        z0, pm, mode="async_rr", stochastic=False, band_w=16, lag=1, binx_tau=0.0, rr_period=5, host_bits=32, c_chunk=16
+    )
+    hits = torch.zeros((mgr.nt, mgr.nt), dtype=torch.int64)
+    dummy = torch.zeros((mgr.nt, mgr.nt), dtype=torch.float32)
+    for step_idx, d in enumerate(deltas):
+        mgr.integrate_delta(d)
+        if step_idx < 5:
+            sel = mgr._select_h2d_mask(dummy, dummy)
+            assert torch.equal(sel, sel.T), "2D cyclic RR mask must be transpose-symmetric"
+            hits.add_(sel.to(torch.int64))
+    out = torch.empty((n, n, c), dtype=torch.float32)
+    mgr.reconstruct_total_conserved_into(out)
+    tel = mgr.telemetry_summary()
+    mgr.close()
+
+    rel_err = float((out[valid2d] - z_ref[valid2d]).norm().item() / z_ref_norm)
+    assert round(rel_err, 6) == 0.0, f"RR20 mass conservation broken: rel_err={rel_err}"
+    assert torch.all(hits[mgr.valid_tile_mask] == 1), "Every valid tile must refresh exactly once per 5 steps"
+    if bool((~mgr.valid_tile_mask).any()):
+        assert torch.all(hits[~mgr.valid_tile_mask] == 0)
+    assert abs(tel["mean_h2d_tile_frac"] - 0.20) < 1e-5, f"Expected exact 20% cyclic H2D over 10 steps, got {tel}"
+    assert tel["rr_period"] == 5
+
+    # Verify gpu_4b_sr_z16_raw_tm preserves the |i-j| <= 16 covalent band in BF16.
+    mgr_sr = gate90._Gate90PairStateManager(
+        z0, pm, mode="gpu_only", stochastic=True, band_w=16, lag=0, binx_tau=0.0, host_bits=0, c_chunk=16
+    )
+    fwd = torch.empty((n, n, c), dtype=torch.bfloat16)
+    mgr_sr.reconstruct_fwd_into(fwd)
+    assert torch.equal(fwd[mgr_sr.band_mask], z0[mgr_sr.band_mask])
+    mgr_sr.close()
 
 
 def test_gate90_diagnosis_validation_and_recycles() -> None:
@@ -290,6 +343,10 @@ def test_gate90_diagnosis_validation_and_recycles() -> None:
         gate90.Gate90Arm("bad", mode="bogus")
     with pytest.raises(ValueError, match="binx_tau must be > 0"):
         gate90.Gate90Arm("bad", mode="async_binx", binx_tau=0.0)
+    with pytest.raises(ValueError, match="rr_period must be >= 2"):
+        gate90.Gate90Arm("bad", mode="async_rr", binx_tau=0.0, rr_period=1)
+    with pytest.raises(ValueError, match="rr_period must be 0"):
+        gate90.Gate90Arm("bad", mode="gpu_only", binx_tau=0.0, rr_period=5)
 
     assert gate90.resolve_recycles_map(None, "", ["af3", "boltz2"]) == {"af3": 10, "boltz2": 3}
     assert gate90.resolve_recycles_map(1, "af3:4+boltz2:2", ["af3", "boltz2"]) == {"af3": 4, "boltz2": 2}
@@ -313,6 +370,12 @@ def test_gate90_diagnosis_validation_and_recycles() -> None:
         _agg({"gpu_4b_sr_raw_tm": False, "fb_d1_binx050_znone_raw_tm": False, "fb_d1_binx050_z16_raw_tm": True})
     )
     assert d_z16["diagnosis"] == "GO_Z16_BINX_CARRY" and d_z16["winner"] == "fb_d1_binx050_z16_raw_tm"
+
+    d_sr16 = gate90.diagnose_gate90_l3(_agg({"gpu_4b_sr_raw_tm": False, "gpu_4b_sr_z16_raw_tm": True}))
+    assert d_sr16["diagnosis"] == "GO_GPU_ONLY_4B_SR_Z16" and d_sr16["winner"] == "gpu_4b_sr_z16_raw_tm"
+
+    d_rr = gate90.diagnose_gate90_l3(_agg({"gpu_4b_sr_z16_raw_tm": False, "fb_d1_rr20_z16_raw_tm": True}))
+    assert d_rr["diagnosis"] == "GO_Z16_RR20_CARRY" and d_rr["winner"] == "fb_d1_rr20_z16_raw_tm"
 
     d_kill = gate90.diagnose_gate90_l3(_agg({"gpu_4b_sr_raw_tm": False, "fb_d1_binx050_znone_raw_tm": False}))
     assert d_kill["diagnosis"] == "KILL_OR_REFINE_GATE90" and d_kill["go"] is False
