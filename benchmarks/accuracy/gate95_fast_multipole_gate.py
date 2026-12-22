@@ -584,92 +584,62 @@ if triton is not None:
         acc = tl.zeros([BLOCK_Q, D_PAD], tl.float32)
         qk_scale = scale * _LOG2_E
 
-        # Loop 1a: Exact token-resolution attention over compacted shared/per-row fine blocks.
+        # Single unified Loop 1 (zero duplicate tl.dot codegen -> lower register pressure, zero spills).
         n_fine = tl.load(FINE_CNT + b * sfcb + h * sfch + pid_q64 * sfcq)
         fi_base = b * sfib + h * sfih + pid_q64 * sfiq
-        for fi in range(0, n_fine):
-            kb = tl.load(FINE_IDX + fi_base + fi * sfik).to(tl.int64)
-            offs_k = kb * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
-            k_valid = offs_k < K_LEN
-            k = tl.load(
-                K + b * skb + h * skh + offs_k[:, None] * skt + offs_d[None, :] * skd,
-                mask=k_valid[:, None] & d_valid[None, :],
-                other=0.0,
-            )
-            s = tl.dot(q, tl.trans(k), input_precision="ieee") if IEEE else tl.dot(q, tl.trans(k))
-            s = s * qk_scale
-            b_tile = tl.load(
-                B_FINE + b * sbb + h * sbh + offs_q[:, None] * sbq + offs_k[None, :] * sbk,
-                mask=q_valid[:, None] & k_valid[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            s = s + b_tile * _LOG2_E
-            if HAS_KEY_MASK:
-                km = tl.load(KEY_MASK + b * smb + offs_k * smk, mask=k_valid, other=0) != 0
-                valid_col = k_valid & km
-            else:
-                valid_col = k_valid
-            s = tl.where(valid_col[None, :], s, float("-inf"))
-            m_new = tl.maximum(m_i, tl.max(s, 1))
-            m_new_safe = tl.where(m_new > float("-inf"), m_new, 0.0)
-            p = tl.where(valid_col[None, :], tl.exp2(s - m_new_safe[:, None]), 0.0)
-            alpha = tl.where(m_i > float("-inf"), tl.exp2(m_i - m_new_safe), 0.0)
-            l_i = l_i * alpha + tl.sum(p, 1)
-            v = tl.load(
-                V + b * svb + h * svh + offs_k[:, None] * svt + offs_d[None, :] * svd,
-                mask=k_valid[:, None] & d_valid[None, :],
-                other=0.0,
-            )
-            pv = tl.dot(p.to(v.dtype), v, input_precision="ieee") if IEEE else tl.dot(p.to(v.dtype), v)
-            acc = acc * alpha[:, None] + pv
-            m_i = m_new
-
         cm_base = b * scmb + h * scmh + pid_q64 * scmq
         a_lo = 0
         a_hi = -1
+        n_anc = 0
         if HAS_ROW_ANCHOR:
             a_lo = tl.load(ROW_ANCHOR_LO + b)
             a_hi = tl.load(ROW_ANCHOR_HI + b)
-            # Loop 1b: Execute per-row |k - i| <= w anchor blocks not already present in FINE_IDX.
-            for m_a in range(a_lo, a_hi + 1):
+            n_anc = tl.maximum(a_hi - a_lo + 1, 0)
+
+        for step in range(0, n_fine + n_anc):
+            if step < n_fine:
+                kb = tl.load(FINE_IDX + fi_base + step * sfik).to(tl.int64)
+                do_blk = True
+            else:
+                m_a = a_lo + (step - n_fine)
                 in_m = (m_a >= 0) & (m_a < M_CNT)
-                is_extra = tl.load(COLD_MASK + cm_base + m_a.to(tl.int64) * scmm, mask=in_m, other=0) != 0
-                if is_extra:
-                    kb = m_a.to(tl.int64)
-                    offs_k = kb * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
-                    k_valid = offs_k < K_LEN
-                    k = tl.load(
-                        K + b * skb + h * skh + offs_k[:, None] * skt + offs_d[None, :] * skd,
-                        mask=k_valid[:, None] & d_valid[None, :],
-                        other=0.0,
-                    )
-                    s = tl.dot(q, tl.trans(k), input_precision="ieee") if IEEE else tl.dot(q, tl.trans(k))
-                    s = s * qk_scale
-                    b_tile = tl.load(
-                        B_FINE + b * sbb + h * sbh + offs_q[:, None] * sbq + offs_k[None, :] * sbk,
-                        mask=q_valid[:, None] & k_valid[None, :],
-                        other=0.0,
-                    ).to(tl.float32)
-                    s = s + b_tile * _LOG2_E
-                    if HAS_KEY_MASK:
-                        km = tl.load(KEY_MASK + b * smb + offs_k * smk, mask=k_valid, other=0) != 0
-                        valid_col = k_valid & km
-                    else:
-                        valid_col = k_valid
-                    s = tl.where(valid_col[None, :], s, float("-inf"))
-                    m_new = tl.maximum(m_i, tl.max(s, 1))
-                    m_new_safe = tl.where(m_new > float("-inf"), m_new, 0.0)
-                    p = tl.where(valid_col[None, :], tl.exp2(s - m_new_safe[:, None]), 0.0)
-                    alpha = tl.where(m_i > float("-inf"), tl.exp2(m_i - m_new_safe), 0.0)
-                    l_i = l_i * alpha + tl.sum(p, 1)
-                    v = tl.load(
-                        V + b * svb + h * svh + offs_k[:, None] * svt + offs_d[None, :] * svd,
-                        mask=k_valid[:, None] & d_valid[None, :],
-                        other=0.0,
-                    )
-                    pv = tl.dot(p.to(v.dtype), v, input_precision="ieee") if IEEE else tl.dot(p.to(v.dtype), v)
-                    acc = acc * alpha[:, None] + pv
-                    m_i = m_new
+                kb = m_a.to(tl.int64)
+                do_blk = tl.load(COLD_MASK + cm_base + kb * scmm, mask=in_m, other=0) != 0
+            if do_blk:
+                offs_k = kb * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+                k_valid = offs_k < K_LEN
+                k = tl.load(
+                    K + b * skb + h * skh + offs_k[:, None] * skt + offs_d[None, :] * skd,
+                    mask=k_valid[:, None] & d_valid[None, :],
+                    other=0.0,
+                )
+                s = tl.dot(q, tl.trans(k), input_precision="ieee") if IEEE else tl.dot(q, tl.trans(k))
+                s = s * qk_scale
+                b_tile = tl.load(
+                    B_FINE + b * sbb + h * sbh + offs_q[:, None] * sbq + offs_k[None, :] * sbk,
+                    mask=q_valid[:, None] & k_valid[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                s = s + b_tile * _LOG2_E
+                if HAS_KEY_MASK:
+                    km = tl.load(KEY_MASK + b * smb + offs_k * smk, mask=k_valid, other=0) != 0
+                    valid_col = k_valid & km
+                else:
+                    valid_col = k_valid
+                s = tl.where(valid_col[None, :], s, float("-inf"))
+                m_new = tl.maximum(m_i, tl.max(s, 1))
+                m_new_safe = tl.where(m_new > float("-inf"), m_new, 0.0)
+                p = tl.where(valid_col[None, :], tl.exp2(s - m_new_safe[:, None]), 0.0)
+                alpha = tl.where(m_i > float("-inf"), tl.exp2(m_i - m_new_safe), 0.0)
+                l_i = l_i * alpha + tl.sum(p, 1)
+                v = tl.load(
+                    V + b * svb + h * svh + offs_k[:, None] * svt + offs_d[None, :] * svd,
+                    mask=k_valid[:, None] & d_valid[None, :],
+                    other=0.0,
+                )
+                pv = tl.dot(p.to(v.dtype), v, input_precision="ieee") if IEEE else tl.dot(p.to(v.dtype), v)
+                acc = acc * alpha[:, None] + pv
+                m_i = m_new
 
         # Loop 2: Cold super-tokens weighted by exact FP32 LSE_B (compiled out when DROP_COLD=True).
         if not DROP_COLD:
@@ -1636,8 +1606,8 @@ def fast_multipole_triangle_attention(
         telemetry["triattn_mxfp8_z_hi_calls"] += 1
     else:
         attn.bias_rows(act, bias, 0)
-    # Zero-copy strided transpose view (both _block_lse_fwd and _fast_multipole_flash_fwd read arbitrary strides!).
-    bias_eff = bias.transpose(-1, -2) if (transpose and not bias_from_untransposed) else bias
+    # Coalesce transposed bias ONCE per layer (mirrors src/ops/triangle.py:256 CuTe staging) for stride-1 loads across all N bands.
+    bias_eff = bias.transpose(-1, -2).contiguous() if (transpose and not bias_from_untransposed) else bias
 
     pm_bool = pair_mask.to(device=dev)
     pm_bool = pm_bool if pm_bool.dtype == torch.bool else (pm_bool > 0.5)
@@ -2207,12 +2177,14 @@ def _bench_triattn_n(n: int, device: torch.device, gen: torch.Generator) -> dict
     valid_m = torch.ones((math.ceil(n / 32),), device=device, dtype=torch.bool)
 
     def _layer_prep():
-        lse = compute_block_lse_fast(bias_t, valid_k=km[0], block_size=32)
+        b_c = bias_t.contiguous()
+        lse = compute_block_lse_fast(b_c, valid_k=km[0], block_size=32)
         lq_tmp = compute_qblk_lse_fast(lse, q_block_size=64)
         return route_lse_only_shared(lq_tmp, valid_m, q_len=n, k_len=n, q_block_size=64, k_block_size=32, fine_frac=0.15)
 
     t_prep = _time_cuda_fn(_layer_prep)
-    lse_b = compute_block_lse_fast(bias_t, valid_k=km[0], block_size=32)
+    bias_c = bias_t.contiguous()
+    lse_b = compute_block_lse_fast(bias_c, valid_k=km[0], block_size=32)
     lq = compute_qblk_lse_fast(lse_b, q_block_size=64)
     a_lo = torch.clamp((torch.arange(b_band, device=device, dtype=torch.int32) - 16) // 32, min=0)
     a_hi = torch.clamp((torch.arange(b_band, device=device, dtype=torch.int32) + 16) // 32, max=math.ceil(n / 32) - 1)
@@ -2236,7 +2208,7 @@ def _bench_triattn_n(n: int, device: torch.device, gen: torch.Generator) -> dict
         def _run_mp(fi_=fi, fc_=fc, cm_=cm):
             kb_t, vb_t, _ = compute_block_kv_means_fast(k, v, km_u8, block_size=32)
             fast_multipole_flash_attention_triton(
-                q, k, v, bias_t, kb_t, vb_t, lse_b, fi_, fc_, cm_, km_u8,
+                q, k, v, bias_c, kb_t, vb_t, lse_b, fi_, fc_, cm_, km_u8,
                 scale=scale, q_block_size=64, k_block_size=32, drop_cold=False,
                 row_anchor_lo=a_lo, row_anchor_hi=a_hi, batch_group=DEFAULT_BATCH_GROUP, out=out,
             )
