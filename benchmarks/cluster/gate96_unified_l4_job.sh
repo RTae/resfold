@@ -5,14 +5,28 @@ set -euo pipefail
 REPO="${SF_REPO:-/home/tae/resfold}"
 G96_STAGE="${G96_STAGE:-check}"
 case "$G96_STAGE" in
-  check|microbench|l4_pair) ;;
-  *) echo "ERROR: invalid G96_STAGE='$G96_STAGE' (expected check, microbench, or l4_pair)" >&2; exit 2 ;;
+  check|microbench|l4_pair|score) ;;
+  *) echo "ERROR: invalid G96_STAGE='$G96_STAGE' (expected check, microbench, l4_pair, or score)" >&2; exit 2 ;;
 esac
 
-export BACKEND="${G96_BACKEND:-cute}"
-source "$REPO/benchmarks/cluster/gpu_env.sh"
-if [[ -z "${CUDA_HOME:-}" ]] && command -v nvcc >/dev/null 2>&1; then
-  export CUDA_HOME="$(dirname "$(dirname "$(command -v nvcc)")")"
+if [[ "$G96_STAGE" == "score" ]]; then
+  export CUDA_VISIBLE_DEVICES=""
+  export JAX_PLATFORMS=cpu
+  export SF_REPO="$REPO"
+  export SF_DATA="${SF_DATA:-/mnt/fuse4_data/tae}"
+  export PY="${G96_SCORE_PY:-$SF_DATA/venvs/bench_v2/bioir-0.2.2/bin/python}"
+  export PYTHONPATH="$SF_REPO${PYTHONPATH:+:$PYTHONPATH}"
+  export PYTHONDONTWRITEBYTECODE=1
+  export OMP_NUM_THREADS=1
+  export MKL_NUM_THREADS=1
+  export OPENBLAS_NUM_THREADS=1
+  cd "$SF_REPO"
+else
+  export BACKEND="${G96_BACKEND:-cute}"
+  source "$REPO/benchmarks/cluster/gpu_env.sh"
+  if [[ -z "${CUDA_HOME:-}" ]] && command -v nvcc >/dev/null 2>&1; then
+    export CUDA_HOME="$(dirname "$(dirname "$(command -v nvcc)")")"
+  fi
 fi
 
 export TMPDIR="${TMPDIR:-$SF_DATA/tmp/gate96}"
@@ -32,11 +46,15 @@ G96_MODELS="${G96_MODELS:-af3+boltz2}"
 G96_CASES="${G96_CASES:-2k_30gd+4k_10fd}"
 G96_SEED="${G96_SEED:-1}"
 G96_MB_LENGTHS="${G96_MB_LENGTHS:-2048+4096}"
+DEVICE_ARG="${G96_DEVICE:-cuda:0}"
+if [[ "$G96_STAGE" == "score" ]]; then
+  DEVICE_ARG="cpu"
+fi
 
 echo "=== ResFold Gate 96 True Unified P1+P2+P3 ($G96_STAGE / $RUN_TAG) ==="
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  Job: ${SLURM_JOB_ID:-local}"
 echo "Commit: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)  Card: ${SF_CARD_BUS:-unset}"
-if command -v nvidia-smi >/dev/null 2>&1; then
+if [[ "$G96_STAGE" != "score" ]] && command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name,pci.bus_id,memory.total,driver_version --format=csv,noheader
 fi
 echo "Stage: $G96_STAGE  Preset: $G96_PRESET  Models: ${G96_MODELS//+/,}  Cases: ${G96_CASES//+/,}  Out: $OUT_DIR"
@@ -52,6 +70,9 @@ echo "Stage: $G96_STAGE  Preset: $G96_PRESET  Models: ${G96_MODELS//+/,}  Cases:
   --backend "${G96_BACKEND:-cute}" \
   --band-rows "${G96_BAND_ROWS:-64}" \
   --trimul-band "${G96_TRIMUL_BAND:-256}" \
-  --device "${G96_DEVICE:-cuda:0}" \
+  --device "$DEVICE_ARG" \
   --microbench-lengths "${G96_MB_LENGTHS//+/,}" \
+  --usalign "${BENCH_USALIGN:-$SF_DATA/tools/USalign/USalign}" \
+  --monlib "${BENCH_MONLIB:-$SF_DATA/data/ccp4_monlib}" \
+  --score-workers "${G96_SCORE_WORKERS:-4}" \
   --out-dir "$OUT_DIR"

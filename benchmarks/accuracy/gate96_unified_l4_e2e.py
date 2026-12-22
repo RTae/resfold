@@ -68,7 +68,9 @@ except ImportError:  # macOS / CPU-only environments
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
 
+from benchmarks.accuracy import gate70_diag_excised_l3_e2e_gate as gate70  # noqa: E402
 from benchmarks.accuracy import gate79_sg_pairformer_probe as gate79  # noqa: E402
+from benchmarks.accuracy import gate80_2d_outlier_anatomy as gate80  # noqa: E402
 from benchmarks.accuracy import gate92_nvfp4_compute_and_triattn_probe as gate92  # noqa: E402
 from benchmarks.accuracy import gate94_multipole_attention_l3_gate as gate94  # noqa: E402
 from benchmarks.accuracy import gate95_fast_multipole_gate as gate95  # noqa: E402
@@ -105,7 +107,7 @@ from src.stacks import host as host_stacks  # noqa: E402
 from tools.official_baseline._common import timing_summary  # noqa: E402
 
 SUPPORTED_MODELS: tuple[str, ...] = ("af3", "boltz2")
-VALID_STAGES: tuple[str, ...] = ("check", "microbench", "l4_pair")
+VALID_STAGES: tuple[str, ...] = ("check", "microbench", "l4_pair", "score")
 MAIN_TRUNK_MIN_BLOCKS: int = gate79.MAIN_TRUNK_MIN_BLOCKS
 LOG2_E: float = 1.4426950408889634
 
@@ -1831,7 +1833,8 @@ def _run_one_l4_fold(
         raise ValueError(f"nonfinite coordinates in Gate 96 {mode}/{model_name}/{case.name}")
 
     arm_name = "ctrl_bf16" if mode == "ctrl_bf16" else f"g96_{preset.name}"
-    cell_dir = out_dir / "l3_folds" / model_name / arm_name / case.name / f"seed-{int(args.seed)}"
+    dir_arm = "control_bf16" if mode == "ctrl_bf16" else arm_name
+    cell_dir = out_dir / "l3_folds" / model_name / dir_arm / case.name / f"seed-{int(args.seed)}"
     cell_dir.mkdir(parents=True, exist_ok=True)
     struct_info = bench_driver.write_predicted_structures(
         model_name=model_name,
@@ -1910,19 +1913,20 @@ def run_stage_l4_pair(args: argparse.Namespace) -> dict[str, Any]:
     preset = GATE96_PRESETS[args.preset]
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     case_names = [c.strip() for c in args.cases.split(",") if c.strip()]
-    prepared_dirs = [Path(args.prepared_dir)] + [Path(p) for p in args.extra_prepared_dirs.split(",") if p.strip()]
-    cases = bench_driver.resolve_cases(case_names, prepared_dirs=prepared_dirs)
+    extra_dirs = [Path(p) for p in args.extra_prepared_dirs.split(",") if p.strip()]
+    cases = gate79.discover_cases_multi_root(Path(args.prepared_dir), case_names, extra_prepared_dirs=extra_dirs)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     pairs: list[dict[str, Any]] = []
     for model_name in models:
+        args.model = model_name
         wpath = e2e_driver._resolve_weights_path(model_name, args.weights)
         if wpath is None:
             raise FileNotFoundError(f"missing weights env var for {model_name}")
         params, config = e2e_driver._load_model_params(args, device, wpath)
         for case in cases:
-            bpath = bench_driver._batch_for(case, model_name, int(args.seed))
+            bpath = case.batch_for(model_name)
             if bpath is None or not bpath.is_file():
                 raise FileNotFoundError(f"missing prepared batch for {model_name}/{case.name}/seed-{args.seed}")
             # Run paired ctrl_bf16 and unified_p1_p2_p3 back-to-back on the SAME isolated card.
@@ -2020,6 +2024,59 @@ def run_stage_l4_pair(args: argparse.Namespace) -> dict[str, Any]:
     return doc
 
 
+def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
+    """Score Gate 96 unified P1+P2+P3 predicted structures against paired ctrl_bf16."""
+    preset = GATE96_PRESETS[args.preset]
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    case_names = [c.strip() for c in args.cases.split(",") if c.strip()]
+    extra_dirs = [Path(p) for p in args.extra_prepared_dirs.split(",") if p.strip()]
+    cases = gate79.discover_cases_multi_root(Path(args.prepared_dir), case_names, extra_prepared_dirs=extra_dirs)
+    out_dir = Path(args.out_dir)
+    folds_root = out_dir / "l3_folds"
+    if not folds_root.is_dir():
+        raise FileNotFoundError(f"missing l3_folds directory under {out_dir}")
+
+    arm_name = f"g96_{preset.name}"
+    dir_arms = ["control_bf16", arm_name]
+    seeds = (int(args.seed),)
+    payload = bench_driver._score_and_aggregate(
+        out_dir=out_dir,
+        models=models,
+        arms=dir_arms,
+        cases=cases,
+        seeds=seeds,
+        usalign_bin=str(args.usalign),
+        monlib_dir=None if not args.monlib else Path(args.monlib),
+        ceilings=None,
+        score_workers=int(args.score_workers),
+        use_score_cache=True,
+    )
+    enriched = gate70.augment_rows_with_records_and_dockq(payload["rows"], dockq_bin=None, dockq_n_cpu=1)
+    kept_rows: list[dict[str, Any]] = []
+    for row in enriched:
+        rec_p = folds_root / str(row["model"]) / str(row["arm"]) / str(row["case"]) / f"seed-{int(row['seed'])}" / "record.json"
+        if rec_p.is_file():
+            rec = json.loads(rec_p.read_text(encoding="utf-8"))
+            row["record_path"] = str(rec_p)
+            row["gate79_arm"] = rec.get("gate79_arm", row.get("arm"))
+            kept_rows.append(row)
+        elif row.get("status") not in (None, "missing"):
+            kept_rows.append(row)
+
+    agg = gate80.aggregate_multiseed_l3(kept_rows, seeds=list(seeds))
+    doc = {
+        **agg,
+        "gate": "gate96_l3_score",
+        "preset": preset.name,
+        "commit": _git_head(),
+        "hostname": socket.gethostname(),
+        "rows": kept_rows,
+    }
+    bench_driver._write_json_atomic(out_dir / "gate96_l3_summary.json", doc)
+    (out_dir / "gate96_l3_report.md").write_text(gate80.render_multiseed_report(doc), encoding="utf-8")
+    return doc
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Gate 96 Unified P1+P2+P3 Level-4 E2E Benchmark")
     ap.add_argument("--stage", choices=VALID_STAGES, default="check")
@@ -2038,6 +2095,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--samples", type=int, default=None)
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--microbench-lengths", default="2048,4096")
+    ap.add_argument("--usalign", default="USalign")
+    ap.add_argument("--monlib", default="")
+    ap.add_argument("--score-workers", type=int, default=4)
     ap.add_argument("--out-dir", default=None)
     return ap.parse_args(argv)
 
@@ -2060,6 +2120,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if out_dir is None:
             raise ValueError("--out-dir is required for --stage l4_pair")
         run_stage_l4_pair(args)
+        return 0
+    if args.stage == "score":
+        if out_dir is None:
+            raise ValueError("--out-dir is required for --stage score")
+        run_stage_score(args)
         return 0
     raise ValueError(f"unknown stage {args.stage!r}")
 
