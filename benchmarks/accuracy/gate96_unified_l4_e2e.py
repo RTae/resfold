@@ -811,7 +811,7 @@ if triton is not None:
                 LOCAL_ALL_HEADS=LOCAL_ALL_HEADS,
                 HAS_RES=HAS_RES,
             )
-            s = qk * scale_log2 + b_nat * LOG2_E
+            s = qk * scale_log2 + b_nat * 1.4426950408889634
             s = tl.where(k_valid[None, :], s, float("-inf"))
 
             row_max = tl.max(s, axis=1)
@@ -859,7 +859,7 @@ if triton is not None:
                 other=float("-inf"),
             ).to(tl.float32)
             c_ok = c_valid[None, :] & (lse_tile > float("-1e30"))
-            s_c = tl.where(c_ok, qk_c * scale_log2 + lse_tile * LOG2_E, float("-inf"))
+            s_c = tl.where(c_ok, qk_c * scale_log2 + lse_tile * 1.4426950408889634, float("-inf"))
 
             row_max = tl.max(s_c, axis=1)
             m_new = tl.maximum(m_i, row_max)
