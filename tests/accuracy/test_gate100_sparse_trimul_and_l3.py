@@ -82,3 +82,24 @@ def test_gate100c_per_channel_trimul_sparsity() -> None:
     assert "2_4_left_only" in res["nm_structured"]
     assert "50" in res["per_channel_kcol"] and "70" in res["per_row_b1"]
 
+
+def test_gate100_casespec_signature() -> None:
+    """Guard against missing required fields (e.g. pdb_id) when building CaseSpec in worker_l3."""
+    from pathlib import Path
+
+    from benchmarks.run import resfold_benchmark as bench_driver
+
+    spec = bench_driver.CaseSpec(
+        name="4k_10fd",
+        pdb_id="10FD",
+        tokens=3802,
+        case_dir=Path("/tmp"),
+        fold_input=None,
+        reference_cif=None,
+        af3_batch=Path("/tmp/a.pkl.zst"),
+        boltz2_batch=None,
+        openfold3_batch=None,
+    )
+    assert spec.pdb_id == "10FD" and spec.batch_for("af3") == Path("/tmp/a.pkl.zst")
+
+

@@ -1309,6 +1309,7 @@ def _run_worker_l3(args: argparse.Namespace) -> int:
 
     case_spec = bench_driver.CaseSpec(
         name=args.worker_case,
+        pdb_id=args.worker_case.split("_")[-1].upper() if args.worker_case else None,
         tokens=int(tokens_actual),
         case_dir=Path(args.worker_batch).parent,
         af3_batch=Path(args.worker_batch) if model_name == "af3" else None,
