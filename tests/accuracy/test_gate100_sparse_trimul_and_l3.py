@@ -38,3 +38,47 @@ def test_gate100_online_skip_additive_mask_and_sink_dedup() -> None:
         )
         assert sk == 0 and tot == b_sz * h_cnt * ((n_val + 15) // 16) * ((n_val + 31) // 32)
         assert float((o_got - o_ref).abs().max().item()) < 1e-5
+
+
+def test_gate100_af3_flash_self_attention_patch_shape_and_dtype() -> None:
+    """Guard against the AF3 diffusion [B, N, H*D] return shape and FP32/BF16 v-dtype cast."""
+    from src.ops import attention as attention_ops
+
+    torch.manual_seed(300)
+    b, t, h, d = 1, 36, 4, 16
+    q = torch.randn((b, t, h, d), dtype=torch.float32)
+    k = torch.randn((b, t, h, d), dtype=torch.float32)
+    v = torch.randn((b, t, h, d), dtype=torch.bfloat16)
+    mask = torch.ones((b, t), dtype=torch.float32)
+    pair_logits = torch.randn((h, t, t), dtype=torch.bfloat16)
+
+    with gate100.patch_gate100_online_skip("af3", tau=1e6, device=torch.device("cpu")) as st:
+        st["in_diff_transformer"] = True
+        out = attention_ops.flash_self_attention(q, k, v, mask, pair_logits, "torch", mask_mode="additive")
+        assert tuple(out.shape) == (b, t, h * d)
+        assert out.dtype == torch.bfloat16
+        assert int(st["diff_cnt"][1].item()) > 0
+
+
+def test_gate100c_per_channel_trimul_sparsity() -> None:
+    """Verify per-channel TriMul sparsity audit (N:M 2:4, k-col, whole-channel, per-row B=1/16/32)."""
+    from src.kernels.triangle_multiplication import TriangleMultiplicationWeights
+
+    torch.manual_seed(400)
+    n_p, c_dim = 64, 16
+    act = torch.randn((n_p, n_p, c_dim)) * 0.3
+    w_tm = TriangleMultiplicationWeights(
+        ln_scale=torch.ones(c_dim), ln_offset=torch.zeros(c_dim),
+        w_projection=torch.randn(c_dim, 2 * c_dim) * 0.2,
+        w_gate=torch.randn(c_dim, 2 * c_dim) * 0.2,
+        center_scale=torch.ones(c_dim), center_offset=torch.zeros(c_dim),
+        w_output=torch.randn(c_dim, c_dim) * 0.2,
+        w_gating=torch.randn(c_dim, c_dim) * 0.2,
+    )
+    res = gate100.evaluate_trimul_per_channel_sparsity(
+        act, w_tm, torch.arange(60), torch.arange(0, 60, 4), torch.arange(0, 60, 4),
+        outgoing=True, fast_variance=True,
+    )
+    assert "2_4_left_only" in res["nm_structured"]
+    assert "50" in res["per_channel_kcol"] and "70" in res["per_row_b1"]
+

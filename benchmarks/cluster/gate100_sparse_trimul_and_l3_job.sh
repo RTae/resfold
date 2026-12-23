@@ -5,7 +5,7 @@ set -euo pipefail
 REPO="${SF_REPO:-/home/tae/resfold}"
 G100_STAGE="${G100_STAGE:-all}"
 case "$G100_STAGE" in
-  check|audit_gates|fold_l3|score_l3|all) ;;
+  check|audit_gates|audit_trimul_per_channel|fold_l3|score_l3|fold_and_score|l3_and_per_channel|all) ;;
   *) echo "ERROR: invalid G100_STAGE='$G100_STAGE'" >&2; exit 2 ;;
 esac
 
@@ -53,7 +53,18 @@ if [[ "$G100_STAGE" == "audit_gates" || "$G100_STAGE" == "all" ]]; then
     --backend "${G100_BACKEND:-cute}"
 fi
 
-if [[ "$G100_STAGE" == "fold_l3" || "$G100_STAGE" == "all" ]]; then
+if [[ "$G100_STAGE" == "audit_trimul_per_channel" || "$G100_STAGE" == "l3_and_per_channel" || "$G100_STAGE" == "all" ]]; then
+  "$PY" "$REPO/benchmarks/accuracy/gate100_sparse_trimul_and_l3.py" \
+    --stage audit_trimul_per_channel \
+    --out "$OUT_DIR" \
+    --prepared-dir "$G100_PREPARED_DIR" \
+    --models "$G100_MODELS" \
+    --case "$G100_CASE" \
+    --seed "$G100_SEED" \
+    --backend "${G100_BACKEND:-cute}"
+fi
+
+if [[ "$G100_STAGE" == "fold_l3" || "$G100_STAGE" == "fold_and_score" || "$G100_STAGE" == "l3_and_per_channel" || "$G100_STAGE" == "all" ]]; then
   "$PY" "$REPO/benchmarks/accuracy/gate100_sparse_trimul_and_l3.py" \
     --stage fold_l3 \
     --out "$OUT_DIR" \
@@ -68,7 +79,7 @@ if [[ "$G100_STAGE" == "fold_l3" || "$G100_STAGE" == "all" ]]; then
     --resume
 fi
 
-if [[ "$G100_STAGE" == "score_l3" || "$G100_STAGE" == "all" ]]; then
+if [[ "$G100_STAGE" == "score_l3" || "$G100_STAGE" == "fold_and_score" || "$G100_STAGE" == "l3_and_per_channel" || "$G100_STAGE" == "all" ]]; then
   SCORE_BIN="$PY"
   if [[ -x "$G100_SCORE_PY" ]]; then
     SCORE_BIN="$G100_SCORE_PY"

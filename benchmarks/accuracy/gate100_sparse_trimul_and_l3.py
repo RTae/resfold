@@ -84,7 +84,16 @@ except ImportError:
 
 # ------------------------------------------------------------------ Constants
 
-VALID_STAGES: tuple[str, ...] = ("check", "audit_gates", "fold_l3", "worker_l3", "score_l3", "all")
+VALID_STAGES: tuple[str, ...] = (
+    "check",
+    "audit_gates",
+    "audit_trimul_per_channel",
+    "fold_l3",
+    "worker_l3",
+    "score_l3",
+    "fold_and_score",
+    "all",
+)
 DEFAULT_ARMS: tuple[str, ...] = ("online_skip_tau8", "online_skip_tau7")
 ARM_TAU_MAP: dict[str, float] = {
     "online_skip_tau8": 8.0,
@@ -341,6 +350,169 @@ def evaluate_triattn_outgate_sparsity(
     }
 
 
+def _apply_nm_sparsity(x: torch.Tensor, keep_n: int, group_m: int = 4) -> torch.Tensor:
+    """Apply N:M structured sparsity along the last axis of ``x`` (pads tail, unpads back)."""
+    orig_k = int(x.shape[-1])
+    rem = orig_k % group_m
+    pad = (group_m - rem) if rem else 0
+    xp = F.pad(x, (0, pad), value=0.0) if pad else x
+    g = xp.shape[-1] // group_m
+    v = xp.reshape(*xp.shape[:-1], g, group_m)
+    top_idx = torch.topk(v.abs(), k=keep_n, dim=-1, largest=True).indices
+    mask = torch.zeros_like(v, dtype=torch.bool).scatter_(-1, top_idx, True)
+    out = torch.where(mask, v, torch.zeros_like(v)).reshape(*xp.shape[:-1], g * group_m)
+    return out[..., :orig_k]
+
+
+@torch.no_grad()
+def evaluate_trimul_per_channel_sparsity(
+    act: torch.Tensor,
+    w: Any,
+    valid_idx: torch.Tensor,
+    i_sel: torch.Tensor,
+    j_sel: torch.Tensor,
+    *,
+    outgoing: bool,
+    fast_variance: bool,
+) -> dict[str, Any]:
+    """Measure per-channel ``TriMul`` GLU sparsity matching its ``[C, N, N] @ [C, N, N]`` batch structure."""
+    dev = act.device
+    dt = act.dtype
+    c = int(act.shape[-1])
+    i_full = valid_idx[i_sel]
+    j_full = valid_idx[j_sel]
+    r_cnt, s_cnt = int(i_sel.numel()), int(j_sel.numel())
+    n_val = int(valid_idx.numel())
+
+    ln_s = w.ln_scale.to(device=dev)
+    ln_o = w.ln_offset.to(device=dev)
+    w_ga = w.w_gate[:, 0::2].to(device=dev, dtype=dt).contiguous()
+    w_pa = w.w_projection[:, 0::2].to(device=dev, dtype=dt).contiguous()
+    w_gb = w.w_gate[:, 1::2].to(device=dev, dtype=dt).contiguous()
+    w_pb = w.w_projection[:, 1::2].to(device=dev, dtype=dt).contiguous()
+    cs = w.center_scale.to(device=dev, dtype=torch.float32)
+    co = w.center_offset.to(device=dev, dtype=torch.float32)
+    w_out = w.w_output.to(device=dev, dtype=torch.float32)
+
+    def _proj_side(sub: torch.Tensor, wg: torch.Tensor, wp: torch.Tensor) -> torch.Tensor:
+        xn = layer_norm(sub, ln_s, ln_o, fast_variance=fast_variance)
+        return (torch.sigmoid(linear(xn, wg).float()) * linear(xn, wp).float()).permute(2, 0, 1).contiguous()
+
+    if outgoing:
+        left = _proj_side(act.index_select(0, i_full).index_select(1, valid_idx), w_ga, w_pa)  # [C, R, N_val]
+        right = _proj_side(act.index_select(0, j_full).index_select(1, valid_idx), w_gb, w_pb)  # [C, S, N_val]
+    else:
+        left = _proj_side(act.index_select(0, valid_idx).index_select(1, i_full).transpose(0, 1), w_gb, w_pb)
+        right = _proj_side(act.index_select(0, valid_idx).index_select(1, j_full).transpose(0, 1), w_ga, w_pa)
+
+    sub_ij = act.index_select(0, i_full).index_select(1, j_full)
+    x_ij = layer_norm(sub_ij, ln_s, ln_o, fast_variance=fast_variance)
+    out_gate = torch.sigmoid(linear(x_ij, w.w_gating.to(device=dev, dtype=dt)).float())  # [R, S, C]
+
+    def _finish(raw_crs: torch.Tensor) -> torch.Tensor:
+        return linear(layer_norm(raw_crs.permute(1, 2, 0), cs, co, fast_variance=fast_variance), w_out) * out_gate
+
+    raw_ref = torch.bmm(left, right.transpose(1, 2))  # [C, R, S]
+    upd_ref = _finish(raw_ref)
+
+    # 1. Whole-channel pruning: drop bottom p% of channels c ranked by ||a[c]||_2 * ||b[c]||_2
+    ch_score = torch.linalg.vector_norm(left.reshape(c, -1), dim=-1) * torch.linalg.vector_norm(
+        right.reshape(c, -1), dim=-1
+    )
+    whole_channel: dict[str, Any] = {}
+    for drop_f in (0.10, 0.25, 0.40, 0.50, 0.60):
+        dk = f"{int(round(100 * drop_f))}"
+        k_keep = max(1, int(round((1.0 - drop_f) * c)))
+        keep_c = torch.zeros(c, device=dev, dtype=torch.bool)
+        keep_c[torch.topk(ch_score, k=k_keep, largest=True).indices] = True
+        rmse, cos = _rel_rmse_and_cos(_finish(raw_ref * keep_c[:, None, None].float()), upd_ref)
+        whole_channel[dk] = {"rel_rmse": round(rmse, 5), "cos": round(cos, 6)}
+
+    # 2. Per-channel k-column pruning: shrink GEMM K dimension per channel c independently!
+    # Score(c, k) = ||a[c, :, k]||_2 * ||b[c, :, k]||_2
+    k_col_score = torch.linalg.vector_norm(left, dim=1) * torch.linalg.vector_norm(right, dim=1)  # [C, N_val]
+    per_channel_kcol: dict[str, Any] = {}
+    for drop_f in (0.30, 0.50, 0.60, 0.70, 0.80):
+        dk = f"{int(round(100 * drop_f))}"
+        k_keep = max(1, int(round((1.0 - drop_f) * n_val)))
+        top_k = torch.topk(k_col_score, k=k_keep, dim=-1, largest=True).indices  # [C, k_keep]
+        l_k = torch.gather(left, 2, top_k[:, None, :].expand(c, r_cnt, k_keep))
+        r_k = torch.gather(right, 2, top_k[:, None, :].expand(c, s_cnt, k_keep))
+        rmse, cos = _rel_rmse_and_cos(_finish(torch.bmm(l_k, r_k.transpose(1, 2))), upd_ref)
+        per_channel_kcol[dk] = {"rel_rmse": round(rmse, 5), "cos": round(cos, 6)}
+
+    # 3. Hardware N:M structured sparsity along k (2:4 = native 2x Tensor Core throughput; 1:4 = 4x)
+    l_24 = _apply_nm_sparsity(left, 2, 4)
+    r_24 = _apply_nm_sparsity(right, 2, 4)
+    l_14 = _apply_nm_sparsity(left, 1, 4)
+    r_14 = _apply_nm_sparsity(right, 1, 4)
+    nm_res = {}
+    for name, la, rb in (
+        ("2_4_left_only", l_24, right),
+        ("2_4_both", l_24, r_24),
+        ("1_4_left_only", l_14, right),
+        ("1_4_both", l_14, r_14),
+    ):
+        rmse, cos = _rel_rmse_and_cos(_finish(torch.bmm(la, rb.transpose(1, 2))), upd_ref)
+        nm_res[name] = {"rel_rmse": round(rmse, 5), "cos": round(cos, 6)}
+    del l_24, r_24, l_14, r_14
+
+    # 4. Per-(c, row) elementwise k pruning (B=1) and B=16/32 k-tile pruning per channel c independently!
+    per_row_b1: dict[str, Any] = {}
+    per_row_b16: dict[str, Any] = {}
+    per_row_b32: dict[str, Any] = {}
+    for drop_f in (0.50, 0.60, 0.70, 0.80, 0.90):
+        dk = f"{int(round(100 * drop_f))}"
+        k_keep = max(1, int(round((1.0 - drop_f) * n_val)))
+        # Keep top-k elements in each (c, i) row of left AND each (c, j) row of right
+        top_l = torch.topk(left.abs(), k=k_keep, dim=-1, largest=True).indices
+        mask_l = torch.zeros_like(left, dtype=torch.bool).scatter_(-1, top_l, True)
+        top_r = torch.topk(right.abs(), k=k_keep, dim=-1, largest=True).indices
+        mask_r = torch.zeros_like(right, dtype=torch.bool).scatter_(-1, top_r, True)
+        l_sp = torch.where(mask_l, left, torch.zeros_like(left))
+        r_sp = torch.where(mask_r, right, torch.zeros_like(right))
+        rmse_b, cos_b = _rel_rmse_and_cos(_finish(torch.bmm(l_sp, r_sp.transpose(1, 2))), upd_ref)
+        rmse_l, cos_l = _rel_rmse_and_cos(_finish(torch.bmm(l_sp, right.transpose(1, 2))), upd_ref)
+        per_row_b1[dk] = {
+            "both_rmse": round(rmse_b, 5),
+            "both_cos": round(cos_b, 6),
+            "left_only_rmse": round(rmse_l, 5),
+        }
+
+    for tile, dst_map in ((16, per_row_b16), (32, per_row_b32)):
+        lp, ng = _pad_last_zero_3d(left, tile)
+        rp, _ = _pad_last_zero_3d(right, tile)
+        l_gn = torch.linalg.vector_norm(lp.view(c, r_cnt, ng, tile), dim=-1)  # [C, R, G]
+        r_gn = torch.linalg.vector_norm(rp.view(c, s_cnt, ng, tile), dim=-1)  # [C, S, G]
+        for drop_f in (0.50, 0.60, 0.70, 0.80):
+            dk = f"{int(round(100 * drop_f))}"
+            kg = max(1, int(round((1.0 - drop_f) * ng)))
+            tl_i = torch.topk(l_gn, k=kg, dim=-1, largest=True).indices
+            ml_g = torch.zeros_like(l_gn, dtype=torch.bool).scatter_(-1, tl_i, True)
+            ml = ml_g.unsqueeze(-1).expand(c, r_cnt, ng, tile).reshape(c, r_cnt, ng * tile)[..., :n_val]
+            tr_i = torch.topk(r_gn, k=kg, dim=-1, largest=True).indices
+            mr_g = torch.zeros_like(r_gn, dtype=torch.bool).scatter_(-1, tr_i, True)
+            mr = mr_g.unsqueeze(-1).expand(c, s_cnt, ng, tile).reshape(c, s_cnt, ng * tile)[..., :n_val]
+            l_sp = torch.where(ml, left, torch.zeros_like(left))
+            r_sp = torch.where(mr, right, torch.zeros_like(right))
+            rmse_b, cos_b = _rel_rmse_and_cos(_finish(torch.bmm(l_sp, r_sp.transpose(1, 2))), upd_ref)
+            rmse_l, _ = _rel_rmse_and_cos(_finish(torch.bmm(l_sp, right.transpose(1, 2))), upd_ref)
+            dst_map[dk] = {
+                "both_rmse": round(rmse_b, 5),
+                "both_cos": round(cos_b, 6),
+                "left_only_rmse": round(rmse_l, 5),
+            }
+
+    return {
+        "whole_channel": whole_channel,
+        "per_channel_kcol": per_channel_kcol,
+        "nm_structured": nm_res,
+        "per_row_b1": per_row_b1,
+        "per_row_b16": per_row_b16,
+        "per_row_b32": per_row_b32,
+    }
+
+
 # ------------------------------------------------------------------ Part 100B: Anchor-Seeded Online Tile-Skip FlashAttention
 
 
@@ -414,7 +586,7 @@ if _HAS_TRITON:
             skipped = 0
         return m_i, l_i, acc, skipped
 
-    @triton.jit(do_not_specialize=["B", "row_offset"])
+    @triton.jit(do_not_specialize=["B", "row_offset", "q_offset"])
     def _flash_fwd_online_skip(
         Q, K, V, BIAS, MASK, OUT, COUNTER,
         sqb, sqh, sqt, sqd,
@@ -423,7 +595,7 @@ if _HAS_TRITON:
         sbb, sbh, sbq, sbk,
         smb, smk,
         sob, soh, sot, sod,
-        H, TQ, TK, scale, mask_value, tau_log2, B, row_offset,
+        H, TQ, TK, scale, mask_value, tau_log2, B, row_offset, q_offset,
         D: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr,
         HAS_BIAS: tl.constexpr, HAS_MASK: tl.constexpr, ADDITIVE: tl.constexpr, IEEE: tl.constexpr,
         EVEN_K: tl.constexpr, HAS_COUNTER: tl.constexpr,
@@ -448,7 +620,7 @@ if _HAS_TRITON:
 
         # Pre-seed m_i on the two moving 2D attention sinks: covalent diagonal k=j and anchor k=i.
         max_tile = ((TK - 1) // BLOCK_K) * BLOCK_K
-        k_diag = tl.minimum(((pid_q * BLOCK_Q) // BLOCK_K) * BLOCK_K, max_tile)
+        k_diag = tl.minimum(((q_offset + pid_q * BLOCK_Q) // BLOCK_K) * BLOCK_K, max_tile)
         if row_offset >= 0:
             k_sink = tl.minimum((((row_offset + b.to(tl.int32)) // BLOCK_K) * BLOCK_K), max_tile)
         else:
@@ -508,6 +680,7 @@ def ref_online_skip_attention(
     mask_value: float = 1e9,
     tau: float = 8.0,
     row_offset: int = -1,
+    q_offset: int = 0,
     block_q: int = 16,
     block_k: int = 32,
 ) -> tuple[torch.Tensor, int, int]:
@@ -539,7 +712,7 @@ def ref_online_skip_attention(
         for h_i in range(h_cnt):
             for q0 in range(0, tq, block_q):
                 q1 = min(q0 + block_q, tq)
-                k_diag = min((q0 // block_k) * block_k, max_tile)
+                k_diag = min(((q_offset + q0) // block_k) * block_k, max_tile)
                 k_sink = min(((row_offset + b_i) // block_k) * block_k, max_tile) if row_offset >= 0 else k_diag
 
                 m_i = torch.full((q1 - q0,), float("-inf"), device=q.device, dtype=torch.float32)
@@ -592,6 +765,7 @@ def launch_online_skip_attention(
     mask_value: float = 1e9,
     tau: float = 8.0,
     row_offset: int = -1,
+    q_offset: int = 0,
     out: torch.Tensor | None = None,
     counter: torch.Tensor | None = None,
     block_q: int = 16,
@@ -606,7 +780,8 @@ def launch_online_skip_attention(
     if (not q.is_cuda) or (not _HAS_TRITON):
         res, sk, tot = ref_online_skip_attention(
             q, k, v, bias=bias, key_mask=key_mask, scale=eff_scale, mask_mode=mask_mode,
-            mask_value=mask_value, tau=tau, row_offset=row_offset, block_q=block_q, block_k=block_k,
+            mask_value=mask_value, tau=tau, row_offset=row_offset, q_offset=q_offset,
+            block_q=block_q, block_k=block_k,
         )
         out.copy_(res)
         if counter is not None:
@@ -629,10 +804,11 @@ def launch_online_skip_attention(
     _flash_fwd_online_skip[grid](
         q, k, v, bias_arg, mask_arg, out, cnt_arg,
         *q.stride(), *k.stride(), *v.stride(), *bias_strides, *mask_strides, *out.stride(),
-        h_cnt, tq, tk, eff_scale, float(mask_value), float(tau) * kconst.LOG2_E, b_sz, int(row_offset),
+        h_cnt, tq, tk, eff_scale, float(mask_value), float(tau) * kconst.LOG2_E,
+        b_sz, int(row_offset), int(q_offset),
         D=d, BLOCK_D=block_d, BLOCK_Q=block_q, BLOCK_K=block_k,
         HAS_BIAS=bias is not None, HAS_MASK=key_mask is not None,
-        ADDITIVE=(mask_mode == "additive"), IEEE=(q.dtype == torch.float32),
+        ADDITIVE=(mask_mode == "additive"), IEEE=(q.dtype == torch.float32 and not attention_ops._tf32_allowed()),
         EVEN_K=(tk % block_k == 0), HAS_COUNTER=(counter is not None),
         num_warps=num_warps, num_stages=num_stages,
     )
@@ -748,9 +924,10 @@ def patch_gate100_online_skip(model_name: str, *, tau: float, device: torch.devi
             tokens, heads = int(q.shape[-3]), int(q.shape[-2])
             dim = int(q.shape[-1])
             lead = q.shape[:-3]
+            orig_v_dtype = v.dtype
             qh = q.reshape(-1, tokens, heads, dim).permute(0, 2, 1, 3).contiguous()
             kh = k.reshape(-1, tokens, heads, dim).permute(0, 2, 1, 3).contiguous()
-            vh = v.reshape(-1, tokens, heads, dim).permute(0, 2, 1, 3).contiguous()
+            vh = v.float().reshape(-1, tokens, heads, dim).permute(0, 2, 1, 3).contiguous()
             b_flat = int(qh.shape[0])
             km = (mask != 0).reshape(-1, tokens)
             if km.shape[0] == 1 and b_flat > 1:
@@ -759,7 +936,7 @@ def patch_gate100_online_skip(model_name: str, *, tau: float, device: torch.devi
                 b_exp = pair_logits[None].expand(b_flat, heads, tokens, tokens)
                 out_h = launch_online_skip_attention(
                     qh, kh, vh, bias=b_exp, key_mask=km, scale=1.0, mask_mode=mask_mode,
-                    mask_value=kconst.ADDITIVE_MASK_VALUE, tau=tau, row_offset=-1, counter=diff_cnt,
+                    mask_value=kconst.ADDITIVE_MASK_VALUE, tau=tau, row_offset=-1, q_offset=0, counter=diff_cnt,
                 )
             elif bias_rows is not None:
                 q_band = int(query_band_rows or 64)
@@ -771,7 +948,7 @@ def patch_gate100_online_skip(model_name: str, *, tau: float, device: torch.devi
                         qh[:, :, r0:r1, :], kh, vh,
                         bias=b_sub[None].expand(b_flat, heads, r1 - r0, tokens),
                         key_mask=km, scale=1.0, mask_mode=mask_mode,
-                        mask_value=kconst.ADDITIVE_MASK_VALUE, tau=tau, row_offset=-1, counter=diff_cnt,
+                        mask_value=kconst.ADDITIVE_MASK_VALUE, tau=tau, row_offset=-1, q_offset=r0, counter=diff_cnt,
                     )
                     del b_sub
             else:
@@ -779,7 +956,7 @@ def patch_gate100_online_skip(model_name: str, *, tau: float, device: torch.devi
                     q, k, v, mask, pair_logits, backend,
                     mask_mode=mask_mode, bias_rows=bias_rows, query_band_rows=query_band_rows,
                 )
-            return out_h.permute(0, 2, 1, 3).reshape(*lead, tokens, heads, dim)
+            return out_h.permute(0, 2, 1, 3).reshape(*lead, tokens, heads * dim).to(orig_v_dtype)
 
         patches.extend([
             (af3_diff, "diffusion_transformer", w_af3_dt),
@@ -1398,6 +1575,195 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _render_per_channel_report(doc: Mapping[str, Any]) -> str:
+    lines = [
+        "# Gate 100C: Per-Channel TriMul GLU Sparsity Audit (4k_10fd)",
+        "",
+        f"- Commit: `{doc.get('commit')}` | Host: `{doc.get('hostname')}` | GPU: `{doc.get('gpu_name')}` | Case: `{doc.get('case')}`",
+        "",
+    ]
+    for mname, mdoc in (doc.get("models") or {}).items():
+        s = mdoc.get("summary") or {}
+        lines.extend([
+            f"## {mname.upper()} (wall `{mdoc.get('wall_s')} s`, 8 blocks x out/in)",
+            "",
+            "### 1. Hardware N:M Structured Sparsity (`2:4` = 2x Tensor Core, `1:4` = 4x)",
+            "",
+            "| Mode | Rel RMSE | Cosine |",
+            "| :--- | ---: | ---: |",
+        ])
+        for nm_k, nm_v in (s.get("nm_structured") or {}).items():
+            lines.append(f"| `{nm_k}` | **`{nm_v['rel_rmse']:.4f}`** | `{nm_v['cos']:.5f}` |")
+
+        lines.extend([
+            "",
+            "### 2. Per-Channel `k`-Column Pruning (`[C, N, K_c] @ [C, K_c, N]` Dense GEMM Shrink)",
+            "",
+            "| Drop % | Rel RMSE | Cosine |",
+            "| ---: | ---: | ---: |",
+        ])
+        for dk, v in (s.get("per_channel_kcol") or {}).items():
+            lines.append(f"| `{dk}%` | **`{v['rel_rmse']:.4f}`** | `{v['cos']:.5f}` |")
+
+        lines.extend([
+            "",
+            "### 3. Whole-Channel Pruning (`C -> C_active`)",
+            "",
+            "| Drop % | Rel RMSE | Cosine |",
+            "| ---: | ---: | ---: |",
+        ])
+        for dk, v in (s.get("whole_channel") or {}).items():
+            lines.append(f"| `{dk}%` | **`{v['rel_rmse']:.4f}`** | `{v['cos']:.5f}` |")
+
+        lines.extend([
+            "",
+            "### 4. Per-`(c, row)` Sparsity Ceiling (`B=1`, `B=16`, `B=32` Both Sides / Left Only)",
+            "",
+            "| Drop % | `B=1` Both (Left) | `B=16` Both (Left) | `B=32` Both (Left) |",
+            "| ---: | :--- | :--- | :--- |",
+        ])
+        b1 = s.get("per_row_b1") or {}
+        b16 = s.get("per_row_b16") or {}
+        b32 = s.get("per_row_b32") or {}
+        for dk in ("50", "60", "70", "80", "90"):
+            v1 = b1.get(dk)
+            v16 = b16.get(dk)
+            v32 = b32.get(dk)
+            c1 = f"`{v1['both_rmse']:.4f}` (`{v1['left_only_rmse']:.4f}`)" if v1 else "-"
+            c16 = f"`{v16['both_rmse']:.4f}` (`{v16['left_only_rmse']:.4f}`)" if v16 else "-"
+            c32 = f"`{v32['both_rmse']:.4f}` (`{v32['left_only_rmse']:.4f}`)" if v32 else "-"
+            lines.append(f"| `{dk}%` | {c1} | {c16} | {c32} |")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def run_stage_audit_trimul_per_channel(args: argparse.Namespace) -> dict[str, Any]:
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device(args.device)
+    models = gate83.validate_models([m.strip() for m in args.models.split(",") if m.strip()])
+    case = gate79.discover_cases_multi_root(Path(args.prepared_dir), [args.case])[0]
+    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
+
+    doc: dict[str, Any] = {
+        "gate": "gate100c_trimul_per_channel",
+        "commit": _git_head(),
+        "hostname": socket.gethostname(),
+        "gpu_name": gpu_name,
+        "case": case.name,
+        "seed": int(args.seed),
+        "models": {},
+    }
+    for model_name in models:
+        bpath = case.batch_for(model_name)
+        assert bpath is not None
+        wpath = e2e_driver._resolve_weights_path(model_name, Path(args.weights) if args.weights else None)
+        assert wpath is not None
+        recycles = 10 if model_name == "af3" else 3
+        ns = argparse.Namespace(
+            model=model_name, weights=args.weights, backend=args.backend,
+            seed=int(args.seed), band_rows=int(args.band_rows), trimul_band=int(args.trimul_band),
+        )
+        params, config = e2e_driver._load_model_params(ns, device, wpath)
+        batch, tokens_actual, _ = e2e_driver._load_batch_from_path(model_name, bpath, device)
+        if model_name == "af3":
+            valid_idx = torch.nonzero(batch["seq_mask"].to(torch.bool), as_tuple=False).squeeze(-1).to(device)
+            asym_raw = batch["asym_id"][valid_idx]
+        else:
+            valid_idx = torch.nonzero(batch["token_pad_mask"][0].to(torch.bool), as_tuple=False).squeeze(-1).to(device)
+            asym_raw = batch["asym_id"][0][valid_idx]
+        chain_ids, _ = gate99.build_chain_partition(asym_raw)
+        sub_ids, _ = gate99.build_subdomain_partition(chain_ids)
+        i_sel = gate99.stratified_domain_indices(sub_ids, 128).to(device)
+        j_sel = gate99.stratified_domain_indices(sub_ids, 128).to(device)
+
+        orig_pf = trunk_gpu.pairformer_stack
+        orig_tm = trunk_gpu.triangle_multiplication
+        st: dict[str, Any] = {"pf_pass": 0, "in_final": False, "blk": -1, "targets": set(), "obs": []}
+
+        @torch.no_grad()
+        def w_pf(blocks, pair, single, pair_mask, seq_mask, *, policy, conventions, inplace=False, extra_logit_bias=None):
+            if len(blocks) < MAIN_TRUNK_MIN_BLOCKS:
+                return orig_pf(
+                    blocks, pair, single, pair_mask, seq_mask,
+                    policy=policy, conventions=conventions, inplace=inplace, extra_logit_bias=extra_logit_bias,
+                )
+            p_i = int(st["pf_pass"])
+            st["pf_pass"] = p_i + 1
+            if p_i != recycles:
+                return orig_pf(
+                    blocks, pair, single, pair_mask, seq_mask,
+                    policy=policy, conventions=conventions, inplace=inplace, extra_logit_bias=extra_logit_bias,
+                )
+            st["in_final"] = True
+            st["targets"] = set(gate93.select_triattn_sample_blocks(len(blocks)))
+            pw = trunk_gpu.working_copy(pair, policy.dtype, inplace=inplace)
+            sw = trunk_gpu.working_copy(single, policy.single_track_dtype, inplace=False) if single is not None else None
+            try:
+                for b_idx, blk_w in enumerate(blocks):
+                    st["blk"] = b_idx
+                    pw, sw = trunk_gpu._pairformer_iteration(
+                        blk_w, pw, pair_mask, sw, seq_mask, policy, conventions, extra_logit_bias
+                    )
+            finally:
+                st["in_final"] = False
+            return pw, sw
+
+        @torch.no_grad()
+        def w_tm(w, act, pair_mask, *, outgoing: bool, policy, conventions):
+            if st["in_final"] and int(st["blk"]) in st["targets"]:
+                met = evaluate_trimul_per_channel_sparsity(
+                    act, w, valid_idx, i_sel, j_sel,
+                    outgoing=outgoing, fast_variance=bool(conventions.triangle_multiplication_fast_variance),
+                )
+                met["block_idx"] = int(st["blk"])
+                met["direction"] = "out" if outgoing else "in"
+                st["obs"].append(met)
+            return orig_tm(w, act, pair_mask, outgoing=outgoing, policy=policy, conventions=conventions)
+
+        t0 = time.perf_counter()
+        with _patched_attrs([(trunk_gpu, "pairformer_stack", w_pf), (trunk_gpu, "triangle_multiplication", w_tm)]):
+            gate99._run_trunk_only(
+                model_name, params, config, batch, recycles=recycles, backend=args.backend,
+                seed=int(args.seed), band_rows=int(args.band_rows), trimul_band=int(args.trimul_band),
+            )
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        wall_s = time.perf_counter() - t0
+
+        obs = st["obs"]
+
+        def _agg_nested(sec: str) -> dict[str, Any]:
+            if not obs:
+                return {}
+            keys = list(obs[0][sec].keys())
+            out_s: dict[str, Any] = {}
+            for k in keys:
+                subkeys = list(obs[0][sec][k].keys())
+                out_s[k] = {sk: _mean([o[sec][k][sk] for o in obs]) for sk in subkeys}
+            return out_s
+
+        summary = {
+            sec: _agg_nested(sec)
+            for sec in ("whole_channel", "per_channel_kcol", "nm_structured", "per_row_b1", "per_row_b16", "per_row_b32")
+        }
+        doc["models"][model_name] = {
+            "tokens": int(tokens_actual),
+            "wall_s": round(wall_s, 2),
+            "summary": summary,
+            "obs": obs,
+        }
+        print(f"[Gate100C] DONE {model_name}: wall={wall_s:.1f}s 2:4_left={summary['nm_structured']['2_4_left_only']['rel_rmse']}", flush=True)
+        del params, config, batch
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    bench_driver._write_json_atomic(out_dir / "gate100c_summary.json", doc)
+    (out_dir / "gate100c_report.md").write_text(_render_per_channel_report(doc), encoding="utf-8")
+    return doc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.stage == "check":
@@ -1409,12 +1775,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError("--out is required")
     if args.stage == "audit_gates":
         run_stage_audit_gates(args)
+    elif args.stage == "audit_trimul_per_channel":
+        run_stage_audit_trimul_per_channel(args)
     elif args.stage == "fold_l3":
         run_stage_fold_l3(args)
     elif args.stage == "score_l3":
         run_stage_score_l3(args)
+    elif args.stage == "fold_and_score":
+        run_stage_fold_l3(args)
+        run_stage_score_l3(args)
     elif args.stage == "all":
         run_stage_audit_gates(args)
+        run_stage_audit_trimul_per_channel(args)
         run_stage_fold_l3(args)
         run_stage_score_l3(args)
     return 0
