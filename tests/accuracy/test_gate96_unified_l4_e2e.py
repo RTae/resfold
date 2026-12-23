@@ -91,3 +91,27 @@ def test_patch_gate96_unified_hooks_writer_and_packed_bias_attention() -> None:
     assert tel["diff_high_noise_calls"] == 1
     assert tel["diff_low_noise_calls"] == 0
     assert tel["lse_l_gpu_gib"] > 0.0
+
+
+def test_min_fine_blocks_and_isolation_presets_handle_small_n() -> None:
+    pbb, vk = gate96._make_synthetic_tiered_bias(4, 77, device=torch.device("cpu"), seed=9688, include_sparse=False)
+    writer = PackedLogitWriter(
+        num_blocks=1, num_heads=4, n=77, fmt="u2max-3d-tiered",
+        device=torch.device("cpu"), band_rows=77, local_band_tiles=1,
+        tier_int4_frac=0.25, tier_u2_3d_frac=0.75,
+    )
+    writer.write_band(0, 0, gate96._unpack_base_ref(pbb.base, None), valid_k=vk, backend="torch")
+    cache = writer.finish()
+
+    # min_fine_blocks=48 exceeds nt=5 on N=77: must saturate cleanly to 100% fine with zero crash.
+    cfg_mink = gate96.GATE96_PRESETS["unified_mink24_full3d_bf16"]
+    tbl = gate96.PackedLseStaticTable(cfg_mink)
+    tbl.populate_from_cache(cache, valid_k=vk)
+    assert tbl.static_fine_frac[0] == 1.0
+    assert int(tbl.static_cold_mask[0].sum().item()) == 0
+
+    # Trunk-only isolation preset must leave packed_bias_attention unhooked.
+    tel_tri = gate96.new_gate96_telemetry()
+    orig_pba = pba_mod.packed_bias_attention
+    with gate96.patch_gate96_unified(gate96.GATE96_PRESETS["diag_tri_only_full3d_bf16"], telemetry=tel_tri):
+        assert pba_mod.packed_bias_attention is orig_pba

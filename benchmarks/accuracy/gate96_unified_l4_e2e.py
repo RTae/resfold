@@ -71,7 +71,6 @@ except ImportError:  # macOS / CPU-only environments
 from benchmarks.accuracy import gate70_diag_excised_l3_e2e_gate as gate70  # noqa: E402
 from benchmarks.accuracy import gate79_sg_pairformer_probe as gate79  # noqa: E402
 from benchmarks.accuracy import gate80_2d_outlier_anatomy as gate80  # noqa: E402
-from benchmarks.accuracy import gate83_8b_read_compute_isolation as gate83  # noqa: E402
 from benchmarks.accuracy import gate92_nvfp4_compute_and_triattn_probe as gate92  # noqa: E402
 from benchmarks.accuracy import gate94_multipole_attention_l3_gate as gate94  # noqa: E402
 from benchmarks.accuracy import gate95_fast_multipole_gate as gate95  # noqa: E402
@@ -108,7 +107,7 @@ from src.stacks import host as host_stacks  # noqa: E402
 from tools.official_baseline._common import timing_summary  # noqa: E402
 
 SUPPORTED_MODELS: tuple[str, ...] = ("af3", "boltz2")
-VALID_STAGES: tuple[str, ...] = ("check", "microbench", "l4_pair", "score")
+VALID_STAGES: tuple[str, ...] = ("check", "microbench", "l4_pair", "l3_unified", "score")
 MAIN_TRUNK_MIN_BLOCKS: int = gate79.MAIN_TRUNK_MIN_BLOCKS
 LOG2_E: float = 1.4426950408889634
 
@@ -125,15 +124,19 @@ class Gate96Config:
     triattn_q_blk: int = 64
     triattn_k_blk: int = 32
     triattn_fine_frac: float = 0.15
+    triattn_min_fine_blocks: int = 0
     triattn_anchor_w: int = 16
     diff_q_blk: int = 32
     diff_k_blk: int = 16
     diff_static_frac: float = 0.15
+    diff_min_fine_blocks: int = 0
     diff_local_band_tiles: int = 1
     diff_r_cut: float = 12.0
     diff_sigma_cut: float = 16.0
     diff_dtype: str = "bf16"  # "bf16" | "fp32"
     lse_dtype: str = "bf16"  # "bf16" | "fp32"
+    enable_triattn_multipole: bool = True
+    enable_diff_multipole: bool = True
 
 
 GATE96_PRESETS: dict[str, Gate96Config] = {
@@ -177,6 +180,58 @@ GATE96_PRESETS: dict[str, Gate96Config] = {
         triattn_fine_frac=0.20,
         diff_static_frac=0.20,
         diff_dtype="bf16",
+        lse_dtype="fp32",
+    ),
+    "diag_tri_only_full3d_bf16": Gate96Config(
+        "diag_tri_only_full3d_bf16",
+        packed_cache="u2max-3d-tiered",
+        tier_int4_frac=0.15,
+        tier_u2_3d_frac=0.85,
+        triattn_fine_frac=0.20,
+        diff_static_frac=0.20,
+        diff_dtype="bf16",
+        lse_dtype="fp32",
+        enable_triattn_multipole=True,
+        enable_diff_multipole=False,
+    ),
+    "diag_diff_only_full3d_bf16": Gate96Config(
+        "diag_diff_only_full3d_bf16",
+        packed_cache="u2max-3d-tiered",
+        tier_int4_frac=0.15,
+        tier_u2_3d_frac=0.85,
+        triattn_fine_frac=0.20,
+        diff_static_frac=0.20,
+        diff_dtype="bf16",
+        lse_dtype="fp32",
+        enable_triattn_multipole=False,
+        enable_diff_multipole=True,
+    ),
+    "unified_mink24_full3d_bf16": Gate96Config(
+        "unified_mink24_full3d_bf16",
+        packed_cache="u2max-3d-tiered",
+        tier_int4_frac=0.15,
+        tier_u2_3d_frac=0.85,
+        triattn_q_blk=32,
+        triattn_k_blk=32,
+        triattn_fine_frac=0.20,
+        triattn_min_fine_blocks=24,
+        diff_static_frac=0.20,
+        diff_min_fine_blocks=48,
+        diff_dtype="bf16",
+        lse_dtype="fp32",
+    ),
+    "unified_mink24_full3d_fp32": Gate96Config(
+        "unified_mink24_full3d_fp32",
+        packed_cache="u2max-3d-tiered",
+        tier_int4_frac=0.15,
+        tier_u2_3d_frac=0.85,
+        triattn_q_blk=32,
+        triattn_k_blk=32,
+        triattn_fine_frac=0.20,
+        triattn_min_fine_blocks=24,
+        diff_static_frac=0.20,
+        diff_min_fine_blocks=48,
+        diff_dtype="fp32",
         lse_dtype="fp32",
     ),
 }
@@ -1154,6 +1209,9 @@ class PackedLseStaticTable:
         band_pin = (q_lo[:, None] <= k_hi[None, :]) & (k_lo[None, :] <= q_hi[:, None]) & vm_m[None, :]
 
         total_lse_bytes = 0
+        n_valid_m = max(1, int(vm_m.sum().item()))
+        min_diff_frac = float(self.cfg.diff_min_fine_blocks) / n_valid_m if self.cfg.diff_min_fine_blocks > 0 else 0.0
+        eff_diff_frac = min(1.0, max(self.cfg.diff_static_frac, min_diff_frac, 1.0 / n_valid_m))
         for blk_idx, base in enumerate(cache.bases):
             self.base_id_to_block[id(base)] = blk_idx
             lse_blk = compute_packed_block_lse(base, valid_k=valid_k, out_dtype=lse_dt)
@@ -1165,7 +1223,7 @@ class PackedLseStaticTable:
                 k_len=n,
                 q_block_size=qb,
                 k_block_size=kb,
-                fine_frac=max(self.cfg.diff_static_frac, 1.0 / max(1, nt)),
+                fine_frac=eff_diff_frac,
                 anchor_w=0,
             )
             if not bool((s_fm | ~band_pin[None, :, :]).all().item()):
@@ -1357,9 +1415,12 @@ def patch_gate96_unified(
         vk_pad = F.pad(valid_k_for_lse, (0, pad_k), value=False) if pad_k else valid_k_for_lse
         valid_m = vk_pad.reshape(m_cnt, kb).any(dim=-1)
 
+        n_valid_m = max(1, int(valid_m.sum().item()))
+        min_tri_frac = float(cfg.triattn_min_fine_blocks) / n_valid_m if cfg.triattn_min_fine_blocks > 0 else 0.0
+        eff_tri_frac = min(1.0, max(cfg.triattn_fine_frac, min_tri_frac))
         fine_idx, fine_cnt, cold_mask, _, base_ff = gate95.route_lse_only_shared(
             lse_qblk_shared, valid_m, q_len=n, k_len=n,
-            q_block_size=qb, k_block_size=kb, fine_frac=cfg.triattn_fine_frac, anchor_w=anchor_w,
+            q_block_size=qb, k_block_size=kb, fine_frac=eff_tri_frac, anchor_w=anchor_w,
         )
 
         heads, dim, hd = attn.heads, attn.dim, attn.hd
@@ -1480,14 +1541,19 @@ def patch_gate96_unified(
         telemetry["_diff_ff_cnt"] += 1
         return res_out
 
-    patches = [
-        (host_stacks, "pairformer_stack", w_host_pf_stack),
-        (stream_ops, "triangle_attention", w_stream_triattn),
-        (PackedLogitWriter, "finish", w_writer_finish),
-        (pba_mod, "packed_bias_attention", w_packed_bias_attention),
-        (attention_ops, "packed_bias_attention", w_packed_bias_attention),
-        (boltz2_atom, "packed_bias_attention", w_packed_bias_attention),
-    ]
+    patches: list[tuple[Any, str, Any]] = []
+    if cfg.enable_triattn_multipole:
+        patches.extend([
+            (host_stacks, "pairformer_stack", w_host_pf_stack),
+            (stream_ops, "triangle_attention", w_stream_triattn),
+        ])
+    if cfg.enable_diff_multipole:
+        patches.extend([
+            (PackedLogitWriter, "finish", w_writer_finish),
+            (pba_mod, "packed_bias_attention", w_packed_bias_attention),
+            (attention_ops, "packed_bias_attention", w_packed_bias_attention),
+            (boltz2_atom, "packed_bias_attention", w_packed_bias_attention),
+        ])
     try:
         with _patched_attrs(patches):
             yield
@@ -2035,30 +2101,171 @@ def run_stage_l4_pair(args: argparse.Namespace) -> dict[str, Any]:
     return doc
 
 
-def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
-    """Score Gate 96 unified P1+P2+P3 predicted structures against paired ctrl_bf16."""
-    preset = GATE96_PRESETS[args.preset]
+def _parse_presets(args: argparse.Namespace) -> list[Gate96Config]:
+    raw = [x.strip() for x in str(getattr(args, "presets", "") or "").split(",") if x.strip()]
+    names = raw if raw else [str(args.preset)]
+    unknown = [n for n in names if n not in GATE96_PRESETS]
+    if unknown:
+        raise ValueError(f"unknown Gate 96 presets {unknown!r}; expected subset of {sorted(GATE96_PRESETS)}")
+    return [GATE96_PRESETS[n] for n in names]
+
+
+def _parse_seeds(args: argparse.Namespace) -> list[int]:
+    raw = [x.strip() for x in str(getattr(args, "seeds", "") or "").split(",") if x.strip()]
+    return [int(x) for x in raw] if raw else [int(args.seed)]
+
+
+@torch.no_grad()
+def run_stage_l3_unified(args: argparse.Namespace) -> dict[str, Any]:
+    """Run unified P1+P2+P3 folds across multiple seeds and/or presets without re-running ctrl_bf16."""
+    device = torch.device(args.device)
+    presets = _parse_presets(args)
+    seeds = _parse_seeds(args)
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     case_names = [c.strip() for c in args.cases.split(",") if c.strip()]
     extra_dirs = [Path(p) for p in args.extra_prepared_dirs.split(",") if p.strip()]
     cases = gate79.discover_cases_multi_root(Path(args.prepared_dir), case_names, extra_prepared_dirs=extra_dirs)
     out_dir = Path(args.out_dir)
-    folds_root = out_dir / "l3_folds"
-    if not folds_root.is_dir():
-        raise FileNotFoundError(f"missing l3_folds directory under {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    arm_name = f"g96_{preset.name}"
-    dir_arms = ["control_bf16", arm_name]
-    seeds = (int(args.seed),)
+    runs: list[dict[str, Any]] = []
+    for model_name in models:
+        args.model = model_name
+        wpath = e2e_driver._resolve_weights_path(model_name, args.weights)
+        if wpath is None:
+            raise FileNotFoundError(f"missing weights env var for {model_name}")
+        params, config = e2e_driver._load_model_params(args, device, wpath)
+        for case in cases:
+            bpath = case.batch_for(model_name)
+            if bpath is None or not bpath.is_file():
+                raise FileNotFoundError(f"missing prepared batch for {model_name}/{case.name}")
+            for preset in presets:
+                for seed in seeds:
+                    args.seed = int(seed)
+                    arm_name = f"g96_{preset.name}"
+                    rec_path = out_dir / "l3_folds" / model_name / arm_name / case.name / f"seed-{seed}" / "record.json"
+                    if getattr(args, "resume", False) and rec_path.is_file():
+                        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+                        print(
+                            f"[gate96-l3] resume {model_name}/{case.name}/s{seed}/{preset.name}: "
+                            f"{rec['wall_s']:.1f}s | Alloc {rec['memory']['peak_allocated_gib']:.2f} GiB",
+                            flush=True,
+                        )
+                    else:
+                        rec = _run_one_l4_fold(
+                            mode="unified_p1_p2_p3",
+                            model_name=model_name,
+                            case=case,
+                            preset=preset,
+                            args=args,
+                            params=params,
+                            config=config,
+                            batch_path=bpath,
+                            device=device,
+                            out_dir=out_dir,
+                        )
+                        print(
+                            f"[gate96-l3] {model_name}/{case.name}/s{seed}/{preset.name}: "
+                            f"E2E {rec['wall_s']:.1f}s (Trunk {rec['trunk_s']:.1f}s, Diff {rec['diffusion_s']:.1f}s) | "
+                            f"Alloc {rec['memory']['peak_allocated_gib']:.2f} GiB",
+                            flush=True,
+                        )
+                    runs.append(
+                        {
+                            "model": model_name,
+                            "case": case.name,
+                            "tokens": rec["tokens"],
+                            "seed": int(seed),
+                            "preset": preset.name,
+                            "wall_s": rec["wall_s"],
+                            "trunk_s": rec["trunk_s"],
+                            "diffusion_s": rec["diffusion_s"],
+                            "heads_s": rec["heads_s"],
+                            "alloc_gib": rec["memory"]["peak_allocated_gib"],
+                            "resv_gib": rec["memory"]["peak_reserved_gib"],
+                            "gate96_telemetry": rec["gate96_telemetry"],
+                            "packed_telemetry": rec["packed_telemetry"],
+                        }
+                    )
+        del params, config
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    doc = {
+        "gate": "gate96_l3_unified",
+        "commit": _git_head(),
+        "hostname": socket.gethostname(),
+        "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+        "allocator": allocator_in_effect(),
+        "presets": [p.name for p in presets],
+        "seeds": seeds,
+        "runs": runs,
+    }
+    bench_driver._write_json_atomic(out_dir / "gate96_l3_unified_summary.json", doc)
+    return doc
+
+
+def _stage_multi_root_folds(
+    *,
+    folds_roots: Sequence[Path],
+    ctrl_folds_dir: Path | None,
+    stage_root: Path,
+    models: Sequence[str],
+    dir_arms: Sequence[str],
+    cases: Sequence[bench_driver.CaseSpec],
+    seeds: Sequence[int],
+) -> None:
+    """Symlink folds from one or more source ``l3_folds`` directories into ``stage_root/folds``."""
+    dst_folds = stage_root / "folds"
+    dst_folds.mkdir(parents=True, exist_ok=True)
+    for model_name in models:
+        for arm in dir_arms:
+            roots = ([ctrl_folds_dir] if (arm == "control_bf16" and ctrl_folds_dir is not None) else []) + list(folds_roots)
+            for case in cases:
+                for seed in seeds:
+                    dst = dst_folds / model_name / arm / case.name / f"seed-{int(seed)}"
+                    if dst.exists() or dst.is_symlink():
+                        if dst.is_symlink() or dst.is_file():
+                            dst.unlink()
+                        else:
+                            continue
+                    for root in roots:
+                        src = root / model_name / arm / case.name / f"seed-{int(seed)}"
+                        if src.is_dir():
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            dst.symlink_to(src)
+                            break
+
+
+def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
+    """Score Gate 96 unified P1+P2+P3 predicted structures against paired ctrl_bf16."""
+    presets = _parse_presets(args)
+    seeds = tuple(_parse_seeds(args))
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    case_names = [c.strip() for c in args.cases.split(",") if c.strip()]
+    extra_dirs = [Path(p) for p in args.extra_prepared_dirs.split(",") if p.strip()]
+    cases = gate79.discover_cases_multi_root(Path(args.prepared_dir), case_names, extra_prepared_dirs=extra_dirs)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    folds_root = out_dir / "l3_folds"
+    extra_folds = [Path(p) for p in str(getattr(args, "extra_folds_dirs", "") or "").split(",") if p.strip()]
+    all_roots = ([folds_root] if folds_root.is_dir() else []) + [p for p in extra_folds if p.is_dir()]
+    if not all_roots:
+        raise FileNotFoundError(f"missing l3_folds directory under {out_dir} and no --extra-folds-dirs found")
+    ctrl_dir_raw = str(getattr(args, "ctrl_dir", "") or "").strip()
+    ctrl_dir = Path(ctrl_dir_raw) if ctrl_dir_raw else None
+
+    dir_arms = ["control_bf16"] + [f"g96_{p.name}" for p in presets]
     stage_root = out_dir / "_score_stage"
-    gate83._stage_merged_folds_readonly(
-        folds_dir=folds_root,
-        ctrl_folds_dir=None,
+    _stage_multi_root_folds(
+        folds_roots=all_roots,
+        ctrl_folds_dir=ctrl_dir,
         stage_root=stage_root,
         models=models,
         dir_arms=dir_arms,
         cases=cases,
-        seeds=list(seeds),
+        seeds=seeds,
     )
     payload = bench_driver._score_and_aggregate(
         out_dir=stage_root,
@@ -2075,10 +2282,10 @@ def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
     enriched = gate70.augment_rows_with_records_and_dockq(payload["rows"], dockq_bin=None, dockq_n_cpu=1)
     kept_rows: list[dict[str, Any]] = []
     for row in enriched:
-        rec_p = folds_root / str(row["model"]) / str(row["arm"]) / str(row["case"]) / f"seed-{int(row['seed'])}" / "record.json"
+        rec_p = stage_root / "folds" / str(row["model"]) / str(row["arm"]) / str(row["case"]) / f"seed-{int(row['seed'])}" / "record.json"
         if rec_p.is_file():
             rec = json.loads(rec_p.read_text(encoding="utf-8"))
-            row["record_path"] = str(rec_p)
+            row["record_path"] = str(rec_p.resolve())
             row["gate79_arm"] = rec.get("gate79_arm", row.get("arm"))
             kept_rows.append(row)
         elif row.get("status") not in (None, "missing"):
@@ -2088,7 +2295,9 @@ def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
     doc = {
         **agg,
         "gate": "gate96_l3_score",
-        "preset": preset.name,
+        "presets": [p.name for p in presets],
+        "preset": presets[0].name,
+        "seeds": list(seeds),
         "commit": _git_head(),
         "hostname": socket.gethostname(),
         "rows": kept_rows,
@@ -2102,9 +2311,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Gate 96 Unified P1+P2+P3 Level-4 E2E Benchmark")
     ap.add_argument("--stage", choices=VALID_STAGES, default="check")
     ap.add_argument("--preset", choices=sorted(GATE96_PRESETS), default="unified_20_20_bf16")
+    ap.add_argument("--presets", default="")
     ap.add_argument("--models", default="af3,boltz2")
     ap.add_argument("--cases", default="2k_30gd,4k_10fd")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--seeds", default="")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--ctrl-dir", default="")
+    ap.add_argument("--extra-folds-dirs", default="")
     ap.add_argument("--prepared-dir", default="/home/tae/protein-sequence-input-data")
     ap.add_argument("--extra-prepared-dirs", default="")
     ap.add_argument("--weights", default=None)
@@ -2141,6 +2355,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if out_dir is None:
             raise ValueError("--out-dir is required for --stage l4_pair")
         run_stage_l4_pair(args)
+        return 0
+    if args.stage == "l3_unified":
+        if out_dir is None:
+            raise ValueError("--out-dir is required for --stage l3_unified")
+        run_stage_l3_unified(args)
         return 0
     if args.stage == "score":
         if out_dir is None:
