@@ -32,3 +32,50 @@ def test_gate97a_bound_soundness_and_3d_voxel_permutation_invariance() -> None:
 
     perm = gate97.compute_3d_voxel_permutation(centroids)
     assert sorted(perm.tolist()) == list(range(n))
+
+
+def test_gate97a_trunk_extract_and_q_indices_path() -> None:
+    from src.models.af3.fast_trunk import AF3_TRUNK_CONVENTIONS
+    from src.ops.weights import TriangleAttentionWeights
+
+    torch.manual_seed(7)
+    n, c, h, d = 68, 32, 4, 8
+    act = torch.randn((n, n, c), dtype=torch.bfloat16)
+    pair_mask = torch.ones((n, n), dtype=torch.bool)
+    pair_mask[64:, :] = False
+    pair_mask[:, 64:] = False
+    w = TriangleAttentionWeights(
+        norm_scale=torch.ones((c,), dtype=torch.bfloat16),
+        norm_offset=torch.zeros((c,), dtype=torch.bfloat16),
+        pair_bias=torch.randn((c, h), dtype=torch.bfloat16) * 0.1,
+        q=torch.randn((c, h * d), dtype=torch.bfloat16) * 0.1,
+        k=torch.randn((c, h * d), dtype=torch.bfloat16) * 0.1,
+        v=torch.randn((c, h * d), dtype=torch.bfloat16) * 0.1,
+        gate=torch.randn((c, h * d), dtype=torch.bfloat16) * 0.1,
+        output=torch.randn((h * d, c), dtype=torch.bfloat16) * 0.1,
+        num_heads=h,
+    )
+    res = gate97.gate93._extract_valid_triattn_qkvb(
+        act,
+        pair_mask,
+        w,
+        transpose=False,
+        conventions=AF3_TRUNK_CONVENTIONS,
+        sample_rows=1,
+        sample_queries=32,
+    )
+    assert res is not None
+    q_sub, k_full, v_full, bias_sub, _km_r, _r_pos, q_pos, n_valid = res
+    assert n_valid == 64
+    met = gate97.evaluate_certified_pruning_fp32(
+        q_sub[0],
+        k_full[0],
+        v_full[0],
+        bias_sub,
+        scale=float(q_sub.shape[-1]) ** -0.5,
+        centroids=None,
+        q_indices=q_pos,
+    )
+    assert met["n_valid"] == 64
+    assert met["q_sampled"] == int(q_pos.numel())
+    assert met["max_bound_violation"]["min"] <= 1e-4

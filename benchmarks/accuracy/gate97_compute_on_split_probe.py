@@ -212,27 +212,35 @@ def _group_stats_certified(
 
 @torch.no_grad()
 def evaluate_certified_pruning_fp32(
-    q: torch.Tensor,  # [H, N, D]
+    q: torch.Tensor,  # [H, N, D] or [H, Q, D] when q_indices is given
     k: torch.Tensor,  # [H, N, D]
     v: torch.Tensor,  # [H, N, D]
-    bias: torch.Tensor,  # [H, N, N]
+    bias: torch.Tensor,  # [H, N, N] or [H, Q, N] when q_indices is given
     *,
     scale: float,
     centroids: torch.Tensor | None = None,  # [N, 3]
     q_sample_count: int = 256,
+    q_indices: torch.Tensor | None = None,
     group_size: int = GROUP_SIZE,
     taus: Sequence[float] = DEFAULT_TAUS,
     eps_lo_list: Sequence[float] = DEFAULT_EPS_LO,
 ) -> dict[str, Any]:
     """Evaluate exact certified pre-QK^T bounds, BLASST ceiling, and 3-tier accuracy on one attention block."""
-    h_cnt, n_val, _ = q.shape
-    q_cnt = min(int(q_sample_count), n_val)
-    q_idx = torch.linspace(0, n_val - 1, q_cnt, device=q.device).long()
+    h_cnt = int(q.shape[0])
+    n_val = int(k.shape[1])
+    if q_indices is not None:
+        q_idx = q_indices.to(device=q.device, dtype=torch.long)
+        q_cnt = int(q_idx.numel())
+        qf = q.float()  # [H, Q, D]
+        bf = bias.float()  # [H, Q, N]
+    else:
+        q_cnt = min(int(q_sample_count), n_val)
+        q_idx = torch.linspace(0, n_val - 1, q_cnt, device=q.device).long()
+        qf = q[:, q_idx, :].float()  # [H, Q, D]
+        bf = bias[:, q_idx, :].float()  # [H, Q, N]
 
-    qf = q[:, q_idx, :].float()  # [H, Q, D]
     kf = k.float()  # [H, N, D]
     vf = v.float()  # [H, N, D]
-    bf = bias[:, q_idx, :].float()  # [H, Q, N]
 
     # Exact FP32 reference logits & attention output
     qk_exact = torch.einsum("hqd,hkd->hqk", qf, kf) * scale  # [H, Q, N]
@@ -605,22 +613,31 @@ def patch_gate97a_observers(
         if state["in_pf"] and int(state["pf_blk"]) in state["pf_targets"] and not transpose:
             t0 = time.perf_counter()
             res = gate93._extract_valid_triattn_qkvb(
-                act, pair_mask, w, transpose=False, conventions=conventions, sample_rows=1
+                act,
+                pair_mask,
+                w,
+                transpose=False,
+                conventions=conventions,
+                sample_rows=1,
+                sample_queries=min(128, int(act.shape[0])),
             )
             if res is not None:
-                q_r, k_r, v_r, bias_hnn, n_valid = res
-                # q_r: [1, H, N, D] -> take row 0
-                met = evaluate_certified_pruning_fp32(
-                    q_r[0], k_r[0], v_r[0], bias_hnn,
-                    scale=float(q_r.shape[-1]) ** -0.5,
-                    centroids=None,
-                    q_sample_count=min(128, int(n_valid)),
-                )
-                met["model"] = model_name
-                met["block_idx"] = int(state["pf_blk"])
-                met["direction"] = "start"
-                met["observer_s"] = round(time.perf_counter() - t0, 4)
-                trunk_observations.append(met)
+                q_sub, k_full, v_full, bias_sub, _km_r, _r_pos, q_pos, n_valid = res
+                if int(n_valid) >= GROUP_SIZE:
+                    met = evaluate_certified_pruning_fp32(
+                        q_sub[0],
+                        k_full[0],
+                        v_full[0],
+                        bias_sub,
+                        scale=float(q_sub.shape[-1]) ** -0.5,
+                        centroids=None,
+                        q_indices=q_pos,
+                    )
+                    met["model"] = model_name
+                    met["block_idx"] = int(state["pf_blk"])
+                    met["direction"] = "start"
+                    met["observer_s"] = round(time.perf_counter() - t0, 4)
+                    trunk_observations.append(met)
         return orig_ta(w, act, pair_mask, transpose=transpose, policy=policy, conventions=conventions)
 
     patches: list[tuple[Any, str, Any]] = [
