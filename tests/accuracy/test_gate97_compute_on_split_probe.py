@@ -79,3 +79,63 @@ def test_gate97a_trunk_extract_and_q_indices_path() -> None:
     assert met["n_valid"] == 64
     assert met["q_sampled"] == int(q_pos.numel())
     assert met["max_bound_violation"]["min"] <= 1e-4
+
+
+def test_gate97b_casespec_fp8_trimul_and_legacy_seed_staging(tmp_path) -> None:
+    from benchmarks.run import resfold_benchmark as bench_driver
+    from src.ops.weights import TriangleMultiplicationWeights
+
+    # 1. Exact CaseSpec construction matches run_worker_97b
+    case = bench_driver.CaseSpec(
+        name="4k_10fd",
+        pdb_id="10FD",
+        tokens=3802,
+        case_dir=None,
+        fold_input=None,
+        reference_cif=None,
+        af3_batch=tmp_path / "batch.pkl.zst",
+        boltz2_batch=None,
+        openfold3_batch=None,
+    )
+    assert case.name == "4k_10fd" and case.openfold3_batch is None
+
+    # 2. FP8 E4M3 TriMul outgoing + incoming on non-multiple-of-8 length (N=18)
+    torch.manual_seed(9)
+    n, c = 18, 32
+    act = torch.randn((n, n, c), dtype=torch.bfloat16) * 0.2
+    pm = torch.ones((n, n), dtype=torch.bool)
+    w = TriangleMultiplicationWeights(
+        ln_scale=torch.ones((c,), dtype=torch.bfloat16),
+        ln_offset=torch.zeros((c,), dtype=torch.bfloat16),
+        w_projection=torch.randn((c, 2 * c), dtype=torch.bfloat16) * 0.1,
+        w_gate=torch.randn((c, 2 * c), dtype=torch.bfloat16) * 0.1,
+        center_scale=torch.ones((c,), dtype=torch.bfloat16),
+        center_offset=torch.zeros((c,), dtype=torch.bfloat16),
+        w_output=torch.randn((c, c), dtype=torch.bfloat16) * 0.1,
+        w_gating=torch.randn((c, c), dtype=torch.bfloat16) * 0.1,
+    )
+    for out_flag in (True, False):
+        d_fp8 = gate97.fp8_triangle_multiplication_delta(
+            act, pm, w, outgoing=out_flag, band_rows=8, contraction="cublas", backend="torch", fast_variance=False
+        )
+        assert d_fp8.shape == act.shape and torch.isfinite(d_fp8).all()
+
+    # 3. Staging helper resolves both seed-1 and legacy seed1 directories
+    folds = tmp_path / "l3_folds"
+    legacy_ctrl = folds / "af3" / "control_bf16" / "4k_10fd" / "seed1"
+    new_cand = folds / "af3" / "r8_mxfp8_read_fp8_all" / "4k_10fd" / "seed-1"
+    legacy_ctrl.mkdir(parents=True)
+    new_cand.mkdir(parents=True)
+    stage = tmp_path / "stage"
+    m = gate97._stage_97b_folds_readonly(
+        folds_dir=folds,
+        ctrl_folds_dir=None,
+        stage_root=stage,
+        models=["af3"],
+        dir_arms=["control_bf16", "r8_mxfp8_read_fp8_all"],
+        cases=[case],
+        seeds=[1],
+    )
+    assert ("af3", "control_bf16", "4k_10fd", 1) in m
+    assert ("af3", "r8_mxfp8_read_fp8_all", "4k_10fd", 1) in m
+    assert (stage / "af3" / "control_bf16" / "4k_10fd" / "seed-1").is_symlink()

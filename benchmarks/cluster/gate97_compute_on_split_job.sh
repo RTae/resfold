@@ -5,7 +5,7 @@ set -euo pipefail
 REPO="${SF_REPO:-/home/tae/resfold}"
 G97_STAGE="${G97_STAGE:-all}"
 case "$G97_STAGE" in
-  check|probe_97a|fold_97b|score_97b|all) ;;
+  check|probe_97a|fold_97b|score_97b|fold_and_score_97b|all) ;;
   *) echo "ERROR: invalid G97_STAGE='$G97_STAGE'" >&2; exit 2 ;;
 esac
 
@@ -70,7 +70,7 @@ if [[ "$G97_STAGE" == "probe_97a" || "$G97_STAGE" == "all" ]]; then
     --backend "${G97_BACKEND:-cute}"
 fi
 
-if [[ "$G97_STAGE" == "fold_97b" || "$G97_STAGE" == "all" ]]; then
+if [[ "$G97_STAGE" == "fold_97b" || "$G97_STAGE" == "fold_and_score_97b" || "$G97_STAGE" == "all" ]]; then
   "$PY" "$REPO/benchmarks/accuracy/gate97_compute_on_split_probe.py" \
     --stage fold_97b \
     --out "$OUT_DIR" \
@@ -85,7 +85,7 @@ if [[ "$G97_STAGE" == "fold_97b" || "$G97_STAGE" == "all" ]]; then
     --backend "${G97_BACKEND:-cute}"
 fi
 
-if [[ "$G97_STAGE" == "score_97b" || "$G97_STAGE" == "all" ]]; then
+if [[ "$G97_STAGE" == "score_97b" || "$G97_STAGE" == "fold_and_score_97b" || "$G97_STAGE" == "all" ]]; then
   CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
     "$G97_SCORE_PY" "$REPO/benchmarks/accuracy/gate97_compute_on_split_probe.py" \
     --stage score_97b \

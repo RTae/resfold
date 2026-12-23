@@ -489,7 +489,11 @@ def fp8_triangle_multiplication_delta(
         out = layer_norm(out.movedim(0, -1), w.center_scale, w.center_offset, fast_variance=fast_variance)
         return _fp8_linear(out, w.w_output) * torch.sigmoid(_fp8_linear(x, w.w_gating))
 
-    stages = TriangleMultiplicationStages(w, act, contraction=contraction, fast_variance=fast_variance, backend=backend)
+    # Use cuBLAS bmm so arbitrary non-multiple-of-8 token lengths (e.g. Boltz-2 4k_10fd N=3802) never hit CuTe pad rules.
+    stages = TriangleMultiplicationStages(w, act, contraction="cublas", fast_variance=fast_variance, backend=backend)
+    # Quantize gate/projection weights along K (dim=0) in 1x32 FP8 E4M3 blocks for full-sublayer FP8 fidelity.
+    stages.glu_a.copy_(quant_fp8_e4m3_block(stages.glu_a.movedim(0, -1).contiguous(), group_size=32).movedim(-1, 0))
+    stages.glu_b.copy_(quant_fp8_e4m3_block(stages.glu_b.movedim(0, -1).contiguous(), group_size=32).movedim(-1, 0))
     b = stages.new_operand(n, act.device)
     if b.is_contiguous():
         stages.operand(act, mask_t, out=b.view(c, n * n))
@@ -536,7 +540,10 @@ def fp8_pair_transition_delta(
     w_out = w.output.contiguous()
     for r0 in range(0, n, max(1, int(chunk_rows))):
         r1 = min(r0 + int(chunk_rows), n)
-        x = layer_norm(act[r0:r1], w.norm_scale, w.norm_offset, fast_variance=fast_variance)
+        if w.norm_scale is not None:
+            x = layer_norm(act[r0:r1], w.norm_scale, w.norm_offset, fast_variance=fast_variance)
+        else:
+            x = act[r0:r1]
         g = F.silu(_fp8_linear(x, w_gate).float())
         p = _fp8_linear(x, w_proj).float()
         h = (g * p).to(act.dtype)
@@ -1198,7 +1205,7 @@ def run_stage_probe_97a(args: argparse.Namespace) -> dict[str, Any]:
         # Optionally write paired ctrl_bf16 structures so 97B reuses this exact same-GPU run!
         ctrl_saved = None
         if args.folds_dir is not None:
-            cell_dir = Path(args.folds_dir) / model_name / "control_bf16" / case.name / f"seed{int(args.seed)}"
+            cell_dir = Path(args.folds_dir) / model_name / "control_bf16" / case.name / f"seed-{int(args.seed)}"
             cell_dir.mkdir(parents=True, exist_ok=True)
             coords = e2e_driver._extract_coords(model_name, out)
             if not bool(coords.isfinite().all().item()):
@@ -1298,12 +1305,14 @@ def run_worker_97b(args: argparse.Namespace) -> int:
     batch, tokens_actual, _ = e2e_driver._load_batch_from_path(model_name, Path(args.worker_batch), device)
     case = bench_driver.CaseSpec(
         name=args.worker_case,
-        tokens=int(args.worker_tokens),
         pdb_id=args.worker_pdb_id or None,
+        tokens=int(args.worker_tokens),
+        case_dir=None,
+        fold_input=Path(args.worker_fold_input) if args.worker_fold_input else None,
+        reference_cif=Path(args.worker_ref_cif) if args.worker_ref_cif else None,
         af3_batch=Path(args.worker_batch) if model_name == "af3" else None,
         boltz2_batch=Path(args.worker_batch) if model_name == "boltz2" else None,
-        reference_cif=Path(args.worker_ref_cif) if args.worker_ref_cif else None,
-        fold_input=Path(args.worker_fold_input) if args.worker_fold_input else None,
+        openfold3_batch=None,
     )
 
     tracker = e2e_driver._PhaseTracker(device)
@@ -1387,7 +1396,7 @@ def run_stage_fold_97b(args: argparse.Namespace) -> dict[str, Any]:
         recycles = 10 if model_name == "af3" else 3
         for arm_name in arms:
             dir_arm = gate83._dir_arm_label(arm_name)
-            cell_dir = folds_dir / model_name / dir_arm / case.name / f"seed{int(args.seed)}"
+            cell_dir = folds_dir / model_name / dir_arm / case.name / f"seed-{int(args.seed)}"
             cmd = [
                 sys.executable, str(Path(__file__).resolve()),
                 "--stage", "worker_97b",
@@ -1421,6 +1430,54 @@ def run_stage_fold_97b(args: argparse.Namespace) -> dict[str, Any]:
     return manifest
 
 
+def _stage_97b_folds_readonly(
+    *,
+    folds_dir: Path,
+    ctrl_folds_dir: Path | None,
+    stage_root: Path,
+    models: Sequence[str],
+    dir_arms: Sequence[str],
+    cases: Sequence[bench_driver.CaseSpec],
+    seeds: Sequence[int],
+) -> dict[tuple[str, str, str, int], Path]:
+    """Stage folds into ``stage_root/<m>/<arm>/<case>/seed-<s>``, accepting legacy ``seed<s>`` dirs too."""
+    resolved = gate83._stage_merged_folds_readonly(
+        folds_dir=folds_dir,
+        ctrl_folds_dir=ctrl_folds_dir,
+        stage_root=stage_root,
+        models=models,
+        dir_arms=dir_arms,
+        cases=cases,
+        seeds=seeds,
+    )
+    for m in models:
+        for da in dir_arms:
+            for c in cases:
+                for s in seeds:
+                    key = (m, da, c.name, int(s))
+                    if key in resolved:
+                        continue
+                    legacy_rel = Path(m) / da / c.name / f"seed{int(s)}"
+                    src = folds_dir / legacy_rel
+                    if not src.is_dir() and da == "control_bf16" and ctrl_folds_dir is not None:
+                        cand = ctrl_folds_dir / legacy_rel
+                        if cand.is_dir():
+                            src = cand
+                    if not src.is_dir():
+                        continue
+                    resolved[key] = src
+                    dst = stage_root / m / da / c.name / f"seed-{int(s)}"
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.is_symlink():
+                        if dst.resolve() == src.resolve():
+                            continue
+                        dst.unlink()
+                    elif dst.exists():
+                        continue
+                    os.symlink(src.resolve(), dst, target_is_directory=True)
+    return resolved
+
+
 def run_stage_score_97b(args: argparse.Namespace) -> dict[str, Any]:
     """Score Gate 97B folds paired against ctrl_bf16 via USalign + CCP4 MonLib + DockQ."""
     out_dir = Path(args.out)
@@ -1434,7 +1491,7 @@ def run_stage_score_97b(args: argparse.Namespace) -> dict[str, Any]:
     score_arms = list(dict.fromkeys(["ctrl_bf16", *arms]))
     dir_arms = list(dict.fromkeys(gate83._dir_arm_label(a) for a in score_arms))
     stage_root = out_dir / "_score_stage_97b"
-    src_map = gate83._stage_merged_folds_readonly(
+    src_map = _stage_97b_folds_readonly(
         folds_dir=folds_dir, ctrl_folds_dir=ctrl_dir, stage_root=stage_root,
         models=models, dir_arms=dir_arms, cases=cases, seeds=seeds,
     )
