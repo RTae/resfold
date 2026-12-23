@@ -34,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.runtime.allocator import SCRIPT_DEFAULT, VARIABLES  # noqa: E402
+from src.runtime.allocator import SCRIPT_DEFAULT, VARIABLES, allocator_in_effect  # noqa: E402
 
 if __name__ == "__main__" and not any(name in os.environ for name in VARIABLES):
     os.environ[VARIABLES[0]] = SCRIPT_DEFAULT
@@ -71,6 +71,7 @@ from src.models.boltz2 import diffusion as boltz2_dm  # noqa: E402
 from src.ops import attention as attention_ops  # noqa: E402
 from src.ops import triangle as triangle_ops  # noqa: E402
 from src.stacks import gpu as trunk_gpu  # noqa: E402
+from tools.official_baseline._common import timing_summary  # noqa: E402
 
 try:
     import triton
@@ -991,9 +992,11 @@ def patch_gate100_online_skip(model_name: str, *, tau: float, device: torch.devi
             qh = q.permute(0, 2, 1, 3).contiguous()
             kh = k.permute(0, 2, 1, 3).contiguous()
             vh = v.permute(0, 2, 1, 3).contiguous()
-            b_perm = bias.permute(0, 3, 1, 2)  # [1, H, Q, K]
+            b_perm = bias.permute(0, 3, 1, 2)  # [B, H, Q, K]
             if b_perm.shape[0] == 1 and batch > 1:
                 b_perm = b_perm.expand(batch, -1, -1, -1)
+            elif b_perm.shape[0] != batch:
+                b_perm = b_perm.repeat_interleave(multiplicity, dim=0)
             km = (key_mask != 0)
             out_h = launch_online_skip_attention(
                 qh, kh, vh, bias=b_perm, key_mask=km, scale=head_dim**-0.5,
@@ -1264,6 +1267,7 @@ def _run_worker_l3(args: argparse.Namespace) -> int:
     if arm_name not in ARM_TAU_MAP:
         raise ValueError(f"unknown Gate 100 L3 arm {arm_name!r}; expected one of {sorted(ARM_TAU_MAP)}")
     tau = ARM_TAU_MAP[arm_name]
+    dir_arm = gate83._dir_arm_label(arm_name)
     device = torch.device(args.device)
     cell_dir = Path(args.worker_cell_dir)
     cell_dir.mkdir(parents=True, exist_ok=True)
@@ -1271,7 +1275,13 @@ def _run_worker_l3(args: argparse.Namespace) -> int:
     record_path = cell_dir / "record.json"
     if args.resume and status_path.is_file() and record_path.is_file():
         st = json.loads(status_path.read_text(encoding="utf-8"))
-        if st.get("status") == "fit" and st.get("arm") == arm_name:
+        rec_old = json.loads(record_path.read_text(encoding="utf-8"))
+        if (
+            st.get("status") == "fit"
+            and st.get("arm") == arm_name
+            and rec_old.get("status") == "fit"
+            and (rec_old.get("structures") or {}).get("structure_root")
+        ):
             print(f"[Gate100B] RESUME hit {model_name}/{arm_name}", flush=True)
             return 0
 
@@ -1294,6 +1304,9 @@ def _run_worker_l3(args: argparse.Namespace) -> int:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     wall_s = time.perf_counter() - t0
+    coords = e2e_driver._extract_coords(model_name, out)
+    if not bool(coords.isfinite().all().item()):
+        raise ValueError(f"nonfinite coordinates in Gate 100B ({model_name}/{arm_name})")
 
     tk_sk, tk_tot = int(pstate["trunk_cnt"][0].item()), int(pstate["trunk_cnt"][1].item())
     df_sk, df_tot = int(pstate["diff_cnt"][0].item()), int(pstate["diff_cnt"][1].item())
@@ -1307,10 +1320,11 @@ def _run_worker_l3(args: argparse.Namespace) -> int:
         "diff_skip_frac": round(df_sk / max(df_tot, 1), 4),
     }
 
+    pdb_id = args.worker_pdb_id or (args.worker_case.split("_")[-1].upper() if args.worker_case else None)
     case_spec = bench_driver.CaseSpec(
         name=args.worker_case,
-        pdb_id=args.worker_case.split("_")[-1].upper() if args.worker_case else None,
-        tokens=int(tokens_actual),
+        pdb_id=pdb_id,
+        tokens=int(args.worker_tokens) if int(args.worker_tokens) > 0 else int(tokens_actual),
         case_dir=Path(args.worker_batch).parent,
         af3_batch=Path(args.worker_batch) if model_name == "af3" else None,
         boltz2_batch=Path(args.worker_batch) if model_name == "boltz2" else None,
@@ -1318,23 +1332,47 @@ def _run_worker_l3(args: argparse.Namespace) -> int:
         reference_cif=Path(args.worker_ref_cif) if args.worker_ref_cif else None,
         fold_input=Path(args.worker_fold_input) if args.worker_fold_input else None,
     )
-    struct_info = bench_driver._write_structures(model_name, case_spec, batch, out, cell_dir)
+    struct_info = bench_driver.write_predicted_structures(
+        model_name=model_name,
+        case_name=case_spec.name,
+        seed=int(args.seed),
+        batch=batch,
+        out=out,
+        structures_dir=cell_dir / "structures",
+        fold_input_path=case_spec.fold_input,
+        top_coords_path=cell_dir / "top_coords.npz",
+    )
+    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
     record = {
+        "schema_version": bench_driver.SCHEMA_VERSION,
+        "program": f"resfold-gate100b-{arm_name}",
+        "resfold_commit": e2e_driver._git_commit(),
         "gate": "gate100b_l3",
-        "gate100_arm": arm_name,
-        "gate79_arm": arm_name,
         "model": model_name,
-        "arm": arm_name,
-        "case": args.worker_case,
+        "arm": dir_arm,
+        "gate79_arm": arm_name,
+        "gate100_arm": arm_name,
+        "status": "fit",
+        "failure_class": None,
+        "first_error_line": None,
+        "coords_finite": True,
+        "atoms": struct_info.get("real_atoms"),
+        "backend": args.backend,
+        "case": case_spec.name,
+        "pdb_id": case_spec.pdb_id,
         "tokens": int(tokens_actual),
         "seed": int(args.seed),
         "samples": int(args.samples),
-        "wall_s": round(wall_s, 2),
-        "commit": _git_head(),
+        "device": str(device),
         "hostname": socket.gethostname(),
-        "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+        "gpu_name": gpu_name,
+        "allocator": allocator_in_effect(),
+        "wall_s": round(wall_s, 4),
         "skip_telemetry": skip_telemetry,
         "structures": struct_info,
+        "reference_cif": None if case_spec.reference_cif is None else str(case_spec.reference_cif),
+        "fold_input": None if case_spec.fold_input is None else str(case_spec.fold_input),
+        "timing": timing_summary([wall_s], warmup=False),
     }
     bench_driver._write_json_atomic(record_path, record)
     bench_driver._write_json_atomic(status_path, {"status": "fit", "arm": arm_name})
@@ -1353,6 +1391,9 @@ def run_stage_fold_l3(args: argparse.Namespace) -> dict[str, Any]:
     folds_dir.mkdir(parents=True, exist_ok=True)
     models = gate83.validate_models([m.strip() for m in args.models.split(",") if m.strip()])
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    for a in arms:
+        if a not in ARM_TAU_MAP:
+            raise ValueError(f"unknown Gate 100 L3 arm {a!r}; expected one of {sorted(ARM_TAU_MAP)}")
     case = gate79.discover_cases_multi_root(Path(args.prepared_dir), [args.case])[0]
 
     runs: list[dict[str, Any]] = []
@@ -1361,7 +1402,8 @@ def run_stage_fold_l3(args: argparse.Namespace) -> dict[str, Any]:
         assert bpath is not None
         recycles = 10 if model_name == "af3" else 3
         for arm_name in arms:
-            cell_dir = folds_dir / model_name / arm_name / case.name / f"seed-{int(args.seed)}"
+            dir_arm = gate83._dir_arm_label(arm_name)
+            cell_dir = folds_dir / model_name / dir_arm / case.name / f"seed-{int(args.seed)}"
             cmd = [
                 sys.executable,
                 str(Path(__file__).resolve()),
@@ -1369,6 +1411,8 @@ def run_stage_fold_l3(args: argparse.Namespace) -> dict[str, Any]:
                 "--worker-model", model_name,
                 "--worker-arm", arm_name,
                 "--worker-case", case.name,
+                "--worker-pdb-id", str(case.pdb_id or ""),
+                "--worker-tokens", str(int(case.tokens)),
                 "--worker-batch", str(bpath),
                 "--worker-cell-dir", str(cell_dir),
                 "--worker-ref-cif", "" if case.reference_cif is None else str(case.reference_cif),
@@ -1560,7 +1604,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--trimul-band", type=int, default=256)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--usalign", default=DEFAULT_USALIGN_BIN)
-    p.add_argument("--monlib", default=DEFAULT_MONLIB_DIR)
+    p.add_argument("--monlib", type=Path, default=Path(DEFAULT_MONLIB_DIR))
     p.add_argument("--dockq-bin", default=None)
     p.add_argument("--dockq-n-cpu", type=int, default=4)
     p.add_argument("--score-workers", type=int, default=4)
@@ -1568,6 +1612,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--worker-model", default=None)
     p.add_argument("--worker-arm", default=None)
     p.add_argument("--worker-case", default=None)
+    p.add_argument("--worker-pdb-id", default="")
+    p.add_argument("--worker-tokens", type=int, default=0)
     p.add_argument("--worker-batch", default=None)
     p.add_argument("--worker-cell-dir", default=None)
     p.add_argument("--worker-ref-cif", default="")
