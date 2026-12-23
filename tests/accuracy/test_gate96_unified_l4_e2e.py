@@ -115,3 +115,28 @@ def test_min_fine_blocks_and_isolation_presets_handle_small_n() -> None:
     orig_pba = pba_mod.packed_bias_attention
     with gate96.patch_gate96_unified(gate96.GATE96_PRESETS["diag_tri_only_full3d_bf16"], telemetry=tel_tri):
         assert pba_mod.packed_bias_attention is orig_pba
+
+
+def test_stage_multi_root_folds_places_cells_directly_under_stage_root(tmp_path: Path) -> None:
+    from benchmarks.run.resfold_benchmark import CaseSpec
+
+    r1 = tmp_path / "r1"
+    ctrl = tmp_path / "ctrl"
+    (ctrl / "boltz2" / "control_bf16" / "4k_10fd" / "seed-1").mkdir(parents=True)
+    (r1 / "boltz2" / "g96_unified_20_20_full3d_bf16" / "4k_10fd" / "seed-1").mkdir(parents=True)
+    stage = tmp_path / "_score_stage"
+    case = CaseSpec(
+        name="4k_10fd", pdb_id="10fd", tokens=3802, case_dir=tmp_path,
+        fold_input=None, reference_cif=None, af3_batch=None, boltz2_batch=None, openfold3_batch=None,
+    )
+    gate96._stage_multi_root_folds(
+        folds_roots=[r1],
+        ctrl_folds_dir=ctrl,
+        stage_root=stage,
+        models=["boltz2"],
+        dir_arms=["control_bf16", "g96_unified_20_20_full3d_bf16"],
+        cases=[case],
+        seeds=[1],
+    )
+    assert (stage / "boltz2" / "control_bf16" / "4k_10fd" / "seed-1").is_dir()
+    assert (stage / "boltz2" / "g96_unified_20_20_full3d_bf16" / "4k_10fd" / "seed-1").is_dir()

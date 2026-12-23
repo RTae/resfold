@@ -2216,15 +2216,14 @@ def _stage_multi_root_folds(
     cases: Sequence[bench_driver.CaseSpec],
     seeds: Sequence[int],
 ) -> None:
-    """Symlink folds from one or more source ``l3_folds`` directories into ``stage_root/folds``."""
-    dst_folds = stage_root / "folds"
-    dst_folds.mkdir(parents=True, exist_ok=True)
+    """Symlink folds from one or more source ``l3_folds`` directories directly into ``stage_root``."""
+    stage_root.mkdir(parents=True, exist_ok=True)
     for model_name in models:
         for arm in dir_arms:
             roots = ([ctrl_folds_dir] if (arm == "control_bf16" and ctrl_folds_dir is not None) else []) + list(folds_roots)
             for case in cases:
                 for seed in seeds:
-                    dst = dst_folds / model_name / arm / case.name / f"seed-{int(seed)}"
+                    dst = stage_root / model_name / arm / case.name / f"seed-{int(seed)}"
                     if dst.exists() or dst.is_symlink():
                         if dst.is_symlink() or dst.is_file():
                             dst.unlink()
@@ -2234,7 +2233,7 @@ def _stage_multi_root_folds(
                         src = root / model_name / arm / case.name / f"seed-{int(seed)}"
                         if src.is_dir():
                             dst.parent.mkdir(parents=True, exist_ok=True)
-                            dst.symlink_to(src)
+                            os.symlink(src.resolve(), dst, target_is_directory=True)
                             break
 
 
@@ -2282,7 +2281,7 @@ def run_stage_score(args: argparse.Namespace) -> dict[str, Any]:
     enriched = gate70.augment_rows_with_records_and_dockq(payload["rows"], dockq_bin=None, dockq_n_cpu=1)
     kept_rows: list[dict[str, Any]] = []
     for row in enriched:
-        rec_p = stage_root / "folds" / str(row["model"]) / str(row["arm"]) / str(row["case"]) / f"seed-{int(row['seed'])}" / "record.json"
+        rec_p = stage_root / str(row["model"]) / str(row["arm"]) / str(row["case"]) / f"seed-{int(row['seed'])}" / "record.json"
         if rec_p.is_file():
             rec = json.loads(rec_p.read_text(encoding="utf-8"))
             row["record_path"] = str(rec_p.resolve())
