@@ -1,21 +1,20 @@
 """Gate 104 Stage 1A: Standalone Offset-Indexed ``L_orb`` FlashAttention Kernel and Operation Trial.
 
-Standalone Triton kernel + exact PyTorch reference strictly outside ``src/`` for symmetry-factored
-diffusion token attention on unmodified AlphaFold 3 and Boltz-2 weights:
+Standalone CuTe DSL (SM90+/SM120) + Triton kernels and exact PyTorch reference strictly outside
+``src/`` for symmetry-factored diffusion token attention on unmodified AlphaFold 3 and Boltz-2:
 
   - ``offset_l_orb_attention_ref``: exact FP32-softmax PyTorch reference on ``Q, K, V [B, H, M, L, D]``,
     ``L_orb [H, K_orb, L, L_stride]``, ``orbit_lut [M, M]``, and optional ``key_mask [B, M, L]``.
     Automatically chunks over ``(b, u)`` on long shapes so the check harness never OOMs at 8k ``B = 5``.
-  - ``_offset_l_orb_flash_fwd`` + ``offset_l_orb_flash_attention``: standalone Triton FlashAttention-2
-    kernel scheduling head ``h`` slowest so ``L_orb[h]`` (``11.36 MB`` BF16 / ``22.72 MB`` FP32 on
-    ``8k_8vb4``) stays L2-resident across all ``M`` copies and ``B`` samples. Each CTA owns one query
-    tile strictly inside one copy ``u`` (``0 <= offs_i < L``), loads ``orb_idx = ORBIT_LUT[u, v]`` once
-    per key copy ``v``, and computes ``tl.dot(q, tl.trans(k)) * qk_scale`` BEFORE loading the coalesced
-    2D ``L_orb[h, orb_idx, offs_i, offs_j]`` tile to avoid FP32 register spilling and fit RTX 4090
-    shared memory (``<= 101,376 B``).
-  - CLI ``--stage check|trial``:
+  - ``_OffsetLOrbFlashFwd32Kernel`` (``benchmarks/kernels/_gate104_offset_l_orb_cute.py``) and
+    ``_offset_l_orb_flash_fwd`` (Triton), dispatched by ``offset_l_orb_flash_attention``: schedule
+    head ``h`` slowest so ``L_orb[h]`` (``11.36 MB`` BF16 / ``22.72 MB`` FP32 on ``8k_8vb4``) stays
+    L2-resident across all ``M`` copies and ``B`` samples. Each CTA owns one query tile strictly inside
+    one copy ``u`` (``0 <= offs_i < L``), loads ``orb_idx = ORBIT_LUT[u, v]`` once per key copy ``v``,
+    and keeps RTX 4090 shared memory ``<= 101,376 B``.
+  - CLI ``--stage check|trial`` (``--l-orb-backend cute|triton``, default ``cute``):
       * Pre-check mirrors timed calls (>= 2 calls including tail/masked cases) to exercise cached
-        direct Triton launch paths before timing.
+        direct launch paths before timing.
       * 10x GPU bit-determinism test runs BEFORE any error ratio or timing is read.
       * Verifies FP32 ``L_orb`` exactness (``max_abs < 1e-4``, ``rel_rmse < 1e-5``) and BF16 ``L_orb``
         error vs exact FP32 reference, plus L2 cache residency telemetry.
@@ -53,6 +52,11 @@ import torch  # noqa: E402
 
 from benchmarks.kernels.cute_profile_ab import _query_gpu_telemetry  # noqa: E402
 from src.kernels import constants  # noqa: E402
+from src.kernels._cute_common import (  # noqa: E402
+    CUTE_MIN_CAPABILITY,
+    check_cute_device,
+    is_cute_dsl_available,
+)
 from src.kernels._triton_common import launch_kernel  # noqa: E402
 from src.ops import attention as attention_ops  # noqa: E402
 
@@ -107,7 +111,7 @@ def estimate_offset_l_orb_smem_bytes(
     block_k: int = DEFAULT_BLOCK_K,
     num_stages: int = DEFAULT_NUM_STAGES,
 ) -> int:
-    """Estimate shared memory bytes per CTA matching ``_flash_triton.launch`` (RTX 4090 limit: 101,376 B)."""
+    """Estimate Triton shared memory bytes per CTA matching ``_flash_triton.launch`` (RTX 4090 limit: 101,376 B)."""
     if d < 1 or block_q < 1 or block_k < 1 or num_stages < 1:
         raise ValueError(f"invalid tile/stage parameters: d={d}, block_q={block_q}, block_k={block_k}, num_stages={num_stages}")
     block_d = max(constants.DOT_MIN_SIZE, _next_power_of_2(int(d)))
@@ -116,6 +120,24 @@ def estimate_offset_l_orb_smem_bytes(
     q_bytes = int(block_q) * block_d * elem
     stage_bytes = 2 * int(block_k) * block_d * elem + int(block_q) * int(block_k) * bias_elem
     return q_bytes + int(num_stages) * stage_bytes
+
+
+def estimate_cute_offset_l_orb_smem_bytes(d: int, *, allow_tf32: bool = False) -> int:
+    """Estimate CuTe DSL FP32 offset-L_orb shared memory bytes per CTA (matches ``_FlashFwd32Kernel``)."""
+    if int(d) < 1:
+        raise ValueError(f"head dimension d must be >= 1, got {d}")
+    d_tiles = (int(d) + 15) // 16
+    d_pad = d_tiles * 16
+    d_stride = d_pad + 4
+    v_stride_tf32 = 36
+    v_stride_ieee = d_pad + 4
+    sq_words = 64 * d_stride
+    sk_words = 32 * d_stride
+    sv_words = (d_pad * v_stride_tf32) if allow_tf32 else (32 * v_stride_ieee)
+    skv_words = sk_words if sk_words >= sv_words else sv_words
+    sp_words = (64 * 36) if allow_tf32 else 0
+    words = sq_words + skv_words + sp_words + 64
+    return words * 4
 
 
 def pad_l_orb_stride(l_orb: torch.Tensor, align: int = 8) -> torch.Tensor:
@@ -388,12 +410,12 @@ def offset_l_orb_flash_attention(
     num_warps: int = DEFAULT_NUM_WARPS,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run offset-indexed ``L_orb`` FlashAttention via Triton (``backend='triton'``) or PyTorch ref (``'torch'``).
+    """Run offset-indexed ``L_orb`` FlashAttention via CuTe DSL (``'cute'``), Triton (``'triton'``), or PyTorch ref (``'torch'``).
 
-    Never silently falls back to PyTorch when ``backend='triton'`` is requested without CUDA + Triton.
+    Never silently falls back to PyTorch when ``backend='cute'`` or ``backend='triton'`` is requested.
     """
-    if backend not in ("triton", "torch"):
-        raise ValueError(f"backend must be 'triton' or 'torch', got {backend!r}")
+    if backend not in ("cute", "triton", "torch"):
+        raise ValueError(f"backend must be 'cute', 'triton', or 'torch', got {backend!r}")
     b, h, m, unit_len, d, _k_orb = _validate_inputs(q, k, v, l_orb, orbit_lut, key_mask, mask_mode)
     eff_scale = (float(d) ** -0.5) if scale is None else float(scale)
 
@@ -406,6 +428,38 @@ def offset_l_orb_flash_attention(
             out.copy_(ref)
             return out
         return ref
+
+    if backend == "cute":
+        check_cute_device(q.device)
+        if q.dtype != torch.float32:
+            raise NotImplementedError(
+                f"offset_l_orb_flash_attention(backend='cute') requires FP32 Q/K/V, got {q.dtype}; no fallback"
+            )
+        if l_orb.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            raise ValueError(f"l_orb dtype must be float32, bfloat16, or float16, got {l_orb.dtype}")
+        cute_smem_bytes = estimate_cute_offset_l_orb_smem_bytes(d, allow_tf32=allow_tf32)
+        if cute_smem_bytes > constants.RTX_4090_SHARED_MEMORY:
+            raise ValueError(
+                f"offset_l_orb_flash_attention(backend='cute') shared memory {cute_smem_bytes} B exceeds "
+                f"RTX 4090 limit {constants.RTX_4090_SHARED_MEMORY} B (d={d}, allow_tf32={allow_tf32})"
+            )
+        if out is not None and (tuple(out.shape) != tuple(v.shape) or out.device != v.device):
+            raise ValueError(f"out shape/device {tuple(out.shape)}/{out.device} mismatches v {tuple(v.shape)}/{v.device}")
+        try:
+            from benchmarks.kernels import _gate104_offset_l_orb_cute as cute_mod
+        except ImportError as exc:
+            raise RuntimeError(
+                "offset_l_orb_flash_attention(backend='cute') requires nvidia-cutlass-dsl and cuda-python; no fallback"
+            ) from exc
+        return cute_mod.launch(
+            q, k, v, l_orb, orbit_lut,
+            key_mask=key_mask,
+            scale=eff_scale,
+            additive=(mask_mode == "additive"),
+            mask_value=mask_value,
+            allow_tf32=allow_tf32,
+            out=out,
+        )
 
     # Explicit Triton request: fail clearly if Triton or CUDA is unavailable (no silent fallback).
     if not _TRITON_AVAILABLE or _offset_l_orb_flash_fwd is None:
@@ -508,13 +562,17 @@ def _build_d2_lut(device: torch.device) -> torch.Tensor:
 
 
 def run_stage_check(*, device_str: str = "auto") -> dict[str, Any]:
-    """Run exactness, mutant, SMEM, and (when CUDA+Triton present) GPU 10x determinism checks."""
+    """Run exactness, mutant, SMEM, and (when CUDA + Triton/CuTe present) GPU 10x determinism checks."""
     torch.manual_seed(1041)
-    # 1. Verify RTX 4090 SMEM budget for FP32 D=48 (BLOCK_D=64)
+    # 1. Verify RTX 4090 SMEM budgets for FP32 D=48 on both Triton (BLOCK_D=64) and CuTe DSL
     smem_fp32 = estimate_offset_l_orb_smem_bytes(48, torch.float32, torch.float32, block_q=64, block_k=64, num_stages=1)
     smem_bf16 = estimate_offset_l_orb_smem_bytes(48, torch.float32, torch.bfloat16, block_q=64, block_k=64, num_stages=1)
+    cute_smem_ieee = estimate_cute_offset_l_orb_smem_bytes(48, allow_tf32=False)
+    cute_smem_tf32 = estimate_cute_offset_l_orb_smem_bytes(48, allow_tf32=True)
     assert smem_fp32 == 65536 <= constants.RTX_4090_SHARED_MEMORY
     assert smem_bf16 == 57344 <= constants.RTX_4090_SHARED_MEMORY
+    assert cute_smem_ieee == 20224 <= constants.RTX_4090_SHARED_MEMORY
+    assert cute_smem_tf32 == 29696 <= constants.RTX_4090_SHARED_MEMORY
 
     # 2. CPU exactness across M=2 (K=2, K=3), M=5 (odd), D_2 (K=4), B=1 and B=5, tail L, and masked keys
     cpu = torch.device("cpu")
@@ -551,58 +609,96 @@ def run_stage_check(*, device_str: str = "auto") -> dict[str, Any]:
     assert err_lut["max_abs"] > 1e-2, f"mutant LUT check failed to diverge: {err_lut}"
     assert err_head["max_abs"] > 1e-2, f"mutant head check failed to diverge: {err_head}"
 
-    # 4. Optional GPU Triton kernel check if CUDA + Triton available
+    # 4. Optional GPU kernel checks for Triton and/or CuTe DSL (SM90+) when available
     gpu_results: dict[str, Any] = {"ran": False}
-    use_gpu = (device_str != "cpu") and torch.cuda.is_available() and _TRITON_AVAILABLE
+    use_gpu = (device_str != "cpu") and torch.cuda.is_available()
     if use_gpu:
         dev = torch.device("cuda:0" if device_str == "auto" else device_str)
-        gpu_cases: dict[str, Any] = {}
-        for tag, b, h, m, k_orb, unit_len, d, lut_cpu, mv in configs:
-            q = (torch.randn((b, h, m, unit_len, d), dtype=torch.float32) * 0.4).to(dev)
-            k = (torch.randn((b, h, m, unit_len, d), dtype=torch.float32) * 0.4).to(dev)
-            v = (torch.randn((b, h, m, unit_len, d), dtype=torch.float32) * 0.4).to(dev)
-            l_f32 = pad_l_orb_stride(
-                (torch.randn((h, k_orb, unit_len, unit_len), dtype=torch.float32) * 0.5).to(dev), align=8,
-            )
-            l_b16 = l_f32.to(torch.bfloat16)
-            lut = lut_cpu.to(dev)
-            km = torch.ones((b, m, unit_len), dtype=torch.bool, device=dev)
-            km[:, -1, -2:] = False
+        avail_backends: list[str] = []
+        if _TRITON_AVAILABLE:
+            avail_backends.append("triton")
+        dev_idx = dev.index if dev.index is not None else int(torch.cuda.current_device())
+        if is_cute_dsl_available() and torch.cuda.get_device_capability(dev_idx) >= CUTE_MIN_CAPABILITY:
+            avail_backends.append("cute")
+        if avail_backends:
+            backends_out: dict[str, Any] = {}
+            for k_backend in avail_backends:
+                gpu_cases: dict[str, Any] = {}
+                for tag, b, h, m, k_orb, unit_len, d, lut_cpu, mv in configs:
+                    q = (torch.randn((b, h, m, unit_len, d), dtype=torch.float32) * 0.4).to(dev)
+                    k = (torch.randn((b, h, m, unit_len, d), dtype=torch.float32) * 0.4).to(dev)
+                    v = (torch.randn((b, h, m, unit_len, d), dtype=torch.float32) * 0.4).to(dev)
+                    l_f32 = pad_l_orb_stride(
+                        (torch.randn((h, k_orb, unit_len, unit_len), dtype=torch.float32) * 0.5).to(dev), align=8,
+                    )
+                    l_b16 = l_f32.to(torch.bfloat16)
+                    lut = lut_cpu.to(dev)
+                    km = torch.ones((b, m, unit_len), dtype=torch.bool, device=dev)
+                    km[:, -1, -2:] = False
 
-            # Pre-check >= 2 calls to hit cached Triton direct launch path
-            _ = offset_l_orb_flash_attention(q, k, v, l_f32, lut, key_mask=km, mask_value=mv, allow_tf32=False, backend="triton")
-            o0 = offset_l_orb_flash_attention(q, k, v, l_f32, lut, key_mask=km, mask_value=mv, allow_tf32=False, backend="triton")
-            # 10x bit-determinism test BEFORE reading error ratios
-            det_ok = True
-            for _ in range(9):
-                oi = offset_l_orb_flash_attention(q, k, v, l_f32, lut, key_mask=km, mask_value=mv, allow_tf32=False, backend="triton")
-                if not torch.equal(o0, oi):
-                    det_ok = False
-                    break
-            assert det_ok, f"Triton kernel nondeterministic on {tag}"
+                    # Pre-check >= 2 calls to hit cached direct launch path
+                    _ = offset_l_orb_flash_attention(
+                        q, k, v, l_f32, lut, key_mask=km, mask_value=mv, allow_tf32=False, backend=k_backend,
+                    )
+                    o0 = offset_l_orb_flash_attention(
+                        q, k, v, l_f32, lut, key_mask=km, mask_value=mv, allow_tf32=False, backend=k_backend,
+                    )
+                    # 10x bit-determinism test BEFORE reading error ratios
+                    det_ok = True
+                    for _ in range(9):
+                        oi = offset_l_orb_flash_attention(
+                            q, k, v, l_f32, lut, key_mask=km, mask_value=mv, allow_tf32=False, backend=k_backend,
+                        )
+                        if not torch.equal(o0, oi):
+                            det_ok = False
+                            break
+                    assert det_ok, f"{k_backend} kernel nondeterministic on {tag}"
 
-            ref_f32 = offset_l_orb_attention_ref(q, k, v, l_f32, lut, key_mask=km, mask_value=mv)
-            m_f32 = _error_metrics(o0, ref_f32)
-            assert m_f32["max_abs"] < 1e-4, f"{tag} FP32 max_abs too large: {m_f32}"
-            assert m_f32["rel_rmse"] < 1e-5, f"{tag} FP32 rel_rmse too large: {m_f32}"
+                    ref_f32 = offset_l_orb_attention_ref(q, k, v, l_f32, lut, key_mask=km, mask_value=mv)
+                    m_f32 = _error_metrics(o0, ref_f32)
+                    assert m_f32["max_abs"] < 1e-4, f"{k_backend}/{tag} FP32 max_abs too large: {m_f32}"
+                    assert m_f32["rel_rmse"] < 1e-5, f"{k_backend}/{tag} FP32 rel_rmse too large: {m_f32}"
 
-            o_b16 = offset_l_orb_flash_attention(q, k, v, l_b16, lut, key_mask=km, mask_value=mv, allow_tf32=False, backend="triton")
-            ref_b16 = offset_l_orb_attention_ref(q, k, v, l_b16, lut, key_mask=km, mask_value=mv)
-            m_b16_vs_ref = _error_metrics(o_b16, ref_f32)
-            m_b16_vs_b16ref = _error_metrics(o_b16, ref_b16)
-            assert m_b16_vs_b16ref["max_abs"] < 1e-4, f"{tag} BF16 L_orb vs BF16-bias ref mismatch: {m_b16_vs_b16ref}"
-            gpu_cases[tag] = {
-                "deterministic_10x": True,
-                "fp32_vs_ref": m_f32,
-                "bf16_l_orb_vs_fp32_ref": m_b16_vs_ref,
-                "bf16_l_orb_vs_bf16_ref": m_b16_vs_b16ref,
+                    o_b16 = offset_l_orb_flash_attention(
+                        q, k, v, l_b16, lut, key_mask=km, mask_value=mv, allow_tf32=False, backend=k_backend,
+                    )
+                    ref_b16 = offset_l_orb_attention_ref(q, k, v, l_b16, lut, key_mask=km, mask_value=mv)
+                    m_b16_vs_ref = _error_metrics(o_b16, ref_f32)
+                    m_b16_vs_b16ref = _error_metrics(o_b16, ref_b16)
+                    assert m_b16_vs_b16ref["max_abs"] < 1e-4, (
+                        f"{k_backend}/{tag} BF16 L_orb vs BF16-bias ref mismatch: {m_b16_vs_b16ref}"
+                    )
+                    case_entry: dict[str, Any] = {
+                        "deterministic_10x": True,
+                        "fp32_vs_ref": m_f32,
+                        "bf16_l_orb_vs_fp32_ref": m_b16_vs_ref,
+                        "bf16_l_orb_vs_bf16_ref": m_b16_vs_b16ref,
+                    }
+                    if k_backend == "cute":
+                        o_tf32_0 = offset_l_orb_flash_attention(
+                            q, k, v, l_f32, lut, key_mask=km, mask_value=mv, allow_tf32=True, backend=k_backend,
+                        )
+                        o_tf32_1 = offset_l_orb_flash_attention(
+                            q, k, v, l_f32, lut, key_mask=km, mask_value=mv, allow_tf32=True, backend=k_backend,
+                        )
+                        assert torch.equal(o_tf32_0, o_tf32_1), f"cute TF32 nondeterministic on {tag}"
+                        m_tf32 = _error_metrics(o_tf32_0, ref_f32)
+                        assert m_tf32["max_abs"] < 5e-3, f"cute/{tag} TF32 max_abs too large: {m_tf32}"
+                        case_entry["tf32_vs_ref"] = m_tf32
+                    gpu_cases[tag] = case_entry
+                backends_out[k_backend] = gpu_cases
+            gpu_results = {
+                "ran": True,
+                "device": torch.cuda.get_device_name(dev),
+                "backends": backends_out,
             }
-        gpu_results = {"ran": True, "device": torch.cuda.get_device_name(dev), "cases": gpu_cases}
 
     res = {
         "status": "PASS",
         "smem_bytes_fp32_64x64_s1": smem_fp32,
         "smem_bytes_bf16_64x64_s1": smem_bf16,
+        "cute_smem_bytes_ieee": cute_smem_ieee,
+        "cute_smem_bytes_tf32": cute_smem_tf32,
         "rtx4090_smem_limit_bytes": constants.RTX_4090_SHARED_MEMORY,
         "cpu_cases": cpu_cases,
         "mutant_lut_max_abs": err_lut["max_abs"],
@@ -957,18 +1053,34 @@ def _run_dense_stretch_round(
 
 
 def _render_trial_markdown(doc: Mapping[str, Any]) -> str:
+    l_orb_backend = str(doc.get("l_orb_backend") or "triton")
     lines = [
         "# Gate 104 Stage 1A — Offset-Indexed `L_orb` FlashAttention Kernel Trial",
         "",
         f"- **Host / GPU / L2:** `{doc.get('hostname')}` / `{doc.get('gpu_name')}` / `{doc.get('l2_cache_mb')} MB`",
         f"- **Allocator:** `{doc.get('allocator')}`",
         f"- **Input Source:** `{doc.get('input_source')}`",
-        f"- **Tile / Stages / Warps:** `BLOCK_Q={doc.get('block_q')}, BLOCK_K={doc.get('block_k')}, stages={doc.get('num_stages')}, warps={doc.get('num_warps')}`",
-        f"- **SMEM (FP32 / BF16 bias):** `{doc.get('smem_bytes_fp32')} B` / `{doc.get('smem_bytes_bf16')} B` (RTX 4090 limit `{constants.RTX_4090_SHARED_MEMORY} B`)",
+        f"- **L_orb Backend / Dense Backend:** `{l_orb_backend}` / `{doc.get('dense_backend')}`",
+    ]
+    if l_orb_backend == "cute":
+        lines.append(
+            f"- **CuTe SMEM (IEEE / TF32, D=48):** `{doc.get('cute_smem_bytes_ieee')} B` / "
+            f"`{doc.get('cute_smem_bytes_tf32')} B` (RTX 4090 limit `{constants.RTX_4090_SHARED_MEMORY} B`)"
+        )
+    else:
+        lines.append(
+            f"- **Triton Tile / Stages / Warps:** `BLOCK_Q={doc.get('block_q')}, BLOCK_K={doc.get('block_k')}, "
+            f"stages={doc.get('num_stages')}, warps={doc.get('num_warps')}`"
+        )
+        lines.append(
+            f"- **Triton SMEM (FP32 / BF16 bias):** `{doc.get('smem_bytes_fp32')} B` / "
+            f"`{doc.get('smem_bytes_bf16')} B` (RTX 4090 limit `{constants.RTX_4090_SHARED_MEMORY} B`)"
+        )
+    lines.extend([
         "",
         "| Case | Model | B | M / K_orb / L | Det 10x | FP32 MaxAbs / RelRMSE | BF16 L_orb vs FP32 | L_orb Head (MB) / L2 Ratio | Dense Head (MB) / L2 Ratio | Dense Base (ms) | L_orb FP32 (ms) | Speedup FP32 | L_orb BF16 (ms) | Speedup BF16 |",
         "| :--- | :--- | ---: | :--- | :---: | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
-    ]
+    ])
     for r in doc.get("rows") or []:
         det = "PASS" if r.get("deterministic_10x") else "FAIL"
         f32_e = r.get("fp32_accuracy") or {}
@@ -996,9 +1108,20 @@ def _render_trial_markdown(doc: Mapping[str, Any]) -> str:
 
 def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
     """Run Stage 1A GPU operation trial with pre-check, 10x determinism, L2 telemetry, and steady-stretch A/B."""
-    if not torch.cuda.is_available() or not _TRITON_AVAILABLE:
-        raise RuntimeError("Stage 1A --stage trial requires CUDA and Triton")
+    if not torch.cuda.is_available():
+        raise RuntimeError("Stage 1A --stage trial requires CUDA")
     device = torch.device(args.device)
+    l_orb_backend = str(args.l_orb_backend)
+    if l_orb_backend == "cute":
+        check_cute_device(device)
+        if not is_cute_dsl_available():
+            raise RuntimeError("Stage 1A --stage trial --l-orb-backend cute requires nvidia-cutlass-dsl; no fallback")
+    elif l_orb_backend == "triton":
+        if not _TRITON_AVAILABLE:
+            raise RuntimeError("Stage 1A --stage trial --l-orb-backend triton requires Triton; no fallback")
+    else:
+        raise ValueError(f"unsupported --l-orb-backend {l_orb_backend!r}")
+
     props = torch.cuda.get_device_properties(device)
     l2_bytes = int(getattr(props, "L2_cache_size", 50 * 1024 * 1024) or (50 * 1024 * 1024))
     cases = _split_items(args.cases)
@@ -1013,6 +1136,8 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
     smem_b16 = estimate_offset_l_orb_smem_bytes(
         48, torch.float32, torch.bfloat16, block_q=args.block_q, block_k=args.block_k, num_stages=args.num_stages,
     )
+    cute_smem_ieee = estimate_cute_offset_l_orb_smem_bytes(48, allow_tf32=False)
+    cute_smem_tf32 = estimate_cute_offset_l_orb_smem_bytes(48, allow_tf32=True)
     rows: list[dict[str, Any]] = []
     input_sources: set[str] = set()
 
@@ -1051,7 +1176,7 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
                 for pre_km in (km_tail, km_zero_row, km, km):
                     offset_l_orb_flash_attention(
                         q, k, v, bias_t, lut, key_mask=pre_km, scale=scale, mask_value=mask_value,
-                        allow_tf32=allow_tf32, backend="triton", block_q=args.block_q, block_k=args.block_k,
+                        allow_tf32=allow_tf32, backend=l_orb_backend, block_q=args.block_q, block_k=args.block_k,
                         num_stages=args.num_stages, num_warps=args.num_warps, out=out_buf,
                     )
                     if not bool(out_buf.isfinite().all().item()):
@@ -1064,14 +1189,14 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
             for bias_t in (l_f32, l_b16):
                 offset_l_orb_flash_attention(
                     q, k, v, bias_t, lut, key_mask=km, scale=scale, mask_value=mask_value,
-                    allow_tf32=allow_tf32, backend="triton", block_q=args.block_q, block_k=args.block_k,
+                    allow_tf32=allow_tf32, backend=l_orb_backend, block_q=args.block_q, block_k=args.block_k,
                     num_stages=args.num_stages, num_warps=args.num_warps, out=out_buf,
                 )
                 o0 = out_buf.clone()
                 for _ in range(9):
                     offset_l_orb_flash_attention(
                         q, k, v, bias_t, lut, key_mask=km, scale=scale, mask_value=mask_value,
-                        allow_tf32=allow_tf32, backend="triton", block_q=args.block_q, block_k=args.block_k,
+                        allow_tf32=allow_tf32, backend=l_orb_backend, block_q=args.block_q, block_k=args.block_k,
                         num_stages=args.num_stages, num_warps=args.num_warps, out=out_buf,
                     )
                     if not torch.equal(o0, out_buf):
@@ -1083,9 +1208,9 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
             if not det_ok:
                 del out_buf
                 rows.append({
-                    "case": case_name, "model": model_name, "batch_size": batch_size,
-                    "m": m, "k_orb": k_orb, "unit_len": unit_len, "deterministic_10x": False,
-                    "allow_tf32": allow_tf32, "status": "nondeterministic",
+                    "case": case_name, "model": model_name, "l_orb_backend": l_orb_backend,
+                    "batch_size": batch_size, "m": m, "k_orb": k_orb, "unit_len": unit_len,
+                    "deterministic_10x": False, "allow_tf32": allow_tf32, "status": "nondeterministic",
                 })
                 continue
 
@@ -1093,19 +1218,19 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
             ref_f32 = offset_l_orb_attention_ref(q, k, v, l_f32, lut, key_mask=km, scale=scale, mask_value=mask_value)
             o_ieee_f32 = offset_l_orb_flash_attention(
                 q, k, v, l_f32, lut, key_mask=km, scale=scale, mask_value=mask_value,
-                allow_tf32=False, backend="triton", block_q=args.block_q, block_k=args.block_k,
+                allow_tf32=False, backend=l_orb_backend, block_q=args.block_q, block_k=args.block_k,
                 num_stages=args.num_stages, num_warps=args.num_warps,
             )
             fp32_acc = _error_metrics(o_ieee_f32, ref_f32)
             offset_l_orb_flash_attention(
                 q, k, v, l_f32, lut, key_mask=km, scale=scale, mask_value=mask_value,
-                allow_tf32=allow_tf32, backend="triton", block_q=args.block_q, block_k=args.block_k,
+                allow_tf32=allow_tf32, backend=l_orb_backend, block_q=args.block_q, block_k=args.block_k,
                 num_stages=args.num_stages, num_warps=args.num_warps, out=out_buf,
             )
             fp32_timed_acc = _error_metrics(out_buf, ref_f32)
             o_ieee_b16 = offset_l_orb_flash_attention(
                 q, k, v, l_b16, lut, key_mask=km, scale=scale, mask_value=mask_value,
-                allow_tf32=False, backend="triton", block_q=args.block_q, block_k=args.block_k,
+                allow_tf32=False, backend=l_orb_backend, block_q=args.block_q, block_k=args.block_k,
                 num_stages=args.num_stages, num_warps=args.num_warps,
             )
             bf16_vs_fp32 = _error_metrics(o_ieee_b16, ref_f32)
@@ -1142,13 +1267,13 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
             fn_orb_f32 = functools.partial(
                 offset_l_orb_flash_attention,
                 q, k, v, l_f32, lut, key_mask=km, scale=scale, mask_value=mask_value,
-                allow_tf32=allow_tf32, backend="triton", block_q=args.block_q, block_k=args.block_k,
+                allow_tf32=allow_tf32, backend=l_orb_backend, block_q=args.block_q, block_k=args.block_k,
                 num_stages=args.num_stages, num_warps=args.num_warps, out=out_buf,
             )
             fn_orb_b16 = functools.partial(
                 offset_l_orb_flash_attention,
                 q, k, v, l_b16, lut, key_mask=km, scale=scale, mask_value=mask_value,
-                allow_tf32=allow_tf32, backend="triton", block_q=args.block_q, block_k=args.block_k,
+                allow_tf32=allow_tf32, backend=l_orb_backend, block_q=args.block_q, block_k=args.block_k,
                 num_stages=args.num_stages, num_warps=args.num_warps, out=out_buf,
             )
 
@@ -1198,6 +1323,7 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
             row = {
                 "case": case_name,
                 "model": model_name,
+                "l_orb_backend": l_orb_backend,
                 "input_source": pack["input_source"],
                 "batch_size": batch_size,
                 "m": m,
@@ -1219,7 +1345,7 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
             }
             rows.append(row)
             print(
-                f"[Gate104-1A] {case_name}/{model_name} B={batch_size} M={m} K={k_orb} L={unit_len}: "
+                f"[Gate104-1A/{l_orb_backend}] {case_name}/{model_name} B={batch_size} M={m} K={k_orb} L={unit_len}: "
                 f"det10x=PASS fp32_max={fp32_acc['max_abs']} base={base_ms}ms "
                 f"l_orb_fp32={t_orb_f32['median_ms']}ms ({sp_f32}x) "
                 f"l_orb_bf16={t_orb_b16['median_ms']}ms ({sp_b16}x)",
@@ -1236,6 +1362,7 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
         "l2_cache_mb": round(l2_bytes / 1e6, 2),
         "allocator": allocator_in_effect(),
         "input_source": ",".join(sorted(input_sources)),
+        "l_orb_backend": l_orb_backend,
         "dense_backend": args.dense_backend,
         "block_q": int(args.block_q),
         "block_k": int(args.block_k),
@@ -1243,6 +1370,8 @@ def run_stage_trial(args: argparse.Namespace) -> dict[str, Any]:
         "num_warps": int(args.num_warps),
         "smem_bytes_fp32": smem_f32,
         "smem_bytes_bf16": smem_b16,
+        "cute_smem_bytes_ieee": cute_smem_ieee,
+        "cute_smem_bytes_tf32": cute_smem_tf32,
         "rows": rows,
     }
     if args.out is not None:
@@ -1268,6 +1397,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out", type=Path, default=None)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--l-orb-backend", default="cute", choices=("cute", "triton"))
     p.add_argument("--dense-backend", default="cute", choices=("cute", "triton", "torch"))
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--repeats", type=int, default=15)

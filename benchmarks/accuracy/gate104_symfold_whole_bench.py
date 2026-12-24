@@ -22,7 +22,7 @@ Standalone benchmark and profiler strictly outside ``src/`` implementing:
         ``D_2``), canonical ``(u, i)`` permutation, and trailing padded tokens ``N_pad > M * L``.
       * AF3 Stage 1 hooks (zero edits to ``src/``): factored ``diffusion_static`` building
         ``pair_cond_orb [K_orb, L, L, C]``, direct ``atom_z_orb`` gather for ``atom_encoder_static``,
-        and ``L_orb [24, 16, K_orb, L, L_stride]`` (default ``BF16`` via ``--af3-l-orb-dtype``),
+        and ``L_orb [24, 16, K_orb, L, L_stride]`` (default ``FP32`` via ``--af3-l-orb-dtype``),
         wired into ``diffusion_transformer`` via ``offset_l_orb_flash_attention``.
       * Boltz-2 Stage 1 hooks (zero edits to ``src/``): factored ``diffusion_conditioning`` building
         ``pair_cond_orb [K_orb, L, L, C]``, direct ``atom_z_orb`` gather for ``atom_encoder``, and
@@ -918,7 +918,7 @@ def af3_diffusion_transformer_orbit(
         sc_u_b = sc_u.reshape(bsz, m * unit_len, sc_u.shape[-1])
     mask_u = (mask.reshape(bsz, n_pad).index_select(1, u_flat) != 0).view(bsz, m, unit_len).contiguous()
 
-    eff_kernel_backend = "triton" if attention_backend in ("triton", "cute") else "torch"
+    eff_kernel_backend = attention_backend if attention_backend in ("cute", "triton") else "torch"
     allow_tf32 = attention_ops._tf32_allowed()
     name = p.scope.rsplit("/", 1)[-1]
     lut = layout.orbit_lut.to(device=act.device, dtype=torch.int32)
@@ -1195,7 +1195,7 @@ def boltz2_token_transformer_orbit(
     s_u = s.index_select(1, u_flat).contiguous()
     mask_u = (mask.index_select(1, u_flat) != 0).view(bsz, m, unit_len).contiguous()
     lut = layout.orbit_lut.to(device=a.device, dtype=torch.int32)
-    eff_kernel_backend = "triton" if cond.backend in ("triton", "cute") else "torch"
+    eff_kernel_backend = cond.backend if cond.backend in ("cute", "triton") else "torch"
     allow_tf32 = boltz2_atom_attn._tf32_allowed()
 
     for layer in range(cond.fold.num_layers):
@@ -3161,7 +3161,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--trimul-band", type=int, default=256)
     p.add_argument("--bmm-dtype", default="bf16", choices=("bf16", "fp32", "auto"))
     p.add_argument("--channel-chunk", type=int, default=gate103.FAST_TRIMUL_CHANNEL_CHUNK)
-    p.add_argument("--af3-l-orb-dtype", default="bf16", choices=("bf16", "fp32"))
+    p.add_argument("--af3-l-orb-dtype", default="fp32", choices=("bf16", "fp32"))
     p.add_argument("--boltz2-l-orb-dtype", default="fp32", choices=("fp32", "bf16"))
     p.add_argument("--resume", action="store_true")
     # Stage 0 profiler args

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import dataclasses
 import inspect
 import json
 import os
@@ -36,6 +38,7 @@ from src.stacks import host as trunk_host
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 JOB_SCRIPT = REPO_ROOT / "benchmarks" / "cluster" / "gate104_symfold_whole_job.sh"
+CUTE_KERNEL_FILE = REPO_ROOT / "benchmarks" / "kernels" / "_gate104_offset_l_orb_cute.py"
 
 
 # ------------------------------------------------------------------ Helpers
@@ -614,13 +617,16 @@ def test_cli_parsers_stage_checks_stage0_scan_and_shell_syntax(tmp_path: Path) -
     # Stage 1A CLI parser defaults & synthetic toggle
     a1 = trial1a.parse_args(["--stage", "trial", "--cases", "4k_10fd+8k_8vb4", "--models", "af3+boltz2", "--synthetic"])
     assert a1.stage == "trial" and a1.synthetic is True
+    assert a1.l_orb_backend == "cute"
+    a1_tr = trial1a.parse_args(["--stage", "trial", "--l-orb-backend", "triton"])
+    assert a1_tr.l_orb_backend == "triton"
     assert trial1a._split_items(a1.cases) == ["4k_10fd", "8k_8vb4"]
     assert trial1a.main(["--stage", "check", "--device", "cpu"]) == 0
 
-    # Stage 0 / 1B CLI parser defaults (score_workers=1, af3 bf16, boltz2 fp32)
+    # Stage 0 / 1B CLI parser defaults (score_workers=1, af3 fp32, boltz2 fp32)
     a2 = gate104.parse_args(["--stage", "bench_l4", "--out", str(tmp_path), "--cases", "4k_10fd+8k_8vb4"])
     assert a2.score_workers == 1
-    assert a2.af3_l_orb_dtype == "bf16"
+    assert a2.af3_l_orb_dtype == "fp32"
     assert a2.boltz2_l_orb_dtype == "fp32"
     assert gate104.main(["--stage", "check"]) == 0
 
@@ -822,3 +828,185 @@ def test_worker_l4_graceful_oom_and_score_l3_report_handling(tmp_path: Path, mon
     assert l4_by_arm["stage1_symdiff_cyclic"]["status"] == "fit"
     assert l4_by_arm["stage1_symdiff_cyclic"]["e2e_speedup"] is None  # baseline OOM'd, no invalid speedup ratio
     assert "`OOM`" in report_md and "0.9123" in report_md
+
+
+# ------------------------------------------------------------------ 6. CuTe DSL Kernel Guardrails, AST ABI Check & Dispatch
+
+
+def test_offset_l_orb_cute_no_silent_fallback_smem_and_ast_abi_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify CuTe backend fails clearly on CPU/non-FP32, honors SMEM budget, and has exact C-ABI launch format."""
+    # 1. SMEM budget checks matching _FlashFwd32Kernel
+    smem_ieee = trial1a.estimate_cute_offset_l_orb_smem_bytes(48, allow_tf32=False)
+    smem_tf32 = trial1a.estimate_cute_offset_l_orb_smem_bytes(48, allow_tf32=True)
+    assert smem_ieee == 20224 <= constants.RTX_4090_SHARED_MEMORY
+    assert smem_tf32 == 29696 <= constants.RTX_4090_SHARED_MEMORY
+    assert trial1a.estimate_cute_offset_l_orb_smem_bytes(512, allow_tf32=False) > constants.RTX_4090_SHARED_MEMORY
+    assert trial1a.estimate_cute_offset_l_orb_smem_bytes(512, allow_tf32=True) > constants.RTX_4090_SHARED_MEMORY
+
+    # 2. CPU backend='cute' MUST fail clearly with RuntimeError mentioning 'no fallback'
+    q = torch.randn((1, 2, 2, 8, 48), dtype=torch.float32)
+    l_orb = torch.randn((2, 2, 8, 8), dtype=torch.float32)
+    lut = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="no fallback"):
+        trial1a.offset_l_orb_flash_attention(q, q, q, l_orb, lut, backend="cute")
+
+    # 3. Non-FP32 Q/K/V with backend='cute' MUST raise NotImplementedError (even if device check passes)
+    monkeypatch.setattr(trial1a, "check_cute_device", lambda _dev: (9, 0))
+    q_b16 = q.bfloat16()
+    with pytest.raises(NotImplementedError, match="no fallback"):
+        trial1a.offset_l_orb_flash_attention(q_b16, q_b16, q_b16, l_orb, lut, backend="cute")
+
+    # 4. CPU AST / syntax check of _gate104_offset_l_orb_cute.py + exact launch_compiled format & ABI match
+    assert CUTE_KERNEL_FILE.is_file()
+    source = CUTE_KERNEL_FILE.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(CUTE_KERNEL_FILE))
+
+    # Must NOT use `from __future__ import annotations` because @cute.jit / @cute.kernel need live annotations
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            imported = {alias.name for alias in node.names}
+            assert "annotations" not in imported, "_gate104_offset_l_orb_cute.py must not defer annotations"
+
+    # Extract _LAUNCH_FMT constant
+    launch_fmt: str | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "_LAUNCH_FMT":
+                    launch_fmt = ast.literal_eval(node.value)
+    assert isinstance(launch_fmt, str) and len(launch_fmt) == 46
+
+    # Extract _OffsetLOrbFlashFwd32Kernel.__call__ and .kernel parameter annotations
+    kern_cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_OffsetLOrbFlashFwd32Kernel"
+    )
+    call_fn = next(n for n in kern_cls.body if isinstance(n, ast.FunctionDef) and n.name == "__call__")
+    kernel_fn = next(n for n in kern_cls.body if isinstance(n, ast.FunctionDef) and n.name == "kernel")
+    call_params = [arg for arg in call_fn.args.args if arg.arg != "self"]
+    kernel_params = [arg for arg in kernel_fn.args.args if arg.arg != "self"]
+    assert len(call_params) == len(launch_fmt)
+    assert len(kernel_params) == len(launch_fmt) - 2
+
+    # Verify every format char matches the exact CuTe annotation on __call__
+    fmt_to_ann = {
+        "q": "cutlass.Int64",
+        "i": "cutlass.Int32",
+        "f": "cutlass.Float32",
+        "Q": "cuda.CUstream",
+    }
+    for idx, (ch, arg) in enumerate(zip(launch_fmt, call_params, strict=True)):
+        ann_str = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+        assert ann_str == fmt_to_ann[ch], f"slot {idx} ({arg.arg}): fmt={ch!r} expects {fmt_to_ann[ch]}, got {ann_str!r}"
+
+    # Verify self.kernel(...) call inside __call__ forwards all kernel_params
+    kernel_calls = [
+        n for n in ast.walk(call_fn)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "kernel"
+    ]
+    assert len(kernel_calls) == 1
+    assert len(kernel_calls[0].args) == len(kernel_params)
+
+    # Verify launch_compiled(...) in launch() passes exact raw arg count matching len(_LAUNCH_FMT)
+    launch_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "launch")
+    lc_calls = [
+        n for n in ast.walk(launch_fn)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "launch_compiled"
+    ]
+    assert len(lc_calls) == 1
+    # Signature: launch_compiled(cache, key, builder_fn, fmt, *raw_args, device=...)
+    raw_args = lc_calls[0].args[4:]
+    assert len(raw_args) == len(launch_fmt)
+
+
+def test_stage1b_af3_and_boltz2_dispatch_forwards_cute_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify AF3 & Boltz-2 Stage 1B transformers pass backend='cute' (not 'triton') when configured for CuTe."""
+    recorded: list[tuple[str, str]] = []
+    current_tag = ""
+
+    def _spy_flash_attn(q, k, v, l_orb, orbit_lut, *, key_mask=None, scale=None, mask_value=1e9, allow_tf32=False, backend="triton", **kw):
+        del allow_tf32, kw
+        recorded.append((current_tag, backend))
+        return trial1a.offset_l_orb_attention_ref(
+            q, k, v, l_orb, orbit_lut, key_mask=key_mask, scale=scale, mask_value=mask_value,
+        )
+
+    monkeypatch.setattr(gate104, "offset_l_orb_flash_attention", _spy_flash_attn)
+    cpu = torch.device("cpu")
+
+    # 1. AF3 Stage 1B transformer dispatch with attention_backend="cute"
+    current_tag = "af3"
+    m_copies, unit_len = 2, 5
+    af3_params = gate104._make_tiny_af3_diffusion_params(seed=1051)
+    af3_head = AF3ParamScope(af3_params, af3_dm.HEAD_SCOPE)
+    af3_batch = gate104._make_tiny_af3_sym_batch(m_copies, unit_len, pad_extra=2, seed=1051)
+    af3_layout = gate104.build_orbit_layout_from_batch("af3", af3_batch, device=cpu, use_cyclic_relsym=False)
+    assert af3_layout is not None
+    n_pad = af3_layout.n_pad
+    z_orb = torch.randn((af3_layout.k_orb, unit_len, unit_len, 32), dtype=torch.float32) * 0.2
+    z_dense = torch.zeros((n_pad, n_pad, 32), dtype=torch.float32)
+    gate104.expand_orbit_layout_to_pair(z_orb, z_dense, af3_layout)
+    af3_static = gate104.af3_diffusion_static_orbit(
+        af3_head,
+        af3_batch,
+        {"pair": z_dense, "single": torch.randn((n_pad, 32)) * 0.2},
+        layout=af3_layout,
+        l_orb_dtype=torch.float32,
+        use_cyclic_relsym=False,
+        token_bias_projection="cublas",
+        attention_backend=None,
+    )
+    assert isinstance(af3_static.token_pair_logits, gate104.OrbitTokenLogits)
+    af3_out = gate104.af3_diffusion_transformer_orbit(
+        af3_head.child("transformer"),
+        torch.randn((1, n_pad, 64), dtype=torch.float32) * 0.2,
+        af3_batch["seq_mask"][None].float(),
+        torch.randn((n_pad, 32), dtype=torch.float32) * 0.2,
+        af3_static.token_pair_logits,
+        num_blocks=af3_dm.NUM_BLOCKS,
+        super_block_size=af3_dm.SUPER_BLOCK_SIZE,
+        num_head=16,
+        attention_backend="cute",
+    )
+    assert af3_out.shape == (1, n_pad, 64)
+    af3_backends = [b for tag, b in recorded if tag == "af3"]
+    assert len(af3_backends) == af3_dm.NUM_BLOCKS and all(b == "cute" for b in af3_backends)
+
+    # 2. Boltz-2 Stage 1B transformer dispatch with cond.backend="cute"
+    current_tag = "boltz2"
+    cfg = Boltz2Config(
+        token_s=16, token_z=16, atom_s=16, atom_z=8,
+        atom_encoder_depth=1, atom_decoder_depth=1, atom_heads=2,
+        token_transformer_depth=2, token_transformer_heads=4,
+        atoms_per_window_queries=8, atoms_per_window_keys=16,
+    )
+    b2_params = gate104._make_tiny_boltz2_diffusion_params(cfg, seed=1052)
+    b2_feats = gate104._make_tiny_boltz2_sym_batch(m_copies, unit_len, cfg, pad_extra=2, compact=True, seed=1052)
+    b2_layout = gate104.build_orbit_layout_from_batch("boltz2", b2_feats, device=cpu, use_cyclic_relsym=False)
+    assert b2_layout is not None
+    b2_z = torch.zeros((b2_layout.n_pad, b2_layout.n_pad, cfg.token_z), dtype=torch.float32)
+    gate104.expand_orbit_layout_to_pair(torch.randn((3, unit_len, unit_len, cfg.token_z)) * 0.2, b2_z, b2_layout)
+    b2_cond = gate104.boltz2_diffusion_conditioning_orbit(
+        b2_params,
+        torch.randn((1, b2_layout.n_pad, cfg.token_s)) * 0.2,
+        b2_z,
+        None,
+        b2_feats,
+        layout=b2_layout,
+        l_orb_dtype=torch.float32,
+        use_cyclic_relsym=False,
+        backend="torch",
+        config=cfg,
+    )
+    # Simulate CUDA CuTe backend recorded on OrbitDiffusionConditioning
+    b2_cond_cute = dataclasses.replace(b2_cond, backend="cute")
+    b2_out = gate104.boltz2_token_transformer_orbit(
+        b2_params.scope(f"{boltz2_dm.SCORE_MODEL}.token_transformer"),
+        torch.randn((2, b2_layout.n_pad, 2 * cfg.token_s), dtype=torch.float32) * 0.2,
+        torch.randn((2, b2_layout.n_pad, 2 * cfg.token_s), dtype=torch.float32) * 0.2,
+        b2_cond_cute,
+        b2_feats["token_pad_mask"].repeat_interleave(2, 0).float(),
+        multiplicity=2,
+    )
+    assert b2_out.shape == (2, b2_layout.n_pad, 2 * cfg.token_s)
+    b2_backends = [b for tag, b in recorded if tag == "boltz2"]
+    assert len(b2_backends) == 2 and all(b == "cute" for b in b2_backends)

@@ -52,8 +52,9 @@ G104_SEED="${G104_SEED:-1}"
 G104_SAMPLES="${G104_SAMPLES:-5}"
 G104_STEPS="${G104_STEPS:-200}"
 G104_BMM_DTYPE="${G104_BMM_DTYPE:-bf16}"
-G104_AF3_L_ORB_DTYPE="${G104_AF3_L_ORB_DTYPE:-bf16}"
+G104_AF3_L_ORB_DTYPE="${G104_AF3_L_ORB_DTYPE:-fp32}"
 G104_BOLTZ2_L_ORB_DTYPE="${G104_BOLTZ2_L_ORB_DTYPE:-fp32}"
+G104_L_ORB_BACKEND="${G104_L_ORB_BACKEND:-cute}"
 G104_DENSE_BACKEND="${G104_DENSE_BACKEND:-cute}"
 G104_TRIAL_REPEATS="${G104_TRIAL_REPEATS:-15}"
 G104_TRIAL_WARMUP="${G104_TRIAL_WARMUP:-3}"
@@ -75,7 +76,7 @@ SCAN_CASES_CSV="${G104_SCAN_CASES//+/,}"
 MODELS_CSV="${G104_MODELS//+/,}"
 ARMS_CSV="${G104_ARMS//+/,}"
 
-echo "=== Gate 104 stage=$G104_STAGE cases=$CASES_CSV models=$MODELS_CSV arms=$ARMS_CSV af3_l_orb=$G104_AF3_L_ORB_DTYPE b2_l_orb=$G104_BOLTZ2_L_ORB_DTYPE score_workers=$G104_SCORE_WORKERS commit=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown) host=$(hostname) job=${SLURM_JOB_ID:-local} out=$OUT_DIR ==="
+echo "=== Gate 104 stage=$G104_STAGE cases=$CASES_CSV models=$MODELS_CSV arms=$ARMS_CSV l_orb_backend=$G104_L_ORB_BACKEND af3_l_orb=$G104_AF3_L_ORB_DTYPE b2_l_orb=$G104_BOLTZ2_L_ORB_DTYPE score_workers=$G104_SCORE_WORKERS commit=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown) host=$(hostname) job=${SLURM_JOB_ID:-local} out=$OUT_DIR ==="
 if [[ "$G104_STAGE" != "score_l3" ]] && command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name,pci.bus_id,memory.total,driver_version --format=csv,noheader
 fi
@@ -118,6 +119,7 @@ if [[ "$G104_STAGE" == "trial_1a" ]]; then
     --cases "$CASES_CSV"
     --models "$MODELS_CSV"
     --seed "$G104_SEED"
+    --l-orb-backend "$G104_L_ORB_BACKEND"
     --dense-backend "$G104_DENSE_BACKEND"
     --warmup "$G104_TRIAL_WARMUP"
     --repeats "$G104_TRIAL_REPEATS"
