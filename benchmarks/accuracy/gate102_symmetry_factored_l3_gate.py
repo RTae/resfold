@@ -506,7 +506,7 @@ def _project_stream_to_orbit(stream: Any, layout: CyclicUnitLayout, device: torc
 
     z_orb = torch.zeros((m, unit_len, unit_len, c), device=device, dtype=torch.float32)
     u_dev = layout.unit_idx.to(device=device)
-    for start, stop, band in stream.read("rows"):
+    for start, stop, band in stream.read():
         ru = row_to_u[start:stop]
         ri = row_to_i[start:stop]
         for u in range(m):

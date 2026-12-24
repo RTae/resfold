@@ -50,35 +50,24 @@ def test_gate102_stream_orbit_roundtrip_matches_dense_projection() -> None:
     assert layout is not None
     dense = torch.randn((n_pad, n_pad, c), dtype=torch.float32)
 
-    class _FakeStream:
-        def __init__(self, buf: torch.Tensor, step: int = 5):
-            self.buf = buf
-            self.n = int(buf.shape[0])
-            self.channels = int(buf.shape[2])
-            self.step = step
-
-        def read(self, axis: str):
-            assert axis == "rows"
-            for r0 in range(0, self.n, self.step):
-                r1 = min(r0 + self.step, self.n)
-                yield r0, r1, self.buf[r0:r1]
-
-        def update(self, axis: str):
-            assert axis == "rows"
-            for r0 in range(0, self.n, self.step):
-                r1 = min(r0 + self.step, self.n)
-                yield r0, r1, self.buf[r0:r1]
+    from src.runtime.host_grid import HostGrid
+    from src.runtime.pair_stream import PairStream
 
     ref_orb = gate102.project_pair_to_orbit(dense, layout)
-    s = _FakeStream(dense.clone())
-    got_orb = gate102._project_stream_to_orbit(s, layout, torch.device("cpu"), torch.float32)
+    with HostGrid(n_pad, c, torch.float32, pin=False) as g1:
+        s = PairStream(g1, torch.device("cpu"), band_rows=5)
+        s.write_whole(dense)
+        got_orb = gate102._project_stream_to_orbit(s, layout, torch.device("cpu"), torch.float32)
     assert float((got_orb - ref_orb).abs().max().item()) < 1e-6
 
     ref_exp = torch.zeros_like(dense)
     gate102.expand_orbit_to_pair(ref_orb, ref_exp, layout)
-    s2 = _FakeStream(torch.zeros_like(dense))
-    gate102._expand_orbit_to_stream(got_orb, s2, layout)
-    assert float((s2.buf - ref_exp).abs().max().item()) < 1e-6
+    with HostGrid(n_pad, c, torch.float32, pin=False) as g2:
+        s2 = PairStream(g2, torch.device("cpu"), band_rows=5)
+        s2.write_whole(torch.zeros_like(dense))
+        gate102._expand_orbit_to_stream(got_orb, s2, layout)
+        got_exp = s2.whole()
+    assert float((got_exp - ref_exp).abs().max().item()) < 1e-6
 
 
 def test_gate102_worker_l3_and_score_l3_end_to_end(tmp_path, monkeypatch) -> None:
