@@ -74,7 +74,13 @@ def test_gate101b_detects_symmetry_breaking_and_hetero_homomer_pairs() -> None:
     assert set(res["intra_chain"].keys()) == {"0", "1"}
     assert set(res["inter_chain"].keys()) == {"e0_e0", "e0_e1", "e1_e0", "e1_e1"}
     assert res["intra_chain"]["0"]["rel_rmse"] > 0.50
+    assert set(res["intra_chain"]["0"]["per_copy_rmse"].keys()) == {"0", "1"}
     assert res["inter_chain"]["e0_e1"]["cyclic_sym"]["rel_rmse"] > 0.50
+    # Verify --skip-101a CLI flag and SKIPPED verdict classification
+    ns = gate101.parse_args(["--stage", "audit", "--out", "/tmp/g101", "--skip-101a"])
+    assert ns.skip_101a is True
+    ver = gate101._decide_verdicts({"trimul_lowrank_summary": {}, "symmetry_final_z": res})
+    assert ver["part_101a"] == "SKIPPED"
 
 
 def test_gate101_render_report_handles_ok_and_oom() -> None:

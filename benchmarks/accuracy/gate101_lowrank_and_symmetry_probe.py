@@ -693,11 +693,29 @@ def evaluate_homomer_symmetry(
         for eid, chs in homomer_entities.items()
     }
 
-    # 1. Intra-chain diagonal self-blocks Z[c, c] for each multi-copy entity
+    # 1. Intra-chain diagonal self-blocks Z[c, c] for each multi-copy entity (+ per-copy sym_id breakdown!)
     intra_res: dict[str, Any] = {}
     for eid, chs in homomer_entities.items():
         pairs = [(c["indices"], c["indices"]) for c in chs]
-        intra_res[str(eid)] = _eval_orbit_groups(tensor, valid_idx, pairs, [0] * len(chs))
+        base = _eval_orbit_groups(tensor, valid_idx, pairs, [0] * len(chs))
+        # Also record each copy's exact RMSE vs the entity mean (diagnoses edge vs interior sym_id drift!).
+        ia0 = pairs[0][0]
+        mean_blk = torch.zeros((int(ia0.numel()), int(ia0.numel()), int(tensor.shape[-1])), device=dev, dtype=torch.float32)
+        for ia, _ in pairs:
+            idx_d = valid_idx[ia.to(dev)]
+            mean_blk.add_(tensor.index_select(0, idx_d).index_select(1, idx_d).float())
+        mean_blk.div_(float(len(pairs)))
+        per_copy: dict[str, float] = {}
+        for ch in chs:
+            idx_d = valid_idx[ch["indices"].to(dev)]
+            blk = tensor.index_select(0, idx_d).index_select(1, idx_d).float()
+            r2 = float((blk * blk).sum().item())
+            d2 = float(((blk - mean_blk) ** 2).sum().item())
+            per_copy[str(ch["sym_id"])] = round(math.sqrt(d2 / max(r2, 1e-30)), 5)
+            del blk
+        del mean_blk
+        base["per_copy_rmse"] = per_copy
+        intra_res[str(eid)] = base
 
     # 2. Inter-chain pair blocks Z[c1, c2] for every (e1, e2) homomer entity pair
     inter_res: dict[str, Any] = {}
@@ -804,7 +822,9 @@ def _decide_verdicts(case_doc: Mapping[str, Any]) -> dict[str, str]:
                     if best_prac is None or cand < best_prac:
                         best_prac = cand
 
-    if best_prac is not None:
+    if not tm_sum:
+        v_101a = "SKIPPED"
+    elif best_prac is not None:
         v_101a = f"GO_LOWRANK_TRIMUL ({best_prac[2]}, flops={best_prac[0]:.3f}, rmse={best_prac[1]:.4f})"
     elif best_oracle is not None:
         v_101a = f"PARTIAL_GO_ORACLE_ONLY ({best_oracle[2]}, flops={best_oracle[0]:.3f}, rmse={best_oracle[1]:.4f})"
@@ -961,6 +981,10 @@ def _render_report(doc: Mapping[str, Any]) -> str:
                         f"`{v['max_block_rmse']:.4f}` | `{v['cos']:.5f}` |"
                     )
 
+            lines.append("")
+            for eid, v in (sym_f.get("intra_chain") or {}).items():
+                if v.get("per_copy_rmse"):
+                    lines.append(f"- Final `Z` per-copy `sym_id` RMSE (`e{eid}`): `{v['per_copy_rmse']}`")
             lines.append("")
             lines.append("#### Inter-Chain Pair-Block Orbit Equivalence (Final `Z` + Operator Updates)")
             lines.append("")
@@ -1122,18 +1146,19 @@ def run_stage_audit(args: argparse.Namespace) -> dict[str, Any]:
                     finally:
                         st["in_final"] = False
 
-                    # Final-pass Z spatial rank + final-pass Z homomer symmetry
+                    # Final-pass Z spatial rank (optional when --skip-101a) + final-pass Z homomer symmetry
                     disto_f = gate99.compute_causal_distogram_stats(model_name, st["params"], pw, valid_idx)
                     edist_f = disto_f["edist"].detach().cpu()
                     c12_f = (disto_f["edist"] <= 12.0).detach().cpu()
                     del disto_f
-                    st["pair_z_rank"] = evaluate_pair_spatial_rank(pw, valid_idx, contact_12a=c12_f)
+                    if not bool(args.skip_101a):
+                        st["pair_z_rank"] = evaluate_pair_spatial_rank(pw, valid_idx, contact_12a=c12_f)
                     st["sym_final_z"] = evaluate_homomer_symmetry(pw, valid_idx, chains, edist=edist_f)
                     return pw, sw
 
                 @torch.no_grad()
                 def w_tm(w, act, pair_mask, *, outgoing: bool, policy, conventions):
-                    do_lr = st["in_final"] and int(st["blk"]) in st["targets"]
+                    do_lr = (not bool(args.skip_101a)) and st["in_final"] and int(st["blk"]) in st["targets"]
                     do_sym = st["in_final"] and int(st["blk"]) == int(st["sym_blk"]) and outgoing and len(chains) >= 2
                     if do_lr:
                         met = evaluate_trimul_lowrank(
@@ -1310,6 +1335,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--weights", default=None)
     p.add_argument("--band-rows", type=int, default=64)
     p.add_argument("--trimul-band", type=int, default=256)
+    p.add_argument("--skip-101a", action="store_true", help="Skip 101A dense SVDs and run fast 101B symmetry audit only")
     return p.parse_args(argv)
 
 
