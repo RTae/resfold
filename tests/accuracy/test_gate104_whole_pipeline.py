@@ -1010,3 +1010,122 @@ def test_stage1b_af3_and_boltz2_dispatch_forwards_cute_backend(monkeypatch: pyte
     assert b2_out.shape == (2, b2_layout.n_pad, 2 * cfg.token_s)
     b2_backends = [b for tag, b in recorded if tag == "boltz2"]
     assert len(b2_backends) == 2 and all(b == "cute" for b in b2_backends)
+
+
+def test_boltz2_confidence_no_host_logits_bit_identical(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _boltz2_confidence_no_host_logits matches boltz2_heads.confidence bit-for-bit without host logit allocs."""
+    from tests.helpers.boltz2_batch import small_params, tiny_batch
+
+    samples, n_tok = 2, 8
+    params = small_params()
+    feats = tiny_batch(n_tok)
+    # Two equal-length chains of the same entity so inter-chain heads, pair_chains_iptm, and OrbitLayout all run.
+    feats["asym_id"][0, :4] = 0
+    feats["asym_id"][0, 4:] = 1
+    feats["entity_id"][0, :] = 0
+    feats["sym_id"][0, :4] = 0
+    feats["sym_id"][0, 4:] = 1
+    feats["residue_index"][0, 4:] = feats["residue_index"][0, :4]
+    atoms = int(feats["atom_pad_mask"].shape[1])
+    cfg = Boltz2Config()
+    gen = torch.Generator().manual_seed(1053)
+    s_inputs = torch.randn((1, n_tok, cfg.token_s), generator=gen)
+    s = torch.randn((1, n_tok, cfg.token_s), generator=gen)
+    z = torch.randn((1, n_tok, n_tok, cfg.token_z), generator=gen)
+    x_pred = 4.0 * torch.randn((samples, atoms, 3), generator=gen)
+    pdist = torch.randn((1, n_tok, n_tok, 64), generator=gen)
+    num_bins = int(params.scope(f"{boltz2_heads.CONFIDENCE}.confidence_heads").get("to_pae_inter_logits.weight").shape[0])
+
+    def _identity_pf(s_c, z_c, mask, pair_mask):
+        del mask, pair_mask
+        return s_c.float(), z_c
+
+    _identity_pf.dtype = torch.float32
+    _identity_pf.streamed = False
+
+    def _streamed_identity_pf(s_c, stream, mask, pair_mask):
+        del mask, pair_mask
+        return s_c.float(), stream.grid
+
+    _streamed_identity_pf.dtype = torch.float32
+    _streamed_identity_pf.streamed = True
+    _streamed_identity_pf.backend = "torch"
+
+    ref_events: list[tuple[str, int | None]] = []
+    ref = boltz2_heads.confidence(
+        params, s_inputs, s, z, x_pred, feats, pdist, _identity_pf,
+        probe=lambda st, sp: ref_events.append((st, sp)), band_rows=4,
+    )
+    ref_score = boltz2_heads.confidence_score(ref)
+    assert ref["pae_logits"].shape == (samples, n_tok, n_tok, num_bins)
+    assert ref["pde_logits"].shape == (samples, n_tok, n_tok, num_bins)
+
+    # Guard torch.empty so any (samples, n, n, num_bins) host logit allocation fails immediately!
+    orig_empty = torch.empty
+    forbidden_shape = (samples, n_tok, n_tok, num_bins)
+
+    def _guarded_empty(*size, **kwargs):
+        shape = tuple(size[0]) if (len(size) == 1 and isinstance(size[0], (tuple, list, torch.Size))) else tuple(size)
+        assert shape != forbidden_shape, f"forbidden host PAE/PDE logits allocation {shape}"
+        return orig_empty(*size, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _guarded_empty)
+
+    metric_keys = (
+        "pae",
+        "pde",
+        "plddt",
+        "plddt_logits",
+        "resolved_logits",
+        "complex_plddt",
+        "complex_iplddt",
+        "complex_pde",
+        "complex_ipde",
+        "ptm",
+        "iptm",
+        "ligand_iptm",
+        "protein_iptm",
+    )
+
+    def _assert_bit_identical(got: dict, events: list[tuple[str, int | None]]) -> None:
+        assert events == ref_events
+        assert got["pae_logits"] is None
+        assert got["pde_logits"] is None
+        for key in metric_keys:
+            assert torch.equal(got[key], ref[key]), f"bit mismatch on {key}"
+        assert set(got["pair_chains_iptm"]) == set(ref["pair_chains_iptm"])
+        for i, row in ref["pair_chains_iptm"].items():
+            assert set(got["pair_chains_iptm"][i]) == set(row)
+            for j, val in row.items():
+                assert torch.equal(got["pair_chains_iptm"][i][j], val), f"bit mismatch on pair_chains_iptm[{i}][{j}]"
+        assert torch.equal(boltz2_heads.confidence_score(got), ref_score)
+
+    # 1. Direct call (non-streamed)
+    got_events: list[tuple[str, int | None]] = []
+    got_direct = gate104._boltz2_confidence_no_host_logits(
+        params, s_inputs, s, z, x_pred, feats, pdist, _identity_pf,
+        probe=lambda st, sp: got_events.append((st, sp)), band_rows=4,
+    )
+    _assert_bit_identical(got_direct, got_events)
+
+    # 2. Direct call (streamed HostGrid + PairStream path)
+    got_stream_events: list[tuple[str, int | None]] = []
+    got_stream = gate104._boltz2_confidence_no_host_logits(
+        params, s_inputs, s, z, x_pred, feats, pdist, _streamed_identity_pf,
+        probe=lambda st, sp: got_stream_events.append((st, sp)), band_rows=4,
+    )
+    _assert_bit_identical(got_stream, got_stream_events)
+
+    # 3. Patched call via patch_gate104_stage1_runtime("boltz2", ...)
+    layout = gate104.build_orbit_layout_from_batch("boltz2", feats, device=torch.device("cpu"), use_cyclic_relsym=False)
+    assert layout is not None
+    patched_events: list[tuple[str, int | None]] = []
+    with gate104.patch_gate104_stage1_runtime(
+        "boltz2", layout=layout, l_orb_dtype=torch.float32, use_cyclic_relsym=False, patch_pairformer=False,
+    ):
+        assert boltz2_heads.confidence is gate104._boltz2_confidence_no_host_logits
+        got_patched = boltz2_heads.confidence(
+            params, s_inputs, s, z, x_pred, feats, pdist, _identity_pf,
+            probe=lambda st, sp: patched_events.append((st, sp)), band_rows=4,
+        )
+    _assert_bit_identical(got_patched, patched_events)

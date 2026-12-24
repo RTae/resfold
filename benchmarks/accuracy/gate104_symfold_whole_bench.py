@@ -60,7 +60,7 @@ import socket  # noqa: E402
 import subprocess  # noqa: E402
 import time  # noqa: E402
 from collections import defaultdict  # noqa: E402
-from collections.abc import Mapping, Sequence  # noqa: E402
+from collections.abc import Callable, Mapping, Sequence  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Any  # noqa: E402
 
@@ -110,7 +110,8 @@ from src.models.boltz2.config import Boltz2Config  # noqa: E402
 from src.models.boltz2.weights import Boltz2Params  # noqa: E402
 from src.ops import attention as attention_ops  # noqa: E402
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH  # noqa: E402
-from src.runtime.host_grid import HostGrid, read_bands  # noqa: E402
+from src.runtime.host_grid import HostGrid, HostSlabs, read_bands  # noqa: E402
+from src.runtime.pair_stream import PairStream  # noqa: E402
 from src.runtime.policy import FastPolicy  # noqa: E402
 from src.runtime.resfold import BandStream  # noqa: E402
 from src.runtime.residual_pair_stream import ResidualPairStream  # noqa: E402
@@ -1327,6 +1328,81 @@ def _cyclic_relsym_patches_g104(model_name: str, layout: OrbitLayout) -> list[tu
     return [(boltz2_embedders, "relative_position_encoding", w_b2_rel)]
 
 
+class _NullLogitsSink:
+    """Discard-only sink for unused ``[1, N, N, 64]`` PAE/PDE host logits in benchmark runs."""
+
+    def __setitem__(self, _idx: Any, _val: Any) -> None:
+        return None
+
+
+@torch.no_grad()
+def _boltz2_confidence_no_host_logits(
+    params: Any,
+    s_inputs: torch.Tensor,
+    s: torch.Tensor,
+    z: Any,
+    x_pred: torch.Tensor,
+    feats: Mapping[str, Any],
+    pred_distogram_logits: torch.Tensor | None,
+    pairformer: Callable,
+    probe: Callable | None = None,
+    *,
+    contact: torch.Tensor | None = None,
+    band_rows: int | None = None,
+    prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
+    trimul_tiles: bool = False,
+) -> dict[str, Any]:
+    """Benchmark-only ``boltz2_heads.confidence`` avoiding unused ``[samples, N, N, 64]`` host PAE/PDE buffers."""
+    mark = probe or (lambda stage, sample: None)
+    samples = int(x_pred.shape[0])
+    if contact is None:
+        contact = boltz2_heads.contact_mass(pred_distogram_logits)
+    n = boltz2_heads.bands.size(z)
+    host: dict[str, Any] = {key: None for key in boltz2_heads.HOST_KEYS}
+    outs: list[dict[str, Any]] = []
+    keys: list[str] | None = None
+    grid: HostGrid | None = None
+    slabs: HostSlabs | None = None
+    try:
+        if getattr(pairformer, "streamed", False):
+            # One host grid holds every sample's confidence pair in turn, matching src/models/boltz2/heads.py:376-380.
+            grid = HostGrid(n, boltz2_heads.bands.channels(z), pairformer.dtype, pin=s.device.type == "cuda")
+            if trimul_tiles and getattr(pairformer, "backend", "triton") in ("triton", "cute"):
+                slabs = HostSlabs(n, boltz2_heads.bands.channels(z), pairformer.dtype, pin=s.device.type == "cuda")
+        for sample in range(samples):
+            x = x_pred[sample : sample + 1]
+            stream = None if grid is None else PairStream(
+                grid, s.device, band_rows or n, prefetch_depth=prefetch_depth, slabs=slabs,
+            )
+            s_c, z_c, mask, pair_mask, d = boltz2_heads.confidence_init(
+                params, s_inputs, s, z, x, feats,
+                band_rows=band_rows,
+                dtype=getattr(pairformer, "dtype", None),
+                out=stream,
+            )
+            mark("init", sample)
+            s_c, z_c = pairformer(s_c, z_c, mask, pair_mask)
+            mark("pairformer", sample)
+            out = boltz2_heads.confidence_heads(
+                params, s_c, z_c, x, d, feats,
+                contact=contact,
+                band_rows=band_rows,
+                logits_out={key: _NullLogitsSink() for key in boltz2_heads.HOST_KEYS},
+            )
+            del s_c, z_c, d, stream
+            keys = keys or list(out)
+            outs.append(out)
+            mark("heads", sample)
+    finally:
+        if slabs is not None:
+            slabs.close()
+        if grid is not None:
+            grid.close()
+    merged = boltz2_heads._concat(outs, keys, host)
+    mark("gather", None)
+    return merged
+
+
 @contextlib.contextmanager
 def patch_gate104_stage1_runtime(
     model_name: str,
@@ -1481,6 +1557,7 @@ def patch_gate104_stage1_runtime(
         patches.extend([
             (boltz2_dm, "diffusion_conditioning", w_b2_cond),
             (boltz2_dm, "token_transformer", w_b2_tr),
+            (boltz2_heads, "confidence", _boltz2_confidence_no_host_logits),
         ])
     else:
         raise ValueError(f"unsupported model {model_name!r}; expected 'af3' or 'boltz2'")
