@@ -74,6 +74,7 @@ from benchmarks.kernels.cute_profile_ab import _git_head  # noqa: E402
 from benchmarks.run import resfold_benchmark as bench_driver  # noqa: E402
 from benchmarks.run import resfold_e2e as e2e_driver  # noqa: E402
 from src.kernels.primitives import layer_norm, linear  # noqa: E402
+from src.kernels.triangle_multiplication import TriangleMultiplicationStages  # noqa: E402
 from src.models.af3 import PrecisionPolicy as AF3PrecisionPolicy  # noqa: E402
 from src.models.af3 import evoformer as af3_evo  # noqa: E402
 from src.models.af3 import features as af3_features  # noqa: E402
@@ -108,7 +109,7 @@ DEFAULT_ARMS: tuple[str, ...] = ("ctrl_bf16", "pillar2_orbit_bf16")
 P1_ARMS: frozenset[str] = frozenset({"unified_p1_p2", "unified_p1_p2_cyclic"})
 CYCLIC_ARMS: frozenset[str] = frozenset({"pillar2_orbit_bf16_cyclic", "unified_p1_p2_cyclic"})
 MAIN_TRUNK_MIN_BLOCKS: int = gate79.MAIN_TRUNK_MIN_BLOCKS
-FAST_TRIMUL_CHANNEL_CHUNK: int = 128
+FAST_TRIMUL_CHANNEL_CHUNK: int = 32
 DEFAULT_CTRL_FOLDS_DIR = gate102.DEFAULT_CTRL_FOLDS_DIR
 DEFAULT_USALIGN_BIN = gate102.DEFAULT_USALIGN_BIN
 DEFAULT_MONLIB_DIR = gate102.DEFAULT_MONLIB_DIR
@@ -182,6 +183,128 @@ def _dtype_label(dt: torch.dtype | None) -> str:
 
 # ------------------------------------------------------------------ Fast BF16 Tensor-Core Orbit Operators
 
+_REAL_DFT_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+_INV_SQRT2: float = math.sqrt(0.5)
+
+
+def _real_cyclic_dft_matrices(m: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return cached pure-real orthonormal forward ``Q [M, M]`` and inverse ``S_inv [M, M]`` (FP32).
+
+    Replaces strided dim-0 ``cuFFT`` + ``complex64`` buffers with contiguous real cuBLAS GEMMs:
+      - Row ``0`` (DC): ``Q[0, u] = 1/sqrt(M)``, ``S_inv[u, 0] = 1``
+      - Interior frequencies ``f = 1 .. (M-1)//2``:
+          ``Q[2f-1, u] = sqrt(2/M) cos(2pi f u / M)``, ``S_inv[u, 2f-1] = cos(2pi f u / M)``
+          ``Q[2f, u]   = -sqrt(2/M) sin(2pi f u / M)``, ``S_inv[u, 2f]   = -sin(2pi f u / M)``
+      - Even Nyquist row ``M-1``: ``Q[M-1, u] = (-1)^u / sqrt(M)``, ``S_inv[u, M-1] = (-1)^u``
+    """
+    key = (int(m), str(device))
+    cached = _REAL_DFT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    u = torch.arange(m, dtype=torch.float64)
+    q = torch.empty((m, m), dtype=torch.float64)
+    s_inv = torch.empty((m, m), dtype=torch.float64)
+
+    inv_sqrt_m = 1.0 / math.sqrt(float(m))
+    q[0] = inv_sqrt_m
+    s_inv[:, 0] = 1.0
+
+    n_pairs = (m - 1) // 2
+    scale_pair = math.sqrt(2.0 / float(m))
+    for f in range(1, n_pairs + 1):
+        theta = (2.0 * math.pi * float(f) / float(m)) * u
+        cos_t = torch.cos(theta)
+        neg_sin_t = -torch.sin(theta)
+        r_idx = 2 * f - 1
+        i_idx = 2 * f
+        q[r_idx] = scale_pair * cos_t
+        q[i_idx] = scale_pair * neg_sin_t
+        s_inv[:, r_idx] = cos_t
+        s_inv[:, i_idx] = neg_sin_t
+
+    if m % 2 == 0:
+        alt = torch.where((u.long() % 2) == 0, torch.ones_like(u), -torch.ones_like(u))
+        q[m - 1] = inv_sqrt_m * alt
+        s_inv[:, m - 1] = alt
+
+    pair = (
+        q.to(device=device, dtype=torch.float32).contiguous(),
+        s_inv.to(device=device, dtype=torch.float32).contiguous(),
+    )
+    _REAL_DFT_CACHE[key] = pair
+    return pair
+
+
+@torch.no_grad()
+def _contract_orbit_chunk_real(
+    ac: torch.Tensor,  # [cc, M, L, L]
+    bc: torch.Tensor,  # [cc, M, L, L]
+    *,
+    outgoing: bool,
+    gemm_dt: torch.dtype,
+    out_dt: torch.dtype,
+) -> torch.Tensor:
+    """Pure-real cyclic-orbit contraction on one channel chunk ``[cc, M, L, L]`` -> ``[cc, M, L, L]``."""
+    cc, m, unit_len, _ = ac.shape
+    dev = ac.device
+
+    if m == 2:
+        # C_2 Hadamard fast path: zero cuFFT, zero complex buffers, minimal scratch (3 x [cc, L, L]).
+        ap = (ac[:, 0] + ac[:, 1]).mul_(_INV_SQRT2).to(dtype=gemm_dt)
+        bp = (bc[:, 0] + bc[:, 1]).mul_(_INV_SQRT2).to(dtype=gemm_dt)
+        op = torch.bmm(ap, bp.transpose(1, 2)) if outgoing else torch.bmm(bp.transpose(1, 2), ap)
+        del ap, bp
+
+        am = (ac[:, 0] - ac[:, 1]).mul_(_INV_SQRT2).to(dtype=gemm_dt)
+        bm = (bc[:, 0] - bc[:, 1]).mul_(_INV_SQRT2).to(dtype=gemm_dt)
+        om = torch.bmm(am, bm.transpose(1, 2)) if outgoing else torch.bmm(bm.transpose(1, 2), am)
+        del am, bm
+
+        op_f, om_f = op.float(), om.float()
+        del op, om
+        out = torch.empty((cc, 2, unit_len, unit_len), device=dev, dtype=out_dt)
+        out[:, 0] = (op_f + om_f).to(dtype=out_dt)
+        out[:, 1] = (op_f - om_f).to(dtype=out_dt)
+        del op_f, om_f
+        return out
+
+    q_f32, s_inv_f32 = _real_cyclic_dft_matrices(m, dev)
+    q_g = q_f32.to(dtype=gemm_dt)
+    a_hat = torch.matmul(q_g, ac.to(dtype=gemm_dt).reshape(cc, m, -1)).view(cc, m, unit_len, unit_len)
+    b_hat = torch.matmul(q_g, bc.to(dtype=gemm_dt).reshape(cc, m, -1)).view(cc, m, unit_len, unit_len)
+
+    o_hat = torch.empty((cc, m, unit_len, unit_len), device=dev, dtype=torch.float32)
+
+    # DC frequency (f = 0, purely real)
+    a0, b0 = a_hat[:, 0], b_hat[:, 0]
+    o_hat[:, 0] = (torch.bmm(a0, b0.transpose(1, 2)) if outgoing else torch.bmm(b0.transpose(1, 2), a0)).float()
+
+    # Interior conjugate frequency pairs (real + imag stored in adjacent real rows)
+    n_pairs = (m - 1) // 2
+    for f in range(1, n_pairs + 1):
+        r_idx = 2 * f - 1
+        i_idx = 2 * f
+        ar, ai = a_hat[:, r_idx], a_hat[:, i_idx]
+        br, bi = b_hat[:, r_idx], b_hat[:, i_idx]
+        if outgoing:
+            # (ar + i ai) @ (br - i bi)^T = (ar br^T + ai bi^T) + i (ai br^T - ar bi^T)
+            o_hat[:, r_idx] = torch.bmm(ar, br.transpose(1, 2)).float() + torch.bmm(ai, bi.transpose(1, 2)).float()
+            o_hat[:, i_idx] = torch.bmm(ai, br.transpose(1, 2)).float() - torch.bmm(ar, bi.transpose(1, 2)).float()
+        else:
+            # (br - i bi)^T @ (ar + i ai) = (br^T ar + bi^T ai) + i (br^T ai - bi^T ar)
+            o_hat[:, r_idx] = torch.bmm(br.transpose(1, 2), ar).float() + torch.bmm(bi.transpose(1, 2), ai).float()
+            o_hat[:, i_idx] = torch.bmm(br.transpose(1, 2), ai).float() - torch.bmm(bi.transpose(1, 2), ar).float()
+
+    # Even Nyquist frequency (f = M/2, purely real)
+    if m % 2 == 0:
+        an, bn = a_hat[:, m - 1], b_hat[:, m - 1]
+        o_hat[:, m - 1] = (torch.bmm(an, bn.transpose(1, 2)) if outgoing else torch.bmm(bn.transpose(1, 2), an)).float()
+
+    del a_hat, b_hat
+    out_f32 = torch.matmul(s_inv_f32, o_hat.reshape(cc, m, -1)).view(cc, m, unit_len, unit_len)
+    del o_hat
+    return out_f32 if out_dt == torch.float32 else out_f32.to(dtype=out_dt)
+
 
 @torch.no_grad()
 def orbit_trimul_fft_fast(
@@ -192,13 +315,15 @@ def orbit_trimul_fft_fast(
     fast_variance: bool,
     bmm_dtype: torch.dtype | None = None,
     channel_chunk: int = FAST_TRIMUL_CHANNEL_CHUNK,
+    backend: str = "torch",
 ) -> torch.Tensor:
-    """Fast Group-RFFT cyclic-orbit Triangle Multiplication with BF16 Tensor-Core frequency GEMMs.
+    """Fast pure-real Group-DFT cyclic-orbit Triangle Multiplication with fused CuTe/Triton Stage-1/Stage-3.
 
-    Keeps ``torch.fft.rfft`` and ``torch.fft.irfft`` in FP32 (arbitrary ``M`` in cuFFT), executes
-    frequency-domain batched matrix multiplies (``ar @ br^T``, ``ai @ bi^T``, etc.) in ``bmm_dtype``
-    (defaulting to ``z_orb.dtype``, i.e. BF16 Tensor Cores on GPU), and casts GEMM outputs back to
-    FP32 before ``torch.complex``, ``irfft``, and ``center_norm``.
+    Replaces strided dim-0 ``cuFFT`` + ``complex64`` buffers with chunked pure-real orthonormal
+    ``M x M`` transform GEMMs (and an exact ``C_2`` Hadamard fast path for ``M = 2``). On GPU
+    backends (``cute`` / ``triton``), reuses ``TriangleMultiplicationStages`` fused Stage-1 projection
+    and Stage-3 epilogue (writing the contracted chunks back into ``a`` in place) to avoid storing
+    full FP32 ``x`` or ``raw_out`` grids.
     """
     m, unit_len, _, c = z_orb.shape
     dev = z_orb.device
@@ -206,6 +331,30 @@ def orbit_trimul_fft_fast(
     gemm_dt = dt if bmm_dtype is None else bmm_dtype
     chunk = max(1, int(channel_chunk))
 
+    if backend in ("triton", "cute") and dt in (torch.bfloat16, torch.float16):
+        stages = TriangleMultiplicationStages(
+            w, z_orb, contraction="cublas", fast_variance=fast_variance, backend=backend,
+        )
+        z_flat = z_orb.reshape(m * unit_len, unit_len, c)
+        mask_ones = torch.ones((m * unit_len, unit_len), device=dev, dtype=dt)
+        a = stages.operand_a(z_flat, mask_ones).view(c, m, unit_len, unit_len)
+        b = stages.operand(z_flat, mask_ones).view(c, m, unit_len, unit_len)
+        del mask_ones
+
+        for c0 in range(0, c, chunk):
+            c1 = min(c0 + chunk, c)
+            out_c = _contract_orbit_chunk_real(
+                a[c0:c1], b[c0:c1], outgoing=outgoing, gemm_dt=gemm_dt, out_dt=dt,
+            )
+            a[c0:c1].copy_(out_c)
+            del out_c
+        del b
+
+        stages._epilogue(a.view(c, m * unit_len, unit_len), z_flat, z_flat, residual=True)
+        del a
+        return z_orb
+
+    # Pure PyTorch reference / CPU / FP32 path using the exact same pure-real DFT contraction.
     ln_s = w.ln_scale.to(device=dev)
     ln_o = w.ln_offset.to(device=dev)
     x = layer_norm(z_orb, ln_s, ln_o, fast_variance=fast_variance)  # [M, L, L, C], dt
@@ -216,53 +365,20 @@ def orbit_trimul_fft_fast(
     w_pb_all = w.w_projection[:, 1::2].to(device=dev, dtype=dt).contiguous()
 
     raw_out = torch.empty((m, unit_len, unit_len, c), device=dev, dtype=torch.float32)
-    n_freq = m // 2 + 1
-    even_m = (m % 2 == 0)
-
     for c0 in range(0, c, chunk):
         c1 = min(c0 + chunk, c)
-        # Compute and RFFT operand A, freeing time-domain A before building B to limit peak memory.
-        a = torch.sigmoid(linear(x, w_ga_all[:, c0:c1]).float()) * linear(x, w_pa_all[:, c0:c1]).float()
-        a_hat = torch.fft.rfft(a.permute(0, 3, 1, 2).contiguous(), n=m, dim=0)  # [F, cc, L, L] complex64
-        del a
+        a = (torch.sigmoid(linear(x, w_ga_all[:, c0:c1]).float()) * linear(x, w_pa_all[:, c0:c1]).float())
+        b = (torch.sigmoid(linear(x, w_gb_all[:, c0:c1]).float()) * linear(x, w_pb_all[:, c0:c1]).float())
+        ac = a.permute(3, 0, 1, 2).contiguous()  # [cc, M, L, L]
+        bc = b.permute(3, 0, 1, 2).contiguous()
+        del a, b
 
-        b = torch.sigmoid(linear(x, w_gb_all[:, c0:c1]).float()) * linear(x, w_pb_all[:, c0:c1]).float()
-        b_hat = torch.fft.rfft(b.permute(0, 3, 1, 2).contiguous(), n=m, dim=0)
-        del b
-
-        # Overwrite a_hat frequency slices in place once read to avoid holding a third complex64 buffer.
-        for f in range(n_freq):
-            is_real_freq = (f == 0) or (even_m and f == n_freq - 1)
-            ar = a_hat[f].real.to(dtype=gemm_dt).contiguous()
-            br = b_hat[f].real.to(dtype=gemm_dt).contiguous()
-            if is_real_freq:
-                if outgoing:
-                    or_f = torch.bmm(ar, br.transpose(1, 2)).float()
-                else:
-                    or_f = torch.bmm(br.transpose(1, 2), ar).float()
-                del ar, br
-                a_hat[f] = torch.complex(or_f, torch.zeros_like(or_f))
-                del or_f
-            else:
-                ai = a_hat[f].imag.to(dtype=gemm_dt).contiguous()
-                bi = b_hat[f].imag.to(dtype=gemm_dt).contiguous()
-                if outgoing:
-                    # (ar + i ai) @ (br - i bi)^T = (ar br^T + ai bi^T) + i (ai br^T - ar bi^T)
-                    or_f = torch.bmm(ar, br.transpose(1, 2)).float() + torch.bmm(ai, bi.transpose(1, 2)).float()
-                    oi_f = torch.bmm(ai, br.transpose(1, 2)).float() - torch.bmm(ar, bi.transpose(1, 2)).float()
-                else:
-                    # (br - i bi)^T @ (ar + i ai) = (br^T ar + bi^T ai) + i (br^T ai - bi^T ar)
-                    or_f = torch.bmm(br.transpose(1, 2), ar).float() + torch.bmm(bi.transpose(1, 2), ai).float()
-                    oi_f = torch.bmm(br.transpose(1, 2), ai).float() - torch.bmm(bi.transpose(1, 2), ar).float()
-                del ar, br, ai, bi
-                a_hat[f] = torch.complex(or_f, oi_f)
-                del or_f, oi_f
-        del b_hat
-
-        raw_c = torch.fft.irfft(a_hat, n=m, dim=0)  # [M, cc, L, L] float32
-        del a_hat
-        raw_out[:, :, :, c0:c1] = raw_c.permute(0, 2, 3, 1)
-        del raw_c
+        out_c = _contract_orbit_chunk_real(
+            ac, bc, outgoing=outgoing, gemm_dt=gemm_dt, out_dt=torch.float32,
+        )
+        del ac, bc
+        raw_out[:, :, :, c0:c1] = out_c.permute(1, 2, 3, 0)
+        del out_c
 
     cs = w.center_scale.to(device=dev, dtype=torch.float32)
     co = w.center_offset.to(device=dev, dtype=torch.float32)
@@ -302,6 +418,7 @@ def orbit_pairformer_stack_fast(
             fast_variance=conventions.triangle_multiplication_fast_variance,
             bmm_dtype=bmm_dtype,
             channel_chunk=channel_chunk,
+            backend=policy.backend,
         )
         orbit_trimul_fft_fast(
             w.pair.triangle_multiplication_incoming,
@@ -310,6 +427,7 @@ def orbit_pairformer_stack_fast(
             fast_variance=conventions.triangle_multiplication_fast_variance,
             bmm_dtype=bmm_dtype,
             channel_chunk=channel_chunk,
+            backend=policy.backend,
         )
         orbit_triattn(
             w.pair.triangle_attention_starting,
@@ -571,9 +689,13 @@ def patch_gate103_orbit_runtime(
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         t_pe0 = time.perf_counter()
-        pair_w = trunk_gpu.working_copy(pair, policy.dtype, inplace=inplace)
+        if inplace:
+            pair_w = trunk_gpu.working_copy(pair, policy.dtype, inplace=True)
+            z_orb = project_pair_to_orbit(pair_w, layout)
+        else:
+            pair_w = None
+            z_orb = project_pair_to_orbit(pair, layout).to(dtype=policy.dtype)
         single_w = trunk_gpu.working_copy(single, policy.single_track_dtype, inplace=False) if single is not None else None
-        z_orb = project_pair_to_orbit(pair_w, layout)
         s_orb = project_single_to_orbit(single_w, layout) if single_w is not None else None
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
@@ -585,6 +707,8 @@ def patch_gate103_orbit_runtime(
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         t_pf1 = time.perf_counter()
+        if pair_w is None:
+            pair_w = trunk_gpu.working_copy(pair, policy.dtype, inplace=False)
         expand_orbit_to_pair(z_orb, pair_w, layout)
         if single_w is not None and s_orb is not None:
             expand_orbit_to_single(s_orb, single_w, layout)

@@ -321,8 +321,14 @@ def orbit_triattn(
     transpose: bool,
     policy: Any,
     conventions: TrunkConventions,
+    pad_align: int | None = None,
 ) -> torch.Tensor:
-    """Exact cyclic-orbit Triangle Attention on ``L`` outer slices instead of ``M * L`` (``M``-fold cut)."""
+    """Exact cyclic-orbit Triangle Attention on ``L`` outer slices instead of ``M * L`` (``M``-fold cut).
+
+    Mirrors ``src/ops/triangle.py`` ``TriangleAttentionBands`` L2 bias grouping (``batch_group=8``)
+    and tile keywords, and pads ``n_tot`` to a multiple of 16 on GPU backends so ``_flash_cute``
+    keeps 16-byte vectorized bias/mask loads (``tk_aligned_bias=True``, ``tk_aligned_mask=True``).
+    """
     m, unit_len, _, c = z_orb.shape
     n_tot = m * unit_len
     dev = z_orb.device
@@ -331,6 +337,9 @@ def orbit_triattn(
     heads = int(w.num_heads)
     hd = int(w.q.shape[1])
     dim = hd // heads
+
+    align = (16 if policy.backend in ("triton", "cute") else 1) if pad_align is None else max(1, int(pad_align))
+    n_pad = ((n_tot + align - 1) // align) * align
 
     # 1. Project shared bias on the M unique orbit blocks -> [H, M, L, L] (M-fold cheaper than dense!)
     b_orb_flat = torch.empty((m * unit_len, unit_len, heads), device=dev, dtype=dt)
@@ -345,63 +354,83 @@ def orbit_triattn(
     # 2. Expand circulant bias B_circ[h, u*L+i, v*L+j] = B_orb[h, (v - u) % M, i, j]
     m_arange = torch.arange(m, device=dev, dtype=torch.long)
     circ_idx = (m_arange[None, :] - m_arange[:, None]) % m  # [M, M]
-    b_circ = b_orb[:, circ_idx].permute(0, 1, 3, 2, 4).reshape(heads, n_tot, n_tot).contiguous()
+    b_raw = b_orb[:, circ_idx].permute(0, 1, 3, 2, 4).reshape(heads, n_tot, n_tot)
     del b_orb
     if transpose and not conventions.bias_from_untransposed:
-        b_circ = b_circ.transpose(-1, -2).contiguous()
-    if policy.backend == "cute" and dt in (torch.bfloat16, torch.float16):
-        b_circ = triangle_ops._align_bias_last_dim(b_circ)
+        b_raw = b_raw.transpose(-1, -2)
+    if n_pad != n_tot:
+        b_circ = torch.zeros((heads, n_pad, n_pad), device=dev, dtype=dt)
+        b_circ[:, :n_tot, :n_tot].copy_(b_raw)
+    else:
+        b_circ = b_raw.contiguous()
+        if policy.backend == "cute" and dt in (torch.bfloat16, torch.float16):
+            b_circ = triangle_ops._align_bias_last_dim(b_circ)
+    del b_raw
 
     # 3. Gather only the L outer slices (row 0 for starting, col 0 for ending -> M-fold fewer slices!)
     if not transpose:
-        rows = z_orb.permute(1, 0, 2, 3).reshape(unit_len, n_tot, c).contiguous()  # [L, M*L, C]
+        src_rows = z_orb.permute(1, 0, 2, 3).reshape(unit_len, n_tot, c)
         u_neg = None
     else:
         u_neg = (-m_arange) % m
-        rows = z_orb.index_select(0, u_neg).permute(2, 0, 1, 3).reshape(unit_len, n_tot, c).contiguous()
+        src_rows = z_orb.index_select(0, u_neg).permute(2, 0, 1, 3).reshape(unit_len, n_tot, c)
+    if n_pad != n_tot:
+        rows = torch.zeros((unit_len, n_pad, c), device=dev, dtype=dt)
+        rows[:, :n_tot, :].copy_(src_rows)
+    else:
+        rows = src_rows.contiguous()
+    del src_rows
 
     w_qkvg = torch.cat([w.q, w.k, w.v, w.gate], dim=1).to(device=dev, dtype=dt).contiguous()
     w_out = w.output.to(device=dev, dtype=dt)
     band_rows = max(1, int(policy.band_rows))
+    batch_group = triangle_ops.attention_batch_group
+    tile_kw = triangle_ops.attention_tile_keywords(triangle_ops.attention_tile, dt)
 
-    # All M*L tokens inside z_orb are valid (padding excluded); pass aligned all-ones uint8 mask for CuTe/Triton.
+    # Valid keys occupy [:n_tot]; padded trailing keys [n_tot:n_pad] are masked out (0) so softmax is exact.
     if policy.backend == "torch":
-        km_all = torch.ones((unit_len, n_tot), device=dev, dtype=torch.bool)
+        km_all = torch.zeros((unit_len, n_pad), device=dev, dtype=torch.bool)
+        km_all[:, :n_tot] = True
     else:
-        km_all = triangle_ops._pad_mask_16(torch.ones((unit_len, n_tot), device=dev, dtype=torch.uint8))
+        km_all = torch.zeros((unit_len, n_pad), device=dev, dtype=torch.uint8)
+        km_all[:, :n_tot] = 1
+        km_all = triangle_ops._pad_mask_16(km_all)
 
     for r0 in range(0, unit_len, band_rows):
         r1 = min(r0 + band_rows, unit_len)
         band = r1 - r0
-        r_slice = rows[r0:r1]  # [band, n_tot, C]
+        r_slice = rows[r0:r1]  # [band, n_pad, C]
         proj = layer_norm_linear(
             r_slice, w.norm_scale, w.norm_offset, w_qkvg, fast_variance=fv, backend=policy.backend,
         )
         q, k, v, gate = proj.split(hd, dim=-1)
-        out = torch.empty((band, n_tot, hd), device=dev, dtype=dt)
+        out = torch.empty((band, n_pad, hd), device=dev, dtype=dt)
 
         def _by_head(t: torch.Tensor) -> torch.Tensor:
             return t.unflatten(-1, (heads, dim)).permute(0, 2, 1, 3)
 
         flash_attention(
             _by_head(q), _by_head(k), _by_head(v),
-            bias=b_circ[None].expand(band, heads, n_tot, n_tot),
+            bias=b_circ[None].expand(band, heads, n_pad, n_pad),
             key_mask=km_all[r0:r1],
             mask_mode=conventions.triangle_mask_mode,
             mask_value=ADDITIVE_MASK_VALUE,
             backend=policy.backend,
             out=_by_head(out),
+            batch_group=batch_group,
+            **tile_kw,
         )
         gated_projection(out, gate, w_out, residual=r_slice, out=r_slice, backend=policy.backend)
         del proj, q, k, v, gate, out
 
     del b_circ, km_all
+    valid_rows = rows[:, :n_tot, :]
     if not transpose:
-        z_orb.copy_(rows.reshape(unit_len, m, unit_len, c).permute(1, 0, 2, 3))
+        z_orb.copy_(valid_rows.reshape(unit_len, m, unit_len, c).permute(1, 0, 2, 3))
     else:
         assert u_neg is not None
-        z_orb.copy_(rows.reshape(unit_len, m, unit_len, c).permute(1, 2, 0, 3).index_select(0, u_neg))
-    del rows
+        z_orb.copy_(valid_rows.reshape(unit_len, m, unit_len, c).permute(1, 2, 0, 3).index_select(0, u_neg))
+    del rows, valid_rows
     return z_orb
 
 

@@ -423,3 +423,78 @@ def test_gate103_worker_l4_max_peak_resume_and_score_l3_report(tmp_path, monkeyp
     assert l4_2["pillar2_orbit_bf16"]["baseline_arm"] == "ctrl_bf16_offload"
     assert l4_2["pillar2_orbit_bf16"]["trunk_speedup"] == pytest.approx(30.0 / 8.0, rel=1e-4)
     assert l4_2["pillar2_orbit_bf16"]["peak_alloc_ratio"] == pytest.approx(24.0 / 32.0, rel=1e-4)
+
+
+def test_gate103_real_dft_contraction_matches_rfft_for_even_and_odd_m() -> None:
+    """Verify pure-real cyclic DFT matrices and _contract_orbit_chunk_real match complex RFFT for M=2,3,4,5,12."""
+    torch.manual_seed(1032)
+    dev = torch.device("cpu")
+    for m in (2, 3, 4, 5, 12):
+        q, _ = gate103._real_cyclic_dft_matrices(m, dev)
+        gram = q @ q.T
+        assert float((gram - torch.eye(m)).abs().max().item()) < 1e-6, f"Q not orthonormal for M={m}"
+
+        cc, unit_len = 4, 5
+        ac = torch.randn((cc, m, unit_len, unit_len), dtype=torch.float32) * 0.4
+        bc = torch.randn((cc, m, unit_len, unit_len), dtype=torch.float32) * 0.4
+        for outgoing in (True, False):
+            got = gate103._contract_orbit_chunk_real(
+                ac, bc, outgoing=outgoing, gemm_dt=torch.float32, out_dt=torch.float32,
+            )
+            # Direct cyclic convolution reference:
+            # outgoing: o[h] = sum_u a[u] @ b[(u - h) % M]^T
+            # incoming: o[h] = sum_u b[u]^T @ a[(u + h) % M]
+            ref = torch.zeros_like(got)
+            for h in range(m):
+                for u in range(m):
+                    if outgoing:
+                        ref[:, h] += torch.bmm(ac[:, u], bc[:, (u - h) % m].transpose(1, 2))
+                    else:
+                        ref[:, h] += torch.bmm(bc[:, u].transpose(1, 2), ac[:, (u + h) % m])
+            err = float((got - ref).abs().max().item())
+            assert err < 1e-5, f"M={m} outgoing={outgoing} real DFT contraction err={err}"
+
+
+def test_gate103_orbit_triattn_pad16_parity_and_lazy_pair_w() -> None:
+    """Verify 16-aligned padding in orbit_triattn is exact and inplace=False lazy pair_w preserves padding."""
+    from src.models.boltz2.trunk import BOLTZ2_TRUNK_CONVENTIONS
+
+    torch.manual_seed(1033)
+    c_p, c_s = 16, 24
+    block = gate102._make_random_pairformer_block(c_p, c_s, heads=4, h_dim=8)
+    policy_f32 = FastPolicy(backend="torch", dtype=torch.float32, band_rows=4)
+
+    # Non-multiple-of-16 totals: M=2, L=7 (n_tot=14 -> n_pad=16) and M=3, L=7 (n_tot=21 -> n_pad=32)
+    for m, unit_len in ((2, 7), (3, 7)):
+        z_init = torch.randn((m, unit_len, unit_len, c_p), dtype=torch.float32) * 0.3
+        for conv in (AF3_TRUNK_CONVENTIONS, BOLTZ2_TRUNK_CONVENTIONS):
+            for transpose, w_attn in (
+                (False, block.pair.triangle_attention_starting),
+                (True, block.pair.triangle_attention_ending),
+            ):
+                z_unpad = z_init.clone()
+                z_pad16 = z_init.clone()
+                gate102.orbit_triattn(w_attn, z_unpad, transpose=transpose, policy=policy_f32, conventions=conv, pad_align=1)
+                gate102.orbit_triattn(w_attn, z_pad16, transpose=transpose, policy=policy_f32, conventions=conv, pad_align=16)
+                diff = float((z_pad16 - z_unpad).abs().max().item())
+                assert diff < 1e-6, f"pad16 mismatch M={m} L={unit_len} transpose={transpose}: {diff}"
+
+    # Verify inplace=False lazy pair_w allocation in patch_gate103_orbit_runtime preserves padding sentinel and parity
+    layout, pair_f32, single_f32, pair_mask, seq_mask, n_val = gate103._make_block_circulant_problem(
+        2, 7, c_p, c_s, dtype=torch.float32,
+    )
+    pair_f32[n_val:, n_val:] = 0.375
+    ref_p, ref_s = trunk_gpu.pairformer_stack(
+        [block], pair_f32, single_f32, pair_mask, seq_mask,
+        policy=policy_f32, conventions=BOLTZ2_TRUNK_CONVENTIONS, inplace=False,
+    )
+    with gate103.patch_gate103_orbit_runtime("boltz2", layout=layout, bmm_dtype=torch.float32, min_blocks=1) as st:
+        got_p, got_s = trunk_gpu.pairformer_stack(
+            [block], pair_f32, single_f32, pair_mask, seq_mask,
+            policy=policy_f32, conventions=BOLTZ2_TRUNK_CONVENTIONS, inplace=False,
+        )
+    assert got_p is not pair_f32
+    assert st["passes_factored"] == 1
+    assert float((got_p[:n_val, :n_val] - ref_p[:n_val, :n_val]).abs().max().item()) < 1e-4
+    assert float((got_s[:n_val] - ref_s[:n_val]).abs().max().item()) < 1e-4
+    assert float((got_p[n_val:, n_val:] - 0.375).abs().max().item()) == 0.0
