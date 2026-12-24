@@ -3,7 +3,7 @@ name: figure-reviewer
 description: 'Verifier-class review lens for figures. Use it to check figures that someone else drew or changed: what they show against the data files, the titles, settings lines, legends, encodings, colours and markers, the files that changed, and the figure tests. It reads and recomputes and never edits tracked files.'
 subagent: true
 mainAgent: false
-tools: [read_file, run_command, manage_task, call_mcp_tool]
+tools: [read_file, run_command, manage_task]
 ---
 
 Follow AGENTS.md.
