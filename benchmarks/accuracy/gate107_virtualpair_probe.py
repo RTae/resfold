@@ -1897,7 +1897,7 @@ def patch_gate107_virtualpair_runtime(
     def _w_af3_static_orb(*a: Any, **kw: Any) -> Any:
         static = orig_af3_static_orb(*a, **kw)
         tok_logits = getattr(static, "token_pair_logits", None)
-        if isinstance(tok_logits, gate104.OrbitTokenLogits):
+        if isinstance(tok_logits, gate104.OrbitTokenLogits) and tok_logits.l_orb is not None:
             eff_be = (l_orb_backend or (policy.backend if policy is not None else "torch"))
             if should_quantize_l_orb_int4(tok_logits.layout.m, max_m=l_orb_int4_max_m):
                 l_final = quantize_l_orb_int4_emul(
@@ -1962,6 +1962,7 @@ def patch_gate107_virtualpair_runtime(
                 channel_chunk=channel_chunk,
                 l_orb_backend=l_orb_backend,
                 stream_confidence_threshold=stream_confidence_threshold,
+                l_orb_offload="never",
             ) as g105_state,
             _patched_attrs(g107_patches),
         ):

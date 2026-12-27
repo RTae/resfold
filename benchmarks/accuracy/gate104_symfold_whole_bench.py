@@ -75,6 +75,17 @@ from benchmarks.accuracy import gate97_compute_on_split_probe as gate97  # noqa:
 from benchmarks.accuracy import gate101_lowrank_and_symmetry_probe as gate101  # noqa: E402
 from benchmarks.accuracy import gate102_symmetry_factored_l3_gate as gate102  # noqa: E402
 from benchmarks.accuracy import gate103_symfold_e2e_bench as gate103  # noqa: E402
+from benchmarks.accuracy._gate108_host_l_orb import (  # noqa: E402
+    DEFAULT_L_ORB_OFFLOAD,
+    DEFAULT_L_ORB_OFFLOAD_MAX_GIB,
+    DEFAULT_L_ORB_PREFETCH_DEPTH,
+    VALID_L_ORB_OFFLOAD_MODES,
+    HostOrbitLogits,
+    build_host_orbit_logits,
+    should_offload_l_orb,
+    summarize_l_orb_offload_events,
+    validate_l_orb_offload_policy,
+)
 from benchmarks.accuracy.gate60_trunk_mantissa_compaction_probe import _patched_attrs  # noqa: E402
 from benchmarks.kernels.cute_profile_ab import _git_head  # noqa: E402
 from benchmarks.kernels.gate104_offset_l_orb_trial import (  # noqa: E402
@@ -110,7 +121,9 @@ from src.models.boltz2.config import Boltz2Config  # noqa: E402
 from src.models.boltz2.weights import Boltz2Params  # noqa: E402
 from src.ops import attention as attention_ops  # noqa: E402
 from src.runtime.constants import DEFAULT_PREFETCH_DEPTH  # noqa: E402
-from src.runtime.host_grid import HostGrid, HostSlabs, read_bands  # noqa: E402
+from src.runtime.host_grid import HostGrid, HostSlabs, band_bounds, read_bands  # noqa: E402
+from src.runtime.offload_events import Recorder as OffloadEventRecorder  # noqa: E402
+from src.runtime.offload_events import set_recorder as set_offload_recorder  # noqa: E402
 from src.runtime.pair_stream import PairStream  # noqa: E402
 from src.runtime.policy import FastPolicy  # noqa: E402
 from src.runtime.resfold import BandStream  # noqa: E402
@@ -657,10 +670,19 @@ def boltz2_relative_encoding_orb(
 
 @dataclass(frozen=True)
 class OrbitTokenLogits:
-    """Factored token-transformer bias cache ``L_orb [num_blocks, num_head, K_orb, L, L_stride]``."""
+    """Factored token-transformer bias cache ``L_orb [num_blocks, num_head, K_orb, L, L_stride]`` or pinned ``HostOrbitLogits``."""
 
-    l_orb: torch.Tensor
+    l_orb: torch.Tensor | None
     layout: OrbitLayout
+    host_l_orb: HostOrbitLogits | None = None
+
+    @property
+    def offloaded(self) -> bool:
+        return self.host_l_orb is not None
+
+    def close(self) -> None:
+        if self.host_l_orb is not None:
+            self.host_l_orb.close()
 
 
 @torch.no_grad()
@@ -797,11 +819,21 @@ def af3_diffusion_static_orbit(
     attention_backend: str | None = None,
     band_rows: int | None = None,
     prefetch_depth: int = DEFAULT_PREFETCH_DEPTH,
+    l_orb_offload: str = DEFAULT_L_ORB_OFFLOAD,
+    l_orb_offload_max_gib: float = DEFAULT_L_ORB_OFFLOAD_MAX_GIB,
+    l_orb_prefetch_depth: int = DEFAULT_L_ORB_PREFETCH_DEPTH,
+    l_orb_stride: int | None = None,
 ) -> af3_dm.DiffusionStatic:
     """Factored AF3 ``diffusion_static`` producing ``OrbitTokenLogits`` without dense ``[24, 16, N, N]``."""
+    eff_offload_mode, eff_offload_max_gib, eff_l_orb_prefetch = validate_l_orb_offload_policy(
+        l_orb_offload, l_orb_offload_max_gib, l_orb_prefetch_depth,
+    )
     p = af3_dm._head_scope(p)
     device = batch["pred_dense_atom_mask"].device
     k_orb, unit_len = layout.k_orb, layout.unit_len
+    l_stride = _aligned_stride(unit_len, L_ORB_STRIDE_ALIGN) if l_orb_stride is None else int(l_orb_stride)
+    if l_stride < unit_len:
+        raise ValueError(f"l_orb_stride ({l_stride}) must be >= unit_len ({unit_len})")
 
     # 1. Project trunk pair into Z_orb [K_orb, L, L, C_pair] FP32
     z_orb = project_pair_to_orbit_layout(
@@ -840,28 +872,86 @@ def af3_diffusion_static_orbit(
         with_block_statics=cache_pair_logits,
     )
 
-    # 4. Normalize pair_cond_orb in place and project all 6 super-blocks -> L_orb [24, 16, K_orb, L, L_stride]
+    # 4. Normalize pair_cond_orb in place (banded to bound LayerNorm temp VRAM) -> GPU L_orb or pinned HostStack
     transformer = p.child("transformer")
+    num_super = af3_dm.NUM_BLOCKS // af3_dm.SUPER_BLOCK_SIZE
+    sb_w0 = af3_dm.super_block_weights(transformer, 0, super_block_size=af3_dm.SUPER_BLOCK_SIZE)
+    num_head = int(sb_w0.shape[-1])
+    del sb_w0
+
+    norm_band_rows = int(band_rows) if band_rows is not None else 64
     pair_act_flat = af3_dm.transformer_pair_act(
         transformer,
         pair_cond_orb.view(k_orb * unit_len, unit_len, c_pair),
+        band_rows=norm_band_rows,
         out=pair_cond_orb.view(k_orb * unit_len, unit_len, c_pair),
     )
     eff_backend = attention_backend
     eff_proj = token_bias_projection
     if l_orb_dtype == torch.bfloat16:
-        pair_act_proj = pair_act_flat.to(torch.bfloat16)
         if eff_backend not in ("torch", "triton", "cute"):
             eff_backend = "torch"
         eff_proj = "triton"
-    else:
-        pair_act_proj = pair_act_flat
-    del pair_cond_orb
 
-    num_super = af3_dm.NUM_BLOCKS // af3_dm.SUPER_BLOCK_SIZE
-    sb_w0 = af3_dm.super_block_weights(transformer, 0, super_block_size=af3_dm.SUPER_BLOCK_SIZE)
-    num_head = int(sb_w0.shape[-1])
-    l_stride = _aligned_stride(unit_len, L_ORB_STRIDE_ALIGN)
+    do_offload = should_offload_l_orb(
+        af3_dm.NUM_BLOCKS,
+        num_head,
+        k_orb,
+        unit_len,
+        l_stride,
+        l_orb_dtype,
+        mode=eff_offload_mode,
+        max_gib=eff_offload_max_gib,
+    )
+    if do_offload:
+        # Zero extra full [K_orb, L, L, C] copy: keep FP32 pair_act_4d in place and cast only the 64-row band to BF16.
+        pair_act_4d = pair_act_flat.view(k_orb, unit_len, unit_len, c_pair)
+        del pair_cond_orb, pair_act_flat
+        layer_weights = [
+            af3_dm.super_block_weights(
+                transformer, sb, super_block_size=af3_dm.SUPER_BLOCK_SIZE, num_head=num_head,
+            )[:, blk, :].contiguous()
+            for sb in range(num_super)
+            for blk in range(af3_dm.SUPER_BLOCK_SIZE)
+        ]
+        proj_kind = af3_dm._token_bias_projection(eff_proj, eff_backend)
+
+        def _project_af3_band(layer: int, k: int, r0: int, r1: int) -> torch.Tensor:
+            w_blk = layer_weights[layer]
+            x_band = pair_act_4d[k, r0:r1]
+            if l_orb_dtype == torch.bfloat16:
+                x_band = x_band.to(torch.bfloat16)
+            if proj_kind == "cublas":
+                return linear(x_band, w_blk).permute(2, 0, 1)
+            return attention_ops.project_pair_bias(x_band, w_blk, backend=eff_backend)
+
+        host_l_orb = build_host_orbit_logits(
+            num_layers=af3_dm.NUM_BLOCKS,
+            num_heads=num_head,
+            k_orb=k_orb,
+            unit_len=unit_len,
+            l_stride=l_stride,
+            dtype=l_orb_dtype,
+            device=device,
+            project_layer_k_band=_project_af3_band,
+            prefetch_depth=eff_l_orb_prefetch,
+            allocate_buffers=False,
+        )
+        del _project_af3_band, pair_act_4d, layer_weights
+        try:
+            host_l_orb.ensure_buffers(device)
+        except BaseException:
+            host_l_orb.close()
+            raise
+        return af3_dm.DiffusionStatic(
+            pair_cond=None,
+            atoms=atoms,
+            token_pair_logits=OrbitTokenLogits(l_orb=None, layout=layout, host_l_orb=host_l_orb),  # type: ignore[arg-type]
+            token_pair_act=None,
+        )
+
+    pair_act_proj = pair_act_flat.to(torch.bfloat16) if l_orb_dtype == torch.bfloat16 else pair_act_flat
+    del pair_cond_orb, pair_act_flat
     l_orb = torch.zeros((af3_dm.NUM_BLOCKS, num_head, k_orb, unit_len, l_stride), device=device, dtype=l_orb_dtype)
     for sb in range(num_super):
         proj = af3_dm.super_block_projection(
@@ -878,7 +968,7 @@ def af3_diffusion_static_orbit(
             proj.view(k_orb, unit_len, unit_len, af3_dm.SUPER_BLOCK_SIZE, num_head).permute(3, 4, 0, 1, 2)
         )
         del proj
-    del pair_act_proj, pair_act_flat
+    del pair_act_proj
     return af3_dm.DiffusionStatic(
         pair_cond=None,
         atoms=atoms,
@@ -924,11 +1014,24 @@ def af3_diffusion_transformer_orbit(
     name = p.scope.rsplit("/", 1)[-1]
     lut = layout.orbit_lut.to(device=act.device, dtype=torch.int32)
 
-    for super_block in range(num_blocks // super_block_size):
-        for block in range(super_block_size):
-            blk_idx = super_block * super_block_size + block
+    if orbit_logits.host_l_orb is not None:
+        host_l = orbit_logits.host_l_orb
+        if host_l.num_layers != num_blocks or host_l.num_heads != num_head:
+            raise ValueError(
+                f"HostOrbitLogits shape ({host_l.num_layers}, {host_l.num_heads}) mismatches "
+                f"AF3 transformer ({num_blocks}, {num_head})"
+            )
+        layer_iter = host_l.iter_layers(act.device)
+    else:
+        if orbit_logits.l_orb is None:
+            raise ValueError("OrbitTokenLogits holds neither GPU l_orb nor host_l_orb")
+        layer_iter = ((blk_idx, orbit_logits.l_orb[blk_idx]) for blk_idx in range(num_blocks))
+
+    try:
+        for blk_idx, l_orb_blk in layer_iter:
+            super_block = blk_idx // super_block_size
+            block = blk_idx % super_block_size
             layer = p.child("__layer_stack_with_per_layer/__layer_stack_with_per_layer", layer=(super_block, block))
-            l_orb_blk = orbit_logits.l_orb[blk_idx]  # [H, K_orb, L, L_stride]
 
             x_norm = af3_blocks.adaptive_layernorm(layer, act_u, sc_u_b, name=name)
             q_raw = linear(x_norm, layer.get(f"{name}q_projection", "weights"), layer.get(f"{name}q_projection", "bias"))
@@ -959,6 +1062,8 @@ def af3_diffusion_transformer_orbit(
             act_u = act_u + af3_blocks.adaptive_zero_init(layer, weighted_avg, sc_u_b, name)
             del weighted_avg
             act_u = act_u + af3_blocks.transition_block(layer, act_u, num_intermediate_factor, sc_u_b, name=name)
+    finally:
+        layer_iter.close()
 
     out_flat = act_flat.clone()
     out_flat.index_copy_(1, u_flat, act_u)
@@ -970,10 +1075,20 @@ def af3_diffusion_transformer_orbit(
 
 @dataclass(frozen=True, eq=False)
 class OrbitDiffusionConditioning(boltz2_dm.DiffusionConditioning):
-    """Boltz-2 ``DiffusionConditioning`` carrying compact ``L_orb [L, H, K_orb, L_u, L_stride]`` (zero dense ``pair_norm``)."""
+    """Boltz-2 ``DiffusionConditioning`` carrying compact ``L_orb`` or pinned ``HostOrbitLogits`` (zero dense ``pair_norm``)."""
 
     l_orb: torch.Tensor | None = None
     layout: OrbitLayout | None = None
+    host_l_orb: HostOrbitLogits | None = None
+
+    @property
+    def offloaded(self) -> bool:
+        return self.host_l_orb is not None
+
+    def close(self) -> None:
+        if self.host_l_orb is not None:
+            self.host_l_orb.close()
+        super().close()
 
 
 @torch.no_grad()
@@ -1095,9 +1210,16 @@ def boltz2_diffusion_conditioning_orbit(
     config: Boltz2Config = Boltz2Config(),
     probe: Any = None,
     band_rows: int | None = None,
+    l_orb_offload: str = DEFAULT_L_ORB_OFFLOAD,
+    l_orb_offload_max_gib: float = DEFAULT_L_ORB_OFFLOAD_MAX_GIB,
+    l_orb_prefetch_depth: int = DEFAULT_L_ORB_PREFETCH_DEPTH,
+    l_orb_stride: int | None = None,
 ) -> OrbitDiffusionConditioning:
     """Factored Boltz-2 ``diffusion_conditioning`` dropping dense ``pair_norm`` (32.5 GiB on 8k)."""
     del relative_position_encoding  # computed directly on K_orb orbit slices below
+    eff_offload_mode, eff_offload_max_gib, eff_l_orb_prefetch = validate_l_orb_offload_policy(
+        l_orb_offload, l_orb_offload_max_gib, l_orb_prefetch_depth,
+    )
     mark = probe or (lambda _stage: None)
     p = params.scope(boltz2_dm.CONDITIONING)
     conditioner = p.child("pairwise_conditioner")
@@ -1105,6 +1227,9 @@ def boltz2_diffusion_conditioning_orbit(
     heads = fold.projection.shape[1] // fold.num_layers
     device = s_trunk.device
     k_orb, unit_len = layout.k_orb, layout.unit_len
+    l_stride = _aligned_stride(unit_len, L_ORB_STRIDE_ALIGN) if l_orb_stride is None else int(l_orb_stride)
+    if l_stride < unit_len:
+        raise ValueError(f"l_orb_stride ({l_stride}) must be >= unit_len ({unit_len})")
 
     # 1. Project trunk pair (Tensor or HostGrid) into Z_orb [K_orb, L, L, Cz] FP32
     z_orb = project_pair_to_orbit_layout(z_trunk, layout, device, dtype=torch.float32, band_rows=band_rows or 64)
@@ -1138,8 +1263,74 @@ def boltz2_diffusion_conditioning_orbit(
     atom_dec_bias = boltz2_dm._projected(p.child("atom_dec_proj_z"), enc.p, config.atom_decoder_depth)
     mark("atom_encoder")
 
-    # 4. Build L_orb [num_layers, heads, K_orb, L, L_stride] directly (drops dense pair_norm completely!)
-    l_stride = _aligned_stride(unit_len, L_ORB_STRIDE_ALIGN)
+    # 4. Build GPU L_orb or pinned HostStack L_orb directly (drops dense pair_norm completely!)
+    do_offload = should_offload_l_orb(
+        fold.num_layers,
+        heads,
+        k_orb,
+        unit_len,
+        l_stride,
+        l_orb_dtype,
+        mode=eff_offload_mode,
+        max_gib=eff_offload_max_gib,
+    )
+    if do_offload:
+        # Normalize pair_cond_orb in place in row bands (zero extra full [K_orb, L, L, C] or [L, L, C] tensor),
+        # and cast only the active 64-row band to BF16 inside _project_b2_band.
+        norm_band = int(band_rows) if band_rows is not None else 64
+        norm_shape = (c_pair,)
+        for k in range(k_orb):
+            for r0, r1 in band_bounds(unit_len, norm_band):
+                pair_cond_orb[k, r0:r1].copy_(F.layer_norm(pair_cond_orb[k, r0:r1], norm_shape).float())
+        pair_norm_orb = pair_cond_orb
+        del pair_cond_orb
+        layer_cols = [fold.projection[:, layer * heads : (layer + 1) * heads] for layer in range(fold.num_layers)]
+
+        def _project_b2_band(layer: int, k: int, r0: int, r1: int) -> torch.Tensor:
+            x_band = pair_norm_orb[k, r0:r1]
+            if l_orb_dtype == torch.bfloat16:
+                x_band = x_band.to(torch.bfloat16)
+            return attention_ops.project_pair_bias(x_band, layer_cols[layer], backend=backend)
+
+        host_l_orb = build_host_orbit_logits(
+            num_layers=fold.num_layers,
+            num_heads=heads,
+            k_orb=k_orb,
+            unit_len=unit_len,
+            l_stride=l_stride,
+            dtype=l_orb_dtype,
+            device=device,
+            project_layer_k_band=_project_b2_band,
+            prefetch_depth=eff_l_orb_prefetch,
+            allocate_buffers=False,
+        )
+        del _project_b2_band, pair_norm_orb, layer_cols
+        try:
+            host_l_orb.ensure_buffers(device)
+        except BaseException:
+            host_l_orb.close()
+            raise
+        mark("pair_norm")
+        if mode == "store":
+            mark("token_bias")
+        return OrbitDiffusionConditioning(
+            q=enc.q,
+            c=enc.c,
+            windows=enc.windows,
+            atom_enc_bias=atom_enc_bias,
+            atom_dec_bias=atom_dec_bias,
+            fold=fold,
+            mode=mode,
+            backend=backend,
+            token_bias=None,
+            pair_norm=None,
+            band_rows=band_rows,
+            token_logits_packed=None,
+            l_orb=None,
+            layout=layout,
+            host_l_orb=host_l_orb,
+        )
+
     l_orb = torch.zeros((fold.num_layers, heads, k_orb, unit_len, l_stride), device=device, dtype=l_orb_dtype)
     for k in range(k_orb):
         norm_k = F.layer_norm(pair_cond_orb[k], pair_cond_orb.shape[-1:]).float().contiguous()
@@ -1169,6 +1360,7 @@ def boltz2_diffusion_conditioning_orbit(
         token_logits_packed=None,
         l_orb=l_orb,
         layout=layout,
+        host_l_orb=None,
     )
 
 
@@ -1184,7 +1376,7 @@ def boltz2_token_transformer_orbit(
 ) -> torch.Tensor:
     """Exact Boltz-2 ``token_transformer`` replacing dense ``einsum``/``softmax`` with ``offset_l_orb_flash_attention``."""
     del multiplicity  # batch axis of a/s/mask already carries multiplicity
-    assert cond.l_orb is not None and cond.layout is not None
+    assert cond.layout is not None and (cond.l_orb is not None or cond.host_l_orb is not None)
     layout = cond.layout
     m, unit_len = layout.m, layout.unit_len
     bsz, _n_pad, width = (int(x) for x in a.shape)
@@ -1199,49 +1391,64 @@ def boltz2_token_transformer_orbit(
     eff_kernel_backend = cond.backend if cond.backend in ("cute", "triton") else "torch"
     allow_tf32 = boltz2_atom_attn._tf32_allowed()
 
-    for layer in range(cond.fold.num_layers):
-        lp = p.child(f"layers.{layer}")
-        b_in = boltz2_atom_attn.adaln(lp.child("adaln"), a_u, s_u)
-        ap = lp.child("pair_bias_attn")
-        q = (
-            boltz2_atom_attn._linear(ap, "proj_q", b_in, bias=True)
-            .float()
-            .view(bsz, m, unit_len, num_heads, head_dim)
-            .permute(0, 3, 1, 2, 4)
-            .contiguous()
-        )
-        k = (
-            boltz2_atom_attn._linear(ap, "proj_k", b_in)
-            .float()
-            .view(bsz, m, unit_len, num_heads, head_dim)
-            .permute(0, 3, 1, 2, 4)
-            .contiguous()
-        )
-        v = (
-            boltz2_atom_attn._linear(ap, "proj_v", b_in)
-            .float()
-            .view(bsz, m, unit_len, num_heads, head_dim)
-            .permute(0, 3, 1, 2, 4)
-            .contiguous()
-        )
-        g = torch.sigmoid(boltz2_atom_attn._linear(ap, "proj_g", b_in))
-        o = offset_l_orb_flash_attention(
-            q, k, v, cond.l_orb[layer], lut,
-            key_mask=mask_u,
-            scale=head_dim ** (-0.5),
-            mask_value=boltz2_atom_attn.ATTENTION_MASK_VALUE,
-            allow_tf32=allow_tf32,
-            backend=eff_kernel_backend,
-        )
-        del q, k, v
-        o_flat = o.permute(0, 2, 3, 1, 4).to(b_in.dtype).reshape(bsz, m * unit_len, width)
-        del o
-        attn_out = boltz2_atom_attn._linear(ap, "proj_o", g * o_flat)
-        del b_in, g, o_flat
-        gate = torch.sigmoid(boltz2_atom_attn._linear(lp, "output_projection_linear", s_u, bias=True))
-        a_u = a_u + gate * attn_out
-        del gate, attn_out
-        a_u = a_u + boltz2_atom_attn.conditioned_transition(lp.child("transition"), a_u, s_u)
+    if cond.host_l_orb is not None:
+        host_l = cond.host_l_orb
+        if host_l.num_layers != cond.fold.num_layers or host_l.num_heads != num_heads:
+            raise ValueError(
+                f"HostOrbitLogits shape ({host_l.num_layers}, {host_l.num_heads}) mismatches "
+                f"Boltz-2 token_transformer ({cond.fold.num_layers}, {num_heads})"
+            )
+        layer_iter = host_l.iter_layers(a.device)
+    else:
+        assert cond.l_orb is not None
+        layer_iter = ((layer, cond.l_orb[layer]) for layer in range(cond.fold.num_layers))
+
+    try:
+        for layer, l_orb_layer in layer_iter:
+            lp = p.child(f"layers.{layer}")
+            b_in = boltz2_atom_attn.adaln(lp.child("adaln"), a_u, s_u)
+            ap = lp.child("pair_bias_attn")
+            q = (
+                boltz2_atom_attn._linear(ap, "proj_q", b_in, bias=True)
+                .float()
+                .view(bsz, m, unit_len, num_heads, head_dim)
+                .permute(0, 3, 1, 2, 4)
+                .contiguous()
+            )
+            k = (
+                boltz2_atom_attn._linear(ap, "proj_k", b_in)
+                .float()
+                .view(bsz, m, unit_len, num_heads, head_dim)
+                .permute(0, 3, 1, 2, 4)
+                .contiguous()
+            )
+            v = (
+                boltz2_atom_attn._linear(ap, "proj_v", b_in)
+                .float()
+                .view(bsz, m, unit_len, num_heads, head_dim)
+                .permute(0, 3, 1, 2, 4)
+                .contiguous()
+            )
+            g = torch.sigmoid(boltz2_atom_attn._linear(ap, "proj_g", b_in))
+            o = offset_l_orb_flash_attention(
+                q, k, v, l_orb_layer, lut,
+                key_mask=mask_u,
+                scale=head_dim ** (-0.5),
+                mask_value=boltz2_atom_attn.ATTENTION_MASK_VALUE,
+                allow_tf32=allow_tf32,
+                backend=eff_kernel_backend,
+            )
+            del q, k, v
+            o_flat = o.permute(0, 2, 3, 1, 4).to(b_in.dtype).reshape(bsz, m * unit_len, width)
+            del o
+            attn_out = boltz2_atom_attn._linear(ap, "proj_o", g * o_flat)
+            del b_in, g, o_flat
+            gate = torch.sigmoid(boltz2_atom_attn._linear(lp, "output_projection_linear", s_u, bias=True))
+            a_u = a_u + gate * attn_out
+            del gate, attn_out
+            a_u = a_u + boltz2_atom_attn.conditioned_transition(lp.child("transition"), a_u, s_u)
+    finally:
+        layer_iter.close()
 
     out = a.clone()
     out.index_copy_(1, u_flat, a_u)
@@ -1414,8 +1621,15 @@ def patch_gate104_stage1_runtime(
     bmm_dtype: torch.dtype | None = None,
     channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
     min_blocks: int = MAIN_TRUNK_MIN_BLOCKS,
+    l_orb_offload: str = DEFAULT_L_ORB_OFFLOAD,
+    l_orb_offload_max_gib: float = DEFAULT_L_ORB_OFFLOAD_MAX_GIB,
+    l_orb_prefetch_depth: int = DEFAULT_L_ORB_PREFETCH_DEPTH,
+    profile_l_orb_offload: bool = False,
 ):
     """Non-invasive ``_patched_attrs`` context wiring Gate 103 Orbit Pairformer + Gate 104 Stage 1B Diffusion."""
+    eff_offload_mode, eff_offload_max_gib, eff_l_orb_prefetch = validate_l_orb_offload_policy(
+        l_orb_offload, l_orb_offload_max_gib, l_orb_prefetch_depth,
+    )
     state: dict[str, Any] = {
         "passes_factored": 0,
         "pairformer_s": 0.0,
@@ -1425,15 +1639,40 @@ def patch_gate104_stage1_runtime(
         "diffusion_static_calls": 0,
         "diffusion_token_attn_calls": 0,
         "l_orb_dtype": _dtype_label(l_orb_dtype),
+        "l_orb_offload_mode": eff_offload_mode,
+        "l_orb_offload_max_gib": eff_offload_max_gib,
+        "l_orb_prefetch_depth": eff_l_orb_prefetch,
+        "l_orb_offloaded": False,
         "l_orb_gib": None,
+        "l_orb_host_gib": 0.0,
+        "l_orb_gpu_buf_gib": 0.0,
+        "l_orb_load_wait_ms": None,
+        "l_orb_overlap_telemetry": None,
         "k_orb": int(layout.k_orb),
         "group_type": layout.group_type,
     }
     patches: list[tuple[Any, str, Any]] = []
+    active_host_l_orb: list[HostOrbitLogits] = []
+    recorder: OffloadEventRecorder | None = (
+        OffloadEventRecorder() if (profile_l_orb_offload and torch.cuda.is_available()) else None
+    )
+
+    def _close_host_range(start_idx: int = 0) -> None:
+        first_exc: BaseException | None = None
+        for holder in active_host_l_orb[start_idx:]:
+            try:
+                holder.close()
+            except BaseException as exc:  # pragma: no cover - preserve all remaining cleanups
+                if first_exc is None:
+                    first_exc = exc
+        del active_host_l_orb[start_idx:]
+        if first_exc is not None:
+            raise first_exc
 
     if model_name == "af3":
         orig_diff_static = af3_dm.diffusion_static
         orig_diff_tr = af3_dm.diffusion_transformer
+        orig_sample_diff = af3_dm.sample_diffusion
 
         @torch.no_grad()
         def w_af3_static(
@@ -1455,27 +1694,48 @@ def patch_gate104_stage1_runtime(
                 )
             dev = batch["pred_dense_atom_mask"].device
             _sync_if_cuda(dev)
+            prev_phase = recorder.current if recorder is not None else None
+            if recorder is not None:
+                recorder.phase("l_orb_static")
             t0 = time.perf_counter()
-            static = af3_diffusion_static_orbit(
-                p, batch, embeddings,
-                layout=layout,
-                l_orb_dtype=l_orb_dtype,
-                use_cyclic_relsym=use_cyclic_relsym,
-                use_conditioning=use_conditioning,
-                gathers=gathers,
-                cache_pair_logits=cache_pair_logits,
-                after_pair_cond=after_pair_cond,
-                token_bias_projection=token_bias_projection,
-                attention_backend=attention_backend,
-                band_rows=band_rows,
-                prefetch_depth=prefetch_depth,
-            )
+            try:
+                static = af3_diffusion_static_orbit(
+                    p, batch, embeddings,
+                    layout=layout,
+                    l_orb_dtype=l_orb_dtype,
+                    use_cyclic_relsym=use_cyclic_relsym,
+                    use_conditioning=use_conditioning,
+                    gathers=gathers,
+                    cache_pair_logits=cache_pair_logits,
+                    after_pair_cond=after_pair_cond,
+                    token_bias_projection=token_bias_projection,
+                    attention_backend=attention_backend,
+                    band_rows=band_rows,
+                    prefetch_depth=prefetch_depth,
+                    l_orb_offload=eff_offload_mode,
+                    l_orb_offload_max_gib=eff_offload_max_gib,
+                    l_orb_prefetch_depth=eff_l_orb_prefetch,
+                )
+            finally:
+                if recorder is not None:
+                    recorder.phase(prev_phase or "other")
             _sync_if_cuda(dev)
             state["diffusion_static_s"] += time.perf_counter() - t0
             state["diffusion_static_calls"] += 1
             if isinstance(static.token_pair_logits, OrbitTokenLogits):
-                l_t = static.token_pair_logits.l_orb
-                state["l_orb_gib"] = round(float(l_t.numel() * l_t.element_size()) / GIB, 4)
+                if static.token_pair_logits.host_l_orb is not None:
+                    h_orb = static.token_pair_logits.host_l_orb
+                    active_host_l_orb.append(h_orb)
+                    state["l_orb_offloaded"] = True
+                    state["l_orb_gib"] = round(h_orb.logical_gib, 4)
+                    state["l_orb_host_gib"] = round(h_orb.host_gib, 4)
+                    state["l_orb_gpu_buf_gib"] = round(h_orb.gpu_buffer_gib, 4)
+                elif static.token_pair_logits.l_orb is not None:
+                    l_t = static.token_pair_logits.l_orb
+                    state["l_orb_offloaded"] = False
+                    state["l_orb_gib"] = round(float(l_t.numel() * l_t.element_size()) / GIB, 4)
+                    state["l_orb_host_gib"] = 0.0
+                    state["l_orb_gpu_buf_gib"] = 0.0
             return static
 
         @torch.no_grad()
@@ -1495,21 +1755,38 @@ def patch_gate104_stage1_runtime(
                     pair_logit_blocks=pair_logit_blocks, packed_logit_blocks=packed_logit_blocks,
                 )
             _sync_if_cuda(act.device)
+            prev_phase = recorder.current if recorder is not None else None
+            if recorder is not None:
+                recorder.phase("l_orb_diffusion")
             t0 = time.perf_counter()
-            out = af3_diffusion_transformer_orbit(
-                p, act, mask, single_cond, pair_logits,
-                num_blocks=num_blocks, super_block_size=super_block_size,
-                num_head=num_head, num_intermediate_factor=num_intermediate_factor,
-                attention_backend=attention_backend,
-            )
+            try:
+                out = af3_diffusion_transformer_orbit(
+                    p, act, mask, single_cond, pair_logits,
+                    num_blocks=num_blocks, super_block_size=super_block_size,
+                    num_head=num_head, num_intermediate_factor=num_intermediate_factor,
+                    attention_backend=attention_backend,
+                )
+            finally:
+                if recorder is not None:
+                    recorder.phase(prev_phase or "other")
             _sync_if_cuda(act.device)
             state["diffusion_token_attn_s"] += time.perf_counter() - t0
             state["diffusion_token_attn_calls"] += 1
             return out
 
+        @torch.no_grad()
+        def w_af3_sample_diff(*args, **kwargs):
+            # Close HostOrbitLogits created during sample_diffusion before confidence heads run.
+            start_idx = len(active_host_l_orb)
+            try:
+                return orig_sample_diff(*args, **kwargs)
+            finally:
+                _close_host_range(start_idx)
+
         patches.extend([
             (af3_dm, "diffusion_static", w_af3_static),
             (af3_dm, "diffusion_transformer", w_af3_tr),
+            (af3_dm, "sample_diffusion", w_af3_sample_diff),
         ])
     elif model_name == "boltz2":
         orig_b2_cond = boltz2_dm.diffusion_conditioning
@@ -1529,17 +1806,36 @@ def patch_gate104_stage1_runtime(
                 )
             dev = s_trunk.device
             _sync_if_cuda(dev)
+            prev_phase = recorder.current if recorder is not None else None
+            if recorder is not None:
+                recorder.phase("l_orb_static")
             t0 = time.perf_counter()
-            cond = boltz2_diffusion_conditioning_orbit(
-                params, s_trunk, z_trunk, relative_position_encoding, feats,
-                layout=layout, l_orb_dtype=l_orb_dtype, use_cyclic_relsym=use_cyclic_relsym,
-                mode=mode, backend=backend, config=config, probe=probe, band_rows=band_rows,
-            )
+            try:
+                cond = boltz2_diffusion_conditioning_orbit(
+                    params, s_trunk, z_trunk, relative_position_encoding, feats,
+                    layout=layout, l_orb_dtype=l_orb_dtype, use_cyclic_relsym=use_cyclic_relsym,
+                    mode=mode, backend=backend, config=config, probe=probe, band_rows=band_rows,
+                    l_orb_offload=eff_offload_mode,
+                    l_orb_offload_max_gib=eff_offload_max_gib,
+                    l_orb_prefetch_depth=eff_l_orb_prefetch,
+                )
+            finally:
+                if recorder is not None:
+                    recorder.phase(prev_phase or "other")
             _sync_if_cuda(dev)
             state["diffusion_static_s"] += time.perf_counter() - t0
             state["diffusion_static_calls"] += 1
-            if cond.l_orb is not None:
+            if cond.host_l_orb is not None:
+                active_host_l_orb.append(cond.host_l_orb)
+                state["l_orb_offloaded"] = True
+                state["l_orb_gib"] = round(cond.host_l_orb.logical_gib, 4)
+                state["l_orb_host_gib"] = round(cond.host_l_orb.host_gib, 4)
+                state["l_orb_gpu_buf_gib"] = round(cond.host_l_orb.gpu_buffer_gib, 4)
+            elif cond.l_orb is not None:
+                state["l_orb_offloaded"] = False
                 state["l_orb_gib"] = round(float(cond.l_orb.numel() * cond.l_orb.element_size()) / GIB, 4)
+                state["l_orb_host_gib"] = 0.0
+                state["l_orb_gpu_buf_gib"] = 0.0
             return cond
 
         @torch.no_grad()
@@ -1547,8 +1843,15 @@ def patch_gate104_stage1_runtime(
             if not isinstance(cond, OrbitDiffusionConditioning):
                 return orig_b2_tr(p, a, s, cond, mask, multiplicity=multiplicity, packed_logit_blocks=packed_logit_blocks)
             _sync_if_cuda(a.device)
+            prev_phase = recorder.current if recorder is not None else None
+            if recorder is not None:
+                recorder.phase("l_orb_diffusion")
             t0 = time.perf_counter()
-            out = boltz2_token_transformer_orbit(p, a, s, cond, mask, multiplicity=multiplicity)
+            try:
+                out = boltz2_token_transformer_orbit(p, a, s, cond, mask, multiplicity=multiplicity)
+            finally:
+                if recorder is not None:
+                    recorder.phase(prev_phase or "other")
             _sync_if_cuda(a.device)
             state["diffusion_token_attn_s"] += time.perf_counter() - t0
             state["diffusion_token_attn_calls"] += 1
@@ -1577,14 +1880,27 @@ def patch_gate104_stage1_runtime(
     else:
         pf_ctx = contextlib.nullcontext({})
 
-    with pf_ctx as pf_state, _patched_attrs(patches):
-        try:
-            yield state
-        finally:
-            if isinstance(pf_state, Mapping):
-                state["passes_factored"] = int(pf_state.get("passes_factored", 0))
-                state["pairformer_s"] = float(pf_state.get("pairformer_s", 0.0))
-                state["project_expand_s"] = float(pf_state.get("project_expand_s", 0.0))
+    prev_recorder = set_offload_recorder(recorder) if recorder is not None else None
+    try:
+        with pf_ctx as pf_state, _patched_attrs(patches):
+            try:
+                yield state
+            finally:
+                if isinstance(pf_state, Mapping):
+                    state["passes_factored"] = int(pf_state.get("passes_factored", 0))
+                    state["pairformer_s"] = float(pf_state.get("pairformer_s", 0.0))
+                    state["project_expand_s"] = float(pf_state.get("project_expand_s", 0.0))
+                _close_host_range(0)
+    finally:
+        if recorder is not None:
+            try:
+                torch.cuda.synchronize()
+                diff_tel = summarize_l_orb_offload_events(recorder, phase="l_orb_diffusion")
+                stat_tel = summarize_l_orb_offload_events(recorder, phase="l_orb_static")
+                state["l_orb_load_wait_ms"] = diff_tel["load_wait_ms"]
+                state["l_orb_overlap_telemetry"] = {"diffusion": diff_tel, "static": stat_tel}
+            finally:
+                set_offload_recorder(prev_recorder)
 
 
 # ------------------------------------------------------------------ Stage 0: Stoichiometry Scan + 1-Pass Sub-Phase Profiler
@@ -2102,6 +2418,9 @@ def _resume_matches_g104(
     steps: int,
     bmm_dtype_label: str | None,
     l_orb_dtype_label: str | None,
+    l_orb_offload: str = DEFAULT_L_ORB_OFFLOAD,
+    l_orb_offload_max_gib: float = DEFAULT_L_ORB_OFFLOAD_MAX_GIB,
+    l_orb_prefetch_depth: int = DEFAULT_L_ORB_PREFETCH_DEPTH,
 ) -> bool:
     if not (status_path.is_file() and record_path.is_file()):
         return False
@@ -2117,6 +2436,9 @@ def _resume_matches_g104(
         and rec.get("steps") == int(steps)
         and rec.get("bmm_dtype") == bmm_dtype_label
         and rec.get("l_orb_dtype") == l_orb_dtype_label
+        and rec.get("l_orb_offload_mode", DEFAULT_L_ORB_OFFLOAD) == str(l_orb_offload)
+        and float(rec.get("l_orb_offload_max_gib", DEFAULT_L_ORB_OFFLOAD_MAX_GIB)) == float(l_orb_offload_max_gib)
+        and int(rec.get("l_orb_prefetch_depth", DEFAULT_L_ORB_PREFETCH_DEPTH)) == int(l_orb_prefetch_depth)
         and bool((rec.get("structures") or {}).get("structure_root"))
     )
 
@@ -2144,6 +2466,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
         status_path, record_path,
         arm_name=arm_name, seed=int(args.seed), samples=int(args.samples), steps=int(args.steps),
         bmm_dtype_label=bmm_dtype_label, l_orb_dtype_label=l_orb_dtype_label,
+        l_orb_offload=str(args.l_orb_offload),
+        l_orb_offload_max_gib=float(args.l_orb_offload_max_gib),
+        l_orb_prefetch_depth=int(args.l_orb_prefetch_depth),
     ):
         print(f"[Gate104] RESUME hit {model_name}/{arm_name}/{args.worker_case}", flush=True)
         return 0
@@ -2193,6 +2518,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
             patch_pairformer=True,
             bmm_dtype=bmm_dt,
             channel_chunk=int(args.channel_chunk),
+            l_orb_offload=str(args.l_orb_offload),
+            l_orb_offload_max_gib=float(args.l_orb_offload_max_gib),
+            l_orb_prefetch_depth=int(args.l_orb_prefetch_depth),
         )
     elif arm_name in GATE103_ARMS:
         assert layout is not None
@@ -2269,6 +2597,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
             "bmm_dtype": bmm_dtype_label,
             "l_orb_dtype": l_orb_dtype_label,
             "l_orb_gib": None,
+            "l_orb_offload_mode": str(args.l_orb_offload),
+            "l_orb_offload_max_gib": float(args.l_orb_offload_max_gib),
+            "l_orb_prefetch_depth": int(args.l_orb_prefetch_depth),
             "structures": None,
             "reference_cif": None if case_spec.reference_cif is None else str(case_spec.reference_cif),
             "fold_input": None if case_spec.fold_input is None else str(case_spec.fold_input),
@@ -2362,6 +2693,13 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
         "bmm_dtype": bmm_dtype_label,
         "l_orb_dtype": l_orb_dtype_label,
         "l_orb_gib": pstate.get("l_orb_gib"),
+        "l_orb_offload_mode": str(args.l_orb_offload),
+        "l_orb_offload_max_gib": float(args.l_orb_offload_max_gib),
+        "l_orb_prefetch_depth": int(args.l_orb_prefetch_depth),
+        "l_orb_offloaded": bool(pstate.get("l_orb_offloaded", False)),
+        "l_orb_host_gib": pstate.get("l_orb_host_gib"),
+        "l_orb_gpu_buf_gib": pstate.get("l_orb_gpu_buf_gib"),
+        "l_orb_load_wait_ms": pstate.get("l_orb_load_wait_ms"),
         "structures": struct_info,
         "reference_cif": None if case_spec.reference_cif is None else str(case_spec.reference_cif),
         "fold_input": None if case_spec.fold_input is None else str(case_spec.fold_input),
@@ -2428,6 +2766,9 @@ def run_stage_bench_l4(args: argparse.Namespace) -> dict[str, Any]:
                     "--channel-chunk", str(int(args.channel_chunk)),
                     "--af3-l-orb-dtype", args.af3_l_orb_dtype,
                     "--boltz2-l-orb-dtype", args.boltz2_l_orb_dtype,
+                    "--l-orb-offload", str(args.l_orb_offload),
+                    "--l-orb-offload-max-gib", str(float(args.l_orb_offload_max_gib)),
+                    "--l-orb-prefetch-depth", str(int(args.l_orb_prefetch_depth)),
                 ]
                 if args.resume:
                     cmd.append("--resume")
@@ -3240,6 +3581,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--channel-chunk", type=int, default=gate103.FAST_TRIMUL_CHANNEL_CHUNK)
     p.add_argument("--af3-l-orb-dtype", default="fp32", choices=("bf16", "fp32"))
     p.add_argument("--boltz2-l-orb-dtype", default="fp32", choices=("fp32", "bf16"))
+    p.add_argument("--l-orb-offload", default=DEFAULT_L_ORB_OFFLOAD, choices=VALID_L_ORB_OFFLOAD_MODES)
+    p.add_argument("--l-orb-offload-max-gib", type=float, default=DEFAULT_L_ORB_OFFLOAD_MAX_GIB)
+    p.add_argument("--l-orb-prefetch-depth", type=int, default=DEFAULT_L_ORB_PREFETCH_DEPTH)
     p.add_argument("--resume", action="store_true")
     # Stage 0 profiler args
     p.add_argument("--profile-recycles", type=int, default=0)

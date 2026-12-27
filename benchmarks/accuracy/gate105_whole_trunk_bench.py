@@ -2314,8 +2314,15 @@ def patch_gate105_whole_trunk_runtime(
     stream_confidence_threshold: int = STREAM_CONFIDENCE_TOKEN_THRESHOLD,
     force_streamed_confidence: bool = False,
     num_pairformer_layers: int | None = None,
+    l_orb_offload: str = gate104.DEFAULT_L_ORB_OFFLOAD,
+    l_orb_offload_max_gib: float = gate104.DEFAULT_L_ORB_OFFLOAD_MAX_GIB,
+    l_orb_prefetch_depth: int = gate104.DEFAULT_L_ORB_PREFETCH_DEPTH,
+    profile_l_orb_offload: bool = False,
 ):
     """Non-invasive ``_patched_attrs`` context wiring Gate 105 Whole-Trunk ``OrbitPair`` + Gate 104 Stage 1B."""
+    eff_offload_mode, eff_offload_max_gib, eff_l_orb_prefetch = gate104.validate_l_orb_offload_policy(
+        l_orb_offload, l_orb_offload_max_gib, l_orb_prefetch_depth,
+    )
     cyc_layout = _ensure_cyclic_layout(layout)
     state: dict[str, Any] = {
         "passes_factored": 0,
@@ -2338,7 +2345,15 @@ def patch_gate105_whole_trunk_runtime(
         "max_opm_rel_norm_spread": 0.0,
         "opm_mode": opm_mode,
         "l_orb_dtype": _dtype_label(l_orb_dtype),
+        "l_orb_offload_mode": eff_offload_mode,
+        "l_orb_offload_max_gib": eff_offload_max_gib,
+        "l_orb_prefetch_depth": eff_l_orb_prefetch,
+        "l_orb_offloaded": False,
         "l_orb_gib": None,
+        "l_orb_host_gib": 0.0,
+        "l_orb_gpu_buf_gib": 0.0,
+        "l_orb_load_wait_ms": None,
+        "l_orb_overlap_telemetry": None,
         "k_orb": int(layout.k_orb),
         "m_copies": int(cyc_layout.m),
         "group_type": layout.group_type,
@@ -2685,18 +2700,30 @@ def patch_gate105_whole_trunk_runtime(
         l_orb_dtype=l_orb_dtype,
         use_cyclic_relsym=use_cyclic_relsym,
         patch_pairformer=False,
+        l_orb_offload=eff_offload_mode,
+        l_orb_offload_max_gib=eff_offload_max_gib,
+        l_orb_prefetch_depth=eff_l_orb_prefetch,
+        profile_l_orb_offload=profile_l_orb_offload,
     )
     # Apply Gate 105 patches INSIDE Gate 104 so w_b2_confidence overrides Gate 104's confidence wrapper cleanly.
-    with s1_ctx as s1_state, _patched_attrs(patches):
-        try:
+    # Copy s1_state AFTER s1_ctx.__exit__ completes so profile_l_orb_offload telemetry is already finalized.
+    s1_state_ref: Mapping[str, Any] | None = None
+    try:
+        with s1_ctx as s1_state, _patched_attrs(patches):
+            s1_state_ref = s1_state
             yield state
-        finally:
-            if isinstance(s1_state, Mapping):
-                state["diffusion_static_s"] = float(s1_state.get("diffusion_static_s", 0.0))
-                state["diffusion_token_attn_s"] = float(s1_state.get("diffusion_token_attn_s", 0.0))
-                state["diffusion_static_calls"] = int(s1_state.get("diffusion_static_calls", 0))
-                state["diffusion_token_attn_calls"] = int(s1_state.get("diffusion_token_attn_calls", 0))
-                state["l_orb_gib"] = s1_state.get("l_orb_gib")
+    finally:
+        if isinstance(s1_state_ref, Mapping):
+            state["diffusion_static_s"] = float(s1_state_ref.get("diffusion_static_s", 0.0))
+            state["diffusion_token_attn_s"] = float(s1_state_ref.get("diffusion_token_attn_s", 0.0))
+            state["diffusion_static_calls"] = int(s1_state_ref.get("diffusion_static_calls", 0))
+            state["diffusion_token_attn_calls"] = int(s1_state_ref.get("diffusion_token_attn_calls", 0))
+            state["l_orb_offloaded"] = bool(s1_state_ref.get("l_orb_offloaded", False))
+            state["l_orb_gib"] = s1_state_ref.get("l_orb_gib")
+            state["l_orb_host_gib"] = float(s1_state_ref.get("l_orb_host_gib", 0.0))
+            state["l_orb_gpu_buf_gib"] = float(s1_state_ref.get("l_orb_gpu_buf_gib", 0.0))
+            state["l_orb_load_wait_ms"] = s1_state_ref.get("l_orb_load_wait_ms")
+            state["l_orb_overlap_telemetry"] = s1_state_ref.get("l_orb_overlap_telemetry")
 
 
 # ------------------------------------------------------------------ Stage: check (L1 Exactness Self-Checks)
@@ -2899,6 +2926,9 @@ def _resume_matches_g105(
     atom_layout: str = "padded",
     l_orb_backend: str = "cute",
     backend: str | None = None,
+    l_orb_offload: str = gate104.DEFAULT_L_ORB_OFFLOAD,
+    l_orb_offload_max_gib: float = gate104.DEFAULT_L_ORB_OFFLOAD_MAX_GIB,
+    l_orb_prefetch_depth: int = gate104.DEFAULT_L_ORB_PREFETCH_DEPTH,
 ) -> bool:
     if not (status_path.is_file() and record_path.is_file()):
         return False
@@ -2919,6 +2949,9 @@ def _resume_matches_g105(
         and rec.get("atom_layout") == str(atom_layout)
         and rec.get("l_orb_backend") == str(l_orb_backend)
         and (backend is None or rec.get("backend") == str(backend))
+        and rec.get("l_orb_offload_mode", gate104.DEFAULT_L_ORB_OFFLOAD) == str(l_orb_offload)
+        and float(rec.get("l_orb_offload_max_gib", gate104.DEFAULT_L_ORB_OFFLOAD_MAX_GIB)) == float(l_orb_offload_max_gib)
+        and int(rec.get("l_orb_prefetch_depth", gate104.DEFAULT_L_ORB_PREFETCH_DEPTH)) == int(l_orb_prefetch_depth)
         and bool((rec.get("structures") or {}).get("structure_root"))
     )
 
@@ -2951,6 +2984,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
         l_orb_dtype_label=l_orb_dtype_label, opm_mode=eff_opm_mode,
         atom_layout=str(args.atom_layout), l_orb_backend=str(args.l_orb_backend),
         backend=str(args.backend),
+        l_orb_offload=str(args.l_orb_offload),
+        l_orb_offload_max_gib=float(args.l_orb_offload_max_gib),
+        l_orb_prefetch_depth=int(args.l_orb_prefetch_depth),
     ):
         print(f"[Gate105] RESUME hit {model_name}/{arm_name}/{args.worker_case}", flush=True)
         return 0
@@ -3011,6 +3047,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
             l_orb_backend=args.l_orb_backend,
             stream_confidence_threshold=int(args.stream_confidence_threshold),
             force_streamed_confidence=bool(args.force_streamed_confidence),
+            l_orb_offload=str(args.l_orb_offload),
+            l_orb_offload_max_gib=float(args.l_orb_offload_max_gib),
+            l_orb_prefetch_depth=int(args.l_orb_prefetch_depth),
         )
     elif arm_name in STAGE1_ARMS:
         assert layout is not None
@@ -3022,6 +3061,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
             patch_pairformer=True,
             bmm_dtype=bmm_dt,
             channel_chunk=int(args.channel_chunk),
+            l_orb_offload=str(args.l_orb_offload),
+            l_orb_offload_max_gib=float(args.l_orb_offload_max_gib),
+            l_orb_prefetch_depth=int(args.l_orb_prefetch_depth),
         )
     else:
         ctx = gate103._timer_only_pairformer_runtime()
@@ -3091,6 +3133,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
             "unit_len": int(layout.unit_len) if layout is not None else int(tokens_actual),
             "bmm_dtype": bmm_dtype_label,
             "l_orb_dtype": l_orb_dtype_label,
+            "l_orb_offload_mode": str(args.l_orb_offload),
+            "l_orb_offload_max_gib": float(args.l_orb_offload_max_gib),
+            "l_orb_prefetch_depth": int(args.l_orb_prefetch_depth),
             "structures": None,
             "reference_cif": None if case_spec.reference_cif is None else str(case_spec.reference_cif),
             "fold_input": None if case_spec.fold_input is None else str(case_spec.fold_input),
@@ -3194,6 +3239,13 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
         "bmm_dtype": bmm_dtype_label,
         "l_orb_dtype": l_orb_dtype_label,
         "l_orb_gib": pstate.get("l_orb_gib"),
+        "l_orb_offload_mode": str(args.l_orb_offload),
+        "l_orb_offload_max_gib": float(args.l_orb_offload_max_gib),
+        "l_orb_prefetch_depth": int(args.l_orb_prefetch_depth),
+        "l_orb_offloaded": bool(pstate.get("l_orb_offloaded", False)),
+        "l_orb_host_gib": pstate.get("l_orb_host_gib"),
+        "l_orb_gpu_buf_gib": pstate.get("l_orb_gpu_buf_gib"),
+        "l_orb_load_wait_ms": pstate.get("l_orb_load_wait_ms"),
         "structures": struct_info,
         "reference_cif": None if case_spec.reference_cif is None else str(case_spec.reference_cif),
         "fold_input": None if case_spec.fold_input is None else str(case_spec.fold_input),
@@ -3262,6 +3314,9 @@ def run_stage_bench_l4(args: argparse.Namespace) -> dict[str, Any]:
                     "--channel-chunk", str(int(args.channel_chunk)),
                     "--af3-l-orb-dtype", args.af3_l_orb_dtype,
                     "--boltz2-l-orb-dtype", args.boltz2_l_orb_dtype,
+                    "--l-orb-offload", str(args.l_orb_offload),
+                    "--l-orb-offload-max-gib", str(float(args.l_orb_offload_max_gib)),
+                    "--l-orb-prefetch-depth", str(int(args.l_orb_prefetch_depth)),
                     "--opm-mode", args.opm_mode,
                     "--atom-layout", args.atom_layout,
                     "--stream-confidence-threshold", str(int(args.stream_confidence_threshold)),
@@ -3487,6 +3542,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--channel-chunk", type=int, default=gate103.FAST_TRIMUL_CHANNEL_CHUNK)
     p.add_argument("--af3-l-orb-dtype", default="fp32", choices=("bf16", "fp32"))
     p.add_argument("--boltz2-l-orb-dtype", default="fp32", choices=("fp32", "bf16"))
+    p.add_argument("--l-orb-offload", default=gate104.DEFAULT_L_ORB_OFFLOAD, choices=gate104.VALID_L_ORB_OFFLOAD_MODES)
+    p.add_argument("--l-orb-offload-max-gib", type=float, default=gate104.DEFAULT_L_ORB_OFFLOAD_MAX_GIB)
+    p.add_argument("--l-orb-prefetch-depth", type=int, default=gate104.DEFAULT_L_ORB_PREFETCH_DEPTH)
     p.add_argument("--opm-mode", default="auto", choices=OPM_MODES)
     p.add_argument("--atom-layout", default="padded", choices=("padded", "packed"))
     p.add_argument("--stream-confidence-threshold", type=int, default=STREAM_CONFIDENCE_TOKEN_THRESHOLD)
