@@ -658,3 +658,84 @@ def test_patch_gate107_virtualpair_runtime_populates_l_orb_gib_after_exit() -> N
         assert hooks["l_orb_gib"] > 0.0
         expected_gib = round(float(fake_l_orb.numel() * fake_l_orb.element_size()) / g107.GIB, 6)
         assert hooks["l_orb_gib"] == pytest.approx(expected_gib, abs=1e-6)
+
+
+def test_check_packer_46_parity_accepts_reciprocal_ulp_and_rejects_faults() -> None:
+    """Verify 4-invariant packer parity passes 1-ULP reciprocal tie-breaks and rejects swizzle/tail/pad bugs."""
+    from benchmarks.kernels import _gate72_cublaslt_nvfp4 as g72
+
+    gen = torch.Generator(device="cpu").manual_seed(10701)
+    cc, length_l = 16, 193
+    x_bll = torch.randn((cc, length_l, length_l), generator=gen, dtype=torch.bfloat16)
+    g_sc = (x_bll.abs().amax(dim=(-2, -1)).float() / (g72.E2M1_MAX * g72.E4M3_MAX)).contiguous()
+    q_ref, s_ref = g107_sm120.pack_swizzle_46_bulk_torch(x_bll, g_sc)
+    k_pad = g72.round_up(length_l, 32)
+    l_pad, _kb_pad = g72.nvfp4_scale_shape(length_l, k_pad)
+
+    # 1) Exact Torch output passes with 0 error and 100% byte match.
+    st_exact = g107_sm120.check_packer_46_parity(
+        x_bll, g_sc, q_ref, s_ref, q_ref, s_ref, length_l=length_l, l_pad=l_pad, k_pad=k_pad,
+    )
+    assert st_exact["pack_rel_rmse"] == 0.0
+    assert st_exact["scale_byte_match_frac"] == 1.0
+    assert st_exact["pad_max_abs"] == 0.0
+
+    # 2) Reciprocal-multiply 1-ULP simulation (exact Triton math) passes cleanly.
+    x_pad = torch.zeros((cc, l_pad, k_pad), dtype=torch.float32)
+    x_pad[:, :length_l, :length_l] = x_bll.float()
+    grp = x_pad.unflatten(-1, (k_pad // 16, 16))
+    amax = grp.abs().amax(dim=-1)
+    gsv = g_sc.view(cc, 1, 1)
+    s6 = (amax * (1.0 / (6.0 * gsv))).clamp(0.0, g72.E4M3_MAX).to(torch.float8_e4m3fn)
+    eff6 = gsv * s6.float()
+    c6 = g72.encode_e2m1_codes(grp * (1.0 / eff6.clamp_min(1e-30)).unsqueeze(-1))
+    dq6 = g72.dequantize_nvfp4_packed_torch(
+        g72.pack_e2m1_nibbles(c6.reshape(cc, l_pad, k_pad)),
+        g72.swizzle_nvfp4_scales(s6.view(torch.uint8)),
+        g_sc, l_pad, k_pad,
+    ).unflatten(-1, (k_pad // 16, 16))
+    s4 = (amax * (1.0 / (4.0 * gsv))).clamp(0.0, g72.E4M3_MAX).to(torch.float8_e4m3fn)
+    eff4 = gsv * s4.float()
+    c4 = g72.encode_e2m1_codes(grp * (1.0 / eff4.clamp_min(1e-30)).unsqueeze(-1))
+    dq4 = g72.dequantize_nvfp4_packed_torch(
+        g72.pack_e2m1_nibbles(c4.reshape(cc, l_pad, k_pad)),
+        g72.swizzle_nvfp4_scales(s4.view(torch.uint8)),
+        g_sc, l_pad, k_pad,
+    ).unflatten(-1, (k_pad // 16, 16))
+    pick4 = (grp - dq4).pow(2).sum(dim=-1) < (grp - dq6).pow(2).sum(dim=-1)
+    nz = amax > 0.0
+    codes = torch.where(nz.unsqueeze(-1), torch.where(pick4.unsqueeze(-1), c4, c6), torch.zeros_like(c6))
+    sc = torch.where(nz, torch.where(pick4, s4.view(torch.uint8), s6.view(torch.uint8)), torch.zeros_like(s6.view(torch.uint8)))
+    q_sim = g72.pack_e2m1_nibbles(codes.reshape(cc, l_pad, k_pad))
+    s_sim = g72.swizzle_nvfp4_scales(sc)
+    st_sim = g107_sm120.check_packer_46_parity(
+        x_bll, g_sc, q_ref, s_ref, q_sim, s_sim, length_l=length_l, l_pad=l_pad, k_pad=k_pad,
+    )
+    assert st_sim["pack_rel_rmse"] <= 1e-2
+    assert st_sim["quant_err_delta"] <= 5e-4
+    assert st_sim["scale_byte_match_frac"] >= 0.99
+    assert st_sim["pad_max_abs"] == 0.0
+
+    # 3) Planted faults MUST fail: (a) scale swizzle corruption, (b) padding leak, (c) tail-column zeroing.
+    s_bad_swiz = s_ref.flip(-1).contiguous()
+    with pytest.raises(RuntimeError, match="packer parity failed"):
+        g107_sm120.check_packer_46_parity(
+            x_bll, g_sc, q_ref, s_ref, q_ref, s_bad_swiz, length_l=length_l, l_pad=l_pad, k_pad=k_pad,
+        )
+
+    q_pad_leak = q_ref.clone()
+    s_pad_leak = g72.unswizzle_nvfp4_scales(s_ref, l_pad, k_pad // 16).clone()
+    q_pad_leak[:, length_l:, :] = 0x77
+    s_pad_leak[:, length_l:, :] = 0x38  # 1.0 in fp8_e4m3fn
+    with pytest.raises(RuntimeError, match="pad_max_abs"):
+        g107_sm120.check_packer_46_parity(
+            x_bll, g_sc, q_ref, s_ref, q_pad_leak, g72.swizzle_nvfp4_scales(s_pad_leak),
+            length_l=length_l, l_pad=l_pad, k_pad=k_pad,
+        )
+
+    q_tail_bad = q_ref.clone()
+    q_tail_bad[:, :length_l, (length_l - 1) // 2] = 0
+    with pytest.raises(RuntimeError, match="packer parity failed"):
+        g107_sm120.check_packer_46_parity(
+            x_bll, g_sc, q_ref, s_ref, q_tail_bad, s_ref, length_l=length_l, l_pad=l_pad, k_pad=k_pad,
+        )

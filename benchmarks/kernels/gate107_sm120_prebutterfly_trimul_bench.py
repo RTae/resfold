@@ -1692,6 +1692,72 @@ def run_cpu_precheck(shapes: Sequence[str]) -> dict[str, Any]:
 
 
 @torch.no_grad()
+def check_packer_46_parity(
+    x_bll: torch.Tensor,
+    g_sc: torch.Tensor,
+    q_ref: torch.Tensor,
+    s_ref: torch.Tensor,
+    q_cand: torch.Tensor,
+    s_cand: torch.Tensor,
+    *,
+    length_l: int,
+    l_pad: int,
+    k_pad: int,
+    max_pack_rel: float = 1e-2,
+    max_quant_err_delta: float = 5e-4,
+    min_byte_match_frac: float = 0.99,
+) -> dict[str, float]:
+    """Verify Triton ``4/6`` packer against PyTorch reference across 4 invariants (matches Gate 86).
+
+    Fast reciprocal-multiply in Triton (``tl.div_rn``) can differ by 1 FP32 ULP from IEEE ``/``,
+    flipping ``~0.02%`` of borderline ``4/6`` tie-break blocks (``pack_rel ~ 0.005-0.009`` vs
+    Gate 86's ``< 1e-2`` bar) while leaving quantization MSE identical to ``< 1e-5`` and padding
+    strictly zero. Checking all 4 invariants rejects swizzle, nibble, tail, and padding bugs.
+    """
+    dq_ref_full = dequantize_nvfp4_packed_torch(q_ref, s_ref, g_sc, l_pad, k_pad)
+    dq_cand_full = dequantize_nvfp4_packed_torch(q_cand, s_cand, g_sc, l_pad, k_pad)
+    dq_ref = dq_ref_full[:, :length_l, :length_l]
+    dq_cand = dq_cand_full[:, :length_l, :length_l]
+    x_f = x_bll.float()
+    x_norm = max(float(x_f.norm().item()), 1e-12)
+
+    pack_rel = float((dq_cand - dq_ref).norm().item() / max(float(dq_ref.norm().item()), 1e-12))
+    quant_err_ref = float((dq_ref - x_f).norm().item() / x_norm)
+    quant_err_cand = float((dq_cand - x_f).norm().item() / x_norm)
+    quant_err_delta = abs(quant_err_cand - quant_err_ref)
+    scale_match = float((s_cand == s_ref).float().mean().item())
+    nibble_match = float((q_cand == q_ref).float().mean().item())
+    pad_row_max = float(dq_cand_full[:, length_l:, :].abs().max().item()) if l_pad > length_l else 0.0
+    pad_col_max = float(dq_cand_full[:, :, length_l:].abs().max().item()) if k_pad > length_l else 0.0
+    pad_max_abs = max(pad_row_max, pad_col_max)
+
+    if (
+        pack_rel > max_pack_rel
+        or quant_err_delta > max_quant_err_delta
+        or scale_match < min_byte_match_frac
+        or nibble_match < min_byte_match_frac
+        or pad_max_abs > 0.0
+    ):
+        raise RuntimeError(
+            f"Triton 4/6 packer parity failed (L={length_l}): "
+            f"pack_rel={pack_rel:.6f} (<= {max_pack_rel}), "
+            f"quant_err_delta={quant_err_delta:.6f} (<= {max_quant_err_delta}), "
+            f"scale_match={scale_match:.6f} (>= {min_byte_match_frac}), "
+            f"nibble_match={nibble_match:.6f} (>= {min_byte_match_frac}), "
+            f"pad_max_abs={pad_max_abs:.6g} (== 0)"
+        )
+    return {
+        "pack_rel_rmse": round(pack_rel, 7),
+        "quant_err_ref": round(quant_err_ref, 7),
+        "quant_err_cand": round(quant_err_cand, 7),
+        "quant_err_delta": round(quant_err_delta, 7),
+        "scale_byte_match_frac": round(scale_match, 6),
+        "nibble_byte_match_frac": round(nibble_match, 6),
+        "pad_max_abs": pad_max_abs,
+    }
+
+
+@torch.no_grad()
 def verify_triton_and_nvfp4_precheck_cuda(
     ext: Any,
     dispatch_mode: str,
@@ -1707,7 +1773,7 @@ def verify_triton_and_nvfp4_precheck_cuda(
     # Cover both M=2 (Hadamard) and M=5 (odd DFT) with non-multiple-of-64/128 tail lengths.
     for m, length_l in ((2, 193), (5, 97)):
         cc = 16
-        # 1. Exact bit-parity of _prebutterfly_pack_swizzle_46_kernel vs pure-Torch reference.
+        # 1. Parity of _prebutterfly_pack_swizzle_46_kernel vs pure-Torch reference (Gate 86 4-invariant check).
         x_bll = torch.randn((cc, length_l, length_l), generator=gen, device=device, dtype=torch.bfloat16)
         g_sc = (x_bll.abs().amax(dim=(-2, -1)).float() / (E2M1_MAX * E4M3_MAX)).contiguous()
         q_ref, s_ref = pack_swizzle_46_bulk_torch(x_bll, g_sc)
@@ -1721,11 +1787,11 @@ def verify_triton_and_nvfp4_precheck_cuda(
             length_l, l_pad, k_pad, kb_pad, BLOCK_KB=32, num_warps=4,
         )
         torch.cuda.synchronize(device)
-        dq_ref = dequantize_nvfp4_packed_torch(q_ref, s_ref, g_sc, l_pad, k_pad)[:, :length_l, :length_l]
-        dq_tri = dequantize_nvfp4_packed_torch(q_tri, s_tri, g_sc, l_pad, k_pad)[:, :length_l, :length_l]
-        pack_rel = float((dq_tri - dq_ref).norm().item() / max(float(dq_ref.norm().item()), 1e-12))
-        if pack_rel > 1e-4:
-            raise RuntimeError(f"Triton 4/6 packer mismatch on (M={m}, L={length_l}): rel_rmse={pack_rel}")
+        pack_stats = check_packer_46_parity(
+            x_bll, g_sc, q_ref, s_ref, q_tri, s_tri,
+            length_l=length_l, l_pad=l_pad, k_pad=k_pad,
+        )
+        pack_rel = pack_stats["pack_rel_rmse"]
 
         # 2. Exact parity of _prebutterfly_cov_w16_epilogue_kernel vs pure-Torch reference.
         u = torch.randn((cc, m, length_l, length_l), generator=gen, device=device, dtype=torch.bfloat16)
