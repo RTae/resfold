@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 import torch
+import torch.utils.cpp_extension as cpp_ext
 
 from benchmarks.kernels import gate89_async_sparse_feedback_l4_bench as gate89
 
@@ -189,3 +196,192 @@ def test_gate89_vectorized_init_and_reconstruct_preserve_accuracy_and_masks(n_to
     assert torch.equal(rec[idx[:n_valid], idx[:n_valid]], expected_diag)
     if n_valid < n_tok:
         assert float(rec[~mask2d.bool()].abs().max().item()) == 0.0
+
+
+def test_gate89_cpu_omp_compile_flags_and_ninja_load_inline_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify -std=c++20 flags, with_cuda=False, and unique per-job/process build-dir isolation."""
+    linux_cflags, linux_ldflags = gate89._gate89_omp_compile_flags("linux")
+    assert "-std=c++20" in linux_cflags and "-std=c++17" not in linux_cflags
+    assert "-fopenmp" in linux_cflags and "-fopenmp" in linux_ldflags
+    darwin_cflags, darwin_ldflags = gate89._gate89_omp_compile_flags("darwin")
+    assert "-std=c++20" in darwin_cflags and "-std=c++17" not in darwin_cflags
+    assert "-fopenmp" not in darwin_cflags and darwin_ldflags == []
+
+    # Simulate pre-existing gate72 / stale build files in the shared --ext-build-dir.
+    stale_main = tmp_path / "main.cpp"
+    stale_ninja = tmp_path / "build.ninja"
+    stale_main.write_text("// gate72 stale main.cpp\n", encoding="utf-8")
+    stale_ninja.write_text("# gate72 stale build.ninja\n", encoding="utf-8")
+
+    monkeypatch.setenv("SLURM_JOB_ID", "424242")
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_CACHE", {})
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_INFO", {})
+    monkeypatch.setattr(gate89.shutil, "which", lambda name: "/usr/bin/ninja" if name == "ninja" else None)
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_load_inline(**kwargs):
+        calls.append(dict(kwargs))
+        return SimpleNamespace(accumulate_and_select_omp=lambda *args: None)
+
+    monkeypatch.setattr(cpp_ext, "load_inline", _fake_load_inline)
+
+    ext1 = gate89.load_gate89_cpu_omp_extension(build_dir=tmp_path)
+    assert ext1 is not None
+    info1 = gate89.get_gate89_cpu_omp_build_info(build_dir=tmp_path)
+    assert info1["status"] == "loaded"
+    assert info1["build_method"] == "torch_load_inline"
+
+    # Simulate a second concurrent process / job sharing the same base build_dir.
+    gate89._CPU_OMP_EXT_CACHE.clear()
+    gate89._CPU_OMP_EXT_INFO.clear()
+    ext2 = gate89.load_gate89_cpu_omp_extension(build_dir=tmp_path)
+    assert ext2 is not None
+    assert len(calls) == 2
+
+    bdir1 = Path(str(calls[0]["build_directory"]))
+    bdir2 = Path(str(calls[1]["build_directory"]))
+    assert bdir1 != bdir2
+    for call, bdir in zip(calls, (bdir1, bdir2), strict=True):
+        cflags = list(call["extra_cflags"])
+        assert "-std=c++20" in cflags and "-std=c++17" not in cflags
+        assert call["with_cuda"] is False
+        assert bdir != tmp_path and bdir.parent == tmp_path and bdir.is_dir()
+        assert f"j424242_p{os.getpid()}_" in bdir.name
+
+    assert stale_main.read_text(encoding="utf-8") == "// gate72 stale main.cpp\n"
+    assert stale_ninja.read_text(encoding="utf-8") == "# gate72 stale build.ninja\n"
+
+    # build_dir=None also creates an isolated temp directory without error.
+    gate89._CPU_OMP_EXT_CACHE.clear()
+    gate89._CPU_OMP_EXT_INFO.clear()
+    ext_default = gate89.load_gate89_cpu_omp_extension(build_dir=None)
+    assert ext_default is not None
+    default_bdir = Path(str(calls[-1]["build_directory"]))
+    try:
+        assert default_bdir.is_dir()
+        assert f"gate89_cpu_omp_ext_j424242_p{os.getpid()}_" in default_bdir.name
+    finally:
+        shutil.rmtree(default_bdir, ignore_errors=True)
+
+
+def test_gate89_cpu_omp_direct_cxx_uses_cpp20_no_cuda_kwarg_and_isolated_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Direct compiler fallback uses -std=c++20, calls real PyTorch 2.14 CPU path helpers without cuda=False, and isolates outputs."""
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_CACHE", {})
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_INFO", {})
+
+    def _fake_which(name: str) -> str | None:
+        if name == "ninja":
+            return None
+        if name == "g++":
+            return "/usr/bin/g++"
+        return None
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(list(cmd))
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_bytes(b"fake-so")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    class _FakeLoader:
+        def exec_module(self, mod) -> None:
+            mod.accumulate_and_select_omp = lambda *args: None
+
+    monkeypatch.setattr(gate89.shutil, "which", _fake_which)
+    monkeypatch.setattr(gate89.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        gate89.importlib.util,
+        "spec_from_file_location",
+        lambda name, _path: SimpleNamespace(name=name, loader=_FakeLoader()),
+    )
+    monkeypatch.setattr(gate89.importlib.util, "module_from_spec", lambda _spec: SimpleNamespace())
+
+    ext = gate89.load_gate89_cpu_omp_extension(build_dir=tmp_path)
+    assert ext is not None and hasattr(ext, "accumulate_and_select_omp")
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "-shared" in cmd and "-fPIC" in cmd
+    assert "-std=c++20" in cmd and "-std=c++17" not in cmd
+    assert "-ltorch_cpu" in cmd and "-ltorch_python" in cmd
+    assert any(tok.startswith("-I") for tok in cmd)
+    assert any(tok.startswith("-L") for tok in cmd)
+
+    so_path = Path(cmd[cmd.index("-o") + 1])
+    cpp_path = so_path.parent / "gate89_cpu_feedback_omp_ext.cpp"
+    assert cpp_path.is_file()
+    assert so_path.parent != tmp_path and so_path.parent.parent == tmp_path
+
+    info = gate89.get_gate89_cpu_omp_build_info(build_dir=tmp_path)
+    assert info["status"] == "loaded"
+    assert info["build_method"] == "direct_cxx"
+    assert info["build_dir"] == str(so_path.parent)
+    assert info["error"] is None
+
+
+def test_gate89_cpu_omp_build_failures_log_diagnostics_and_fallback_cleanly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Compilation/tooling failures log clear diagnostics to stderr and record structured metadata while returning None."""
+    # 1. Host lacks ninja and any C++ compiler -> clean None fallback + clear warning.
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_CACHE", {})
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_INFO", {})
+    monkeypatch.setattr(gate89.shutil, "which", lambda _name: None)
+
+    assert gate89.load_gate89_cpu_omp_extension(build_dir=tmp_path) is None
+    err_no_cxx = capsys.readouterr().err
+    assert "[gate89] WARNING:" in err_no_cxx
+    assert "no C++ compiler" in err_no_cxx
+    assert "torch_chunked" in err_no_cxx
+    info_no_cxx = gate89.get_gate89_cpu_omp_build_info(build_dir=tmp_path)
+    assert info_no_cxx["status"] == "failed"
+    assert info_no_cxx["build_method"] == "direct_cxx"
+    assert "no C++ compiler" in str(info_no_cxx["error"])
+
+    # 2. Direct compiler returns non-zero (e.g., host lacks OpenMP headers) -> stderr + metadata preserve error.
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_CACHE", {})
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_INFO", {})
+    monkeypatch.setattr(gate89.shutil, "which", lambda name: "/usr/bin/g++" if name == "g++" else None)
+    monkeypatch.setattr(
+        gate89.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="fatal error: omp.h: No such file or directory\n"
+        ),
+    )
+
+    assert gate89.load_gate89_cpu_omp_extension(build_dir=tmp_path) is None
+    err_cxx_fail = capsys.readouterr().err
+    assert "[gate89] WARNING:" in err_cxx_fail
+    assert "rc=1" in err_cxx_fail
+    assert "omp.h: No such file or directory" in err_cxx_fail
+    info_cxx_fail = gate89.get_gate89_cpu_omp_build_info(build_dir=tmp_path)
+    assert info_cxx_fail["status"] == "failed"
+    assert "rc=1" in str(info_cxx_fail["error"])
+    assert "omp.h: No such file or directory" in str(info_cxx_fail["stderr_snippet"])
+
+    # 3. load_inline raises an exception -> stderr + metadata preserve exception details.
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_CACHE", {})
+    monkeypatch.setattr(gate89, "_CPU_OMP_EXT_INFO", {})
+    monkeypatch.setattr(gate89.shutil, "which", lambda name: "/usr/bin/ninja" if name == "ninja" else None)
+
+    def _boom(**_kwargs):
+        raise RuntimeError("ninja build failed: cannot find -lgomp")
+
+    monkeypatch.setattr(cpp_ext, "load_inline", _boom)
+
+    assert gate89.load_gate89_cpu_omp_extension(build_dir=tmp_path) is None
+    err_ninja_fail = capsys.readouterr().err
+    assert "[gate89] WARNING:" in err_ninja_fail
+    assert "RuntimeError" in err_ninja_fail
+    assert "cannot find -lgomp" in err_ninja_fail
+    info_ninja_fail = gate89.get_gate89_cpu_omp_build_info(build_dir=tmp_path)
+    assert info_ninja_fail["status"] == "failed"
+    assert info_ninja_fail["build_method"] == "torch_load_inline"
+    assert info_ninja_fail["error"] == "RuntimeError"
+    assert "cannot find -lgomp" in str(info_ninja_fail["stderr_snippet"])

@@ -591,6 +591,7 @@ def gate89_sparse_merge_and_emit_triton(
 # ------------------------------------------------------------------ Optional C++ OpenMP CPU Feedback Extension
 
 _CPU_OMP_EXT_CACHE: dict[str, Any] = {}
+_CPU_OMP_EXT_INFO: dict[str, dict[str, Any]] = {}
 
 _CPU_OMP_CPP_SOURCE = r"""
 #include <torch/extension.h>
@@ -788,36 +789,125 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 """
 
 
+def _omp_cache_key(build_dir: Path | None) -> str:
+    return str(Path(build_dir).resolve()) if build_dir is not None else "default"
+
+
+def _gate89_omp_compile_flags(platform: str | None = None) -> tuple[list[str], list[str]]:
+    """Return ``(extra_cflags, extra_ldflags)`` for the Gate 89 C++20 OpenMP extension."""
+    plat = sys.platform if platform is None else platform
+    if plat.startswith("linux"):
+        return ["-O3", "-std=c++20", "-fopenmp"], ["-fopenmp"]
+    return ["-O3", "-std=c++20"], []
+
+
+def _isolated_omp_build_dir(base_dir: Path | None) -> Path:
+    """Create a unique per-job/process build directory so concurrent or stale builds never collide."""
+    raw_job = os.environ.get("SLURM_JOB_ID", "").strip()
+    job_tag = "".join(ch for ch in raw_job if ch.isalnum() or ch in ("_", "-"))
+    prefix = (
+        f"gate89_cpu_omp_ext_j{job_tag}_p{os.getpid()}_"
+        if job_tag
+        else f"gate89_cpu_omp_ext_p{os.getpid()}_"
+    )
+    if base_dir is not None:
+        parent = Path(base_dir)
+        parent.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
+    return Path(tempfile.mkdtemp(prefix=prefix))
+
+
+def _clip_diagnostic_text(text: str, limit: int = 1200) -> str:
+    s = text.strip()
+    if len(s) <= limit:
+        return s
+    half = limit // 2
+    return f"{s[:half]} ... {s[-half:]}"
+
+
+def get_gate89_cpu_omp_build_info(build_dir: Path | None = None) -> dict[str, Any]:
+    """Return recorded build metadata/diagnostics for ``load_gate89_cpu_omp_extension``."""
+    info = _CPU_OMP_EXT_INFO.get(_omp_cache_key(build_dir))
+    if info is not None:
+        return dict(info)
+    return {
+        "status": "not_loaded",
+        "build_method": None,
+        "build_dir": None,
+        "extra_cflags": None,
+        "extra_ldflags": None,
+        "error": None,
+        "stderr_snippet": None,
+    }
+
+
+def _record_omp_build_failure(
+    key: str,
+    *,
+    build_method: str,
+    build_dir: Path | None,
+    extra_cflags: Sequence[str],
+    extra_ldflags: Sequence[str],
+    reason: str,
+    stderr_snippet: str = "",
+) -> None:
+    clipped = _clip_diagnostic_text(stderr_snippet) if stderr_snippet else ""
+    detail = reason if not clipped else f"{reason}: {clipped}"
+    _CPU_OMP_EXT_CACHE[key] = None
+    _CPU_OMP_EXT_INFO[key] = {
+        "status": "failed",
+        "build_method": build_method,
+        "build_dir": str(build_dir) if build_dir is not None else None,
+        "extra_cflags": list(extra_cflags),
+        "extra_ldflags": list(extra_ldflags),
+        "error": reason,
+        "stderr_snippet": clipped or None,
+    }
+    print(
+        f"[gate89] WARNING: C++ OpenMP extension unavailable ({build_method}, build_dir={build_dir}): "
+        f"{detail}; falling back to torch_chunked",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def load_gate89_cpu_omp_extension(build_dir: Path | None = None) -> Any | None:
-    """Lazily compile the OpenMP host CPU feedback kernel (direct g++ fallback when ninja is absent)."""
-    key = str(build_dir or "default")
+    """Lazily compile the OpenMP host CPU feedback kernel (direct C++20 fallback when ninja is absent)."""
+    key = _omp_cache_key(build_dir)
     if key in _CPU_OMP_EXT_CACHE:
         return _CPU_OMP_EXT_CACHE[key]
+    extra_cflags, extra_ldflags = _gate89_omp_compile_flags()
+    bdir_path: Path | None = None
+    build_method = "init"
     try:
         from torch.utils.cpp_extension import include_paths, library_paths, load_inline
 
         mod_name = "gate89_cpu_feedback_omp_ext"
-        extra_cflags = ["-O3", "-std=c++17", "-fopenmp"] if sys.platform.startswith("linux") else ["-O3", "-std=c++17"]
-        extra_ldflags = ["-fopenmp"] if sys.platform.startswith("linux") else []
-        if build_dir is not None:
-            bdir_path = Path(build_dir)
-            bdir_path.mkdir(parents=True, exist_ok=True)
-        else:
-            bdir_path = Path(tempfile.mkdtemp(prefix="gate89_cpu_omp_ext_"))
+        bdir_path = _isolated_omp_build_dir(build_dir)
 
         if shutil.which("ninja"):
+            build_method = "torch_load_inline"
             ext = load_inline(
                 name=mod_name,
                 cpp_sources=[_CPU_OMP_CPP_SOURCE],
                 extra_cflags=extra_cflags,
                 extra_ldflags=extra_ldflags,
                 build_directory=str(bdir_path),
+                with_cuda=False,
                 verbose=False,
             )
         else:
+            build_method = "direct_cxx"
             compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
             if not compiler:
-                _CPU_OMP_EXT_CACHE[key] = None
+                _record_omp_build_failure(
+                    key,
+                    build_method=build_method,
+                    build_dir=bdir_path,
+                    extra_cflags=extra_cflags,
+                    extra_ldflags=extra_ldflags,
+                    reason="no C++ compiler (g++/clang++/c++) found on PATH",
+                )
                 return None
             ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
             cpp_path = bdir_path / f"{mod_name}.cpp"
@@ -827,10 +917,10 @@ def load_gate89_cpu_omp_extension(build_dir: Path | None = None) -> Any | None:
             py_inc = sysconfig.get_path("include")
             if py_inc and Path(py_inc).is_dir():
                 inc_dirs.append(py_inc)
-            for p in include_paths(cuda=False):
+            for p in include_paths():
                 if Path(p).is_dir() and p not in inc_dirs:
                     inc_dirs.append(p)
-            lib_dirs = [p for p in library_paths(cuda=False) if Path(p).is_dir()]
+            lib_dirs = [p for p in library_paths() if Path(p).is_dir()]
             abi_flag = 1 if bool(getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", True)) else 0
             cmd = [
                 compiler,
@@ -852,18 +942,50 @@ def load_gate89_cpu_omp_extension(build_dir: Path | None = None) -> Any | None:
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
             if proc.returncode != 0:
-                _CPU_OMP_EXT_CACHE[key] = None
+                _record_omp_build_failure(
+                    key,
+                    build_method=build_method,
+                    build_dir=bdir_path,
+                    extra_cflags=extra_cflags,
+                    extra_ldflags=extra_ldflags,
+                    reason=f"{Path(compiler).name} exited with rc={proc.returncode}",
+                    stderr_snippet=proc.stderr or proc.stdout or "",
+                )
                 return None
             spec = importlib.util.spec_from_file_location(mod_name, str(so_path))
             if spec is None or spec.loader is None:
-                _CPU_OMP_EXT_CACHE[key] = None
+                _record_omp_build_failure(
+                    key,
+                    build_method=build_method,
+                    build_dir=bdir_path,
+                    extra_cflags=extra_cflags,
+                    extra_ldflags=extra_ldflags,
+                    reason=f"could not create import spec for {so_path}",
+                )
                 return None
             ext = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(ext)
         _CPU_OMP_EXT_CACHE[key] = ext
+        _CPU_OMP_EXT_INFO[key] = {
+            "status": "loaded",
+            "build_method": build_method,
+            "build_dir": str(bdir_path),
+            "extra_cflags": list(extra_cflags),
+            "extra_ldflags": list(extra_ldflags),
+            "error": None,
+            "stderr_snippet": None,
+        }
         return ext
-    except Exception:
-        _CPU_OMP_EXT_CACHE[key] = None
+    except Exception as exc:
+        _record_omp_build_failure(
+            key,
+            build_method=build_method,
+            build_dir=bdir_path,
+            extra_cflags=extra_cflags,
+            extra_ldflags=extra_ldflags,
+            reason=type(exc).__name__,
+            stderr_snippet=str(exc),
+        )
         return None
 
 
@@ -2262,10 +2384,28 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError("No working Blackwell SM120 NVFP4 GEMM dispatcher available on this GPU")
 
     cpu_omp_ext = load_gate89_cpu_omp_extension(build_dir=ext_dir) if args.use_cpp_omp else None
+    cpu_omp_info = (
+        get_gate89_cpu_omp_build_info(build_dir=ext_dir)
+        if args.use_cpp_omp
+        else {
+            "status": "disabled",
+            "build_method": None,
+            "build_dir": None,
+            "extra_cflags": None,
+            "extra_ldflags": None,
+            "error": None,
+            "stderr_snippet": None,
+        }
+    )
     precheck = _run_gpu_precheck(device, ext, workspace, dispatch_mode, use_out_kwarg, cpu_omp_ext, requested_arms=arms)
     if not precheck["passed"]:
         raise RuntimeError(f"Gate 89 GPU precheck failed: {json.dumps(precheck, indent=2)}")
-    print(f"[gate89] GPU precheck passed ({len(precheck['cases'])} cases, dispatch={dispatch_mode}, omp={cpu_omp_ext is not None})", flush=True)
+    omp_detail = f"omp={cpu_omp_ext is not None}"
+    if cpu_omp_ext is not None and cpu_omp_info.get("build_method"):
+        omp_detail += f" ({cpu_omp_info['build_method']})"
+    elif args.use_cpp_omp and cpu_omp_info.get("error"):
+        omp_detail += f" (fallback_reason={cpu_omp_info['error']})"
+    print(f"[gate89] GPU precheck passed ({len(precheck['cases'])} cases, dispatch={dispatch_mode}, {omp_detail})", flush=True)
 
     pci_bus = _active_pci_bus_id(device)
     occupancy = _query_node_gpu_occupancy()
@@ -2514,6 +2654,7 @@ def run_gpu_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "memory_counter": "torch.cuda.max_memory_allocated",
         "dispatch_mode": dispatch_mode,
         "cpu_omp_compiled": cpu_omp_ext is not None,
+        "cpu_omp_build_info": cpu_omp_info,
         "node_occupancy": occupancy,
         "precheck": precheck,
         "cases": case_results,
