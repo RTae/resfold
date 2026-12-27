@@ -67,6 +67,7 @@ from typing import Any  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
+from benchmarks.accuracy import _gate108_ring_window as gate108_ring  # noqa: E402
 from benchmarks.accuracy import gate70_diag_excised_l3_e2e_gate as gate70  # noqa: E402
 from benchmarks.accuracy import gate79_sg_pairformer_probe as gate79  # noqa: E402
 from benchmarks.accuracy import gate83_8b_read_compute_isolation as gate83  # noqa: E402
@@ -138,6 +139,8 @@ CYCLIC_ARMS: tuple[str, ...] = (
     "stage2_whole_trunk_cyclic_exact_opm",
 )
 OPM_MODES: tuple[str, ...] = ("auto", "dft_pooled", "exact_per_copy")
+TRIMUL_ENGINES: tuple[str, ...] = ("fft", "ring_window")
+MSA_ENGINES: tuple[str, ...] = ("dft", "spatial")
 DEFAULT_ARMS: tuple[str, ...] = ("stage2_whole_trunk_cyclic",)
 DEFAULT_CTRL_FOLDS_DIR: str = "/mnt/fuse4_data/tae/measure/runs/gate97_4k_ab_pro6000/l3_folds"
 DEFAULT_USALIGN_BIN: str = "/mnt/fuse4_data/tae/tools/USalign/USalign"
@@ -175,6 +178,26 @@ def _parse_l_orb_dtype(name: str) -> torch.dtype:
     if key in ("fp32", "float32"):
         return torch.float32
     raise ValueError(f"unsupported L_orb dtype {name!r}; expected 'bf16' or 'fp32'")
+
+
+def resolve_pure_cs_engines(
+    trimul_engine: str = "fft",
+    msa_engine: str = "dft",
+    opm_mode: str = "auto",
+    *,
+    pure_cs: bool = False,
+) -> tuple[str, str, str, bool]:
+    """Validate and resolve ``(trimul_engine, msa_engine, opm_mode, pure_cs)`` flags."""
+    if trimul_engine not in TRIMUL_ENGINES:
+        raise ValueError(f"trimul_engine must be one of {TRIMUL_ENGINES}, got {trimul_engine!r}")
+    if msa_engine not in MSA_ENGINES:
+        raise ValueError(f"msa_engine must be one of {MSA_ENGINES}, got {msa_engine!r}")
+    if opm_mode not in OPM_MODES:
+        raise ValueError(f"opm_mode must be one of {OPM_MODES}, got {opm_mode!r}")
+    if pure_cs:
+        return "ring_window", "spatial", "exact_per_copy", True
+    eff_pure_cs = (trimul_engine == "ring_window") and (msa_engine == "spatial") and (opm_mode == "exact_per_copy")
+    return trimul_engine, msa_engine, opm_mode, eff_pure_cs
 
 
 def _is_contiguous_valid_layout(layout: gate104.OrbitLayout) -> bool:
@@ -463,11 +486,19 @@ def orbit_pair_updates_fast(
     conventions: TrunkConventions,
     bmm_dtype: torch.dtype | None = None,
     channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
+    trimul_engine: str = "fft",
 ) -> torch.Tensor:
     """Run all five pair updates (TriMulOut/In, TriAttnStart/End, PairTransition) in place on ``Z_phys``."""
+    if trimul_engine not in TRIMUL_ENGINES:
+        raise ValueError(f"trimul_engine must be one of {TRIMUL_ENGINES}, got {trimul_engine!r}")
     m, unit_len, _, c = z_orb.shape
     eff_chunk = min(max(1, int(channel_chunk)), int(c))
-    gate103.orbit_trimul_fft_fast(
+    trimul_fn = (
+        gate108_ring.orbit_trimul_ring_window
+        if trimul_engine == "ring_window"
+        else gate103.orbit_trimul_fft_fast
+    )
+    trimul_fn(
         w_pair.triangle_multiplication_outgoing,
         z_orb,
         outgoing=True,
@@ -476,7 +507,7 @@ def orbit_pair_updates_fast(
         channel_chunk=eff_chunk,
         backend=policy.backend,
     )
-    gate103.orbit_trimul_fft_fast(
+    trimul_fn(
         w_pair.triangle_multiplication_incoming,
         z_orb,
         outgoing=False,
@@ -501,6 +532,51 @@ def orbit_pair_updates_fast(
     )
     trunk_gpu.transition(w_pair.pair_transition, z_orb.reshape(m * unit_len, unit_len, c), policy, conventions)
     return z_orb
+
+
+@torch.no_grad()
+def orbit_pairformer_stack(
+    blocks: Sequence[gate103.PairformerBlockWeights],
+    z_orb: torch.Tensor,  # [M, L, L, C]
+    s_orb: torch.Tensor | None,  # [L, C_s]
+    *,
+    policy: FastPolicy,
+    conventions: TrunkConventions,
+    bmm_dtype: torch.dtype | None = None,
+    channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
+    trimul_engine: str = "fft",
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run all Pairformer blocks on ``Z_phys`` using ``fft`` (Butterfly) or ``ring_window`` (Pure-CS)."""
+    if trimul_engine not in TRIMUL_ENGINES:
+        raise ValueError(f"trimul_engine must be one of {TRIMUL_ENGINES}, got {trimul_engine!r}")
+    if trimul_engine == "fft":
+        return gate103.orbit_pairformer_stack_fast(
+            blocks,
+            z_orb,
+            s_orb,
+            policy=policy,
+            conventions=conventions,
+            bmm_dtype=bmm_dtype,
+            channel_chunk=channel_chunk,
+        )
+    z_orb = z_orb.to(dtype=policy.dtype).contiguous()
+    if s_orb is not None:
+        s_orb = s_orb.to(dtype=policy.single_track_dtype).contiguous().clone()
+    for w in blocks:
+        orbit_pair_updates_fast(
+            w.pair,
+            z_orb,
+            policy=policy,
+            conventions=conventions,
+            bmm_dtype=bmm_dtype,
+            channel_chunk=channel_chunk,
+            trimul_engine=trimul_engine,
+        )
+        if s_orb is not None:
+            gate103.orbit_single_attention_and_transition(
+                w, z_orb, s_orb, policy=policy, conventions=conventions,
+            )
+    return z_orb, s_orb
 
 
 # ------------------------------------------------------------------ 2.1 Templates on Z_phys (AF3 & Boltz-2)
@@ -600,6 +676,7 @@ def af3_single_template_embedding_orbit(
     policy: FastPolicy,
     bmm_dtype: torch.dtype | None = None,
     channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
+    trimul_engine: str = "fft",
 ) -> torch.Tensor:
     """Exact AF3 ``SingleTemplateEmbedding`` directly on ``act_orb [M, L, L, 64]``."""
     m, unit_len = int(layout.m), int(layout.unit_len)
@@ -664,6 +741,7 @@ def af3_single_template_embedding_orbit(
             conventions=af3_fast_trunk.AF3_TRUNK_CONVENTIONS,
             bmm_dtype=bmm_dtype,
             channel_chunk=channel_chunk,
+            trimul_engine=trimul_engine,
         )
 
     return af3_templates._output_layer_norm(p_single, act_orb)
@@ -683,6 +761,7 @@ def af3_template_embedding_orbit(
     ops: af3_trunk.TrunkOps | None = None,
     bmm_dtype: torch.dtype | None = None,
     channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
+    trimul_engine: str = "fft",
     fallback_mode: str = "dense_band",
     telemetry: dict[str, Any] | None = None,
 ) -> torch.Tensor:
@@ -739,6 +818,7 @@ def af3_template_embedding_orbit(
         embedded = af3_single_template_embedding_orbit(
             single, z_orb, aatype[t], atom_positions[t], atom_mask[t], asym_id, cyc_layout,
             policy=policy, bmm_dtype=bmm_dtype, channel_chunk=channel_chunk,
+            trimul_engine=trimul_engine,
         )
         for _ in range(count):
             summed = summed + embedded
@@ -837,6 +917,7 @@ def boltz2_template_module_orbit(
     policy: FastPolicy = boltz2_trunk.PARITY_POLICY,
     bmm_dtype: torch.dtype | None = None,
     channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
+    trimul_engine: str = "fft",
     telemetry: dict[str, Any] | None = None,
 ) -> torch.Tensor:
     """Factored Boltz-2 ``template_module`` on ``Z_phys`` with exact zero fast path and doubled residual."""
@@ -906,6 +987,7 @@ def boltz2_template_module_orbit(
                 conventions=boltz2_trunk.BOLTZ2_TRUNK_CONVENTIONS,
                 bmm_dtype=bmm_dtype,
                 channel_chunk=channel_chunk,
+                trimul_engine=trimul_engine,
             )
         # Boltz-2 doubled residual: v + (v + sum_delta) (src/models/boltz2/trunk.py:150).
         out_t = v_t + stacked.to(v_t.dtype)
@@ -1476,16 +1558,40 @@ def orbit_msa_stack(
     channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
     opm_mode: str = "auto",
     spread_threshold: float = OPM_REL_NORM_SPREAD_THRESHOLD,
+    trimul_engine: str = "fft",
+    msa_engine: str = "dft",
     inplace: bool = False,
     telemetry: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Full-``N`` asymmetric MSA stack on ``Z_phys`` honoring exact AF3/Boltz-2 block orders."""
+    if trimul_engine not in TRIMUL_ENGINES:
+        raise ValueError(f"trimul_engine must be one of {TRIMUL_ENGINES}, got {trimul_engine!r}")
+    if msa_engine not in MSA_ENGINES:
+        raise ValueError(f"msa_engine must be one of {MSA_ENGINES}, got {msa_engine!r}")
+    if opm_mode not in OPM_MODES:
+        raise ValueError(f"opm_mode must be one of {OPM_MODES}, got {opm_mode!r}")
     cyc_layout = _ensure_cyclic_layout(layout)
     z_work = working_copy(z_orb, policy.dtype, inplace=inplace)
     owned = isinstance(msa, list)
     held = trunk_gpu.msa_holder(msa)
     if not owned:
         held = [working_copy(held.pop(), policy.dtype, inplace=False)]
+
+    def _run_opm(w_opm: OuterProductMeanWeights, msa_in: torch.Tensor) -> None:
+        if opm_mode == "exact_per_copy":
+            if telemetry is not None:
+                telemetry["opm_exact_fallbacks"] = int(telemetry.get("opm_exact_fallbacks", 0)) + 1
+                telemetry["opm_last_mode"] = "exact_per_copy"
+            orbit_outer_product_mean_exact_per_copy(
+                w_opm, msa_in, msa_mask, z_work, cyc_layout,
+                policy=policy, conventions=conventions, bmm_dtype=bmm_dtype,
+            )
+        else:
+            orbit_outer_product_mean_dft(
+                w_opm, msa_in, msa_mask, z_work, cyc_layout,
+                policy=policy, conventions=conventions, bmm_dtype=bmm_dtype,
+                opm_mode=opm_mode, spread_threshold=spread_threshold, telemetry=telemetry,
+            )
 
     for k, w in enumerate(blocks):
         skip = conventions.skip_last_msa_update and k == len(blocks) - 1
@@ -1494,17 +1600,20 @@ def orbit_msa_stack(
         msa_act = working_copy(held.pop(), policy.dtype, inplace=True)
 
         if opm_first:
-            orbit_outer_product_mean_dft(
-                w.outer_product_mean, msa_act, msa_mask, z_work, cyc_layout,
-                policy=policy, conventions=conventions, bmm_dtype=bmm_dtype,
-                opm_mode=opm_mode, spread_threshold=spread_threshold, telemetry=telemetry,
-            )
+            _run_opm(w.outer_product_mean, msa_act)
         if not skip:
-            msa_act = orbit_msa_attention_dft(
-                w.msa_attention, msa_act, msa_mask, z_work, cyc_layout,
-                policy=policy, conventions=conventions, bmm_dtype=bmm_dtype,
-                inplace=True, telemetry=telemetry,
-            )
+            if msa_engine == "spatial":
+                msa_act = gate108_ring.orbit_msa_attention_spatial(
+                    w.msa_attention, msa_act, msa_mask, z_work, cyc_layout,
+                    policy=policy, conventions=conventions, bmm_dtype=bmm_dtype,
+                    inplace=True, telemetry=telemetry,
+                )
+            else:
+                msa_act = orbit_msa_attention_dft(
+                    w.msa_attention, msa_act, msa_mask, z_work, cyc_layout,
+                    policy=policy, conventions=conventions, bmm_dtype=bmm_dtype,
+                    inplace=True, telemetry=telemetry,
+                )
             trunk_gpu.transition(
                 w.msa_transition,
                 msa_act,
@@ -1514,14 +1623,11 @@ def orbit_msa_stack(
                 band_rows=trunk_gpu._msa_transition_band_rows(msa_act, policy, conventions),
             )
         if not opm_first:
-            orbit_outer_product_mean_dft(
-                w.outer_product_mean, msa_act, msa_mask, z_work, cyc_layout,
-                policy=policy, conventions=conventions, bmm_dtype=bmm_dtype,
-                opm_mode=opm_mode, spread_threshold=spread_threshold, telemetry=telemetry,
-            )
+            _run_opm(w.outer_product_mean, msa_act)
         orbit_pair_updates_fast(
             w.pair, z_work, policy=policy, conventions=conventions,
             bmm_dtype=bmm_dtype, channel_chunk=channel_chunk,
+            trimul_engine=trimul_engine,
         )
         held.append(msa_act)
 
@@ -1768,6 +1874,8 @@ def af3_recycle_trunk_orbit(
     channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
     opm_mode: str = "auto",
     spread_threshold: float = OPM_REL_NORM_SPREAD_THRESHOLD,
+    trimul_engine: str = "fft",
+    msa_engine: str = "dft",
     num_pairformer_layers: int | None = None,
     telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1850,6 +1958,7 @@ def af3_recycle_trunk_orbit(
             ops=ops,
             bmm_dtype=bmm_dtype,
             channel_chunk=channel_chunk,
+            trimul_engine=trimul_engine,
             telemetry=telemetry,
         )
         z_orb.add_(tmpl_upd)
@@ -1875,6 +1984,8 @@ def af3_recycle_trunk_orbit(
             channel_chunk=channel_chunk,
             opm_mode=opm_mode,
             spread_threshold=spread_threshold,
+            trimul_engine=trimul_engine,
+            msa_engine=msa_engine,
             inplace=True,
             telemetry=telemetry,
         )
@@ -1886,7 +1997,7 @@ def af3_recycle_trunk_orbit(
         # 4. Single embedding + 48-block Orbit Pairformer on Z_phys.
         s_orb = af3_evo.embed_single(p, target_feat_orb, prev_s_orb)
         t_pf0 = time.perf_counter()
-        z_orb, s_out = gate103.orbit_pairformer_stack_fast(
+        z_orb, s_out = orbit_pairformer_stack(
             pf_blocks,
             z_orb,
             s_orb,
@@ -1894,6 +2005,7 @@ def af3_recycle_trunk_orbit(
             conventions=af3_fast_trunk.AF3_TRUNK_CONVENTIONS,
             bmm_dtype=bmm_dtype,
             channel_chunk=channel_chunk,
+            trimul_engine=trimul_engine,
         )
         assert s_out is not None
         if telemetry is not None:
@@ -1940,6 +2052,8 @@ def boltz2_trunk_orbit(
     channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
     opm_mode: str = "auto",
     spread_threshold: float = OPM_REL_NORM_SPREAD_THRESHOLD,
+    trimul_engine: str = "fft",
+    msa_engine: str = "dft",
     telemetry: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, OrbitPair]:
     """100% GPU-resident Boltz-2 trunk on ``OrbitPair`` (zero HostGrid trunk offload, exact doubled MSA residual)."""
@@ -1992,7 +2106,8 @@ def boltz2_trunk_orbit(
             t_tmpl0 = time.perf_counter()
             z_orb = z_orb + boltz2_template_module_orbit(
                 params, z_orb, feats, cyc_layout, num_blocks=config.template_blocks,
-                policy=policy, bmm_dtype=bmm_dtype, channel_chunk=channel_chunk, telemetry=telemetry,
+                policy=policy, bmm_dtype=bmm_dtype, channel_chunk=channel_chunk,
+                trimul_engine=trimul_engine, telemetry=telemetry,
             )
             if telemetry is not None:
                 _sync_if_cuda(device)
@@ -2017,6 +2132,8 @@ def boltz2_trunk_orbit(
             channel_chunk=channel_chunk,
             opm_mode=opm_mode,
             spread_threshold=spread_threshold,
+            trimul_engine=trimul_engine,
+            msa_engine=msa_engine,
             inplace=False,  # preserve z_orb for Boltz-2's doubled residual!
             telemetry=telemetry,
         )
@@ -2029,7 +2146,7 @@ def boltz2_trunk_orbit(
 
         # 64-block Orbit Pairformer on GPU.
         t_pf0 = time.perf_counter()
-        z_pf, s_pf = gate103.orbit_pairformer_stack_fast(
+        z_pf, s_pf = orbit_pairformer_stack(
             pf_blocks,
             z_orb,
             s_orb[0],
@@ -2037,6 +2154,7 @@ def boltz2_trunk_orbit(
             conventions=boltz2_trunk.BOLTZ2_TRUNK_CONVENTIONS,
             bmm_dtype=bmm_dtype,
             channel_chunk=channel_chunk,
+            trimul_engine=trimul_engine,
         )
         assert s_pf is not None
         s_orb = s_pf.float().unsqueeze(0)
@@ -2310,6 +2428,9 @@ def patch_gate105_whole_trunk_runtime(
     channel_chunk: int = gate103.FAST_TRIMUL_CHANNEL_CHUNK,
     opm_mode: str = "auto",
     spread_threshold: float = OPM_REL_NORM_SPREAD_THRESHOLD,
+    trimul_engine: str = "fft",
+    msa_engine: str = "dft",
+    pure_cs: bool = False,
     l_orb_backend: str | None = None,
     stream_confidence_threshold: int = STREAM_CONFIDENCE_TOKEN_THRESHOLD,
     force_streamed_confidence: bool = False,
@@ -2322,6 +2443,9 @@ def patch_gate105_whole_trunk_runtime(
     """Non-invasive ``_patched_attrs`` context wiring Gate 105 Whole-Trunk ``OrbitPair`` + Gate 104 Stage 1B."""
     eff_offload_mode, eff_offload_max_gib, eff_l_orb_prefetch = gate104.validate_l_orb_offload_policy(
         l_orb_offload, l_orb_offload_max_gib, l_orb_prefetch_depth,
+    )
+    eff_trimul_engine, eff_msa_engine, eff_opm_mode, eff_pure_cs = resolve_pure_cs_engines(
+        trimul_engine, msa_engine, opm_mode, pure_cs=pure_cs,
     )
     cyc_layout = _ensure_cyclic_layout(layout)
     state: dict[str, Any] = {
@@ -2341,9 +2465,13 @@ def patch_gate105_whole_trunk_runtime(
         "template_factored": None,
         "template_copy_asymmetric": False,
         "msa_attn_banded_fallbacks": 0,
+        "msa_attn_spatial_calls": 0,
         "opm_exact_fallbacks": 0,
         "max_opm_rel_norm_spread": 0.0,
-        "opm_mode": opm_mode,
+        "opm_mode": eff_opm_mode,
+        "trimul_engine": eff_trimul_engine,
+        "msa_engine": eff_msa_engine,
+        "pure_cs": eff_pure_cs,
         "l_orb_dtype": _dtype_label(l_orb_dtype),
         "l_orb_offload_mode": eff_offload_mode,
         "l_orb_offload_max_gib": eff_offload_max_gib,
@@ -2414,8 +2542,10 @@ def patch_gate105_whole_trunk_runtime(
                 use_cyclic_relsym=use_cyclic_relsym,
                 bmm_dtype=bmm_dtype,
                 channel_chunk=channel_chunk,
-                opm_mode=opm_mode,
+                opm_mode=eff_opm_mode,
                 spread_threshold=spread_threshold,
+                trimul_engine=eff_trimul_engine,
+                msa_engine=eff_msa_engine,
                 num_pairformer_layers=num_pairformer_layers,
                 telemetry=state,
             )
@@ -2552,8 +2682,9 @@ def patch_gate105_whole_trunk_runtime(
                 params, feats, s_inputs, msa_indices,
                 layout=cyc_layout, policy=policy, config=config,
                 use_cyclic_relsym=use_cyclic_relsym, bmm_dtype=bmm_dtype,
-                channel_chunk=channel_chunk, opm_mode=opm_mode,
-                spread_threshold=spread_threshold, telemetry=state,
+                channel_chunk=channel_chunk, opm_mode=eff_opm_mode,
+                spread_threshold=spread_threshold, trimul_engine=eff_trimul_engine,
+                msa_engine=eff_msa_engine, telemetry=state,
             )
 
         def w_b2_trunk_host(
@@ -2567,8 +2698,9 @@ def patch_gate105_whole_trunk_runtime(
                 params, feats, s_inputs, msa_indices,
                 layout=cyc_layout, policy=policy, config=config,
                 use_cyclic_relsym=use_cyclic_relsym, bmm_dtype=bmm_dtype,
-                channel_chunk=channel_chunk, opm_mode=opm_mode,
-                spread_threshold=spread_threshold, telemetry=state,
+                channel_chunk=channel_chunk, opm_mode=eff_opm_mode,
+                spread_threshold=spread_threshold, trimul_engine=eff_trimul_engine,
+                msa_engine=eff_msa_engine, telemetry=state,
             )
 
         def w_b2_to_host(pair, **kwargs):
@@ -2923,6 +3055,9 @@ def _resume_matches_g105(
     bmm_dtype_label: str | None,
     l_orb_dtype_label: str | None,
     opm_mode: str,
+    trimul_engine: str = "fft",
+    msa_engine: str = "dft",
+    pure_cs: bool = False,
     atom_layout: str = "padded",
     l_orb_backend: str = "cute",
     backend: str | None = None,
@@ -2946,6 +3081,9 @@ def _resume_matches_g105(
         and rec.get("bmm_dtype") == bmm_dtype_label
         and rec.get("l_orb_dtype") == l_orb_dtype_label
         and rec.get("opm_mode") == opm_mode
+        and rec.get("trimul_engine", "fft") == str(trimul_engine)
+        and rec.get("msa_engine", "dft") == str(msa_engine)
+        and bool(rec.get("pure_cs", False)) == bool(pure_cs)
         and rec.get("atom_layout") == str(atom_layout)
         and rec.get("l_orb_backend") == str(l_orb_backend)
         and (backend is None or rec.get("backend") == str(backend))
@@ -2974,7 +3112,18 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
     b2_l_orb_dt = _parse_l_orb_dtype(args.boltz2_l_orb_dtype)
     eff_l_orb_dt = af3_l_orb_dt if model_name == "af3" else b2_l_orb_dt
     l_orb_dtype_label = _dtype_label(eff_l_orb_dt) if (arm_name in STAGE1_ARMS or arm_name in STAGE2_ARMS) else None
-    eff_opm_mode = "exact_per_copy" if arm_name == "stage2_whole_trunk_cyclic_exact_opm" else str(args.opm_mode)
+    raw_opm_mode = "exact_per_copy" if arm_name == "stage2_whole_trunk_cyclic_exact_opm" else str(args.opm_mode)
+    eff_trimul_engine, eff_msa_engine, eff_opm_mode, eff_pure_cs = resolve_pure_cs_engines(
+        str(args.trimul_engine),
+        str(args.msa_engine),
+        raw_opm_mode,
+        pure_cs=bool(args.pure_cs),
+    )
+    if (eff_pure_cs or eff_trimul_engine != "fft" or eff_msa_engine != "dft") and arm_name not in STAGE2_ARMS:
+        raise ValueError(
+            f"--pure-cs / --trimul-engine={eff_trimul_engine!r} / --msa-engine={eff_msa_engine!r} "
+            f"requires a Stage 2 whole-trunk arm ({STAGE2_ARMS}), got {arm_name!r}"
+        )
     eff_recycles = (10 if model_name == "af3" else 3) if args.recycles is None else int(args.recycles)
 
     if args.resume and _resume_matches_g105(
@@ -2982,6 +3131,7 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
         arm_name=arm_name, seed=int(args.seed), samples=int(args.samples), steps=int(args.steps),
         recycles=eff_recycles, bmm_dtype_label=bmm_dtype_label,
         l_orb_dtype_label=l_orb_dtype_label, opm_mode=eff_opm_mode,
+        trimul_engine=eff_trimul_engine, msa_engine=eff_msa_engine, pure_cs=eff_pure_cs,
         atom_layout=str(args.atom_layout), l_orb_backend=str(args.l_orb_backend),
         backend=str(args.backend),
         l_orb_offload=str(args.l_orb_offload),
@@ -3044,6 +3194,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
             bmm_dtype=bmm_dt,
             channel_chunk=int(args.channel_chunk),
             opm_mode=eff_opm_mode,
+            trimul_engine=eff_trimul_engine,
+            msa_engine=eff_msa_engine,
+            pure_cs=eff_pure_cs,
             l_orb_backend=args.l_orb_backend,
             stream_confidence_threshold=int(args.stream_confidence_threshold),
             force_streamed_confidence=bool(args.force_streamed_confidence),
@@ -3104,6 +3257,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
             "l_orb_backend": args.l_orb_backend,
             "atom_layout": args.atom_layout,
             "opm_mode": eff_opm_mode,
+            "trimul_engine": eff_trimul_engine,
+            "msa_engine": eff_msa_engine,
+            "pure_cs": eff_pure_cs,
             "case": case_spec.name,
             "pdb_id": case_spec.pdb_id,
             "tokens": int(tokens_actual),
@@ -3194,6 +3350,9 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
         "l_orb_backend": args.l_orb_backend,
         "atom_layout": args.atom_layout,
         "opm_mode": eff_opm_mode,
+        "trimul_engine": eff_trimul_engine,
+        "msa_engine": eff_msa_engine,
+        "pure_cs": eff_pure_cs,
         "case": case_spec.name,
         "pdb_id": case_spec.pdb_id,
         "tokens": int(tokens_actual),
@@ -3227,6 +3386,7 @@ def _run_worker_l4(args: argparse.Namespace) -> int:
         "template_factored": pstate.get("template_factored"),
         "template_copy_asymmetric": bool(pstate.get("template_copy_asymmetric", False)),
         "msa_attn_banded_fallbacks": int(pstate.get("msa_attn_banded_fallbacks", 0)),
+        "msa_attn_spatial_calls": int(pstate.get("msa_attn_spatial_calls", 0)),
         "opm_exact_fallbacks": int(pstate.get("opm_exact_fallbacks", 0)),
         "max_opm_rel_norm_spread": round(float(pstate.get("max_opm_rel_norm_spread", 0.0)), 6),
         "confidence_streamed": bool(pstate.get("confidence_streamed", False)),
@@ -3318,9 +3478,13 @@ def run_stage_bench_l4(args: argparse.Namespace) -> dict[str, Any]:
                     "--l-orb-offload-max-gib", str(float(args.l_orb_offload_max_gib)),
                     "--l-orb-prefetch-depth", str(int(args.l_orb_prefetch_depth)),
                     "--opm-mode", args.opm_mode,
+                    "--trimul-engine", args.trimul_engine,
+                    "--msa-engine", args.msa_engine,
                     "--atom-layout", args.atom_layout,
                     "--stream-confidence-threshold", str(int(args.stream_confidence_threshold)),
                 ]
+                if args.pure_cs:
+                    cmd.append("--pure-cs")
                 if args.force_streamed_confidence:
                     cmd.append("--force-streamed-confidence")
                 if args.resume:
@@ -3546,6 +3710,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--l-orb-offload-max-gib", type=float, default=gate104.DEFAULT_L_ORB_OFFLOAD_MAX_GIB)
     p.add_argument("--l-orb-prefetch-depth", type=int, default=gate104.DEFAULT_L_ORB_PREFETCH_DEPTH)
     p.add_argument("--opm-mode", default="auto", choices=OPM_MODES)
+    p.add_argument("--trimul-engine", default="fft", choices=TRIMUL_ENGINES)
+    p.add_argument("--msa-engine", default="dft", choices=MSA_ENGINES)
+    p.add_argument(
+        "--pure-cs",
+        action="store_true",
+        help="Pure-CS zero-FFT/zero-Butterfly mode: forces --trimul-engine ring_window --msa-engine spatial --opm-mode exact_per_copy",
+    )
     p.add_argument("--atom-layout", default="padded", choices=("padded", "packed"))
     p.add_argument("--stream-confidence-threshold", type=int, default=STREAM_CONFIDENCE_TOKEN_THRESHOLD)
     p.add_argument("--force-streamed-confidence", action="store_true")
