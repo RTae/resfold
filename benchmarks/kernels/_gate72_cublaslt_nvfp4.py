@@ -852,7 +852,12 @@ def load_gate72_cublaslt_extension(build_dir: Path | None = None) -> tuple[Any, 
         c_lib = str(Path(cuda_home) / "lib64")
         if c_lib not in lib_dirs:
             lib_dirs.append(c_lib)
-    extra_ldflags = ["-lcublasLt", "-lcudart", *[f"-L{lp}" for lp in lib_dirs]]
+    extra_ldflags = [
+        "-lcublasLt",
+        "-lcudart",
+        *[f"-L{lp}" for lp in lib_dirs],
+        *[f"-Wl,-rpath,{lp}" for lp in lib_dirs],
+    ]
 
     if build_dir is not None:
         build_dir.mkdir(parents=True, exist_ok=True)

@@ -124,6 +124,9 @@ else
   if [[ -z "${CUDA_HOME:-}" ]] && command -v nvcc >/dev/null 2>&1; then
     export CUDA_HOME="$(dirname "$(dirname "$(command -v nvcc)")")"
   fi
+  if [[ -n "${CUDA_HOME:-}" && -d "$CUDA_HOME/lib64" ]]; then
+    export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
 fi
 
 JOB_TAG="${SLURM_JOB_ID:-local}"
