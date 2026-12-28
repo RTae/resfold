@@ -57,6 +57,8 @@ __all__ = [
 DEFAULT_RING_CHANNEL_CHUNK: int = 32
 _ADAPTIVE_RING_CHANNEL_CHUNK: int = 128
 _ADAPTIVE_RING_MAX_BYTES: int = 8 * 1024**3
+_LOW_MEMORY_RING_CHANNEL_CHUNK: int = 16
+_LOW_MEMORY_BAND_MAX_BYTES: int = 64 * 1024**2
 _OPM_CACHE_MAX_BYTES: int = 8 * 1024**3
 _MSA_Q_BAND_MAX_BYTES: int = 256 * 1024**2
 
@@ -229,6 +231,48 @@ def contract_ring_window_chunk(
     return out
 
 
+def _project_trimul_ab_chunk(
+    stages: TriangleMultiplicationStages,
+    w_dev: TriangleMultiplicationWeights,
+    z_flat: torch.Tensor,
+    mask_ones: torch.Tensor,
+    c0: int,
+    c1: int,
+    *,
+    backend: str,
+    fast_variance: bool,
+) -> torch.Tensor:
+    """Project both ``a[c0:c1]`` and ``b[c0:c1]`` in one fused LayerNorm pass -> ``[2 * cc, M * L * L]``."""
+    cc = c1 - c0
+    n_out = 2 * cc
+    glu_ab = torch.cat([stages.glu_a[:, :, c0:c1], stages.glu_b[:, :, c0:c1]], dim=2).contiguous()
+    if backend == "cute":
+        return stages.tt.project(
+            z_flat, w_dev.ln_scale, w_dev.ln_offset, glu_ab, mask_ones, fast_variance=fast_variance,
+        )
+    # Triton _project_kernel requires n_out % block_n == 0 (block_n in {16, 32}).
+    if n_out % 32 == 0:
+        return stages.tt.project(
+            z_flat, w_dev.ln_scale, w_dev.ln_offset, glu_ab, mask_ones,
+            fast_variance=fast_variance, block_n=32,
+        )
+    if n_out % 16 == 0:
+        return stages.tt.project(
+            z_flat, w_dev.ln_scale, w_dev.ln_offset, glu_ab, mask_ones,
+            fast_variance=fast_variance, block_n=16,
+        )
+    pad_n = ((n_out + 15) // 16) * 16
+    glu_pad = torch.zeros((glu_ab.shape[0], 2, pad_n), device=glu_ab.device, dtype=glu_ab.dtype)
+    glu_pad[:, :, :n_out].copy_(glu_ab)
+    del glu_ab
+    out_pad = stages.tt.project(
+        z_flat, w_dev.ln_scale, w_dev.ln_offset, glu_pad, mask_ones,
+        fast_variance=fast_variance, block_n=16,
+    )
+    del glu_pad
+    return out_pad[:n_out]
+
+
 @torch.no_grad()
 def ring_window_trimul(
     w: TriangleMultiplicationWeights,
@@ -239,25 +283,35 @@ def ring_window_trimul(
     backend: str = "torch",
     bmm_dtype: torch.dtype | None = None,
     channel_chunk: int | None = None,
+    low_memory: bool = False,
 ) -> torch.Tensor:
     """In-VRAM Pure-CS ``(2M - 1)``-block Ring-Window triangle multiplication on ``z_table [M, L, L, C]``.
 
     Updates ``z_table`` in place with the exact cyclic triangle multiplication residual (outgoing or
     incoming). Uses fused Stage-1/Stage-3 kernels on ``triton``/``cute`` for 16-bit inputs and exact
-    PyTorch primitives on ``torch`` or float32. When ``channel_chunk is None``, selects adaptive
-    ``min(C, 128)`` when the ring working set fits 8 GiB and ``min(C, DEFAULT_RING_CHANNEL_CHUNK)``
-    otherwise.
+    PyTorch primitives on ``torch`` or float32. When ``low_memory=False`` and ``channel_chunk is None``,
+    selects adaptive ``min(C, 128)`` when the ring working set fits 8 GiB and
+    ``min(C, DEFAULT_RING_CHANNEL_CHUNK)`` otherwise. When ``low_memory=True``, projects each channel
+    chunk on the fly so peak VRAM stays bounded by ``z_table (1U) + out (1U) + chunk scratch``.
     """
     if not isinstance(outgoing, bool):
         raise TypeError(f"outgoing must be True or False, got {outgoing!r}")
     if not isinstance(fast_variance, bool):
         raise TypeError(f"fast_variance must be True or False, got {fast_variance!r}")
+    if not isinstance(low_memory, bool):
+        raise TypeError(f"low_memory must be True or False, got {low_memory!r}")
     if z_table.ndim != 4 or z_table.shape[1] != z_table.shape[2]:
         raise ValueError(f"z_table must be [M, L, L, C], got {tuple(z_table.shape)}")
     if not z_table.is_contiguous():
         raise ValueError("ring_window_trimul updates z_table in place and requires a contiguous z_table")
     m, unit_len, _, c = (int(x) for x in z_table.shape)
-    chunk = _resolve_ring_channel_chunk(m, unit_len, c, channel_chunk)
+    if low_memory:
+        raw_chunk = _LOW_MEMORY_RING_CHANNEL_CHUNK if channel_chunk is None else _check_positive_int(
+            channel_chunk, "channel_chunk",
+        )
+        chunk = max(1, min(c, raw_chunk))
+    else:
+        chunk = _resolve_ring_channel_chunk(m, unit_len, c, channel_chunk)
     dev = z_table.device
     dt = z_table.dtype
     _validate_backend(backend, dev)
@@ -272,6 +326,28 @@ def ring_window_trimul(
         )
         z_flat = z_table.view(m * unit_len, unit_len, c)
         mask_ones = torch.ones((m * unit_len, unit_len), device=dev, dtype=dt)
+        if low_memory:
+            out = torch.empty((c, m, unit_len, unit_len), device=dev, dtype=dt)
+            for c0 in range(0, c, chunk):
+                c1 = min(c0 + chunk, c)
+                cc = c1 - c0
+                ab = _project_trimul_ab_chunk(
+                    stages, w_dev, z_flat, mask_ones, c0, c1,
+                    backend=backend, fast_variance=fast_variance,
+                )
+                ac = ab[:cc].view(cc, m, unit_len, unit_len)
+                bc = ab[cc : 2 * cc].view(cc, m, unit_len, unit_len)
+                out_c = contract_ring_window_chunk(
+                    ac, bc, outgoing=outgoing, gemm_dtype=gemm_dt, out_dtype=dt,
+                )
+                del ac, bc, ab
+                out[c0:c1].copy_(out_c)
+                del out_c
+            del mask_ones
+            stages._epilogue(out.view(c, m * unit_len, unit_len), z_flat, z_flat, residual=True)
+            del out
+            return z_table
+
         a = stages.operand_a(z_flat, mask_ones).view(c, m, unit_len, unit_len)
         b = stages.operand(z_flat, mask_ones).view(c, m, unit_len, unit_len)
         del mask_ones
@@ -292,12 +368,65 @@ def ring_window_trimul(
     # Pure PyTorch / CPU / FP32 3-stage Ring-Window path.
     ln_s = w.ln_scale.to(device=dev)
     ln_o = w.ln_offset.to(device=dev)
-    x = layer_norm(z_table, ln_s, ln_o, fast_variance=fast_variance)
-
     w_ga_all = w.w_gate[:, 0::2].to(device=dev, dtype=dt).contiguous()
     w_pa_all = w.w_projection[:, 0::2].to(device=dev, dtype=dt).contiguous()
     w_gb_all = w.w_gate[:, 1::2].to(device=dev, dtype=dt).contiguous()
     w_pb_all = w.w_projection[:, 1::2].to(device=dev, dtype=dt).contiguous()
+    cs = w.center_scale.to(device=dev, dtype=torch.float32)
+    co = w.center_offset.to(device=dev, dtype=torch.float32)
+    w_out_dt = w.w_output.to(device=dev, dtype=dt)
+    w_gating_dt = w.w_gating.to(device=dev, dtype=dt)
+
+    if low_memory:
+        elem_bytes = int(torch.empty((), dtype=dt).element_size())
+        row_bytes = max(1, m * unit_len * c * elem_bytes)
+        band_rows = max(1, min(unit_len, _LOW_MEMORY_BAND_MAX_BYTES // row_bytes))
+        out = torch.empty((c, m, unit_len, unit_len), device=dev, dtype=dt)
+        for c0 in range(0, c, chunk):
+            c1 = min(c0 + chunk, c)
+            cc = c1 - c0
+            w_ga_c = w_ga_all[:, c0:c1]
+            w_pa_c = w_pa_all[:, c0:c1]
+            w_gb_c = w_gb_all[:, c0:c1]
+            w_pb_c = w_pb_all[:, c0:c1]
+            ac = torch.empty((cc, m, unit_len, unit_len), device=dev, dtype=dt)
+            bc = torch.empty((cc, m, unit_len, unit_len), device=dev, dtype=dt)
+            for r0 in range(0, unit_len, band_rows):
+                r1 = min(r0 + band_rows, unit_len)
+                x_band = layer_norm(z_table[:, r0:r1, :, :].contiguous(), ln_s, ln_o, fast_variance=fast_variance)
+                a_b = (
+                    torch.sigmoid(linear(x_band, w_ga_c).float()) * linear(x_band, w_pa_c).float()
+                ).to(dtype=dt)
+                b_b = (
+                    torch.sigmoid(linear(x_band, w_gb_c).float()) * linear(x_band, w_pb_c).float()
+                ).to(dtype=dt)
+                del x_band
+                ac[:, :, r0:r1, :] = a_b.permute(3, 0, 1, 2)
+                bc[:, :, r0:r1, :] = b_b.permute(3, 0, 1, 2)
+                del a_b, b_b
+            out_c = contract_ring_window_chunk(
+                ac, bc, outgoing=outgoing, gemm_dtype=gemm_dt, out_dtype=dt,
+            )
+            del ac, bc
+            out[c0:c1].copy_(out_c)
+            del out_c
+
+        for r0 in range(0, unit_len, band_rows):
+            r1 = min(r0 + band_rows, unit_len)
+            o_band = out[:, :, r0:r1, :].permute(1, 2, 3, 0).contiguous().float()
+            normed = layer_norm(o_band, cs, co, fast_variance=fast_variance).to(dtype=dt)
+            del o_band
+            out_proj = linear(normed, w_out_dt)
+            del normed
+            x_band = layer_norm(z_table[:, r0:r1, :, :].contiguous(), ln_s, ln_o, fast_variance=fast_variance)
+            out_gate = torch.sigmoid(linear(x_band, w_gating_dt))
+            del x_band
+            z_table[:, r0:r1, :, :].add_(out_proj * out_gate)
+            del out_proj, out_gate
+        del out
+        return z_table
+
+    x = layer_norm(z_table, ln_s, ln_o, fast_variance=fast_variance)
 
     raw_out = torch.empty((m, unit_len, unit_len, c), device=dev, dtype=torch.float32)
     for c0 in range(0, c, chunk):
@@ -315,13 +444,11 @@ def ring_window_trimul(
         raw_out[:, :, :, c0:c1] = out_c.permute(1, 2, 3, 0)
         del out_c
 
-    cs = w.center_scale.to(device=dev, dtype=torch.float32)
-    co = w.center_offset.to(device=dev, dtype=torch.float32)
     normed = layer_norm(raw_out, cs, co, fast_variance=fast_variance).to(dtype=dt)
     del raw_out
-    out_proj = linear(normed, w.w_output.to(device=dev, dtype=dt))
+    out_proj = linear(normed, w_out_dt)
     del normed
-    out_gate = torch.sigmoid(linear(x, w.w_gating.to(device=dev, dtype=dt)))
+    out_gate = torch.sigmoid(linear(x, w_gating_dt))
     del x
     z_table.add_(out_proj * out_gate)
     del out_proj, out_gate

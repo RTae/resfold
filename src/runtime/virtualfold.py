@@ -9,8 +9,8 @@ Implements:
     out-of-core ``T_A = 1`` channel-chunked zero-copy ``(2M - 1)``-block Ring-Window triangle
     multiplication over pinned :class:`~src.runtime.host_grid.HostSlabs`, achieving exact
     ``9 * S_d / M`` PCIe traffic (``5 * U`` H2D + ``4 * U`` D2H with ``store_gate=False``) using
-    fixed pre-allocated bounded GPU staging buffers synchronized via ``_sync_event`` so allocator
-    deferred-free blocks never accumulate.
+    fixed pre-allocated double-buffered GPU staging slots overlapped across 3 streams
+    (``load || compute || store``) with GPU-only event synchronization.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -28,12 +29,13 @@ from src.kernels.triangle_multiplication import (
     TriangleMultiplicationStages,
     TriangleMultiplicationWeights,
 )
+from src.ops import virtual_pair as virtual_pair_ops
 from src.ops.virtual_pair import DEFAULT_RING_CHANNEL_CHUNK, ring_window_start_index
 from src.runtime.block_table import BlockTableLayout, HostOrbitTable, VirtualPairTable
 from src.runtime.constants import DEFAULT_BAND_ROWS, DEFAULT_PREFETCH_DEPTH, GIB
 from src.runtime.host_grid import HostSlabs, active_pinned_bytes, band_bounds
 from src.runtime.host_orbit_logits import estimate_host_stack_bytes, estimate_orbit_logits_bytes
-from src.runtime.offload_events import get_recorder
+from src.runtime.offload_events import band_position, get_recorder
 
 __all__ = [
     "DEFAULT_GPU_UTILIZATION",
@@ -491,28 +493,69 @@ class HostRingScratchSlabs:
         self.close()
 
 
-def _sync_if_cuda(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+def _record_event(stream: torch.cuda.Stream | None, *, enable_timing: bool = False) -> torch.cuda.Event | None:
+    if stream is None:
+        return None
+    ev = torch.cuda.Event(enable_timing=enable_timing)
+    ev.record(stream)
+    return ev
 
 
-def _sync_event(device: torch.device, event: Any) -> None:
-    """Order ``current_stream`` after ``event`` and synchronize on host so reused staging buffers never pile up."""
-    if event is None:
-        return
-    if device.type == "cuda":
-        torch.cuda.current_stream(device).wait_event(event)
-    sync_fn = getattr(event, "synchronize", None)
-    if callable(sync_fn):
-        sync_fn()
+def _wait_events_gpu(
+    device: torch.device,
+    events: Sequence[Any],
+    *,
+    rec: Any = None,
+    ring_kind: str = "update",
+    band_pos: str = "inner",
+) -> Any:
+    """Order ``current_stream`` after every non-None event strictly on GPU (zero host sync).
+
+    When ``rec`` is active on CUDA, brackets the GPU waits with timing events and records the
+    exposed wait via ``rec.stall``; returns the post-wait timing event for ``rec.compute``.
+    """
+    valid = [ev for ev in events if ev is not None]
+    if device.type != "cuda":
+        for ev in valid:
+            sync_fn = getattr(ev, "synchronize", None)
+            if callable(sync_fn):
+                sync_fn()
+        return None
+    cur = torch.cuda.current_stream(device)
+    if not valid:
+        return rec.event(cur) if rec is not None else None
+    if rec is None:
+        for ev in valid:
+            cur.wait_event(ev)
+        return None
+    before = rec.event(cur)
+    for ev in valid:
+        cur.wait_event(ev)
+    after = rec.event(cur)
+    rec.stall(ring_kind, band_pos, before, after)
+    return after
 
 
-def _wait_store_streams(device: torch.device, slabs_list: list[HostSlabs]) -> None:
+def _join_streams_gpu(
+    device: torch.device,
+    streams: Sequence[torch.cuda.Stream | None],
+    *,
+    rec: Any = None,
+    ring_kind: str = "update",
+) -> None:
+    """Order ``current_stream`` after every non-None copy stream strictly on GPU, recording end wait."""
     if device.type != "cuda":
         return
+    valid = [s for s in streams if s is not None]
+    if not valid:
+        return
     cur = torch.cuda.current_stream(device)
-    for sl in slabs_list:
-        cur.wait_stream(sl.stream("store", device))
+    if rec is not None:
+        before = rec.event(cur)
+    for s in valid:
+        cur.wait_stream(s)
+    if rec is not None:
+        rec.stall(ring_kind, "end", before, rec.event(cur))
 
 
 @torch.no_grad()
@@ -536,7 +579,8 @@ def ring_window_trimul_ooc(
     """Out-of-core ``T_A = 1`` channel-chunked zero-copy ``(2M - 1)``-block Ring-Window ``TriMul``.
 
     Streams ``z_table [M, L, L, C]`` between pinned host slabs and ``device`` across three stages
-    using fixed pre-allocated GPU staging buffers synchronized per slot/chunk via :func:`_sync_event`:
+    using double-buffered GPU staging slots overlapped across 3 streams (``H2D || Compute || D2H``)
+    with GPU-only event synchronization and 16-byte Tensor Core ``L``-padding on 16-bit CUDA GEMMs:
       - Stage 1: ``1 * U`` H2D (``Z``) + ``2 * U`` D2H (``a, b``; ``3 * U`` with ``store_gate=True``).
       - Stage 2 (``T_A = 1``): ``2 * U`` H2D (``a, b`` once per chunk) + ``1 * U`` D2H (``o`` over ``a``).
       - Stage 3: ``2 * U`` H2D (``o, Z``) + ``1 * U`` D2H (updated ``Z``).
@@ -591,7 +635,8 @@ def ring_window_trimul_ooc(
         host_z = None
 
     _validate_backend(backend, dev)
-    eff_pin = (dev.type == "cuda") if pin is None else bool(pin)
+    is_cuda = dev.type == "cuda"
+    eff_pin = is_cuda if pin is None else bool(pin)
     eff_chunk = max(1, min(c, int(channel_chunk)))
     gemm_dt = dt if bmm_dtype is None else bmm_dtype
     elem_bytes = _dtype_bytes(dt)
@@ -599,10 +644,17 @@ def ring_window_trimul_ooc(
     dense_s_d_bytes = m * unit_bytes
     n_tot = m * unit_len
     ring_blocks = 2 * m - 1
+    pad_l = virtual_pair_ops._ring_window_pad_len(unit_len, dev, gemm_dt)
+    l_eff = unit_len + pad_l
+    n_tot_eff = m * l_eff
 
     chunk_bounds = band_bounds(c, eff_chunk)
+    n_chunks = len(chunk_bounds)
     max_cc = max(c1 - c0 for c0, c1 in chunk_bounds)
     row_bounds = band_bounds(unit_len, eff_row_band)
+    n_rows = len(row_bounds)
+    n_row_slots = min(2, n_rows)
+    n_chunk_slots = min(2, n_chunks)
 
     if scratch_slabs is not None:
         if scratch_slabs.closed:
@@ -659,7 +711,12 @@ def ring_window_trimul_ooc(
     peak_slab_bytes = 0
     peak_pinned_observed = active_pinned_bytes()
     page_lock_s = 0.0
-    rec = get_recorder() if dev.type == "cuda" else None
+    rec = get_recorder() if is_cuda else None
+    if rec is not None and torch.cuda.is_current_stream_capturing():
+        rec = None
+    cur_stream = torch.cuda.current_stream(dev) if is_cuda else None
+    load_stream: torch.cuda.Stream | None = None
+    store_stream: torch.cuda.Stream | None = None
 
     try:
         if own_z_table:
@@ -669,6 +726,9 @@ def ring_window_trimul_ooc(
             page_lock_s += host_z.page_lock_s
         assert host_z is not None
         z_slabs = host_z.slabs
+        if is_cuda:
+            load_stream = z_slabs.stream("load", dev)
+            store_stream = z_slabs.stream("store", dev)
 
         if own_scratch:
             active_scratch = HostRingScratchSlabs(
@@ -687,34 +747,54 @@ def ring_window_trimul_ooc(
         # ---------------- Stage 1: Z_table -> GPU (1 * U H2D), project a, b (, g) -> HostSlabs
         if rec is not None and recorder_phase_prefix is not None:
             rec.phase(f"{recorder_phase_prefix}_stage1")
-        _sync_if_cuda(dev)
-        t1_0 = time.perf_counter()
+        ev_s1_start = _record_event(cur_stream, enable_timing=True) if is_cuda else None
+        t1_0 = 0.0 if is_cuda else time.perf_counter()
 
         band_max_elems = m * eff_row_band * unit_len * c
-        z_band_flat = torch.empty(band_max_elems, device=dev, dtype=dt)
-        a_d2h_slots = [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(2)]
-        b_d2h_slots = [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(2)]
+        z_band_slots = [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(n_row_slots)]
+        a_d2h_slots = [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(n_row_slots)]
+        b_d2h_slots = [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(n_row_slots)]
         g_d2h_slots = (
-            [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(2)] if g_slabs is not None else None
+            [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(n_row_slots)]
+            if g_slabs is not None
+            else None
         )
-        slot_events: list[list[Any]] = [[], []]
         mask_ones_buf = (
             torch.ones((m * eff_row_band, unit_len), device=dev, dtype=dt) if use_fused_stages else None
         )
+        s1_begin = _record_event(cur_stream)
+        z_free: list[Any] = [s1_begin] * n_row_slots
+        z_loaded: list[Any] = [None] * n_row_slots
+        d2h_done: list[Any] = [None] * n_row_slots
+
+        def _load_s1_z(k_idx: int, z_slots: list[torch.Tensor]) -> None:
+            nonlocal stage1_h2d
+            r0, r1 = row_bounds[k_idx]
+            sl_idx = k_idx % n_row_slots
+            elems = m * (r1 - r0) * unit_len * c
+            z_view = z_slots[sl_idx][:elems].view(m, r1 - r0, unit_len, c)
+            z_loaded[sl_idx] = z_slabs.load(
+                r0, r1, z_view,
+                stream=load_stream,
+                after=(z_free[sl_idx],) if is_cuda else None,
+            )
+            stage1_h2d += int(elems * elem_bytes)
+
+        if n_rows > 0:
+            _load_s1_z(0, z_band_slots)
 
         for k, (i0, i1) in enumerate(row_bounds):
             rb = i1 - i0
-            slot = k % 2
+            slot = k % n_row_slots
             rb_elems = m * rb * unit_len * c
+            if k + 1 < n_rows:
+                _load_s1_z(k + 1, z_band_slots)
 
-            for ev in slot_events[slot]:
-                _sync_event(dev, ev)
-            slot_events[slot] = []
-
-            z_band = z_band_flat[:rb_elems].view(m, rb, unit_len, c)
-            ev_z = z_slabs.load(i0, i1, z_band)
-            stage1_h2d += int(rb_elems * elem_bytes)
-            _sync_event(dev, ev_z)
+            after_wait = _wait_events_gpu(
+                dev, (z_loaded[slot], d2h_done[slot]),
+                rec=rec, ring_kind="update", band_pos=band_position(k, n_rows),
+            )
+            z_band = z_band_slots[slot][:rb_elems].view(m, rb, unit_len, c)
 
             if use_fused_stages:
                 assert stages is not None and mask_ones_buf is not None
@@ -723,28 +803,24 @@ def ring_window_trimul_ooc(
                 a_all = stages.operand_a(z_flat, m_ones).view(c, m, rb, unit_len)
                 b_all = stages.operand(z_flat, m_ones).view(c, m, rb, unit_len)
                 del z_flat
-                for ci, (c0, c1) in enumerate(chunk_bounds):
+                for c0, c1 in chunk_bounds:
                     cc = c1 - c0
                     off = c0 * rb * m * unit_len
                     sub_elems = cc * rb * m * unit_len
-                    a_sub = a_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len)
-                    b_sub = b_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len)
-                    a_sub.copy_(a_all[c0:c1].permute(2, 0, 1, 3))
-                    b_sub.copy_(b_all[c0:c1].permute(2, 0, 1, 3))
-                    ev_a = a_chunk_slabs[ci].store(i0, i1, a_sub)
-                    ev_b = b_chunk_slabs[ci].store(i0, i1, b_sub)
-                    stage1_d2h += int(2 * sub_elems * elem_bytes)
-                    slot_events[slot].extend((ev_a, ev_b))
+                    a_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len).copy_(
+                        a_all[c0:c1].permute(2, 0, 1, 3),
+                    )
+                    b_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len).copy_(
+                        b_all[c0:c1].permute(2, 0, 1, 3),
+                    )
                 del a_all, b_all
             else:
                 x = layer_norm(z_band, ln_s, ln_o, fast_variance=fast_variance)
                 if g_slabs is not None and g_d2h_slots is not None:
-                    g_band = g_d2h_slots[slot][:rb_elems].view(m, rb, unit_len, c)
-                    g_band.copy_(torch.sigmoid(linear(x, w_gating_dt)).to(dtype=dt))
-                    ev_g = g_slabs.store(i0, i1, g_band)
-                    stage1_d2h += int(rb_elems * elem_bytes)
-                    slot_events[slot].append(ev_g)
-                for ci, (c0, c1) in enumerate(chunk_bounds):
+                    g_d2h_slots[slot][:rb_elems].view(m, rb, unit_len, c).copy_(
+                        torch.sigmoid(linear(x, w_gating_dt)).to(dtype=dt),
+                    )
+                for c0, c1 in chunk_bounds:
                     cc = c1 - c0
                     off = c0 * rb * m * unit_len
                     sub_elems = cc * rb * m * unit_len
@@ -754,180 +830,333 @@ def ring_window_trimul_ooc(
                     b_f = (
                         torch.sigmoid(linear(x, w_gb_all[:, c0:c1]).float()) * linear(x, w_pb_all[:, c0:c1]).float()
                     ).to(dtype=dt)
-                    a_sub = a_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len)
-                    b_sub = b_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len)
-                    a_sub.copy_(a_f.permute(1, 3, 0, 2))
-                    b_sub.copy_(b_f.permute(1, 3, 0, 2))
+                    a_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len).copy_(
+                        a_f.permute(1, 3, 0, 2),
+                    )
+                    b_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len).copy_(
+                        b_f.permute(1, 3, 0, 2),
+                    )
                     del a_f, b_f
-                    ev_a = a_chunk_slabs[ci].store(i0, i1, a_sub)
-                    ev_b = b_chunk_slabs[ci].store(i0, i1, b_sub)
-                    stage1_d2h += int(2 * sub_elems * elem_bytes)
-                    slot_events[slot].extend((ev_a, ev_b))
                 del x
 
-        for evs in slot_events:
-            for ev in evs:
-                _sync_event(dev, ev)
-        wait_list = [*a_chunk_slabs, *b_chunk_slabs]
-        if g_slabs is not None:
-            wait_list.append(g_slabs)
-        _wait_store_streams(dev, wait_list)
-        _sync_if_cuda(dev)
-        del z_band_flat, a_d2h_slots, b_d2h_slots, g_d2h_slots, slot_events, mask_ones_buf
-        stage1_s = time.perf_counter() - t1_0
+            if rec is not None and is_cuda:
+                computed_ev: Any = rec.event(cur_stream)
+                rec.compute("band", after_wait, computed_ev)
+            else:
+                computed_ev = _record_event(cur_stream)
+            z_free[slot] = computed_ev
+
+            first_store = True
+            last_ev: Any = None
+            if g_slabs is not None and g_d2h_slots is not None:
+                g_band = g_d2h_slots[slot][:rb_elems].view(m, rb, unit_len, c)
+                last_ev = g_slabs.store(
+                    i0, i1, g_band,
+                    stream=store_stream,
+                    after=((computed_ev,) if first_store else ()) if is_cuda else None,
+                )
+                first_store = False
+                stage1_d2h += int(rb_elems * elem_bytes)
+            for ci, (c0, c1) in enumerate(chunk_bounds):
+                cc = c1 - c0
+                off = c0 * rb * m * unit_len
+                sub_elems = cc * rb * m * unit_len
+                a_sub = a_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len)
+                b_sub = b_d2h_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len)
+                a_chunk_slabs[ci].store(
+                    i0, i1, a_sub,
+                    stream=store_stream,
+                    after=((computed_ev,) if first_store else ()) if is_cuda else None,
+                )
+                first_store = False
+                last_ev = b_chunk_slabs[ci].store(
+                    i0, i1, b_sub,
+                    stream=store_stream,
+                    after=() if is_cuda else None,
+                )
+                stage1_d2h += int(2 * sub_elems * elem_bytes)
+            d2h_done[slot] = last_ev
+
+        _join_streams_gpu(dev, (load_stream, store_stream), rec=rec, ring_kind="update")
+        ev_s1_end = _record_event(cur_stream, enable_timing=True) if is_cuda else None
+        if not is_cuda:
+            stage1_s = time.perf_counter() - t1_0
+        del z_band_slots, a_d2h_slots, b_d2h_slots, g_d2h_slots, mask_ones_buf
 
         # ---------------- Stage 2: T_A = 1 Channel-Chunked Zero-Copy (2M - 1) Ring-Window Contraction
         if rec is not None and recorder_phase_prefix is not None:
             rec.phase(f"{recorder_phase_prefix}_stage2")
-        _sync_if_cuda(dev)
-        t2_0 = time.perf_counter()
+        t2_0 = 0.0 if is_cuda else time.perf_counter()
 
-        io_stage_flat = torch.empty(unit_len * max_cc * m * unit_len, device=dev, dtype=dt)
+        chunk_max_elems = unit_len * max_cc * m * unit_len
+        a_stage_slots = [torch.empty(chunk_max_elems, device=dev, dtype=dt) for _ in range(n_chunk_slots)]
+        b_stage_slots = [torch.empty(chunk_max_elems, device=dev, dtype=dt) for _ in range(n_chunk_slots)]
+        o_stage_slots = [torch.empty(chunk_max_elems, device=dev, dtype=dt) for _ in range(n_chunk_slots)]
+        s2_begin = _record_event(cur_stream)
+        ab_free: list[Any] = [s2_begin] * n_chunk_slots
+        ab_loaded: list[Any] = [None] * n_chunk_slots
+        o_stored: list[Any] = [None] * n_chunk_slots
 
+        def _load_s2_ab(
+            ci_idx: int,
+            a_slots: list[torch.Tensor],
+            b_slots: list[torch.Tensor],
+        ) -> None:
+            nonlocal stage2_h2d
+            c0_l, c1_l = chunk_bounds[ci_idx]
+            cc_l = c1_l - c0_l
+            sl_idx = ci_idx % n_chunk_slots
+            elems = unit_len * cc_l * m * unit_len
+            a_st = a_slots[sl_idx][:elems].view(unit_len, cc_l, m, unit_len)
+            b_st = b_slots[sl_idx][:elems].view(unit_len, cc_l, m, unit_len)
+            first_ld = True
+            for r0, r1 in row_bounds:
+                a_chunk_slabs[ci_idx].load(
+                    r0, r1, a_st[r0:r1],
+                    stream=load_stream,
+                    after=((ab_free[sl_idx],) if first_ld else ()) if is_cuda else None,
+                )
+                first_ld = False
+                stage2_h2d += int(a_st[r0:r1].numel() * elem_bytes)
+            last_ld: Any = None
+            for r0, r1 in row_bounds:
+                last_ld = b_chunk_slabs[ci_idx].load(
+                    r0, r1, b_st[r0:r1],
+                    stream=load_stream,
+                    after=() if is_cuda else None,
+                )
+                stage2_h2d += int(b_st[r0:r1].numel() * elem_bytes)
+            ab_loaded[sl_idx] = last_ld
+
+        if n_chunks > 0:
+            _load_s2_ab(0, a_stage_slots, b_stage_slots)
+
+        direct_out = (gemm_dt == dt) and (pad_l == 0)
         for ci, (c0, c1) in enumerate(chunk_bounds):
             cc = c1 - c0
+            slot = ci % n_chunk_slots
             stage_elems = unit_len * cc * m * unit_len
-            a_stage = io_stage_flat[:stage_elems].view(unit_len, cc, m, unit_len)
-            ev_a = None
-            for i0, i1 in row_bounds:
-                ev_a = a_chunk_slabs[ci].load(i0, i1, a_stage[i0:i1])
-                stage2_h2d += int(a_stage[i0:i1].numel() * elem_bytes)
-            _sync_event(dev, ev_a)
+            if ci + 1 < n_chunks:
+                _load_s2_ab(ci + 1, a_stage_slots, b_stage_slots)
 
-            if outgoing:
-                a_mat = a_stage.permute(1, 0, 2, 3).reshape(cc, unit_len, n_tot).to(dtype=gemm_dt).contiguous()
+            after_wait = _wait_events_gpu(
+                dev, (ab_loaded[slot],),
+                rec=rec, ring_kind="update", band_pos=band_position(ci, n_chunks),
+            )
+            a_stage = a_stage_slots[slot][:stage_elems].view(unit_len, cc, m, unit_len)
+            b_stage = b_stage_slots[slot][:stage_elems].view(unit_len, cc, m, unit_len)
+
+            if pad_l > 0:
+                if outgoing:
+                    a_buf = torch.zeros((cc, l_eff, m, l_eff), device=dev, dtype=gemm_dt)
+                    a_buf[:, :unit_len, :, :unit_len].copy_(a_stage.permute(1, 0, 2, 3))
+                    a_mat = a_buf.view(cc, l_eff, n_tot_eff)
+                    del a_buf
+                    b_buf = torch.zeros((cc, ring_blocks, l_eff, l_eff), device=dev, dtype=gemm_dt)
+                    b_buf[:, :m, :unit_len, :unit_len].copy_(b_stage.permute(1, 2, 3, 0))
+                    if m > 1:
+                        b_buf[:, m:, :unit_len, :unit_len].copy_(b_buf[:, : m - 1, :unit_len, :unit_len])
+                    b_ring = b_buf.view(cc, ring_blocks * l_eff, l_eff)
+                    del b_buf
+                else:
+                    a_buf = torch.zeros((cc, m, l_eff, l_eff), device=dev, dtype=gemm_dt)
+                    a_buf[:, :, :unit_len, :unit_len].copy_(a_stage.permute(1, 2, 0, 3))
+                    a_mat = a_buf.view(cc, n_tot_eff, l_eff)
+                    del a_buf
+                    b_buf = torch.zeros((cc, ring_blocks, l_eff, l_eff), device=dev, dtype=gemm_dt)
+                    b_buf[:, :m, :unit_len, :unit_len].copy_(b_stage.permute(1, 2, 0, 3))
+                    if m > 1:
+                        b_buf[:, m:, :unit_len, :unit_len].copy_(b_buf[:, : m - 1, :unit_len, :unit_len])
+                    b_ring = b_buf.view(cc, ring_blocks * l_eff, l_eff)
+                    del b_buf
             else:
-                a_mat = a_stage.permute(1, 2, 0, 3).reshape(cc, n_tot, unit_len).to(dtype=gemm_dt).contiguous()
-            if a_mat.data_ptr() == io_stage_flat.data_ptr():
-                a_mat = a_mat.clone()
-
-            b_stage = io_stage_flat[:stage_elems].view(unit_len, cc, m, unit_len)
-            ev_b = None
-            for i0, i1 in row_bounds:
-                ev_b = b_chunk_slabs[ci].load(i0, i1, b_stage[i0:i1])
-                stage2_h2d += int(b_stage[i0:i1].numel() * elem_bytes)
-            _sync_event(dev, ev_b)
-
-            if outgoing:
-                b_t = b_stage.permute(1, 2, 3, 0)
-                b_ring = _build_ring_blocks(b_t, dim=1).reshape(cc, ring_blocks * unit_len, unit_len)
-                del b_t
-            else:
-                b_p = b_stage.permute(1, 2, 0, 3)
-                b_ring = _build_ring_blocks(b_p, dim=1).reshape(cc, ring_blocks * unit_len, unit_len)
-                del b_p
-            if b_ring.dtype != gemm_dt:
-                b_ring = b_ring.to(dtype=gemm_dt)
+                if outgoing:
+                    a_mat = a_stage.permute(1, 0, 2, 3).reshape(cc, unit_len, n_tot).to(dtype=gemm_dt).contiguous()
+                    b_t = b_stage.permute(1, 2, 3, 0)
+                    b_ring = _build_ring_blocks(b_t, dim=1).reshape(cc, ring_blocks * unit_len, unit_len)
+                    del b_t
+                else:
+                    a_mat = a_stage.permute(1, 2, 0, 3).reshape(cc, n_tot, unit_len).to(dtype=gemm_dt).contiguous()
+                    b_p = b_stage.permute(1, 2, 0, 3)
+                    b_ring = _build_ring_blocks(b_p, dim=1).reshape(cc, ring_blocks * unit_len, unit_len)
+                    del b_p
+                if b_ring.dtype != gemm_dt:
+                    b_ring = b_ring.to(dtype=gemm_dt)
 
             o_chunk = torch.empty((cc, m, unit_len, unit_len), device=dev, dtype=dt)
             b_elem = b_ring.element_size()
             ring_ptr = b_ring.data_ptr()
-            direct_out = gemm_dt == dt
             for r in range(m):
                 start = ring_window_start_index(m, r)
-                b_win = b_ring[:, start * unit_len : (start + m) * unit_len, :]
-                if b_win.data_ptr() != ring_ptr + start * unit_len * unit_len * b_elem or not b_win[0].is_contiguous():
+                b_win = b_ring[:, start * l_eff : (start + m) * l_eff, :]
+                if b_win.data_ptr() != ring_ptr + start * l_eff * l_eff * b_elem or not b_win[0].is_contiguous():
                     raise RuntimeError("OOC Ring-Window slice unexpectedly copied or lost inner contiguity")
                 if outgoing:
                     if direct_out:
                         torch.bmm(a_mat, b_win, out=o_chunk[:, r])
                     else:
-                        o_chunk[:, r] = torch.bmm(a_mat, b_win).to(dtype=dt)
+                        prod = torch.bmm(a_mat, b_win)
+                        if pad_l > 0:
+                            prod = prod[:, :unit_len, :unit_len]
+                        o_chunk[:, r] = prod if gemm_dt == dt else prod.to(dtype=dt)
+                        del prod
                 else:
                     if direct_out:
                         torch.bmm(b_win.transpose(1, 2), a_mat, out=o_chunk[:, r])
                     else:
-                        o_chunk[:, r] = torch.bmm(b_win.transpose(1, 2), a_mat).to(dtype=dt)
+                        prod = torch.bmm(b_win.transpose(1, 2), a_mat)
+                        if pad_l > 0:
+                            prod = prod[:, :unit_len, :unit_len]
+                        o_chunk[:, r] = prod if gemm_dt == dt else prod.to(dtype=dt)
+                        del prod
             del a_mat, b_ring
 
-            o_stage = io_stage_flat[:stage_elems].view(unit_len, cc, m, unit_len)
+            if rec is not None and is_cuda:
+                bmm_done = rec.event(cur_stream)
+                rec.compute("band", after_wait, bmm_done)
+
+            _wait_events_gpu(
+                dev, (o_stored[slot],),
+                rec=rec, ring_kind="update", band_pos=band_position(ci, n_chunks),
+            )
+            o_stage = o_stage_slots[slot][:stage_elems].view(unit_len, cc, m, unit_len)
             o_stage.copy_(o_chunk.permute(2, 0, 1, 3))
             del o_chunk
-            ev_o = None
-            for i0, i1 in row_bounds:
-                ev_o = a_chunk_slabs[ci].store(i0, i1, o_stage[i0:i1])
-                stage2_d2h += int(o_stage[i0:i1].numel() * elem_bytes)
-            _sync_event(dev, ev_o)
 
-        _wait_store_streams(dev, a_chunk_slabs)
-        _sync_if_cuda(dev)
-        del io_stage_flat
-        if own_scratch:
-            for sl in b_chunk_slabs:
-                sl.close()
-        stage2_s = time.perf_counter() - t2_0
+            computed_ev = _record_event(cur_stream)
+            ab_free[slot] = computed_ev
+
+            first_st = True
+            last_st: Any = None
+            for i0, i1 in row_bounds:
+                last_st = a_chunk_slabs[ci].store(
+                    i0, i1, o_stage[i0:i1],
+                    stream=store_stream,
+                    after=((computed_ev,) if first_st else ()) if is_cuda else None,
+                )
+                first_st = False
+                stage2_d2h += int(o_stage[i0:i1].numel() * elem_bytes)
+            o_stored[slot] = last_st
+
+        _join_streams_gpu(dev, (load_stream, store_stream), rec=rec, ring_kind="update")
+        ev_s2_end = _record_event(cur_stream, enable_timing=True) if is_cuda else None
+        if not is_cuda:
+            stage2_s = time.perf_counter() - t2_0
+        del a_stage_slots, b_stage_slots, o_stage_slots
 
         # ---------------- Stage 3: CenterNorm + Output Projection + Gate + Residual -> Z_table
         if rec is not None and recorder_phase_prefix is not None:
             rec.phase(f"{recorder_phase_prefix}_stage3")
-        _sync_if_cuda(dev)
-        t3_0 = time.perf_counter()
+        t3_0 = 0.0 if is_cuda else time.perf_counter()
 
-        z_band_slots = [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(2)]
-        z_slot_events: list[Any] = [None, None]
-        o_sub_flat = torch.empty(eff_row_band * max_cc * m * unit_len, device=dev, dtype=dt)
+        need_load_z = use_fused_stages or (g_slabs is None) or bool(residual)
+        z_band_slots = [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(n_row_slots)]
+        o_sub_slots = [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(n_row_slots)]
         o_band_flat = torch.empty(band_max_elems, device=dev, dtype=dt)
-        g_band_flat = torch.empty(band_max_elems, device=dev, dtype=dt) if g_slabs is not None else None
+        g_band_slots = (
+            [torch.empty(band_max_elems, device=dev, dtype=dt) for _ in range(n_row_slots)]
+            if g_slabs is not None
+            else None
+        )
+        s3_begin = _record_event(cur_stream)
+        o_free: list[Any] = [s3_begin] * n_row_slots
+        z_free_s3: list[Any] = [s3_begin if need_load_z else None] * n_row_slots
+        band_loaded: list[Any] = [None] * n_row_slots
+
+        def _load_s3_band(
+            k_idx: int,
+            z_slots: list[torch.Tensor],
+            o_slots: list[torch.Tensor],
+            g_slots: list[torch.Tensor] | None,
+        ) -> None:
+            nonlocal stage3_h2d
+            r0, r1 = row_bounds[k_idx]
+            rb_l = r1 - r0
+            sl_idx = k_idx % n_row_slots
+            elems = m * rb_l * unit_len * c
+            first_ld = True
+            last_ld: Any = None
+            for ci_l, (c0_l, c1_l) in enumerate(chunk_bounds):
+                cc_l = c1_l - c0_l
+                off_l = c0_l * rb_l * m * unit_len
+                sub_elems_l = cc_l * rb_l * m * unit_len
+                o_sub_l = o_slots[sl_idx][off_l : off_l + sub_elems_l].view(rb_l, cc_l, m, unit_len)
+                last_ld = a_chunk_slabs[ci_l].load(
+                    r0, r1, o_sub_l,
+                    stream=load_stream,
+                    after=((o_free[sl_idx],) if first_ld else ()) if is_cuda else None,
+                )
+                first_ld = False
+                stage3_h2d += int(sub_elems_l * elem_bytes)
+            if g_slabs is not None and g_slots is not None:
+                g_view = g_slots[sl_idx][:elems].view(m, rb_l, unit_len, c)
+                last_ld = g_slabs.load(
+                    r0, r1, g_view,
+                    stream=load_stream,
+                    after=() if is_cuda else None,
+                )
+                stage3_h2d += int(elems * elem_bytes)
+            if need_load_z:
+                z_view = z_slots[sl_idx][:elems].view(m, rb_l, unit_len, c)
+                last_ld = z_slabs.load(
+                    r0, r1, z_view,
+                    stream=load_stream,
+                    after=(z_free_s3[sl_idx],) if is_cuda else None,
+                )
+                stage3_h2d += int(elems * elem_bytes)
+            band_loaded[sl_idx] = last_ld
+
+        if n_rows > 0:
+            _load_s3_band(0, z_band_slots, o_sub_slots, g_band_slots)
 
         for k, (i0, i1) in enumerate(row_bounds):
             rb = i1 - i0
-            slot = k % 2
+            slot = k % n_row_slots
             rb_elems = m * rb * unit_len * c
+            if k + 1 < n_rows:
+                _load_s3_band(k + 1, z_band_slots, o_sub_slots, g_band_slots)
 
-            _sync_event(dev, z_slot_events[slot])
-            z_slot_events[slot] = None
+            wait_evs = (band_loaded[slot],) if need_load_z else (band_loaded[slot], z_free_s3[slot])
+            after_wait = _wait_events_gpu(
+                dev, wait_evs,
+                rec=rec, ring_kind="update", band_pos=band_position(k, n_rows),
+            )
             z_band = z_band_slots[slot][:rb_elems].view(m, rb, unit_len, c)
 
             if use_fused_stages:
                 assert stages is not None
                 o_cmrl = o_band_flat[:rb_elems].view(c, m, rb, unit_len)
-                for ci, (c0, c1) in enumerate(chunk_bounds):
+                for c0, c1 in chunk_bounds:
                     cc = c1 - c0
-                    sub_elems = rb * cc * m * unit_len
-                    o_sub = o_sub_flat[:sub_elems].view(rb, cc, m, unit_len)
-                    ev_o = a_chunk_slabs[ci].load(i0, i1, o_sub)
-                    stage3_h2d += int(sub_elems * elem_bytes)
-                    _sync_event(dev, ev_o)
+                    off = c0 * rb * m * unit_len
+                    sub_elems = cc * rb * m * unit_len
+                    o_sub = o_sub_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len)
                     o_cmrl[c0:c1].copy_(o_sub.permute(1, 2, 0, 3))
-                ev_z = z_slabs.load(i0, i1, z_band)
-                stage3_h2d += int(rb_elems * elem_bytes)
-                _sync_event(dev, ev_z)
                 z_flat = z_band.view(m * rb, unit_len, c)
                 stages._epilogue(o_cmrl.view(c, m * rb, unit_len), z_flat, z_flat, residual=residual)
                 del z_flat
             else:
                 o_band = o_band_flat[:rb_elems].view(m, rb, unit_len, c)
-                for ci, (c0, c1) in enumerate(chunk_bounds):
+                for c0, c1 in chunk_bounds:
                     cc = c1 - c0
-                    sub_elems = rb * cc * m * unit_len
-                    o_sub = o_sub_flat[:sub_elems].view(rb, cc, m, unit_len)
-                    ev_o = a_chunk_slabs[ci].load(i0, i1, o_sub)
-                    stage3_h2d += int(sub_elems * elem_bytes)
-                    _sync_event(dev, ev_o)
+                    off = c0 * rb * m * unit_len
+                    sub_elems = cc * rb * m * unit_len
+                    o_sub = o_sub_slots[slot][off : off + sub_elems].view(rb, cc, m, unit_len)
                     o_band[:, :, :, c0:c1] = o_sub.permute(2, 0, 3, 1)
                 normed = layer_norm(o_band.float(), cs_f32, co_f32, fast_variance=fast_variance).to(dtype=dt)
                 out_proj = linear(normed, w_out_dt)
                 del normed
 
-                if g_slabs is not None and g_band_flat is not None:
-                    g_band = g_band_flat[:rb_elems].view(m, rb, unit_len, c)
-                    ev_g = g_slabs.load(i0, i1, g_band)
-                    stage3_h2d += int(rb_elems * elem_bytes)
-                    _sync_event(dev, ev_g)
+                if g_slabs is not None and g_band_slots is not None:
+                    g_band = g_band_slots[slot][:rb_elems].view(m, rb, unit_len, c)
                     upd = out_proj * g_band
                     del out_proj
                     if residual:
-                        ev_z = z_slabs.load(i0, i1, z_band)
-                        stage3_h2d += int(rb_elems * elem_bytes)
-                        _sync_event(dev, ev_z)
                         z_band.add_(upd)
                     else:
                         z_band.copy_(upd)
                     del upd
                 else:
-                    ev_z = z_slabs.load(i0, i1, z_band)
-                    stage3_h2d += int(rb_elems * elem_bytes)
-                    _sync_event(dev, ev_z)
                     x_band = layer_norm(z_band, ln_s, ln_o, fast_variance=fast_variance)
                     g_band = torch.sigmoid(linear(x_band, w_gating_dt))
                     del x_band
@@ -939,20 +1168,38 @@ def ring_window_trimul_ooc(
                         z_band.copy_(upd)
                     del upd
 
-            z_slot_events[slot] = z_slabs.store(i0, i1, z_band)
+            if rec is not None and is_cuda:
+                computed_ev = rec.event(cur_stream)
+                rec.compute("band", after_wait, computed_ev)
+            else:
+                computed_ev = _record_event(cur_stream)
+            o_free[slot] = computed_ev
+
+            z_free_s3[slot] = z_slabs.store(
+                i0, i1, z_band,
+                stream=store_stream,
+                after=(computed_ev,) if is_cuda else None,
+            )
             stage3_d2h += int(rb_elems * elem_bytes)
 
-        for ev in z_slot_events:
-            _sync_event(dev, ev)
-        _wait_store_streams(dev, [z_slabs])
-        _sync_if_cuda(dev)
-        del z_band_slots, z_slot_events, o_sub_flat, o_band_flat, g_band_flat
-        stage3_s = time.perf_counter() - t3_0
+        _join_streams_gpu(dev, (load_stream, store_stream), rec=rec, ring_kind="update")
+        ev_s3_end = _record_event(cur_stream, enable_timing=True) if is_cuda else None
+        if is_cuda:
+            assert ev_s1_start is not None and ev_s1_end is not None and ev_s2_end is not None and ev_s3_end is not None
+            ev_s3_end.synchronize()
+            stage1_s = ev_s1_start.elapsed_time(ev_s1_end) / 1e3
+            stage2_s = ev_s1_end.elapsed_time(ev_s2_end) / 1e3
+            stage3_s = ev_s2_end.elapsed_time(ev_s3_end) / 1e3
+        else:
+            stage3_s = time.perf_counter() - t3_0
+        del z_band_slots, o_sub_slots, o_band_flat, g_band_slots
 
         if own_z_table:
             assert isinstance(target_obj, torch.Tensor)
             host_z.copy_to_tensor(target_obj)
     finally:
+        if is_cuda:
+            _join_streams_gpu(dev, (load_stream, store_stream))
         if own_scratch and active_scratch is not None:
             active_scratch.close()
         if own_z_table and host_z is not None:

@@ -19,6 +19,8 @@ from src.kernels.triangle_multiplication import (
     TriangleMultiplicationWeights,
     reference_triangle_multiplication,
 )
+from src.ops import virtual_pair as virtual_pair_ops
+from src.runtime import virtualfold as virtualfold_mod
 from src.runtime.block_table import (
     BlockTableLayout,
     HostOrbitTable,
@@ -738,3 +740,195 @@ def test_virtual_band_reader_band_sized_intermediates_per_band_sync_and_no_host_
         reader_host.unshare_to_host_grid(grid2, band_rows=band_rows)
         assert seen_devs and all(d.type == "cpu" for d in seen_devs)
         assert torch.equal(grid2.to_dense(), expand_table_to_dense(z_table, layout))
+
+
+@pytest.mark.parametrize("m", [1, 2, 3, 4])
+@pytest.mark.parametrize("unit_len", [7, 13, 16])
+@pytest.mark.parametrize("outgoing", [True, False])
+@pytest.mark.parametrize("store_gate", [False, True])
+@pytest.mark.parametrize("channel_chunk", [4, 8, 16])
+def test_ring_window_trimul_ooc_matches_ring_window_trimul_across_shapes_and_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    unit_len: int,
+    outgoing: bool,
+    store_gate: bool,
+    channel_chunk: int,
+):
+    _ban_torch_fft(monkeypatch)
+    assert active_pinned_bytes() == 0
+    c = 16
+    g = torch.Generator().manual_seed(1700 + 29 * m + 5 * unit_len + int(outgoing) + 2 * int(store_gate))
+    z_init = torch.randn((m, unit_len, unit_len, c), generator=g, dtype=torch.float32) * 0.35
+    w = _make_trimul_weights(c, seed=410 + m + unit_len)
+
+    ref = z_init.clone()
+    virtual_pair_ops.ring_window_trimul(
+        w, ref, outgoing=outgoing, fast_variance=True, backend="torch", channel_chunk=channel_chunk,
+    )
+
+    got = z_init.clone()
+    ret, tel = ring_window_trimul_ooc(
+        w, got, outgoing=outgoing, fast_variance=True,
+        channel_chunk=channel_chunk, row_band=5, backend="torch",
+        store_gate=store_gate, pin=False,
+    )
+    assert ret is got
+    assert _rel_rmse(got, ref) <= 1e-5
+    assert tel["t_a_sweeps"] == 1
+    assert tel["pcie_multiple_of_unit"] == pytest.approx(11.0 if store_gate else 9.0)
+    assert tel["active_pinned_bytes_after"] == 0
+    assert active_pinned_bytes() == 0
+
+
+@pytest.mark.parametrize("m", [1, 2, 3, 4])
+@pytest.mark.parametrize("unit_len", [7, 13])
+@pytest.mark.parametrize("outgoing", [True, False])
+def test_ring_window_trimul_ooc_stage2_16byte_padding_matches_unpadded(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    unit_len: int,
+    outgoing: bool,
+):
+    _ban_torch_fft(monkeypatch)
+    c = 16
+    g = torch.Generator().manual_seed(1800 + 19 * m + 7 * unit_len + int(outgoing))
+    z_bf16 = (torch.randn((m, unit_len, unit_len, c), generator=g, dtype=torch.float32) * 0.3).to(torch.bfloat16)
+    w = _make_trimul_weights(c, seed=450 + m)
+
+    ref = z_bf16.clone()
+    virtual_pair_ops.ring_window_trimul(
+        w, ref, outgoing=outgoing, fast_variance=True, backend="torch", bmm_dtype=torch.bfloat16, channel_chunk=8,
+    )
+
+    seen_bmm_dims: list[tuple[int, int, int]] = []
+    orig_bmm = torch.bmm
+
+    def _spy_bmm(a: torch.Tensor, b: torch.Tensor, *args, **kwargs):
+        seen_bmm_dims.append((int(a.shape[1]), int(a.shape[2]), int(b.shape[2])))
+        return orig_bmm(a, b, *args, **kwargs)
+
+    monkeypatch.setattr(virtual_pair_ops, "_ring_window_pad_len", lambda n, _d, _dt: ((n + 7) // 8) * 8 - n)
+    monkeypatch.setattr(torch, "bmm", _spy_bmm)
+
+    got = z_bf16.clone()
+    _, tel = ring_window_trimul_ooc(
+        w, got, outgoing=outgoing, fast_variance=True,
+        bmm_dtype=torch.bfloat16, channel_chunk=8, row_band=4, backend="torch", pin=False,
+    )
+    assert seen_bmm_dims
+    assert all(d % 8 == 0 for triple in seen_bmm_dims for d in triple), f"unaligned GEMM dims: {seen_bmm_dims}"
+    assert _rel_rmse(got, ref) <= 2e-2
+    assert tel["t_a_sweeps"] == 1
+    assert tel["pcie_multiple_of_unit"] == pytest.approx(9.0)
+    assert active_pinned_bytes() == 0
+
+
+def test_ring_window_trimul_ooc_double_buffered_prefetch_error_cleanup_and_recorder(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _ban_torch_fft(monkeypatch)
+    m, unit_len, c = 2, 10, 16
+    g = torch.Generator().manual_seed(1900)
+    z_init = torch.randn((m, unit_len, unit_len, c), generator=g, dtype=torch.float32) * 0.3
+    w = _make_trimul_weights(c, seed=480)
+
+    # 1. Verify Stage 1, 2, 3 double-buffering (2 distinct slot buffers) and prefetch ordering before bmm.
+    events_trace: list[tuple[str, int]] = []
+    orig_bmm = torch.bmm
+
+    with (
+        HostOrbitTable(m, unit_len, c, torch.float32, row_band=3, pin=False) as host_tbl,
+        HostRingScratchSlabs(m, unit_len, c, torch.float32, channel_chunk=4, row_band=3, pin=False) as scratch,
+    ):
+        host_tbl.copy_from_tensor(z_init)
+        z_load_ptrs: list[int] = []
+        orig_z_load = host_tbl.slabs.load
+
+        def _spy_z_load(r0: int, r1: int, out: torch.Tensor, **kw):
+            z_load_ptrs.append(out.data_ptr())
+            return orig_z_load(r0, r1, out, **kw)
+
+        monkeypatch.setattr(host_tbl.slabs, "load", _spy_z_load)
+
+        a_load_ptrs: list[int] = []
+        for ci, sl in enumerate(scratch.a_chunk_slabs):
+            orig_a_load = sl.load
+
+            def _make_spy(orig_fn, chunk_i: int):
+                def _spy(r0: int, r1: int, out: torch.Tensor, **kw):
+                    if r0 == 0:
+                        a_load_ptrs.append(out.data_ptr())
+                        events_trace.append(("load_a", chunk_i))
+                    return orig_fn(r0, r1, out, **kw)
+                return _spy
+
+            monkeypatch.setattr(sl, "load", _make_spy(orig_a_load, ci))
+
+        def _spy_bmm(a: torch.Tensor, b: torch.Tensor, *args, **kwargs):
+            events_trace.append(("bmm", int(a.shape[0])))
+            return orig_bmm(a, b, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "bmm", _spy_bmm)
+        _, tel = ring_window_trimul_ooc(
+            w, host_tbl, outgoing=True, fast_variance=True,
+            channel_chunk=4, row_band=3, backend="torch", pin=False, scratch_slabs=scratch,
+        )
+        assert tel["pcie_multiple_of_unit"] == pytest.approx(9.0)
+        # Stage 1 (4 bands) + Stage 3 (4 bands): 2 distinct alternating z_band slots per stage.
+        assert len(set(z_load_ptrs[:4])) == 2
+        assert len(set(z_load_ptrs[4:])) == 2
+        # Stage 2 prefetches chunk 0 AND chunk 1 before the first bmm runs.
+        assert events_trace[0] == ("load_a", 0)
+        assert events_trace[1] == ("load_a", 1)
+        assert events_trace[2][0] == "bmm"
+        assert len(set(a_load_ptrs[:4])) == 2
+
+    assert active_pinned_bytes() == 0
+
+    # 2. Error cleanup: exception raised mid-Stage-2 still closes owned HostOrbitTable & HostRingScratchSlabs.
+    def _boom_bmm(*_a, **_kw):
+        raise RuntimeError("injected stage2 bmm failure")
+
+    monkeypatch.setattr(torch, "bmm", _boom_bmm)
+    with pytest.raises(RuntimeError, match="injected stage2 bmm failure"):
+        ring_window_trimul_ooc(
+            w, z_init.clone(), outgoing=True, fast_variance=True,
+            channel_chunk=4, row_band=3, backend="torch", pin=False,
+        )
+    assert active_pinned_bytes() == 0
+    monkeypatch.setattr(torch, "bmm", orig_bmm)
+
+    # 3. GPU-only wait helpers record Recorder stalls without calling host-blocking ev.synchronize().
+    waited_events: list[object] = []
+    waited_streams: list[object] = []
+
+    class _FakeStream:
+        def wait_event(self, ev) -> None:
+            waited_events.append(ev)
+
+        def wait_stream(self, s) -> None:
+            waited_streams.append(s)
+
+    class _NoHostSyncEvent:
+        def synchronize(self) -> None:
+            raise AssertionError("GPU wait helper must never call host-blocking ev.synchronize()")
+
+    fake_cur = _FakeStream()
+    fake_load = _FakeStream()
+    fake_store = _FakeStream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: fake_cur)
+    rec = Recorder(event_factory=_FakeEvent)
+    rec.phase("trunk")
+
+    cuda_dev = torch.device("cuda", 0)
+    ev1 = _NoHostSyncEvent()
+    after_ev = virtualfold_mod._wait_events_gpu(cuda_dev, (ev1,), rec=rec, ring_kind="update", band_pos="first")
+    assert after_ev is not None
+    assert waited_events == [ev1]
+    virtualfold_mod._join_streams_gpu(cuda_dev, (fake_load, fake_store), rec=rec, ring_kind="update")
+    assert waited_streams == [fake_load, fake_store]
+
+    summary = rec.summary()["trunk"]
+    assert summary["stall_s"] > 0.0
+    assert summary["ring_end_wait_s"] > 0.0

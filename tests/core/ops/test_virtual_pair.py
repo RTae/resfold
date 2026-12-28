@@ -922,3 +922,132 @@ def test_ring_window_trimul_adaptive_channel_chunk(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(virtual_pair, "_ADAPTIVE_RING_MAX_BYTES", 1)
     ring_window_trimul(w, z.clone(), outgoing=True, fast_variance=True, backend="torch")
     assert seen_cc == [32, 32]
+
+
+@pytest.mark.parametrize("m", [1, 2, 3, 4])
+@pytest.mark.parametrize("unit_len", [7, 13, 16])
+@pytest.mark.parametrize("outgoing", [True, False])
+@pytest.mark.parametrize("fast_variance", [True, False])
+@pytest.mark.parametrize("channel_chunk", [8, 16])
+def test_ring_window_trimul_low_memory_matches_standard_fp32_and_bf16(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    unit_len: int,
+    outgoing: bool,
+    fast_variance: bool,
+    channel_chunk: int,
+):
+    _ban_torch_fft(monkeypatch)
+    c = 32
+    g = torch.Generator().manual_seed(1400 + 31 * m + 7 * unit_len + int(outgoing) + 2 * int(fast_variance))
+    z_in = torch.randn((m, unit_len, unit_len, c), generator=g, dtype=torch.float32) * 0.3
+    w = _make_trimul_weights(c, seed=310 + m + unit_len)
+
+    # FP32 exact parity (< 1e-5) with band-wise LayerNorm forced across multiple bands.
+    monkeypatch.setattr(virtual_pair, "_LOW_MEMORY_BAND_MAX_BYTES", m * 4 * unit_len * c * 4)
+    ref_fp32 = z_in.clone()
+    ring_window_trimul(
+        w, ref_fp32, outgoing=outgoing, fast_variance=fast_variance,
+        backend="torch", bmm_dtype=torch.float32, channel_chunk=channel_chunk, low_memory=False,
+    )
+    got_fp32 = z_in.clone()
+    ring_window_trimul(
+        w, got_fp32, outgoing=outgoing, fast_variance=fast_variance,
+        backend="torch", bmm_dtype=torch.float32, channel_chunk=channel_chunk, low_memory=True,
+    )
+    assert _rel_rmse(got_fp32, ref_fp32) <= 1e-5
+
+    # BF16 parity (< 1e-2) vs low_memory=False.
+    z_bf16 = z_in.to(torch.bfloat16)
+    ref_bf16 = z_bf16.clone()
+    ring_window_trimul(
+        w, ref_bf16, outgoing=outgoing, fast_variance=fast_variance,
+        backend="torch", bmm_dtype=torch.bfloat16, channel_chunk=channel_chunk, low_memory=False,
+    )
+    got_bf16 = z_bf16.clone()
+    ring_window_trimul(
+        w, got_bf16, outgoing=outgoing, fast_variance=fast_variance,
+        backend="torch", bmm_dtype=torch.bfloat16, channel_chunk=channel_chunk, low_memory=True,
+    )
+    assert _rel_rmse(got_bf16, ref_bf16) <= 1e-2
+
+
+def test_ring_window_trimul_low_memory_fused_stage_projection_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.kernels.primitives import layer_norm, linear
+
+    m, unit_len, c = 2, 7, 32
+    g = torch.Generator().manual_seed(1501)
+    z_bf16 = (torch.randn((m, unit_len, unit_len, c), generator=g, dtype=torch.float32) * 0.3).to(torch.bfloat16)
+    w = _make_trimul_weights(c, seed=351)
+
+    # Validation check for non-bool low_memory.
+    with pytest.raises(TypeError, match="low_memory"):
+        ring_window_trimul(w, z_bf16.clone(), outgoing=True, fast_variance=True, low_memory=1)  # type: ignore[arg-type]
+
+    # Exercise fused triton/cute low_memory branch without requiring CUDA by mocking TriangleMultiplicationStages.
+    ref = z_bf16.clone()
+    ring_window_trimul(w, ref, outgoing=True, fast_variance=True, backend="torch", low_memory=True, channel_chunk=16)
+
+    seen_calls: list[tuple[str, int, int | None]] = []
+
+    class _FakeTT:
+        def __init__(self, backend_name: str):
+            self.backend_name = backend_name
+
+        def project(self, x, ln_scale, ln_offset, glu, mask, *, fast_variance, block_n=None):
+            n_out = int(glu.shape[2])
+            if self.backend_name == "triton":
+                bn = 32 if block_n is None else int(block_n)
+                assert n_out % bn == 0, f"triton requires n_out ({n_out}) % block_n ({bn}) == 0"
+            seen_calls.append((self.backend_name, n_out, block_n))
+            xn = layer_norm(x, ln_scale, ln_offset, fast_variance=fast_variance)
+            gate = torch.sigmoid(linear(xn, glu[:, 0, :]).float())
+            proj = linear(xn, glu[:, 1, :]).float()
+            val = (gate * proj * mask[..., None].float()).to(x.dtype)
+            return val.permute(2, 0, 1).reshape(n_out, -1).contiguous()
+
+    class _FakeStages:
+        def __init__(self, w_in, like, *, contraction, fast_variance, backend):
+            self.w = w_in
+            self.fast_variance = fast_variance
+            self.glu_a = torch.stack([w_in.w_gate[:, 0::2], w_in.w_projection[:, 0::2]], dim=1).to(like.dtype).contiguous()
+            self.glu_b = torch.stack([w_in.w_gate[:, 1::2], w_in.w_projection[:, 1::2]], dim=1).to(like.dtype).contiguous()
+            self.tt = _FakeTT(backend)
+
+        def operand_a(self, *_a, **_kw):
+            raise AssertionError("low_memory=True must never materialize full operand_a")
+
+        def operand(self, *_a, **_kw):
+            raise AssertionError("low_memory=True must never materialize full operand b")
+
+        def _epilogue(self, cij, rows, dest, residual):
+            o = cij.permute(1, 2, 0).float()
+            normed = layer_norm(o, self.w.center_scale.float(), self.w.center_offset.float(),
+                                fast_variance=self.fast_variance).to(rows.dtype)
+            xn = layer_norm(rows, self.w.ln_scale, self.w.ln_offset, fast_variance=self.fast_variance)
+            upd = linear(normed, self.w.w_output.to(rows.dtype)) * torch.sigmoid(linear(xn, self.w.w_gating.to(rows.dtype)))
+            if residual:
+                dest.add_(upd)
+            else:
+                dest.copy_(upd)
+            return dest
+
+    monkeypatch.setattr(virtual_pair, "_validate_backend", lambda b, _d: b)
+    monkeypatch.setattr(virtual_pair, "TriangleMultiplicationStages", _FakeStages)
+
+    for backend_name, ch, expect_nouts in [
+        ("cute", 16, [32, 32]),
+        ("triton", 16, [32, 32]),
+        ("triton", 8, [16, 16, 16, 16]),
+        ("triton", 5, [16, 16, 16, 16, 16, 16, 16]),  # padded tail/odd chunks on triton
+    ]:
+        seen_calls.clear()
+        got = z_bf16.clone()
+        ring_window_trimul(
+            w, got, outgoing=True, fast_variance=True,
+            backend=backend_name, channel_chunk=ch, low_memory=True,
+        )
+        assert [n for _, n, _ in seen_calls] == expect_nouts
+        assert _rel_rmse(got, ref) <= 1e-2

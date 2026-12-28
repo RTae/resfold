@@ -517,3 +517,243 @@ def test_virtual_pair_updates_forwards_adaptive_or_explicit_ring_channel_chunk(m
         rw.pair_updates(), vpt, plan=default_plan, policy=POLICY, conventions=AF3_LIKE, channel_chunk=8,
     )
     assert seen_chunks == [8, 8]
+
+
+@pytest.mark.parametrize(
+    "m,unit_len,n_pad,v_gpu_gib,expect_stage",
+    [
+        (2, 1024, 2048, 80, True),    # 2k on H100
+        (2, 1024, 2048, 24, True),    # 2k on 24 GiB GPU
+        (2, 1901, 3840, 80, True),    # 4k_10fd on H100 (force_ooc -> 2U fused)
+        (2, 1901, 3840, 24, True),    # 4k_10fd on 24 GiB GPU
+        (12, 688, 8256, 80, True),    # 8k_8vb4 on H100 (force_ooc -> 2U fused)
+        (12, 688, 8256, 24, True),    # 8k_8vb4 on 24 GiB GPU
+        (28, 577, 16156, 80, True),   # 16k_8wht on H100
+        (60, 548, 32880, 80, True),   # 32k_9e7z on H100
+        (60, 548, 32880, 24, False),  # 32k_9e7z on 24 GiB GPU -> fallback OOC
+        (2, 8192, 16384, 80, False),  # 16k_m2 (U=32 GiB) -> fallback OOC T_A=1
+        (6, 3872, 23232, 80, False),  # 24k_9k09 (U=21.4 GiB) -> fallback OOC T_A=1
+        (4, 6144, 24576, 80, False),  # 24k_m4 (U=36 GiB) -> fallback OOC T_A=1
+        (1, 16384, 16384, 80, False), # 16k_m1 (U=64 GiB) -> fallback OOC T_A=1
+    ],
+)
+def test_can_stage_block_in_vram_decision_across_regimes_and_force_ooc(
+    m: int,
+    unit_len: int,
+    n_pad: int,
+    v_gpu_gib: int,
+    expect_stage: bool,
+):
+    from types import SimpleNamespace
+
+    from src.runtime.block_table import BlockTableLayout
+
+    layout = BlockTableLayout(
+        mode="dense_m1" if m == 1 else "pure_am",
+        group_type="dense" if m == 1 else "cyclic",
+        m=m,
+        k_phys=m,
+        unit_len=unit_len,
+        n_valid=m * unit_len,
+        n_pad=n_pad,
+        unit_idx=torch.zeros((m, unit_len), dtype=torch.long),
+        block_lut=torch.zeros((m, m), dtype=torch.int32),
+        rep_pairs=tuple((0, k) for k in range(m)),
+        tok_to_copy=torch.zeros((n_pad,), dtype=torch.long),
+        tok_to_local=torch.zeros((n_pad,), dtype=torch.long),
+        tok_valid=torch.ones((n_pad,), dtype=torch.bool),
+        entity_copy_counts={1: m},
+        entity_copies_per_unit={1: 1},
+        entity_lengths={1: unit_len},
+        m_gcd=m,
+    )
+    cfg = VirtualFoldConfig(pair_dtype=torch.bfloat16, channels=128, force_ooc=True)
+    plan = plan_virtualfold(layout, v_gpu_bytes=v_gpu_gib * GIB, v_host_bytes=480 * GIB, cfg=cfg)
+    assert plan.trunk == "STREAM"
+
+    fake_pair = SimpleNamespace(
+        is_host_backed=True,
+        m=m,
+        unit_len=unit_len,
+        channels=128,
+        n=n_pad,
+        device=torch.device("cpu"),
+        host_table=SimpleNamespace(row_band=256),
+    )
+    bf16_policy = FastPolicy(backend="torch", dtype=torch.bfloat16, band_rows=64)
+    assert virtual._can_stage_block_in_vram(fake_pair, plan, bf16_policy, None) is expect_stage  # type: ignore[arg-type]
+
+    # Non-host-backed tables always return False.
+    fake_gpu_pair = SimpleNamespace(**{**fake_pair.__dict__, "is_host_backed": False})
+    assert virtual._can_stage_block_in_vram(fake_gpu_pair, plan, bf16_policy, None) is False  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("conventions", [AF3_LIKE, BOLTZ2_LIKE, OPENFOLD3_LIKE])
+@pytest.mark.parametrize("force_fallback", [False, True])
+def test_virtual_stacks_host_2u_staged_vs_ooc_fallback_parity_and_pcie_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    conventions: TrunkConventions,
+    force_fallback: bool,
+):
+    _ban_torch_fft(monkeypatch)
+    assert active_pinned_bytes() == 0
+
+    m, unit_len, s_rows, cz, cs, cm = 2, 7, 4, 16, 16, 8
+    n_tot = m * unit_len
+    layout = _homomer_layout(m, unit_len)
+    rw = _RandomWeights(seed=610 + int(force_fallback), cz=cz, cs=cs, cm=cm)
+    msa_blocks = [rw.msa_block(skip_msa=False), rw.msa_block(skip_msa=conventions.skip_last_msa_update)]
+    pf_blocks = [rw.pairformer_block(), rw.pairformer_block()]
+
+    g = torch.Generator().manual_seed(611)
+    z_init = torch.randn((m, unit_len, unit_len, cz), generator=g, dtype=torch.float32) * 0.3
+    msa_init = torch.randn((s_rows, unit_len, cm), generator=g, dtype=torch.float32).repeat(1, m, 1).contiguous() * 0.3
+    msa_mask = torch.ones((s_rows, n_tot), dtype=torch.float32)
+    pair_mask = torch.ones((n_tot, n_tot), dtype=torch.float32)
+    s_unit_init = torch.randn((unit_len, cs), generator=g, dtype=torch.float32) * 0.3
+    s_full_init = s_unit_init.repeat(m, 1).contiguous()
+    seq_mask = torch.ones((n_tot,), dtype=torch.float32)
+    extra_bias = torch.randn((n_tot, n_tot), generator=g, dtype=torch.float32) * 0.15
+
+    # GPU-resident reference.
+    vpt_ref_in = VirtualPairTable(z_init.clone(), layout, device="cpu")
+    ref_msa, vpt_ref_msa = virtual.virtual_msa_stack(
+        msa_blocks, msa_init, vpt_ref_in, msa_mask,
+        pair_mask=pair_mask, policy=POLICY, conventions=conventions, inplace=False,
+    )
+    vpt_ref_pf, ref_s_unit = virtual.virtual_pairformer_stack(
+        pf_blocks, vpt_ref_msa, s_unit_init, policy=POLICY, conventions=conventions, inplace=False,
+    )
+    vpt_ref_full, ref_s_full = virtual.virtual_pairformer_stack(
+        pf_blocks, vpt_ref_msa, s_full_init, seq_mask=seq_mask,
+        policy=POLICY, conventions=conventions, inplace=False, extra_logit_bias=extra_bias,
+    )
+
+    # Plan: tight v_gpu_bytes (4 GiB -> 0.75 * 4 = 3 GiB < 4 GiB overhead) triggers fallback naturally;
+    # 80 GiB with force_ooc=True triggers 2U block-staged fusion!
+    cfg = VirtualFoldConfig(
+        pair_dtype=torch.float32,
+        channels=cz,
+        ooc_channel_chunk=8,
+        ooc_row_band=3,
+        force_ooc=True,
+    )
+    plan = plan_virtualfold(
+        layout,
+        v_gpu_bytes=(4 * GIB if force_fallback else 80 * GIB),
+        v_host_bytes=250 * GIB,
+        cfg=cfg,
+    )
+    assert plan.trunk == "STREAM"
+
+    # Instrumentation counters.
+    scratch_inits = 0
+    ooc_calls = 0
+    lse_host_calls = 0
+    low_mem_flags: list[bool] = []
+    copy_to_calls = 0
+    copy_from_calls = 0
+
+    orig_scratch = virtual.HostRingScratchSlabs
+    orig_ooc = virtual.ring_window_trimul_ooc
+    orig_lse_host = virtual._lse_single_attention_host
+    orig_trimul = virtual_pair.ring_window_trimul
+    orig_copy_to = HostOrbitTable.copy_to_tensor
+    orig_copy_from = HostOrbitTable.copy_from_tensor
+
+    def _spy_scratch(*a, **kw):
+        nonlocal scratch_inits
+        scratch_inits += 1
+        return orig_scratch(*a, **kw)
+
+    def _spy_ooc(*a, **kw):
+        nonlocal ooc_calls
+        ooc_calls += 1
+        return orig_ooc(*a, **kw)
+
+    def _spy_lse_host(*a, **kw):
+        nonlocal lse_host_calls
+        lse_host_calls += 1
+        return orig_lse_host(*a, **kw)
+
+    def _spy_trimul(*a, **kw):
+        low_mem_flags.append(bool(kw.get("low_memory", False)))
+        return orig_trimul(*a, **kw)
+
+    def _spy_copy_to(self, *a, **kw):
+        nonlocal copy_to_calls
+        copy_to_calls += 1
+        return orig_copy_to(self, *a, **kw)
+
+    def _spy_copy_from(self, *a, **kw):
+        nonlocal copy_from_calls
+        copy_from_calls += 1
+        return orig_copy_from(self, *a, **kw)
+
+    monkeypatch.setattr(virtual, "HostRingScratchSlabs", _spy_scratch)
+    monkeypatch.setattr(virtual, "ring_window_trimul_ooc", _spy_ooc)
+    monkeypatch.setattr(virtual, "_lse_single_attention_host", _spy_lse_host)
+    monkeypatch.setattr(virtual_pair, "ring_window_trimul", _spy_trimul)
+
+    host_tbl = HostOrbitTable(m, unit_len, cz, torch.float32, row_band=3, pin=False)
+    host_tbl.copy_from_tensor(z_init)
+    vpt_host = VirtualPairTable(host_tbl, layout, device="cpu")
+    assert virtual._can_stage_block_in_vram(vpt_host, plan, POLICY, None) is (not force_fallback)
+
+    monkeypatch.setattr(HostOrbitTable, "copy_to_tensor", _spy_copy_to)
+    monkeypatch.setattr(HostOrbitTable, "copy_from_tensor", _spy_copy_from)
+    try:
+        # 1. MSA stack (2 blocks).
+        got_msa, vpt_after_msa = virtual.virtual_msa_stack(
+            msa_blocks, msa_init, vpt_host, msa_mask,
+            pair_mask=pair_mask, plan=plan, policy=POLICY, conventions=conventions, inplace=True,
+        )
+        assert _rel_rmse(got_msa, ref_msa) <= 1e-5
+        if not force_fallback:
+            assert scratch_inits == 0 and ooc_calls == 0
+            assert low_mem_flags == [True] * (2 * len(msa_blocks))
+            assert copy_to_calls == len(msa_blocks) and copy_from_calls == len(msa_blocks)
+        else:
+            assert scratch_inits == 1 and ooc_calls == 2 * len(msa_blocks)
+
+        z_after_msa_snap = orig_copy_to(host_tbl, torch.empty_like(z_init))
+        assert _rel_rmse(z_after_msa_snap, vpt_ref_msa.z_table) <= 1e-5
+
+        # 2. Unit-single Pairformer stack (2 blocks).
+        copy_to_calls = copy_from_calls = scratch_inits = ooc_calls = lse_host_calls = 0
+        low_mem_flags.clear()
+        vpt_pf, got_s_unit = virtual.virtual_pairformer_stack(
+            pf_blocks, vpt_after_msa, s_unit_init,
+            plan=plan, policy=POLICY, conventions=conventions, inplace=True,
+        )
+        assert got_s_unit is not None and ref_s_unit is not None
+        assert _rel_rmse(orig_copy_to(host_tbl, torch.empty_like(z_init)), vpt_ref_pf.z_table) <= 1e-5
+        assert _rel_rmse(got_s_unit, ref_s_unit) <= 1e-5
+        if not force_fallback:
+            assert scratch_inits == 0 and ooc_calls == 0 and lse_host_calls == 0
+            assert low_mem_flags == [True] * (2 * len(pf_blocks))
+            assert copy_to_calls == len(pf_blocks) and copy_from_calls == len(pf_blocks)
+        else:
+            assert scratch_inits == 1 and ooc_calls == 2 * len(pf_blocks)
+            assert lse_host_calls == len(pf_blocks)
+
+        # 3. Full-N single Pairformer stack with extra_logit_bias (2 blocks).
+        orig_copy_from(host_tbl, z_after_msa_snap)
+        copy_to_calls = copy_from_calls = scratch_inits = ooc_calls = 0
+        low_mem_flags.clear()
+        vpt_full, got_s_full = virtual.virtual_pairformer_stack(
+            pf_blocks, vpt_host, s_full_init, seq_mask=seq_mask,
+            plan=plan, policy=POLICY, conventions=conventions, inplace=True, extra_logit_bias=extra_bias,
+        )
+        assert got_s_full is not None and ref_s_full is not None
+        assert _rel_rmse(orig_copy_to(host_tbl, torch.empty_like(z_init)), vpt_ref_full.z_table) <= 1e-5
+        assert _rel_rmse(got_s_full, ref_s_full) <= 1e-5
+        if not force_fallback:
+            assert scratch_inits == 0 and ooc_calls == 0
+            assert copy_to_calls == len(pf_blocks) and copy_from_calls == len(pf_blocks)
+        else:
+            assert scratch_inits == 1 and ooc_calls == 2 * len(pf_blocks)
+    finally:
+        vpt_host.close()
+
+    assert active_pinned_bytes() == 0
