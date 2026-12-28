@@ -133,10 +133,11 @@ def offset_bias_attention_ref(
     """
     b, h, m, unit_len, d, k_phys = _validate_inputs(q, k, v, bias_table, block_lut, key_mask, mask_mode)
     lut_long = block_lut.to(device=q.device, dtype=torch.long)
-    lut_min = int(lut_long.min().item())
-    lut_max = int(lut_long.max().item())
-    if lut_min < 0 or lut_max >= k_phys:
-        raise ValueError(f"block_lut entries [{lut_min}, {lut_max}] out of range [0, {k_phys})")
+    if not (lut_long.is_cuda and torch.cuda.is_current_stream_capturing()):
+        lut_min = int(lut_long.min().item())
+        lut_max = int(lut_long.max().item())
+        if lut_min < 0 or lut_max >= k_phys:
+            raise ValueError(f"block_lut entries [{lut_min}, {lut_max}] out of range [0, {k_phys})")
 
     eff_scale = (float(d) ** -0.5) if scale is None else float(scale)
     n_tok = m * unit_len

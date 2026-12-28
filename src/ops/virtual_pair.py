@@ -22,6 +22,7 @@ import os
 
 import torch
 
+from src.kernels import triattn_cute
 from src.kernels.constants import ADDITIVE_MASK_VALUE
 from src.kernels.flash_attention import flash_attention
 from src.kernels.fused_linear import gated_projection, layer_norm_linear
@@ -54,7 +55,10 @@ __all__ = [
 ]
 
 DEFAULT_RING_CHANNEL_CHUNK: int = 32
-_OPM_CACHE_MAX_BYTES: int = 2 * 1024**3
+_ADAPTIVE_RING_CHANNEL_CHUNK: int = 128
+_ADAPTIVE_RING_MAX_BYTES: int = 8 * 1024**3
+_OPM_CACHE_MAX_BYTES: int = 8 * 1024**3
+_MSA_Q_BAND_MAX_BYTES: int = 256 * 1024**2
 
 
 def _validate_backend(backend: str, device: torch.device) -> str:
@@ -124,6 +128,23 @@ def ring_window_start_index(m: int, r: int) -> int:
 # ------------------------------------------------------------------ 1. Ring-Window TriMul
 
 
+def _ring_window_pad_len(unit_len: int, device: torch.device, gemm_dtype: torch.dtype) -> int:
+    if device.type == "cuda" and gemm_dtype in (torch.bfloat16, torch.float16) and unit_len % 8 != 0:
+        return ((unit_len + 7) // 8) * 8 - unit_len
+    return 0
+
+
+def _resolve_ring_channel_chunk(m: int, unit_len: int, c: int, channel_chunk: int | None) -> int:
+    if channel_chunk is not None:
+        return max(1, min(c, _check_positive_int(channel_chunk, "channel_chunk")))
+    ring_chunk = (
+        _ADAPTIVE_RING_CHANNEL_CHUNK
+        if (4 * m * unit_len * unit_len * c * 2 <= _ADAPTIVE_RING_MAX_BYTES)
+        else DEFAULT_RING_CHANNEL_CHUNK
+    )
+    return max(1, min(c, ring_chunk))
+
+
 @torch.no_grad()
 def contract_ring_window_chunk(
     ac: torch.Tensor,  # [cc, M, L, L]
@@ -135,9 +156,10 @@ def contract_ring_window_chunk(
 ) -> torch.Tensor:
     """Pure-CS zero-copy ``(2M - 1)``-block Ring-Window contraction on one channel chunk ``[cc, M, L, L]``.
 
-    Builds one contiguous ``(2M - 1)``-block buffer ``b_ring [cc, (2M - 1) * L, L]`` and executes
-    ``M`` batched ``torch.bmm`` calls over zero-copy ``[cc, M * L, L]`` slices (zero index gathers,
-    zero FFT/Butterfly transforms).
+    Builds one contiguous ``(2M - 1)``-block ring buffer ``b_ring [cc, (2M - 1) * L, L]`` and
+    executes ``M`` batched ``torch.bmm`` calls over zero-copy slices for every ``M >= 1`` (zero
+    index gathers, zero complex numbers, zero FFT/Butterfly transforms). On CUDA 16-bit GEMMs,
+    pads ``L`` up to a multiple of 8 for 16B Tensor Core alignment and slices back to ``[L, L]``.
     """
     if not isinstance(outgoing, bool):
         raise TypeError(f"outgoing must be True or False, got {outgoing!r}")
@@ -147,47 +169,61 @@ def contract_ring_window_chunk(
     if unit_len != unit_len_2 or tuple(bc.shape) != (cc, m, unit_len, unit_len):
         raise ValueError(f"expected matching [cc, M, L, L] tensors, got {tuple(ac.shape)} and {tuple(bc.shape)}")
     dev = ac.device
-    n_tot = m * unit_len
-    ring_blocks = 2 * m - 1
 
     ac_g = ac if ac.dtype == gemm_dtype else ac.to(dtype=gemm_dtype)
     bc_g = bc if bc.dtype == gemm_dtype else bc.to(dtype=gemm_dtype)
 
+    pad_l = _ring_window_pad_len(unit_len, dev, gemm_dtype)
+    l_eff = unit_len + pad_l
+    if pad_l > 0:
+        ac_g = torch.nn.functional.pad(ac_g, (0, pad_l, 0, pad_l))
+        bc_g = torch.nn.functional.pad(bc_g, (0, pad_l, 0, pad_l))
+
+    n_tot = m * l_eff
+    ring_blocks = 2 * m - 1
+
     if outgoing:
-        # A_mat[c, i, t * L + k] = A_orb[c, t, i, k] -> [cc, L, M * L]
-        a_mat = ac_g.permute(0, 2, 1, 3).reshape(cc, unit_len, n_tot).contiguous()
-        # B_block[c, s, k, j] = B_orb[c, s, j, k] -> [cc, (2M - 1) * L, L]
+        # A_mat[c, i, t * l_eff + k] = A_orb[c, t, i, k] -> [cc, l_eff, M * l_eff]
+        a_mat = ac_g.permute(0, 2, 1, 3).reshape(cc, l_eff, n_tot).contiguous()
+        # B_block[c, s, k, j] = B_orb[c, s, j, k] -> [cc, (2M - 1) * l_eff, l_eff]
         b_t = bc_g.transpose(2, 3)
-        b_ring = _build_ring_blocks(b_t, dim=1).reshape(cc, ring_blocks * unit_len, unit_len)
+        b_ring = _build_ring_blocks(b_t, dim=1).reshape(cc, ring_blocks * l_eff, l_eff)
         del b_t
     else:
-        # A_mat[c, t * L + k, j] = A_orb[c, t, k, j] -> [cc, M * L, L]
-        a_mat = ac_g.reshape(cc, n_tot, unit_len).contiguous()
-        # B_block[c, s, k, i] = B_orb[c, s, k, i] -> [cc, (2M - 1) * L, L]
-        b_ring = _build_ring_blocks(bc_g, dim=1).reshape(cc, ring_blocks * unit_len, unit_len)
+        # A_mat[c, t * l_eff + k, j] = A_orb[c, t, k, j] -> [cc, M * l_eff, l_eff]
+        a_mat = ac_g.reshape(cc, n_tot, l_eff).contiguous()
+        # B_block[c, s, k, i] = B_orb[c, s, k, i] -> [cc, (2M - 1) * l_eff, l_eff]
+        b_ring = _build_ring_blocks(bc_g, dim=1).reshape(cc, ring_blocks * l_eff, l_eff)
     del ac_g, bc_g
 
+    if not b_ring.is_contiguous():
+        raise RuntimeError("Ring-Window buffer lost contiguity")
+
     out = torch.empty((cc, m, unit_len, unit_len), device=dev, dtype=out_dtype)
-    elem_bytes = b_ring.element_size()
-    ring_ptr = b_ring.data_ptr()
-    direct_out = gemm_dtype == out_dtype
+    direct_out = (gemm_dtype == out_dtype) and (pad_l == 0)
 
     for r in range(m):
         start = ring_window_start_index(m, r)
-        # Zero-copy [cc, M * L, L] window with contiguous per-channel [M * L, L] slices.
-        b_win = b_ring[:, start * unit_len : (start + m) * unit_len, :]
-        if b_win.data_ptr() != ring_ptr + start * unit_len * unit_len * elem_bytes or not b_win[0].is_contiguous():
-            raise RuntimeError("Ring-Window slice unexpectedly copied or lost inner contiguity")
+        # Zero-copy [cc, M * l_eff, l_eff] window with contiguous per-channel [M * l_eff, l_eff] slices.
+        b_win = b_ring[:, start * l_eff : (start + m) * l_eff, :]
         if outgoing:
             if direct_out:
                 torch.bmm(a_mat, b_win, out=out[:, r])
             else:
-                out[:, r] = torch.bmm(a_mat, b_win).to(dtype=out_dtype)
+                prod = torch.bmm(a_mat, b_win)
+                if pad_l > 0:
+                    prod = prod[:, :unit_len, :unit_len]
+                out[:, r] = prod if gemm_dtype == out_dtype else prod.to(dtype=out_dtype)
+                del prod
         else:
             if direct_out:
                 torch.bmm(b_win.transpose(1, 2), a_mat, out=out[:, r])
             else:
-                out[:, r] = torch.bmm(b_win.transpose(1, 2), a_mat).to(dtype=out_dtype)
+                prod = torch.bmm(b_win.transpose(1, 2), a_mat)
+                if pad_l > 0:
+                    prod = prod[:, :unit_len, :unit_len]
+                out[:, r] = prod if gemm_dtype == out_dtype else prod.to(dtype=out_dtype)
+                del prod
 
     del a_mat, b_ring
     return out
@@ -202,13 +238,15 @@ def ring_window_trimul(
     fast_variance: bool,
     backend: str = "torch",
     bmm_dtype: torch.dtype | None = None,
-    channel_chunk: int = DEFAULT_RING_CHANNEL_CHUNK,
+    channel_chunk: int | None = None,
 ) -> torch.Tensor:
     """In-VRAM Pure-CS ``(2M - 1)``-block Ring-Window triangle multiplication on ``z_table [M, L, L, C]``.
 
     Updates ``z_table`` in place with the exact cyclic triangle multiplication residual (outgoing or
     incoming). Uses fused Stage-1/Stage-3 kernels on ``triton``/``cute`` for 16-bit inputs and exact
-    PyTorch primitives on ``torch`` or float32.
+    PyTorch primitives on ``torch`` or float32. When ``channel_chunk is None``, selects adaptive
+    ``min(C, 128)`` when the ring working set fits 8 GiB and ``min(C, DEFAULT_RING_CHANNEL_CHUNK)``
+    otherwise.
     """
     if not isinstance(outgoing, bool):
         raise TypeError(f"outgoing must be True or False, got {outgoing!r}")
@@ -218,15 +256,14 @@ def ring_window_trimul(
         raise ValueError(f"z_table must be [M, L, L, C], got {tuple(z_table.shape)}")
     if not z_table.is_contiguous():
         raise ValueError("ring_window_trimul updates z_table in place and requires a contiguous z_table")
-    _check_positive_int(channel_chunk, "channel_chunk")
     m, unit_len, _, c = (int(x) for x in z_table.shape)
+    chunk = _resolve_ring_channel_chunk(m, unit_len, c, channel_chunk)
     dev = z_table.device
     dt = z_table.dtype
     _validate_backend(backend, dev)
     gemm_dt = dt if bmm_dtype is None else bmm_dtype
     if gemm_dt not in (torch.float32, torch.bfloat16, torch.float16):
         raise TypeError(f"bmm_dtype must be float32, bfloat16, or float16, got {gemm_dt}")
-    chunk = max(1, min(c, int(channel_chunk)))
 
     if backend in ("triton", "cute") and dt in (torch.bfloat16, torch.float16):
         w_dev = _weights_on_device(w, dev)
@@ -307,11 +344,13 @@ def row0_triattn(
     bias_from_untransposed: bool,
     mask_mode: str,
     pad_align: int | None = None,
+    cute_fp16: str | dict | None = None,
 ) -> torch.Tensor:
     """Exact Row-0 (starting) or Col-0 (ending) triangle attention on ``z_table [M, L, L, C]``.
 
     Runs ``L`` outer slices instead of ``M * L`` (``M``-fold reduction) while reusing the launch
-    grouping, tile keywords, bias alignment, and mask padding helpers of ``src.ops.triangle``.
+    grouping, tile keywords, bias alignment, SM90 CuTe FP16 dispatch, and mask padding helpers of
+    ``src.ops.triangle``.
     """
     if not isinstance(transpose, bool):
         raise TypeError(f"transpose must be True or False, got {transpose!r}")
@@ -343,6 +382,16 @@ def row0_triattn(
     hd = int(w.q.shape[1])
     dim = hd // heads
 
+    cute_cfg = triangle_ops._resolve_cute_fp16(
+        cute_fp16,
+        dtype=dt,
+        dim=dim,
+        backend=backend,
+        mask_mode=mask_mode,
+        bias_from_untransposed=bias_from_untransposed,
+        key_mask_swapped=key_mask_swapped,
+    )
+
     align = (16 if backend in ("triton", "cute") else 1) if pad_align is None else _check_positive_int(pad_align, "pad_align")
     n_pad = ((n_tot + align - 1) // align) * align
 
@@ -363,12 +412,13 @@ def row0_triattn(
     del b_orb
     if transpose and not bias_from_untransposed:
         b_raw = b_raw.transpose(-1, -2)
+    b_circ: torch.Tensor | None
     if n_pad != n_tot:
         b_circ = torch.zeros((heads, n_pad, n_pad), device=dev, dtype=dt)
         b_circ[:, :n_tot, :n_tot].copy_(b_raw)
     else:
         b_circ = b_raw.contiguous()
-        if backend == "cute" and dt in (torch.bfloat16, torch.float16):
+        if cute_cfg is None and backend == "cute" and dt in (torch.bfloat16, torch.float16):
             b_circ = triangle_ops._align_bias_last_dim(b_circ)
     del b_raw
 
@@ -391,13 +441,28 @@ def row0_triattn(
     batch_group = triangle_ops.attention_batch_group
     tile_kw = triangle_ops.attention_tile_keywords(triangle_ops.attention_tile, dt)
 
-    if backend == "torch":
+    cute_staged: dict | None = None
+    cute_all_bits: torch.Tensor | None = None
+    cute_statuses: list[torch.Tensor] = []
+    km_all: torch.Tensor | None = None
+    if cute_cfg is not None:
+        assert b_circ is not None
+        km_bool = torch.zeros((unit_len, n_pad), device=dev, dtype=torch.bool)
+        km_bool[:, :n_tot] = True
+        cute_staged = triattn_cute.stage_call_fp16(b_circ, dim ** -0.5, km_bool, backend=backend)
+        cute_all_bits = triattn_cute.row_flags(km_bool)
+        b_circ = None
+        del km_bool
+    elif backend == "torch":
         km_all = torch.zeros((unit_len, n_pad), device=dev, dtype=torch.bool)
         km_all[:, :n_tot] = True
     else:
         km_all = torch.zeros((unit_len, n_pad), device=dev, dtype=torch.uint8)
         km_all[:, :n_tot] = 1
         km_all = triangle_ops._pad_mask_16(km_all)
+
+    def _by_head(t: torch.Tensor) -> torch.Tensor:
+        return t.unflatten(-1, (heads, dim)).permute(0, 2, 1, 3)
 
     for r0 in range(0, unit_len, band_rows):
         r1 = min(r0 + band_rows, unit_len)
@@ -407,26 +472,46 @@ def row0_triattn(
             r_slice, w.norm_scale, w.norm_offset, w_qkvg, fast_variance=fast_variance, backend=backend,
         )
         q, k, v, gate = proj.split(hd, dim=-1)
-        out = torch.empty((band, n_pad, hd), device=dev, dtype=dt)
+        if cute_cfg is not None:
+            assert cute_staged is not None and cute_all_bits is not None
+            qh = _by_head(q).to(torch.float16).contiguous()
+            kh = _by_head(k).to(torch.float16).contiguous()
+            vh = _by_head(v).to(torch.float16).contiguous()
+            out_f16 = torch.empty((band, heads, n_pad, dim), device=dev, dtype=torch.float16)
+            bits = cute_all_bits[r0:r1]
+            if bits.data_ptr() % 16 != 0:
+                bits = bits.clone()
+            res = triattn_cute.band_attention_fp16(
+                qh, kh, vh, cute_staged["staged"], bits, out_f16, scale=dim ** -0.5, **cute_cfg,
+            )
+            cute_statuses.append(res["status"])
+            out = out_f16.permute(0, 2, 1, 3).reshape(band, n_pad, hd).to(dt)
+            gated_projection(out, gate, w_out, residual=r_slice, out=r_slice, backend=backend)
+            del proj, q, k, v, gate, qh, kh, vh, out_f16, out
+        else:
+            assert b_circ is not None and km_all is not None
+            out = torch.empty((band, n_pad, hd), device=dev, dtype=dt)
+            flash_attention(
+                _by_head(q), _by_head(k), _by_head(v),
+                bias=b_circ[None].expand(band, heads, n_pad, n_pad),
+                key_mask=km_all[r0:r1],
+                mask_mode=mask_mode,
+                mask_value=ADDITIVE_MASK_VALUE,
+                backend=backend,
+                out=_by_head(out),
+                batch_group=batch_group,
+                **tile_kw,
+            )
+            gated_projection(out, gate, w_out, residual=r_slice, out=r_slice, backend=backend)
+            del proj, q, k, v, gate, out
 
-        def _by_head(t: torch.Tensor) -> torch.Tensor:
-            return t.unflatten(-1, (heads, dim)).permute(0, 2, 1, 3)
+    if cute_statuses:
+        bad = sum(int(s.item()) for s in cute_statuses)
+        cute_statuses.clear()
+        if bad != 0:
+            raise RuntimeError(f"SM90 CuTe triangle attention reported {bad} band wait failure(s)")
 
-        flash_attention(
-            _by_head(q), _by_head(k), _by_head(v),
-            bias=b_circ[None].expand(band, heads, n_pad, n_pad),
-            key_mask=km_all[r0:r1],
-            mask_mode=mask_mode,
-            mask_value=ADDITIVE_MASK_VALUE,
-            backend=backend,
-            out=_by_head(out),
-            batch_group=batch_group,
-            **tile_kw,
-        )
-        gated_projection(out, gate, w_out, residual=r_slice, out=r_slice, backend=backend)
-        del proj, q, k, v, gate, out
-
-    del b_circ, km_all
+    del b_circ, km_all, cute_staged, cute_all_bits
     valid_rows = rows[:, :n_tot, :]
     if not transpose:
         if valid_rows.data_ptr() != z_table.data_ptr():
@@ -555,7 +640,13 @@ def spatial_msa_attention(
             del logits_table, l_hild
 
     c_head = int(w.v.shape[-1])
-    eff_q_band = max(1, min(unit_len, int(band_rows)))
+    gemm_dt_bytes = torch.empty(0, dtype=gemm_dt).element_size()
+    max_q_by_mem = max(1, _MSA_Q_BAND_MAX_BYTES // max(1, h_heads * n_val * gemm_dt_bytes))
+    eff_q_band = (
+        unit_len
+        if h_heads * unit_len * n_val * gemm_dt_bytes <= _MSA_Q_BAND_MAX_BYTES
+        else max(1, min(unit_len, max_q_by_mem))
+    )
     chunk = msa_ops.resolve_seq_chunk(s_tot, n_val, seq_chunk)
     out_buf = msa_act if inplace else torch.zeros_like(msa_act)
 
@@ -566,7 +657,11 @@ def spatial_msa_attention(
         m_c = msa_act[s0:s1, :n_val] if contiguous_valid else msa_act[s0:s1].index_select(1, u_flat)  # type: ignore[arg-type]
         x = layer_norm(m_c, w.norm_scale, w.norm_offset, fast_variance=fast_variance)
         v = linear(x, w.v)  # [sc, N_val, H, c_head]
-        v_mat = v.permute(2, 1, 0, 3).reshape(h_heads, n_val, sc * c_head).to(dtype=gemm_dt).contiguous()
+        v_mat = v.permute(2, 1, 0, 3).reshape(h_heads, n_val, sc * c_head)
+        if v_mat.dtype != gemm_dt:
+            v_mat = v_mat.to(dtype=gemm_dt)
+        if not v_mat.is_contiguous():
+            v_mat = v_mat.contiguous()
         del v
 
         v_avg = torch.empty((sc, m, unit_len, h_heads, c_head), device=dev, dtype=act_dt)
@@ -578,7 +673,9 @@ def spatial_msa_attention(
                 i1 = min(i0 + eff_q_band, unit_len)
                 qb = i1 - i0
                 if weights_ring is not None:
-                    wb = weights_ring[:, i0:i1, k0:k1].contiguous()
+                    wb = weights_ring[:, i0:i1, k0:k1]
+                    if not wb.is_contiguous():
+                        wb = wb.contiguous()
                 else:
                     assert logits_ring is not None
                     lb = logits_ring[:, i0:i1, k0:k1]
@@ -588,7 +685,11 @@ def spatial_msa_attention(
                         q_off = u * unit_len
                         pm_b = pm_valid[q_off + i0 : q_off + i1, :]
                         lb = lb + ADDITIVE_MASK_VALUE * (pm_b[None, :, :] - 1.0)
-                    wb = torch.softmax(lb, dim=-1).to(dtype=gemm_dt).contiguous()
+                    wb = torch.softmax(lb, dim=-1)
+                    if wb.dtype != gemm_dt:
+                        wb = wb.to(dtype=gemm_dt)
+                    if not wb.is_contiguous():
+                        wb = wb.contiguous()
                     del lb
                 out_h = torch.bmm(wb, v_mat)
                 del wb
@@ -622,6 +723,27 @@ def spatial_msa_attention(
 # ------------------------------------------------------------------ 4. Pure-Spatial Exact Per-Copy OPM
 
 
+def _opm_project_and_normalize(
+    outer_uv: torch.Tensor,
+    norm_uv: torch.Tensor,
+    w_out_f32: torch.Tensor,
+    b_out_f32: torch.Tensor,
+    *,
+    rb: int,
+    unit_len: int,
+    num_left: int,
+    num_right: int,
+    cz: int,
+    normalization: str,
+) -> torch.Tensor:
+    outer_flat = outer_uv.view(rb, num_left, unit_len, num_right).permute(0, 2, 1, 3).reshape(rb * unit_len, -1)
+    proj_uv = (outer_flat @ w_out_f32).view(rb, unit_len, cz)
+    del outer_flat
+    if normalization == "divide_then_bias":
+        return proj_uv / norm_uv.clamp(min=OUTER_PRODUCT_MEAN_COUNT_FLOOR)[..., None] + b_out_f32
+    return (proj_uv + b_out_f32) / (OUTER_PRODUCT_MEAN_EPS + norm_uv[..., None])
+
+
 @torch.no_grad()
 def exact_per_copy_opm(
     w: OuterProductMeanWeights,
@@ -640,7 +762,9 @@ def exact_per_copy_opm(
 
     Computes the exact per-copy cyclic average ``(1 / M) * sum_u OPM(u, (u + h) % M)`` for every
     physical slot ``h in 0..M-1``, honoring AF3's ``"bias_then_divide"`` and Boltz-2's
-    ``"divide_then_bias"`` normalization conventions.
+    ``"divide_then_bias"`` normalization conventions. Projects ``msa_act`` once across ``S`` into
+    device cache when within ``_OPM_CACHE_MAX_BYTES`` (or into contiguous per-copy CPU host buffers
+    otherwise) so MSA LayerNorm + left/right projections never repeat inside the ``(u, h, i0)`` loops.
     """
     if not isinstance(fast_variance, bool):
         raise TypeError(f"fast_variance must be True or False, got {fast_variance!r}")
@@ -664,38 +788,92 @@ def exact_per_copy_opm(
     num_right = int(w.right.shape[1])
     w_out_f32 = w.output.to(device=dev, dtype=torch.float32).reshape(num_left * num_right, cz)
     b_out_f32 = w.output_bias.to(device=dev, dtype=torch.float32)
-    u_flat = None if contiguous_valid else unit_idx.reshape(-1).to(device=dev, dtype=torch.long)
+    u_flat_msa = None if contiguous_valid else unit_idx.reshape(-1).to(device=msa_act.device, dtype=torch.long)
+    u_flat_mask = None if contiguous_valid else unit_idx.reshape(-1).to(device=msa_mask.device, dtype=torch.long)
 
     elem_bytes = torch.empty(0, dtype=gemm_dt).element_size()
     mat_bytes = s_tot * n_val * (num_left + num_right) * elem_bytes
     eff_band_rows = max(1, min(unit_len, int(band_rows)))
     s_chunk = msa_ops.resolve_seq_chunk(s_tot, n_val, seq_chunk)
+    inv_m = 1.0 / float(m)
 
-    left_all: torch.Tensor | None = None
-    right_all: torch.Tensor | None = None
-    mask_all: torch.Tensor | None = None
     if seq_chunk is None and mat_bytes <= _OPM_CACHE_MAX_BYTES:
         left_all = torch.empty((s_tot, m, unit_len, num_left), device=dev, dtype=gemm_dt)
         right_all = torch.empty((s_tot, m, unit_len, num_right), device=dev, dtype=gemm_dt)
         mask_all = (
             msa_mask[:, :n_val].view(s_tot, m, unit_len).to(device=dev, dtype=torch.float32)
             if contiguous_valid
-            else msa_mask.index_select(1, u_flat).view(s_tot, m, unit_len).to(device=dev, dtype=torch.float32)  # type: ignore[arg-type]
+            else msa_mask.index_select(1, u_flat_mask).view(s_tot, m, unit_len).to(device=dev, dtype=torch.float32)  # type: ignore[arg-type]
         )
         for s0 in range(0, s_tot, s_chunk):
             s1 = min(s0 + s_chunk, s_tot)
             m_c = (
                 msa_act[s0:s1, :n_val].view(s1 - s0, m, unit_len, -1)
                 if contiguous_valid
-                else msa_act[s0:s1].index_select(1, u_flat).view(s1 - s0, m, unit_len, -1)  # type: ignore[arg-type]
+                else msa_act[s0:s1].index_select(1, u_flat_msa).view(s1 - s0, m, unit_len, -1)  # type: ignore[arg-type]
             )
             x = layer_norm(m_c, w.norm_scale, w.norm_offset, fast_variance=fast_variance)
-            mc = mask_all[s0:s1, :, :, None].to(x.dtype)
-            left_all[s0:s1] = (mc * linear(x, w.left)).to(dtype=gemm_dt)
-            right_all[s0:s1] = (mc * linear(x, w.right)).to(dtype=gemm_dt)
-            del x
+            mc = mask_all[s0:s1, :, :, None].to(device=x.device, dtype=x.dtype)
+            left_all[s0:s1] = (mc * linear(x, w.left)).to(device=dev, dtype=gemm_dt)
+            right_all[s0:s1] = (mc * linear(x, w.right)).to(device=dev, dtype=gemm_dt)
+            del x, mc
 
-    inv_m = 1.0 / float(m)
+        for h in range(m):
+            for i0 in range(0, unit_len, eff_band_rows):
+                i1 = min(i0 + eff_band_rows, unit_len)
+                rb = i1 - i0
+                acc_band = torch.zeros((rb, unit_len, cz), device=dev, dtype=torch.float32)
+                for u in range(m):
+                    v = (u + h) % m
+                    lu = left_all[:, u, i0:i1, :].reshape(s_tot, rb * num_left)
+                    rv = right_all[:, v, :, :].reshape(s_tot, unit_len * num_right)
+                    outer_uv = (lu.t() @ rv).float()
+                    norm_uv = mask_all[:, u, i0:i1].t() @ mask_all[:, v, :]
+                    acc_band.add_(
+                        _opm_project_and_normalize(
+                            outer_uv, norm_uv, w_out_f32, b_out_f32,
+                            rb=rb, unit_len=unit_len, num_left=num_left, num_right=num_right, cz=cz,
+                            normalization=normalization,
+                        )
+                    )
+                    del outer_uv, norm_uv
+                z_table[h, i0:i1].add_((acc_band * inv_m).to(dtype=dt))
+                del acc_band
+
+        del left_all, right_all, mask_all
+        return z_table
+
+    # Host-staged fallback: precompute per-copy left/right/mask ONCE across s_chunk passes on CPU,
+    # keeping GPU VRAM O(s_chunk * N * 64) during projection and O(S * L * 32) during contraction.
+    left_host = torch.empty((m, s_tot, unit_len, num_left), device="cpu", dtype=gemm_dt)
+    right_host = torch.empty((m, s_tot, unit_len, num_right), device="cpu", dtype=gemm_dt)
+    mask_host = torch.empty((m, s_tot, unit_len), device="cpu", dtype=torch.float32)
+
+    for s0 in range(0, s_tot, s_chunk):
+        s1 = min(s0 + s_chunk, s_tot)
+        sc = s1 - s0
+        m_c = (
+            msa_act[s0:s1, :n_val].view(sc, m, unit_len, -1)
+            if contiguous_valid
+            else msa_act[s0:s1].index_select(1, u_flat_msa).view(sc, m, unit_len, -1)  # type: ignore[arg-type]
+        )
+        mask_c = (
+            msa_mask[s0:s1, :n_val].view(sc, m, unit_len).to(device=m_c.device, dtype=torch.float32)
+            if contiguous_valid
+            else msa_mask[s0:s1].index_select(1, u_flat_mask).view(sc, m, unit_len).to(  # type: ignore[arg-type]
+                device=m_c.device, dtype=torch.float32,
+            )
+        )
+        x = layer_norm(m_c, w.norm_scale, w.norm_offset, fast_variance=fast_variance)
+        mc = mask_c[..., None].to(x.dtype)
+        left_c = (mc * linear(x, w.left)).to(dtype=gemm_dt)
+        right_c = (mc * linear(x, w.right)).to(dtype=gemm_dt)
+        del x, mc
+        left_host[:, s0:s1].copy_(left_c.to(device="cpu").permute(1, 0, 2, 3))
+        right_host[:, s0:s1].copy_(right_c.to(device="cpu").permute(1, 0, 2, 3))
+        mask_host[:, s0:s1].copy_(mask_c.to(device="cpu").permute(1, 0, 2))
+        del left_c, right_c, mask_c
+
     for h in range(m):
         for i0 in range(0, unit_len, eff_band_rows):
             i1 = min(i0 + eff_band_rows, unit_len)
@@ -703,48 +881,24 @@ def exact_per_copy_opm(
             acc_band = torch.zeros((rb, unit_len, cz), device=dev, dtype=torch.float32)
             for u in range(m):
                 v = (u + h) % m
-                if left_all is not None and right_all is not None and mask_all is not None:
-                    lu = left_all[:, u, i0:i1, :].reshape(s_tot, rb * num_left)
-                    rv = right_all[:, v, :, :].reshape(s_tot, unit_len * num_right)
-                    outer_uv = (lu.t() @ rv).float()
-                    norm_uv = mask_all[:, u, i0:i1].t() @ mask_all[:, v, :]
-                else:
-                    outer_uv = torch.zeros((rb * num_left, unit_len * num_right), device=dev, dtype=torch.float32)
-                    norm_uv = torch.zeros((rb, unit_len), device=dev, dtype=torch.float32)
-                    idx_u = unit_idx[u, i0:i1].to(device=dev, dtype=torch.long)
-                    idx_v = unit_idx[v].to(device=dev, dtype=torch.long)
-                    for s0 in range(0, s_tot, s_chunk):
-                        s1 = min(s0 + s_chunk, s_tot)
-                        sc = s1 - s0
-                        mu_c = msa_mask[s0:s1].index_select(1, idx_u).to(device=dev, dtype=torch.float32)
-                        mv_c = msa_mask[s0:s1].index_select(1, idx_v).to(device=dev, dtype=torch.float32)
-                        xu = layer_norm(
-                            msa_act[s0:s1].index_select(1, idx_u),
-                            w.norm_scale, w.norm_offset, fast_variance=fast_variance,
-                        )
-                        xv = layer_norm(
-                            msa_act[s0:s1].index_select(1, idx_v),
-                            w.norm_scale, w.norm_offset, fast_variance=fast_variance,
-                        )
-                        lu_c = (mu_c[..., None].to(xu.dtype) * linear(xu, w.left)).to(dtype=gemm_dt)
-                        rv_c = (mv_c[..., None].to(xv.dtype) * linear(xv, w.right)).to(dtype=gemm_dt)
-                        del xu, xv
-                        outer_uv.add_((lu_c.reshape(sc, rb * num_left).t() @ rv_c.reshape(sc, unit_len * num_right)).float())
-                        norm_uv.add_(mu_c.t() @ mv_c)
-                        del lu_c, rv_c, mu_c, mv_c
-                outer_flat = outer_uv.view(rb, num_left, unit_len, num_right).permute(0, 2, 1, 3).reshape(rb * unit_len, -1)
-                del outer_uv
-                proj_uv = (outer_flat @ w_out_f32).view(rb, unit_len, cz)
-                del outer_flat
-                if normalization == "divide_then_bias":
-                    acc_band.add_(proj_uv / norm_uv.clamp(min=OUTER_PRODUCT_MEAN_COUNT_FLOOR)[..., None] + b_out_f32)
-                else:
-                    acc_band.add_((proj_uv + b_out_f32) / (OUTER_PRODUCT_MEAN_EPS + norm_uv[..., None]))
-                del proj_uv, norm_uv
+                lu_band = left_host[u, :, i0:i1, :].contiguous().to(device=dev).reshape(s_tot, rb * num_left)
+                rv_v = right_host[v].to(device=dev).reshape(s_tot, unit_len * num_right)
+                mu_band = mask_host[u, :, i0:i1].contiguous().to(device=dev)
+                mv_v = mask_host[v].to(device=dev)
+                outer_uv = (lu_band.t() @ rv_v).float()
+                norm_uv = mu_band.t() @ mv_v
+                acc_band.add_(
+                    _opm_project_and_normalize(
+                        outer_uv, norm_uv, w_out_f32, b_out_f32,
+                        rb=rb, unit_len=unit_len, num_left=num_left, num_right=num_right, cz=cz,
+                        normalization=normalization,
+                    )
+                )
+                del lu_band, rv_v, mu_band, mv_v, outer_uv, norm_uv
             z_table[h, i0:i1].add_((acc_band * inv_m).to(dtype=dt))
             del acc_band
 
-    del left_all, right_all, mask_all
+    del left_host, right_host, mask_host
     return z_table
 
 

@@ -36,6 +36,7 @@ from src.kernels._cute_common import check_cute_device
 from src.kernels.constants import ADDITIVE_MASK_VALUE
 from src.kernels.offset_bias_attention import offset_bias_attention
 from src.kernels.primitives import full_float32_matmul, layer_norm, linear
+from src.kernels.triattn_cute import CHAMPION_PRESET
 from src.models.af3 import atom_attention as af3_atom_attn
 from src.models.af3 import blocks as af3_blocks
 from src.models.af3 import diffusion as af3_dm
@@ -68,6 +69,8 @@ from src.runtime.block_table import (
     project_dense_to_table,
     wrap_entity_cyclic_rel_sym,
 )
+from src.runtime.constants import GIB
+from src.runtime.cuda_graph import graphed_denoiser
 from src.runtime.host_grid import HostGrid, HostSlabs, active_pinned_bytes, band_bounds, lockstep
 from src.runtime.host_orbit_logits import (
     DEFAULT_ORBIT_LOGITS_WRITE_BAND_ROWS,
@@ -101,6 +104,84 @@ def _sync_event(device: torch.device, event: Any) -> None:
     sync_fn = getattr(event, "synchronize", None)
     if callable(sync_fn):
         sync_fn()
+
+
+def _resolve_sm90_triattn_preset(
+    backend: str,
+    device: torch.device | str,
+    pair_dtype: torch.dtype,
+) -> str | None:
+    """Return Hopper SM90 ``CHAMPION_PRESET`` when ``backend == 'cute'`` on SM90 CUDA with 16-bit pairs."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if backend != "cute" or dev.type != "cuda" or pair_dtype not in (torch.bfloat16, torch.float16):
+        return None
+    cap = torch.cuda.get_device_capability(dev)
+    return CHAMPION_PRESET if tuple(cap) == (9, 0) else None
+
+
+def _confidence_stream_policy(
+    policy: FastPolicy,
+    *,
+    dtype: torch.dtype,
+    band_rows: int,
+    n_pad: int,
+    channels: int,
+    v_gpu_bytes: int,
+) -> tuple[FastPolicy, bool, bool]:
+    """Return ``(eff_policy, use_slabs, chained)`` for the streamed AF3 confidence head.
+
+    When running on Triton/CuTe and the dense ``[N_pad, N_pad, C]`` pair grid fits within
+    ``0.55 * v_gpu_bytes`` (12k tier on 80 GiB H100), skips ``HostSlabs`` and uses
+    ``trimul_contraction='cublas'`` with ``chained=True``. Above that threshold (16k/32k tier),
+    keeps ``HostSlabs`` tile scheduling with ``chained=False`` and a VRAM-scaled
+    ``trimul_tile_a_budget_gib``.
+    """
+    use_tiles = policy.backend in ("triton", "cute")
+    if not use_tiles:
+        eff_policy = dataclasses.replace(policy, dtype=dtype, band_rows=band_rows, stream_pair_logits=True)
+        return eff_policy, False, False
+    elem_bytes = int(torch.empty((), dtype=dtype).element_size())
+    dense_pair_bytes = int(n_pad) * int(n_pad) * int(channels) * elem_bytes
+    if dense_pair_bytes <= 0.55 * float(v_gpu_bytes):
+        eff_policy = dataclasses.replace(
+            policy,
+            dtype=dtype,
+            band_rows=band_rows,
+            trimul_contraction="cublas",
+            stream_pair_logits=True,
+        )
+        return eff_policy, False, True
+    tile_a_budget_gib = max(
+        _STREAM_CONFIDENCE_TILE_A_BUDGET_GIB,
+        0.55 * max(0.0, (float(v_gpu_bytes) / float(GIB)) - 22.0),
+    )
+    eff_policy = dataclasses.replace(
+        policy,
+        dtype=dtype,
+        band_rows=band_rows,
+        trimul_band_rows=None,
+        trimul_contraction="triton",
+        stream_pair_logits=True,
+        trimul_tile_a_budget_gib=tile_a_budget_gib,
+    )
+    return eff_policy, True, False
+
+
+def _should_capture_cuda_graph(
+    device: torch.device,
+    diff_static: _AF3VirtualDiffusionStatic,
+    cfg: VirtualFoldConfig,
+    eff_steps: int,
+    *,
+    l_orb_backend: str,
+) -> bool:
+    return (
+        device.type == "cuda"
+        and l_orb_backend == "cute"
+        and diff_static.host_l_orb is None
+        and cfg.use_cuda_graph
+        and eff_steps > 1
+    )
 
 
 def _resolve_backends(cfg: VirtualFoldConfig, device: torch.device) -> tuple[str, str]:
@@ -777,6 +858,9 @@ def _af3_virtual_trunk(
 class _AF3VirtualDiffusionStatic:
     atoms: af3_atom_attn.AtomCrossAttStatic
     layout: BlockTableLayout
+    u_flat: torch.Tensor
+    lut: torch.Tensor
+    mask_u_1: torch.Tensor
     l_orb: torch.Tensor | None = None
     host_l_orb: HostOrbitLogits | None = None
 
@@ -1026,7 +1110,18 @@ def _af3_build_virtual_diffusion_static(
                 pair_act_host = None
             host_l_orb.ensure_buffers(device)
 
-        return _AF3VirtualDiffusionStatic(atoms=atoms, layout=layout_diff, l_orb=l_orb_gpu, host_l_orb=host_l_orb)
+        u_flat = layout_diff.unit_idx.reshape(-1).to(device=device)
+        lut_i32 = layout_diff.block_lut.to(device=device, dtype=torch.int32)
+        mask_u_1 = (batch["seq_mask"].index_select(0, u_flat) != 0).to(torch.uint8).view(1, layout_diff.m, unit_len).contiguous()
+        return _AF3VirtualDiffusionStatic(
+            atoms=atoms,
+            layout=layout_diff,
+            u_flat=u_flat,
+            lut=lut_i32,
+            mask_u_1=mask_u_1,
+            l_orb=l_orb_gpu,
+            host_l_orb=host_l_orb,
+        )
     except BaseException:
         if pair_act_host is not None:
             pair_act_host.close()
@@ -1039,11 +1134,12 @@ def _af3_build_virtual_diffusion_static(
 def _af3_virtual_diffusion_transformer(
     p: ParamScope,
     act: torch.Tensor,
-    mask: torch.Tensor,
+    mask: torch.Tensor | None,
     single_cond: torch.Tensor,
     static: _AF3VirtualDiffusionStatic,
     *,
     l_orb_backend: str,
+    allow_tf32: bool | None = None,
     num_blocks: int = af3_dm.NUM_BLOCKS,
     super_block_size: int = af3_dm.SUPER_BLOCK_SIZE,
     num_head: int = 16,
@@ -1056,17 +1152,20 @@ def _af3_virtual_diffusion_transformer(
     n_pad = int(act.shape[-2])
     width = int(act.shape[-1])
     bsz = math.prod(lead) if lead else 1
-    u_flat = layout.unit_idx.reshape(-1).to(device=act.device)
+    u_flat = static.u_flat
+    lut = static.lut
 
     act_flat = act.reshape(bsz, n_pad, width)
     act_u = act_flat.index_select(1, u_flat).contiguous()
     sc_u = single_cond.index_select(-2, u_flat)
     sc_u_b = sc_u[None] if sc_u.ndim == 2 else sc_u.reshape(bsz, m * unit_len, sc_u.shape[-1])
-    mask_u = (mask.reshape(bsz, n_pad).index_select(1, u_flat) != 0).view(bsz, m, unit_len).contiguous()
+    if mask is None:
+        mask_u = static.mask_u_1.expand(bsz, m, unit_len)
+    else:
+        mask_u = (mask.reshape(bsz, n_pad).index_select(1, u_flat) != 0).to(torch.uint8).view(bsz, m, unit_len).contiguous()
 
-    allow_tf32 = attention_ops._tf32_allowed()
+    eff_allow_tf32 = attention_ops._tf32_allowed() if allow_tf32 is None else bool(allow_tf32)
     name = p.scope.rsplit("/", 1)[-1]
-    lut = layout.block_lut.to(device=act.device, dtype=torch.int32)
 
     if static.host_l_orb is not None:
         layer_iter = static.host_l_orb.iter_layers(act.device)
@@ -1098,7 +1197,7 @@ def _af3_virtual_diffusion_transformer(
                 scale=key_dim ** (-0.5),
                 mask_value=ADDITIVE_MASK_VALUE,
                 mask_mode="additive",
-                allow_tf32=allow_tf32,
+                allow_tf32=eff_allow_tf32,
                 backend=l_orb_backend,
             )
             del q_5d, k_5d, v_5d
@@ -1130,10 +1229,10 @@ def _af3_virtual_diffusion_head(
     *,
     gathers: af3_features.AtomCrossAtt | None,
     l_orb_backend: str,
+    allow_tf32: bool | None = None,
 ) -> torch.Tensor:
     noise_t = af3_dm._level(noise_level, positions_noisy)
     trunk_single_cond = af3_dm.single_conditioning(p, single_full, target_feat, noise_t, use_conditioning=True)
-    sequence_mask = batch["seq_mask"]
     atom_mask = batch["pred_dense_atom_mask"].to(positions_noisy.dtype)
 
     act = (positions_noisy * atom_mask[..., None]) / torch.sqrt(noise_t**2 + af3_dm.SIGMA_DATA**2)
@@ -1154,10 +1253,11 @@ def _af3_virtual_diffusion_head(
     act = _af3_virtual_diffusion_transformer(
         p.child("transformer"),
         act,
-        sequence_mask.to(torch.float32).expand(act.shape[:-1]),
+        None,
         trunk_single_cond.to(torch.float32),
         static,
         l_orb_backend=l_orb_backend,
+        allow_tf32=allow_tf32,
     )
     act = af3_dm._ln(p, "output_norm", act)
     position_update = af3_atom_attn.atom_cross_att_decoder(
@@ -1258,6 +1358,7 @@ def _af3_confidence_heads_virtual(
     plan: VirtualFoldPlan,
     cfg: VirtualFoldConfig,
     policy: FastPolicy,
+    v_gpu_bytes: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Run AF3 confidence head across all samples reading ``VirtualPairTable`` via :class:`VirtualBandReader`."""
     device = single_full.device
@@ -1297,24 +1398,21 @@ def _af3_confidence_heads_virtual(
             per_sample.append({key: out_s[key] for key in CONFIDENCE_OUTPUT_KEYS})
         return stack_samples(per_sample)
 
-    # Streamed confidence via HostGrid (+ HostSlabs tile schedule on triton/cute).
-    use_tiles = policy.backend in ("triton", "cute")
-    if use_tiles:
-        eff_policy = dataclasses.replace(
-            policy,
-            dtype=dtype,
-            band_rows=band_rows,
-            trimul_band_rows=None,
-            stream_pair_logits=True,
-            trimul_tile_a_budget_gib=_STREAM_CONFIDENCE_TILE_A_BUDGET_GIB,
-        )
-    else:
-        eff_policy = dataclasses.replace(policy, dtype=dtype, band_rows=band_rows, stream_pair_logits=True)
+    # Streamed confidence via HostGrid (chained cuBLAS when dense pair <= 0.55*VRAM, else HostSlabs tile schedule).
+    eff_v_gpu = plan.v_gpu_bytes if v_gpu_bytes is None else int(v_gpu_bytes)
+    eff_policy, use_slabs, chained = _confidence_stream_policy(
+        policy,
+        dtype=dtype,
+        band_rows=band_rows,
+        n_pad=n_pad,
+        channels=channels,
+        v_gpu_bytes=eff_v_gpu,
+    )
     pin = device.type == "cuda"
     grid = HostGrid(n_pad, channels, dtype, pin=pin)
     slabs: HostSlabs | None = None
     try:
-        if use_tiles:
+        if use_slabs:
             slabs = HostSlabs(n_pad, channels, dtype, pin=pin)
         for pos in atom_positions:
             embed = af3_heads._feature_rows(p, pos, pb_gather, pair_mask, target_cast, dtype)
@@ -1328,7 +1426,7 @@ def _af3_confidence_heads_virtual(
             del pair_rows
             stream, s_out = af3_stream_trunk.stream_pairformer_stack(
                 p.params, stream, single_cast, pair_mask, seq_mask,
-                scope=af3_heads.CONFIDENCE_PAIRFORMER_SCOPE, policy=eff_policy, chained=False,
+                scope=af3_heads.CONFIDENCE_PAIRFORMER_SCOPE, policy=eff_policy, chained=chained,
             )
             row_outputs = af3_heads._row_outputs_to_host(p, stream, seq_mask, asym_id, band_rows)
             del stream
@@ -1382,7 +1480,7 @@ def virtualfold_fold(
     msa_gumbel=None,
     draws: af3_dm.SamplerDraws | None = None,
     generator: torch.Generator | None = None,
-    atom_layout: str = af3_features.ATOM_LAYOUTS[0],
+    atom_layout: str = af3_features.ATOM_LAYOUTS[1],
     v_gpu_bytes: int | None = None,
     v_host_bytes: int | None = None,
     return_embeddings: bool = False,
@@ -1394,6 +1492,10 @@ def virtualfold_fold(
     """Run Pure-CS VirtualFold end-to-end inference for AlphaFold 3 (zero ``torch.fft``)."""
     if on_phase is not None and phase_hook is not None:
         raise ValueError("pass at most one of on_phase or phase_hook")
+    if atom_layout not in af3_features.ATOM_LAYOUTS:
+        raise ValueError(
+            f"atom_layout is one of {', '.join(af3_features.ATOM_LAYOUTS)}, not {atom_layout!r}"
+        )
     mark = on_phase or phase_hook or (lambda _name: None)
     model_cfg = config or OfficialAF3Config()
     eff_recycles = model_cfg.num_recycles if num_recycles is None else int(num_recycles)
@@ -1406,6 +1508,16 @@ def virtualfold_fold(
     device = seq_mask.device
     n_pad = int(seq_mask.shape[0])
     backend, l_orb_backend = _resolve_backends(cfg, device)
+    triattn_cute_preset = _resolve_sm90_triattn_preset(backend, device, cfg.pair_dtype)
+    diffusion_allow_tf32 = (
+        cfg.diffusion_allow_tf32 if cfg.diffusion_allow_tf32 is not None else attention_ops._tf32_allowed()
+    )
+    num_real_atoms = int(batch["pred_dense_atom_mask"].to(torch.bool).sum().item())
+    eff_atom_layout = (
+        af3_features.ATOM_LAYOUTS[0]
+        if (atom_layout == af3_features.ATOM_LAYOUTS[1] and num_real_atoms < af3_features.MIN_PACKED_ATOMS)
+        else atom_layout
+    )
 
     det_gpu, det_host = detect_device_memory_bytes(device)
     eff_v_gpu = det_gpu if v_gpu_bytes is None else int(v_gpu_bytes)
@@ -1463,6 +1575,10 @@ def virtualfold_fold(
         "pair_dtype": _dtype_label(cfg.pair_dtype),
         "backend": backend,
         "l_orb_backend": l_orb_backend,
+        "atom_layout": eff_atom_layout,
+        "diffusion_allow_tf32": bool(diffusion_allow_tf32),
+        "use_cuda_graph": bool(cfg.use_cuda_graph),
+        "cuda_graph_captured": False,
         "use_cyclic_relsym": bool(cfg.use_cyclic_relsym),
         "force_ooc": bool(cfg.force_ooc),
         "pure_cs": True,
@@ -1489,6 +1605,7 @@ def virtualfold_fold(
             dtype=cfg.pair_dtype,
             band_rows=cfg.band_rows,
             trimul_band_rows=None if use_tiles else cfg.trimul_band_rows,
+            triangle_attention_cute=triattn_cute_preset,
         )
         model = Model(
             params,
@@ -1501,7 +1618,7 @@ def virtualfold_fold(
             msa_placement="pinned" if (stream_trunk and device.type == "cuda") else "device",
             trimul_tiles=use_tiles,
             template_sum_in_host=stream_trunk,
-            atom_layout=atom_layout,
+            atom_layout=eff_atom_layout,
         )
         sampling: dict[str, Any] = {
             "num_steps": eff_steps,
@@ -1539,10 +1656,11 @@ def virtualfold_fold(
     conf_scope = ParamScope(params, af3_heads.CONFIDENCE_HEAD_SCOPE)
     dist_scope = ParamScope(params, af3_heads.DISTOGRAM_HEAD_SCOPE)
 
+    raw_gathers = af3_features.AtomCrossAtt.from_batch(batch)
     gathers = (
-        None
-        if atom_layout == af3_features.ATOM_LAYOUTS[0]
-        else af3_features.pack_atom_gathers(af3_features.AtomCrossAtt.from_batch(batch), batch["pred_dense_atom_mask"])
+        raw_gathers
+        if eff_atom_layout == af3_features.ATOM_LAYOUTS[0]
+        else af3_features.pack_atom_gathers(raw_gathers, batch["pred_dense_atom_mask"])
     )
     target_feat = af3_atom_attn.create_target_feat_embedding(model_scope, batch, dtype=cfg.pair_dtype, gathers=gathers)
     permutations = msa_pass_permutations(
@@ -1557,6 +1675,7 @@ def virtualfold_fold(
         dtype=cfg.pair_dtype,
         band_rows=cfg.band_rows,
         trimul_band_rows=cfg.trimul_band_rows,
+        triangle_attention_cute=triattn_cute_preset,
     )
 
     pair_table: VirtualPairTable | None = None
@@ -1602,17 +1721,28 @@ def virtualfold_fold(
                     _static,
                     gathers=gathers,
                     l_orb_backend=l_orb_backend,
+                    allow_tf32=diffusion_allow_tf32,
                 )
 
+            denoise_fn: Callable[[torch.Tensor, Any], torch.Tensor] = _denoise_step
+            use_graph = _should_capture_cuda_graph(
+                device, diff_static, cfg, eff_steps, l_orb_backend=l_orb_backend,
+            )
+            if use_graph:
+                graph_shape = (eff_samples, *batch["pred_dense_atom_mask"].shape, 3)
+                denoise_fn = graphed_denoiser(_denoise_step, graph_shape, device)
+                telemetry["cuda_graph_captured"] = True
+
             samples = af3_dm.sample(
-                _denoise_step,
+                denoise_fn,
                 batch["pred_dense_atom_mask"],
                 num_steps=eff_steps,
                 num_samples=eff_samples,
                 draws=draws,
                 generator=generator,
+                batch_samples=True,
             )
-            del _denoise_step
+            del denoise_fn, _denoise_step
         finally:
             diff_static.close()
         del diff_static
@@ -1629,6 +1759,7 @@ def virtualfold_fold(
             plan=plan,
             cfg=cfg,
             policy=trunk_policy,
+            v_gpu_bytes=eff_v_gpu,
         )
         distogram = _af3_distogram_virtual(
             dist_scope,

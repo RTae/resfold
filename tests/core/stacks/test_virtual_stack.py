@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
+from src.kernels import triattn_cute
+from src.ops import virtual_pair
 from src.ops.weights import (
     MSAAttentionWeights,
     OuterProductMeanWeights,
@@ -411,3 +413,107 @@ def test_lse_single_attention_host_reuses_single_buffer_and_syncs_per_slab(monke
     finally:
         host_tbl.close()
     assert active_pinned_bytes() == 0
+
+
+@pytest.mark.parametrize("stream_ooc", [False, True])
+@pytest.mark.parametrize("conventions,expect_cute", [
+    (AF3_LIKE, True),
+    (BOLTZ2_LIKE, False),
+    (OPENFOLD3_LIKE, False),
+    (TrunkConventions(**{**AF3_LIKE.__dict__, "triangle_mask_mode": "additive"}), False),
+    (TrunkConventions(**{**AF3_LIKE.__dict__, "bias_from_untransposed": False}), False),
+    (TrunkConventions(**{**AF3_LIKE.__dict__, "key_mask_swapped": False}), False),
+])
+def test_virtual_pair_updates_forwards_cute_fp16_only_for_af3_conventions(
+    monkeypatch: pytest.MonkeyPatch,
+    stream_ooc: bool,
+    conventions: TrunkConventions,
+    expect_cute: bool,
+):
+    m, unit_len, cz = 2, 4, 12
+    layout = _homomer_layout(m, unit_len)
+    rw = _RandomWeights(seed=301, cz=cz)
+    z_init = torch.zeros((m, unit_len, unit_len, cz), dtype=torch.bfloat16)
+
+    policy = FastPolicy(
+        backend="cute",
+        dtype=torch.bfloat16,
+        band_rows=4,
+        triangle_attention_cute=triattn_cute.CHAMPION_PRESET,
+    )
+
+    seen_row0: list[tuple[bool, str | dict | None]] = []
+
+    def _spy_row0(_w, z, *, transpose, cute_fp16=None, **_kw):
+        seen_row0.append((transpose, cute_fp16))
+        return z
+
+    monkeypatch.setattr(virtual_pair, "ring_window_trimul", lambda _w, z, **_kw: z)
+    monkeypatch.setattr(virtual, "ring_window_trimul_ooc", lambda _w, pair, **_kw: (pair, {}))
+    monkeypatch.setattr(virtual_pair, "row0_triattn", _spy_row0)
+    monkeypatch.setattr(gpu, "transition", lambda _w, act, *_a, **_kw: act)
+
+    if stream_ooc:
+        host_tbl = HostOrbitTable(m, unit_len, cz, torch.bfloat16, row_band=2, pin=False)
+        host_tbl.copy_from_tensor(z_init)
+        vpt = VirtualPairTable(host_tbl, layout, device="cpu")
+    else:
+        vpt = VirtualPairTable(z_init.clone(), layout, device="cpu")
+
+    try:
+        virtual.virtual_pair_updates(rw.pair_updates(), vpt, policy=policy, conventions=conventions)
+    finally:
+        vpt.close()
+
+    want = triattn_cute.CHAMPION_PRESET if expect_cute else None
+    assert seen_row0 == [(False, want), (True, want)]
+
+
+def test_virtual_pair_updates_forwards_adaptive_or_explicit_ring_channel_chunk(monkeypatch: pytest.MonkeyPatch):
+    m, unit_len, cz = 2, 4, 128
+    layout = _homomer_layout(m, unit_len)
+    rw = _RandomWeights(seed=302, cz=cz)
+    z_init = torch.zeros((m, unit_len, unit_len, cz), dtype=torch.float32)
+
+    seen_chunks: list[int | None] = []
+
+    def _spy_trimul(_w, z, *, channel_chunk=None, **_kw):
+        seen_chunks.append(channel_chunk)
+        return z
+
+    monkeypatch.setattr(virtual_pair, "ring_window_trimul", _spy_trimul)
+    monkeypatch.setattr(virtual_pair, "row0_triattn", lambda _w, z, **_kw: z)
+    monkeypatch.setattr(gpu, "transition", lambda _w, act, *_a, **_kw: act)
+
+    vpt = VirtualPairTable(z_init.clone(), layout, device="cpu")
+
+    # 1. No plan and no explicit channel_chunk -> None (lets ring_window_trimul pick adaptive 128/32).
+    virtual.virtual_pair_updates(rw.pair_updates(), vpt, policy=POLICY, conventions=AF3_LIKE)
+    assert seen_chunks == [None, None]
+
+    # 2. Default plan (ring_channel_chunk=None -> resolved 128) forwards 128 unconditionally.
+    seen_chunks.clear()
+    default_plan = plan_virtualfold(
+        layout, v_gpu_bytes=80 * GIB, v_host_bytes=250 * GIB,
+        cfg=VirtualFoldConfig(pair_dtype=torch.float32, channels=cz, trunk_mode="gpu"),
+    )
+    assert default_plan.ring_channel_chunk == 128
+    virtual.virtual_pair_updates(rw.pair_updates(), vpt, plan=default_plan, policy=POLICY, conventions=AF3_LIKE)
+    assert seen_chunks == [128, 128]
+
+    # 3. Plan with explicit ring_channel_chunk=32 honors 32 (never rewritten to None).
+    seen_chunks.clear()
+    explicit_32_plan = plan_virtualfold(
+        layout, v_gpu_bytes=80 * GIB, v_host_bytes=250 * GIB,
+        cfg=VirtualFoldConfig(pair_dtype=torch.float32, channels=cz, ring_channel_chunk=32, trunk_mode="gpu"),
+    )
+    assert explicit_32_plan.ring_channel_chunk == 32
+    virtual.virtual_pair_updates(rw.pair_updates(), vpt, plan=explicit_32_plan, policy=POLICY, conventions=AF3_LIKE)
+    assert seen_chunks == [32, 32]
+
+    # 4. Explicit channel_chunk=8 overrides plan.
+    seen_chunks.clear()
+    virtual.virtual_pair_updates(
+        rw.pair_updates(), vpt, plan=default_plan, policy=POLICY, conventions=AF3_LIKE, channel_chunk=8,
+    )
+    assert seen_chunks == [8, 8]

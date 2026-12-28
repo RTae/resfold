@@ -329,6 +329,73 @@ def test_plan_virtualfold_overrides_and_validation():
         plan_virtualfold(layout, v_gpu_bytes=0, v_host_bytes=250 * GIB)
 
 
+def test_virtualfold_config_step2b_fields_and_validation():
+    default_cfg = VirtualFoldConfig()
+    assert default_cfg.use_cuda_graph is True
+    assert default_cfg.diffusion_allow_tf32 is None
+    assert default_cfg.ring_channel_chunk is None
+
+    explicit_cfg = VirtualFoldConfig(use_cuda_graph=False, diffusion_allow_tf32=True, ring_channel_chunk=64)
+    assert explicit_cfg.use_cuda_graph is False
+    assert explicit_cfg.diffusion_allow_tf32 is True
+    assert explicit_cfg.ring_channel_chunk == 64
+    assert VirtualFoldConfig(diffusion_allow_tf32=False).diffusion_allow_tf32 is False
+
+    for bad_graph in (1, 0, "true", None):
+        with pytest.raises(TypeError, match="use_cuda_graph"):
+            VirtualFoldConfig(use_cuda_graph=bad_graph)  # type: ignore[arg-type]
+    for bad_tf32 in (1, 0, "true", 0.5):
+        with pytest.raises(TypeError, match="diffusion_allow_tf32"):
+            VirtualFoldConfig(diffusion_allow_tf32=bad_tf32)  # type: ignore[arg-type]
+    for bad_chunk in (0, -8, True):
+        with pytest.raises(ValueError, match="ring_channel_chunk"):
+            VirtualFoldConfig(ring_channel_chunk=bad_chunk)  # type: ignore[arg-type]
+
+
+def test_plan_virtualfold_ring_channel_chunk_auto_regimes_and_override():
+    cfg = VirtualFoldConfig(pair_dtype=torch.bfloat16, l_orb_dtype=torch.bfloat16, channels=128)
+
+    # Regimes where 4 * m * L^2 * C * 2 <= 8 GiB -> auto ring_channel_chunk == 128.
+    for m, unit_len, n_pad in ((2, 1901, 3840), (12, 688, 8256), (2, 2048, 4096)):
+        layout = _synthetic_layout(m, unit_len, n_pad=n_pad)
+        assert 4 * m * unit_len * unit_len * 128 * 2 <= 8 * GIB
+        plan = plan_virtualfold(layout, v_gpu_bytes=80 * GIB, v_host_bytes=480 * GIB, cfg=cfg)
+        assert plan.ring_channel_chunk == 128
+
+    # Exact threshold crossing: 4 * 2 * 2049^2 * 128 * 2 > 8 GiB -> falls back to 32.
+    layout_over = _synthetic_layout(2, 2049, n_pad=4098)
+    assert 4 * 2 * 2049 * 2049 * 128 * 2 > 8 * GIB
+    plan_over = plan_virtualfold(layout_over, v_gpu_bytes=80 * GIB, v_host_bytes=480 * GIB, cfg=cfg)
+    assert plan_over.ring_channel_chunk == 32
+
+    # Larger regimes (16k_8wht, 32k_9e7z) stay at ring_channel_chunk == 32.
+    for m, unit_len, n_pad in ((28, 577, 16156), (60, 548, 32880)):
+        layout = _synthetic_layout(m, unit_len, n_pad=n_pad)
+        plan = plan_virtualfold(layout, v_gpu_bytes=80 * GIB, v_host_bytes=480 * GIB, cfg=cfg)
+        assert plan.ring_channel_chunk == 32
+
+    # Explicit override wins in both small and large regimes and updates working bytes.
+    layout_4k = _synthetic_layout(2, 1901, n_pad=3840)
+    plan_auto = plan_virtualfold(layout_4k, v_gpu_bytes=80 * GIB, v_host_bytes=480 * GIB, cfg=cfg)
+    plan_32 = plan_virtualfold(
+        layout_4k,
+        v_gpu_bytes=80 * GIB,
+        v_host_bytes=480 * GIB,
+        cfg=VirtualFoldConfig(pair_dtype=torch.bfloat16, l_orb_dtype=torch.bfloat16, ring_channel_chunk=32),
+    )
+    assert plan_auto.ring_channel_chunk == 128
+    assert plan_32.ring_channel_chunk == 32
+    assert plan_auto.trunk_working_bytes > plan_32.trunk_working_bytes
+
+    plan_big_override = plan_virtualfold(
+        layout_over,
+        v_gpu_bytes=80 * GIB,
+        v_host_bytes=480 * GIB,
+        cfg=VirtualFoldConfig(ring_channel_chunk=16),
+    )
+    assert plan_big_override.ring_channel_chunk == 16
+
+
 # ------------------------------------------------------------------ 3. HostOrbitLogits Bit-Exactness & Lifecycle
 
 

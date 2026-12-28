@@ -167,7 +167,7 @@ class VirtualFoldConfig:
     trunk_overhead_bytes: int = _DEFAULT_OVERHEAD_BYTES
     diffusion_overhead_bytes: int = _DEFAULT_OVERHEAD_BYTES
     confidence_overhead_bytes: int = _DEFAULT_OVERHEAD_BYTES
-    ring_channel_chunk: int = DEFAULT_RING_CHANNEL_CHUNK
+    ring_channel_chunk: int | None = None
     ooc_channel_chunk: int = DEFAULT_OOC_CHANNEL_CHUNK
     ooc_row_band: int = DEFAULT_OOC_ROW_BAND
     store_gate: bool = False
@@ -181,6 +181,8 @@ class VirtualFoldConfig:
     use_cyclic_relsym: bool = True
     force_ooc: bool = False
     l_orb_backend: str | None = None
+    use_cuda_graph: bool = True
+    diffusion_allow_tf32: bool | None = None
 
     def __post_init__(self) -> None:
         if self.backend not in _VALID_BACKENDS:
@@ -191,6 +193,14 @@ class VirtualFoldConfig:
             raise TypeError(f"use_cyclic_relsym must be bool, got {type(self.use_cyclic_relsym).__name__}")
         if not isinstance(self.force_ooc, bool):
             raise TypeError(f"force_ooc must be bool, got {type(self.force_ooc).__name__}")
+        if not isinstance(self.use_cuda_graph, bool):
+            raise TypeError(f"use_cuda_graph must be bool, got {type(self.use_cuda_graph).__name__}")
+        if self.diffusion_allow_tf32 is not None and not isinstance(self.diffusion_allow_tf32, bool):
+            raise TypeError(
+                f"diffusion_allow_tf32 must be bool or None, got {type(self.diffusion_allow_tf32).__name__}"
+            )
+        if self.ring_channel_chunk is not None:
+            _check_positive_int(self.ring_channel_chunk, "ring_channel_chunk")
         for name in ("pair_dtype", "l_orb_dtype"):
             dt = getattr(self, name)
             if dt not in (torch.float32, torch.bfloat16, torch.float16):
@@ -202,7 +212,6 @@ class VirtualFoldConfig:
             "triattn_heads",
             "diffusion_layers",
             "diffusion_heads",
-            "ring_channel_chunk",
             "ooc_channel_chunk",
             "ooc_row_band",
             "l_stride_align",
@@ -323,7 +332,11 @@ def plan_virtualfold(
 
     # 1. Trunk working set: in-VRAM Z_table + A + B + (2M-1) chunk ring vs Row-0 TriAttn bias.
     z_table_bytes = m * unit_len * unit_len * c * pair_bpe  # S_d / M
-    cc = min(c, eff_cfg.ring_channel_chunk)
+    if eff_cfg.ring_channel_chunk is None:
+        ring_chunk = 128 if (4 * m * unit_len * unit_len * c * 2 <= 8 * GIB) else DEFAULT_RING_CHANNEL_CHUNK
+    else:
+        ring_chunk = eff_cfg.ring_channel_chunk
+    cc = min(c, ring_chunk)
     ring_chunk_bytes = cc * (4 * m - 1) * unit_len * unit_len * bmm_bpe
     trimul_working = 3 * z_table_bytes + ring_chunk_bytes
     triattn_working = 2 * z_table_bytes + eff_cfg.triattn_heads * n_pad * n_pad * pair_bpe
@@ -382,7 +395,7 @@ def plan_virtualfold(
         trunk_fits_host=(trunk_host <= host_budget),
         diffusion_fits_host=(diffusion_host <= host_budget),
         confidence_fits_host=(confidence_host <= host_budget),
-        ring_channel_chunk=eff_cfg.ring_channel_chunk,
+        ring_channel_chunk=ring_chunk,
         ooc_channel_chunk=eff_cfg.ooc_channel_chunk,
         ooc_row_band=eff_cfg.ooc_row_band,
         store_gate=eff_cfg.store_gate,

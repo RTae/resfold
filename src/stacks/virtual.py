@@ -147,6 +147,16 @@ def _lse_single_attention_host(
     )
 
 
+def _row0_cute_fp16(policy: FastPolicy, conventions: TrunkConventions) -> str | dict | None:
+    if (
+        conventions.triangle_mask_mode == "where"
+        and conventions.bias_from_untransposed
+        and conventions.key_mask_swapped
+    ):
+        return policy.triangle_attention_cute
+    return None
+
+
 @torch.no_grad()
 def virtual_pair_updates(
     w: PairUpdateWeights,
@@ -204,12 +214,12 @@ def virtual_pair_updates(
         )
     else:
         z = pair.z_table
-        ring_chunk = (
-            plan.ring_channel_chunk
-            if (channel_chunk is None and plan is not None)
-            else (virtual_pair.DEFAULT_RING_CHANNEL_CHUNK if channel_chunk is None else int(channel_chunk))
-        )
-        eff_chunk = max(1, min(pair.channels, ring_chunk))
+        if channel_chunk is not None:
+            eff_chunk: int | None = channel_chunk
+        elif plan is not None:
+            eff_chunk = plan.ring_channel_chunk
+        else:
+            eff_chunk = None
         virtual_pair.ring_window_trimul(
             w.triangle_multiplication_outgoing,
             z,
@@ -229,6 +239,7 @@ def virtual_pair_updates(
             channel_chunk=eff_chunk,
         )
 
+    row0_cute = _row0_cute_fp16(policy, conventions)
     if pair.is_host_backed:
         z_stage = pair.to_tensor(device=pair.device, dtype=policy.dtype).contiguous()
         virtual_pair.row0_triattn(
@@ -237,6 +248,7 @@ def virtual_pair_updates(
             transpose=False,
             band_rows=policy.band_rows,
             backend=policy.backend,
+            cute_fp16=row0_cute,
             **conventions.triangle_attention(),
         )
         virtual_pair.row0_triattn(
@@ -245,6 +257,7 @@ def virtual_pair_updates(
             transpose=True,
             band_rows=policy.band_rows,
             backend=policy.backend,
+            cute_fp16=row0_cute,
             **conventions.triangle_attention(),
         )
         gpu.transition(
@@ -264,6 +277,7 @@ def virtual_pair_updates(
         transpose=False,
         band_rows=policy.band_rows,
         backend=policy.backend,
+        cute_fp16=row0_cute,
         **conventions.triangle_attention(),
     )
     virtual_pair.row0_triattn(
@@ -272,6 +286,7 @@ def virtual_pair_updates(
         transpose=True,
         band_rows=policy.band_rows,
         backend=policy.backend,
+        cute_fp16=row0_cute,
         **conventions.triangle_attention(),
     )
     gpu.transition(

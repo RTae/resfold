@@ -1000,3 +1000,377 @@ def test_af3_banded_distogram_virtual_matches_dense_and_m1_stream_guard(random_a
             steps=2,
             return_distogram=True,
         )
+
+
+def test_af3_virtualfold_packed_vs_padded_and_batch_samples_parity(random_af3_params, monkeypatch):
+    """Step 2B Patch 2: default packed vs explicit padded parity + num_samples=2 batch_samples parity."""
+    from src.models.af3 import diffusion as af3_dm
+    from src.models.af3 import features as af3_features
+    from src.models.af3 import virtualfold as af3_vf_mod
+    from src.models.af3.weights import ParamScope
+    from src.runtime.block_table import VirtualPairTable, detect_block_table
+    from src.runtime.virtualfold import plan_virtualfold
+
+    _ban_torch_fft(monkeypatch)
+    # unit_len=10, m_copies=2 -> 140 real atoms (>= MIN_PACKED_ATOMS=128) so packed gathers actually cut subsets.
+    batch = _af3_symmetric_batch(10, m_copies=2, heteromer=False, distinct_sym_ids=True, seed=71)
+    assert int(batch["pred_dense_atom_mask"].to(torch.bool).sum().item()) >= af3_features.MIN_PACKED_ATOMS
+    config = OfficialAF3Config(num_msa=4)
+    cfg = VirtualFoldConfig(
+        backend="torch",
+        pair_dtype=torch.float32,
+        l_orb_dtype=torch.float32,
+        band_rows=16,
+        trimul_band_rows=16,
+        force_ooc=False,
+    )
+
+    pack_calls: list[int] = []
+    orig_pack = af3_features.pack_atom_gathers
+
+    def _spy_pack(gathers, mask, *args, **kwargs):
+        packed = orig_pack(gathers, mask, *args, **kwargs)
+        pack_calls.append(int(packed.token_atoms_to_queries.shape[0]))
+        return packed
+
+    monkeypatch.setattr(af3_features, "pack_atom_gathers", _spy_pack)
+
+    # Default atom_layout is "packed".
+    out_packed = af3_virtualfold_fold(
+        random_af3_params,
+        batch,
+        cfg,
+        config=config,
+        num_recycles=0,
+        num_samples=2,
+        steps=2,
+        generator=torch.Generator().manual_seed(73),
+    )
+    assert len(pack_calls) == 1
+    assert pack_calls[0] < int(af3_features.AtomCrossAtt.from_batch(batch).token_atoms_to_queries.shape[0])
+    assert out_packed["virtualfold_telemetry"]["atom_layout"] == "packed"
+
+    # Explicit atom_layout="padded" skips pack_atom_gathers and matches packed outputs.
+    out_padded = af3_virtualfold_fold(
+        random_af3_params,
+        batch,
+        cfg,
+        config=config,
+        num_recycles=0,
+        num_samples=2,
+        steps=2,
+        generator=torch.Generator().manual_seed(73),
+        atom_layout="padded",
+    )
+    assert len(pack_calls) == 1
+    assert out_padded["virtualfold_telemetry"]["atom_layout"] == "padded"
+    assert active_pinned_bytes() == 0
+
+    mask = batch["pred_dense_atom_mask"][None, :, :, None]
+    torch.testing.assert_close(
+        out_packed["diffusion_samples"]["atom_positions"] * mask,
+        out_padded["diffusion_samples"]["atom_positions"] * mask,
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    torch.testing.assert_close(
+        out_packed["distogram"]["contact_probs"],
+        out_padded["distogram"]["contact_probs"],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    torch.testing.assert_close(out_packed["predicted_lddt"], out_padded["predicted_lddt"], atol=1e-4, rtol=1e-4)
+
+    with pytest.raises(ValueError, match="atom_layout"):
+        af3_virtualfold_fold(random_af3_params, batch, cfg, config=config, atom_layout="flat")
+
+    # Direct batch_samples=True vs batch_samples=False parity for num_samples=2 on BOTH packed and padded gathers.
+    monkeypatch.undo()
+    seq_mask = batch["seq_mask"].to(torch.bool)
+    layout = detect_block_table(batch["asym_id"], batch["entity_id"], batch["sym_id"], valid_mask=seq_mask)
+    plan = plan_virtualfold(layout, v_gpu_bytes=80 * 1024**3, v_host_bytes=480 * 1024**3, cfg=cfg)
+    g_gen = torch.Generator().manual_seed(79)
+    n_pad = int(seq_mask.shape[0])
+    single_full = torch.randn((n_pad, config.seq_channel), generator=g_gen, dtype=torch.float32) * 0.2
+    target_feat = torch.randn((n_pad, 447), generator=g_gen, dtype=torch.float32) * 0.2
+    z_table = torch.randn((layout.m, layout.unit_len, layout.unit_len, 128), generator=g_gen, dtype=torch.float32) * 0.2
+    pair_table = VirtualPairTable(z_table, layout, device="cpu")
+    diff_scope = ParamScope(random_af3_params, af3_dm.HEAD_SCOPE)
+    raw_gathers = af3_features.AtomCrossAtt.from_batch(batch)
+    packed_gathers = af3_features.pack_atom_gathers(raw_gathers, batch["pred_dense_atom_mask"])
+    draws = af3_dm.SamplerDraws.draw(
+        num_steps=2,
+        num_samples=2,
+        atom_shape=batch["pred_dense_atom_mask"].shape,
+        generator=torch.Generator().manual_seed(83),
+    )
+
+    for label, g_obj in (("padded", raw_gathers), ("packed", packed_gathers)):
+        diff_static = af3_vf_mod._af3_build_virtual_diffusion_static(
+            diff_scope,
+            batch,
+            single_full,
+            pair_table,
+            layout_diff=layout,
+            plan=plan,
+            cfg=cfg,
+            gathers=g_obj,
+        )
+        try:
+            assert tuple(diff_static.u_flat.shape) == (layout.m * layout.unit_len,)
+            assert diff_static.lut.dtype == torch.int32 and tuple(diff_static.lut.shape) == (layout.m, layout.m)
+            assert diff_static.mask_u_1.dtype == torch.uint8
+            assert tuple(diff_static.mask_u_1.shape) == (1, layout.m, layout.unit_len)
+
+            def _step(positions_noisy, noise_level, _g=g_obj, _st=diff_static):
+                return af3_vf_mod._af3_virtual_diffusion_head(
+                    diff_scope,
+                    positions_noisy,
+                    noise_level,
+                    batch,
+                    single_full,
+                    target_feat,
+                    _st,
+                    gathers=_g,
+                    l_orb_backend="torch",
+                    allow_tf32=False,
+                )
+
+            # Confirm _af3_virtual_diffusion_transformer reads only hoisted static.u_flat/lut/mask_u_1
+            # (never re-reading or .to()-copying layout.unit_idx / layout.block_lut per step).
+            import types
+
+            seen_oba: list[tuple[torch.Tensor, torch.Tensor]] = []
+            orig_oba = af3_vf_mod.offset_bias_attention
+
+            def _spy_oba(*args, **kwargs):
+                seen_oba.append((args[4], kwargs["key_mask"]))
+                return orig_oba(*args, **kwargs)
+
+            monkeypatch.setattr(af3_vf_mod, "offset_bias_attention", _spy_oba)
+            diff_static.layout = types.SimpleNamespace(m=layout.m, unit_len=layout.unit_len)  # type: ignore[assignment]
+            try:
+                batched = af3_dm.sample(
+                    _step, batch["pred_dense_atom_mask"], num_steps=2, num_samples=2, draws=draws, batch_samples=True,
+                )
+                assert seen_oba
+                assert all(lut_arg is diff_static.lut for lut_arg, _ in seen_oba)
+                assert all(
+                    km.dtype == torch.uint8 and km.data_ptr() == diff_static.mask_u_1.data_ptr() and km.stride(0) == 0
+                    for _, km in seen_oba
+                )
+                unbatched = af3_dm.sample(
+                    _step, batch["pred_dense_atom_mask"], num_steps=2, num_samples=2, draws=draws, batch_samples=False,
+                )
+            finally:
+                diff_static.layout = layout
+                monkeypatch.setattr(af3_vf_mod, "offset_bias_attention", orig_oba)
+            torch.testing.assert_close(
+                batched["atom_positions"] * mask,
+                unbatched["atom_positions"] * mask,
+                atol=1e-5,
+                rtol=1e-5,
+                msg=f"batch_samples parity failed for {label} gathers",
+            )
+        finally:
+            diff_static.close()
+
+
+def test_af3_virtualfold_hoisted_static_allow_tf32_and_cuda_graph_guards(random_af3_params, monkeypatch):
+    """Step 2B Patch 2: zero per-step LUT/index H2D copies, diffusion_allow_tf32 wiring, and CUDA graph guards."""
+    from src.models.af3 import virtualfold as af3_vf_mod
+    from src.ops import attention as attention_ops
+
+    _ban_torch_fft(monkeypatch)
+    batch = _af3_symmetric_batch(4, m_copies=2, heteromer=False, distinct_sym_ids=True, seed=91)
+    config = OfficialAF3Config(num_msa=4)
+
+    # 1. Verify allow_tf32 wiring for None (follows _tf32_allowed), True, and False.
+    seen_tf32: list[bool] = []
+    orig_oba = af3_vf_mod.offset_bias_attention
+
+    def _spy_oba(*args, **kwargs):
+        seen_tf32.append(bool(kwargs["allow_tf32"]))
+        return orig_oba(*args, **kwargs)
+
+    monkeypatch.setattr(af3_vf_mod, "offset_bias_attention", _spy_oba)
+
+    for global_tf32, cfg_tf32, expected in (
+        (False, None, False),
+        (True, None, True),
+        (False, True, True),
+        (True, False, False),
+    ):
+        seen_tf32.clear()
+        monkeypatch.setattr(attention_ops, "_tf32_allowed", lambda _v=global_tf32: _v)
+        out = af3_virtualfold_fold(
+            random_af3_params,
+            batch,
+            VirtualFoldConfig(
+                backend="torch",
+                pair_dtype=torch.bfloat16,
+                l_orb_dtype=torch.bfloat16,
+                band_rows=8,
+                trimul_band_rows=8,
+                diffusion_allow_tf32=cfg_tf32,
+            ),
+            config=config,
+            num_recycles=0,
+            num_samples=1,
+            steps=2,
+            generator=torch.Generator().manual_seed(92),
+        )
+        assert seen_tf32 and all(v is expected for v in seen_tf32)
+        assert out["virtualfold_telemetry"]["diffusion_allow_tf32"] is expected
+        assert out["virtualfold_telemetry"]["cuda_graph_captured"] is False
+
+    # 2. Verify CUDA graph guard helper covers all five gating conditions (including l_orb_backend == "cute").
+    dummy_static_gpu = af3_vf_mod._AF3VirtualDiffusionStatic(
+        atoms=None,  # type: ignore[arg-type]
+        layout=None,  # type: ignore[arg-type]
+        u_flat=torch.zeros(1, dtype=torch.long),
+        lut=torch.zeros((1, 1), dtype=torch.int32),
+        mask_u_1=torch.ones((1, 1, 1), dtype=torch.uint8),
+        l_orb=torch.zeros(1),
+        host_l_orb=None,
+    )
+    dummy_static_host = af3_vf_mod._AF3VirtualDiffusionStatic(
+        atoms=None,  # type: ignore[arg-type]
+        layout=None,  # type: ignore[arg-type]
+        u_flat=torch.zeros(1, dtype=torch.long),
+        lut=torch.zeros((1, 1), dtype=torch.int32),
+        mask_u_1=torch.ones((1, 1, 1), dtype=torch.uint8),
+        l_orb=None,
+        host_l_orb=object(),  # type: ignore[arg-type]
+    )
+    cuda_dev = torch.device("cuda", 0)
+    cpu_dev = torch.device("cpu")
+    cfg_on = VirtualFoldConfig(use_cuda_graph=True)
+    cfg_off = VirtualFoldConfig(use_cuda_graph=False)
+    assert af3_vf_mod._should_capture_cuda_graph(cuda_dev, dummy_static_gpu, cfg_on, 2, l_orb_backend="cute") is True
+    assert af3_vf_mod._should_capture_cuda_graph(cuda_dev, dummy_static_gpu, cfg_on, 2, l_orb_backend="torch") is False
+    assert af3_vf_mod._should_capture_cuda_graph(cpu_dev, dummy_static_gpu, cfg_on, 2, l_orb_backend="cute") is False
+    assert af3_vf_mod._should_capture_cuda_graph(cuda_dev, dummy_static_host, cfg_on, 2, l_orb_backend="cute") is False
+    assert af3_vf_mod._should_capture_cuda_graph(cuda_dev, dummy_static_gpu, cfg_off, 2, l_orb_backend="cute") is False
+    assert af3_vf_mod._should_capture_cuda_graph(cuda_dev, dummy_static_gpu, cfg_on, 1, l_orb_backend="cute") is False
+
+    # 3. Verify graphed_denoiser receives exact (eff_samples, *mask.shape, 3) shape when triggered.
+    captured_shapes: list[tuple[int, ...]] = []
+
+    def _fake_graphed(step_fn, shape, dev):
+        captured_shapes.append(tuple(shape))
+        return step_fn
+
+    monkeypatch.setattr(af3_vf_mod, "_should_capture_cuda_graph", lambda *_a, **_k: True)
+    monkeypatch.setattr(af3_vf_mod, "graphed_denoiser", _fake_graphed)
+    out_g = af3_virtualfold_fold(
+        random_af3_params,
+        batch,
+        VirtualFoldConfig(backend="torch", pair_dtype=torch.bfloat16, l_orb_dtype=torch.bfloat16, band_rows=8, trimul_band_rows=8),
+        config=config,
+        num_recycles=0,
+        num_samples=2,
+        steps=2,
+        generator=torch.Generator().manual_seed(93),
+    )
+    assert captured_shapes == [(2, *batch["pred_dense_atom_mask"].shape, 3)]
+    assert out_g["virtualfold_telemetry"]["cuda_graph_captured"] is True
+
+
+def test_af3_resolve_sm90_triattn_preset(monkeypatch):
+    """Step 2B Patch 3 + Blocker 4: auto-wire SM90 CHAMPION_PRESET only on CUDA (9, 0) + backend='cute' + 16-bit pairs."""
+    from src.kernels.triattn_cute import CHAMPION_PRESET
+    from src.models.af3 import virtualfold as af3_vf_mod
+
+    cuda_dev = torch.device("cuda", 0)
+    cpu_dev = torch.device("cpu")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
+    assert af3_vf_mod._resolve_sm90_triattn_preset("cute", cuda_dev, torch.bfloat16) == CHAMPION_PRESET
+    assert af3_vf_mod._resolve_sm90_triattn_preset("cute", cuda_dev, torch.float16) == CHAMPION_PRESET
+    assert af3_vf_mod._resolve_sm90_triattn_preset("cute", cuda_dev, torch.float32) is None
+    assert af3_vf_mod._resolve_sm90_triattn_preset("triton", cuda_dev, torch.bfloat16) is None
+    assert af3_vf_mod._resolve_sm90_triattn_preset("torch", cuda_dev, torch.bfloat16) is None
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    assert af3_vf_mod._resolve_sm90_triattn_preset("cute", cuda_dev, torch.bfloat16) is None
+
+    def _boom(_dev=None):
+        raise AssertionError("CPU device must not query CUDA capability")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _boom)
+    assert af3_vf_mod._resolve_sm90_triattn_preset("cute", cpu_dev, torch.bfloat16) is None
+    assert af3_vf_mod._resolve_sm90_triattn_preset("torch", cpu_dev, torch.bfloat16) is None
+
+
+def test_af3_confidence_stream_policy_12k_vs_16k_32k():
+    """Step 2B Patch 3: 12k fits <= 0.55*VRAM (no HostSlabs, cublas, chained) vs 16k/32k (HostSlabs + dynamic budget)."""
+    from src.kernels.triattn_cute import CHAMPION_PRESET
+    from src.models.af3 import virtualfold as af3_vf_mod
+    from src.runtime.constants import GIB
+
+    base_policy = FastPolicy(
+        backend="cute",
+        dtype=torch.bfloat16,
+        band_rows=64,
+        trimul_band_rows=256,
+        triangle_attention_cute=CHAMPION_PRESET,
+    )
+    h100_bytes = 80 * GIB
+
+    # 12k tier (36 GiB <= 0.55 * 80 GiB = 44 GiB): skip HostSlabs, cublas contraction, chained=True.
+    pol_12k, slabs_12k, chained_12k = af3_vf_mod._confidence_stream_policy(
+        base_policy,
+        dtype=torch.bfloat16,
+        band_rows=64,
+        n_pad=12288,
+        channels=128,
+        v_gpu_bytes=h100_bytes,
+    )
+    assert slabs_12k is False
+    assert chained_12k is True
+    assert pol_12k.trimul_contraction == "cublas"
+    assert pol_12k.stream_pair_logits is True
+    assert pol_12k.triangle_attention_cute == CHAMPION_PRESET
+
+    # 16k and 32k tiers (> 44 GiB): keep HostSlabs + chained=False + dynamic tile_a_budget_gib (~31.9 GiB on 80 GiB).
+    for n_pad in (16384, 32768):
+        pol_big, slabs_big, chained_big = af3_vf_mod._confidence_stream_policy(
+            base_policy,
+            dtype=torch.bfloat16,
+            band_rows=64,
+            n_pad=n_pad,
+            channels=128,
+            v_gpu_bytes=h100_bytes,
+        )
+        assert slabs_big is True
+        assert chained_big is False
+        assert pol_big.trimul_contraction == "triton"
+        assert pol_big.trimul_band_rows is None
+        assert pol_big.stream_pair_logits is True
+        assert pol_big.trimul_tile_a_budget_gib == pytest.approx(31.9)
+        assert pol_big.triangle_attention_cute == CHAMPION_PRESET
+
+    # Small VRAM floor (24 GiB RTX 4090) clamps tile_a_budget_gib at 12.0 GiB.
+    pol_24g, slabs_24g, chained_24g = af3_vf_mod._confidence_stream_policy(
+        base_policy,
+        dtype=torch.bfloat16,
+        band_rows=64,
+        n_pad=16384,
+        channels=128,
+        v_gpu_bytes=24 * GIB,
+    )
+    assert slabs_24g is True and chained_24g is False
+    assert pol_24g.trimul_tile_a_budget_gib == pytest.approx(12.0)
+
+    # PyTorch backend stays un-tiled and un-chained.
+    torch_pol = FastPolicy(backend="torch", dtype=torch.bfloat16, band_rows=64, trimul_band_rows=64)
+    pol_cpu, slabs_cpu, chained_cpu = af3_vf_mod._confidence_stream_policy(
+        torch_pol,
+        dtype=torch.bfloat16,
+        band_rows=64,
+        n_pad=12288,
+        channels=128,
+        v_gpu_bytes=h100_bytes,
+    )
+    assert slabs_cpu is False and chained_cpu is False and pol_cpu.stream_pair_logits is True
