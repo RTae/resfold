@@ -37,18 +37,28 @@ def test_schema_columns_and_default_arms_backward_compatible():
 
     assert "virtualfold_bf16" in e2e_driver.ARM_SPECS
     assert "virtualfold_bf16_force_ooc" in e2e_driver.ARM_SPECS
+    assert "virtualfold_bf16_tf32" in e2e_driver.ARM_SPECS
 
     vf_auto = e2e_driver.ARM_SPECS["virtualfold_bf16"]
     assert vf_auto.virtualfold is True
     assert vf_auto.force_ooc is False
+    assert vf_auto.diffusion_allow_tf32 is None
     assert vf_auto.residual_pair_format is None
     assert vf_auto.packed_cache is None
 
     vf_ooc = e2e_driver.ARM_SPECS["virtualfold_bf16_force_ooc"]
     assert vf_ooc.virtualfold is True
     assert vf_ooc.force_ooc is True
+    assert vf_ooc.diffusion_allow_tf32 is None
     assert vf_ooc.residual_pair_format is None
     assert vf_ooc.packed_cache is None
+
+    vf_tf32 = e2e_driver.ARM_SPECS["virtualfold_bf16_tf32"]
+    assert vf_tf32.virtualfold is True
+    assert vf_tf32.force_ooc is False
+    assert vf_tf32.diffusion_allow_tf32 is True
+    assert vf_tf32.residual_pair_format is None
+    assert vf_tf32.packed_cache is None
 
     # All pre-existing arms stay untouched and non-VirtualFold.
     for existing in (
@@ -432,3 +442,387 @@ def test_resfold_e2e_and_benchmark_m2_symmetric_with_structures(tmp_path, monkey
         assert tuple(reader.fieldnames or ()) == bench.CSV_COLUMNS
         csv_rows = list(reader)
     assert [r["status"] for r in csv_rows] == ["fit", "fit"]
+
+
+def test_virtualfold_bf16_tf32_af3_allowed_and_boltz2_of3_refused(tmp_path):
+    """Step 2B Patch 2: opt-in virtualfold_bf16_tf32 runs on AF3 and refuses boltz2 + openfold3."""
+    arm = e2e_driver.ARM_SPECS["virtualfold_bf16_tf32"]
+    e2e_driver._validate_model_arm("af3", arm)
+
+    for bad_model in ("boltz2", "openfold3"):
+        with pytest.raises(ValueError, match=bad_model):
+            e2e_driver._validate_model_arm(bad_model, arm)
+        with pytest.raises(ValueError, match=bad_model):
+            e2e_driver.main([
+                "--model", bad_model,
+                "--synthetic",
+                "--tokens", "8",
+                "--arms", "virtualfold_bf16_tf32",
+                "--device", "cpu",
+                "--backend", "torch",
+                "--out", str(tmp_path / f"e2e_{bad_model}_tf32.json"),
+            ])
+        with pytest.raises(ValueError, match=bad_model):
+            bench.main([
+                "--synthetic",
+                "--tokens", "8",
+                "--models", bad_model,
+                "--arms", "virtualfold_bf16_tf32",
+                "--device", "cpu",
+                "--backend", "torch",
+                "--out", str(tmp_path / f"bench_{bad_model}_tf32"),
+                "--dry-run",
+            ])
+
+    # AF3 succeeds end-to-end on CPU in both resfold_e2e.py and resfold_benchmark.py.
+    e2e_out = tmp_path / "af3_tf32_e2e.json"
+    assert e2e_driver.main([
+        "--model", "af3",
+        "--synthetic",
+        "--tokens", "8",
+        "--arms", "virtualfold_bf16_tf32",
+        "--recycles", "0",
+        "--steps", "2",
+        "--samples", "1",
+        "--band-rows", "16",
+        "--trimul-band", "16",
+        "--device", "cpu",
+        "--backend", "torch",
+        "--out", str(e2e_out),
+    ]) == 0
+    e2e_payload = json.loads(e2e_out.read_text(encoding="utf-8"))
+    assert e2e_payload["all_passed"] is True
+    assert e2e_payload["lengths"]["8"]["arms"]["virtualfold_bf16_tf32"]["virtualfold_telemetry"][
+        "diffusion_allow_tf32"
+    ] is True
+
+    bench_out = tmp_path / "af3_tf32_bench"
+    assert bench.main([
+        "--synthetic",
+        "--tokens", "8",
+        "--models", "af3",
+        "--arms", "virtualfold_bf16_tf32",
+        "--seeds", "1",
+        "--recycles", "0",
+        "--steps", "2",
+        "--samples", "1",
+        "--band-rows", "16",
+        "--trimul-band", "16",
+        "--device", "cpu",
+        "--backend", "torch",
+        "--no-write-structures",
+        "--out", str(bench_out),
+    ]) == 0
+    rec = json.loads((bench_out / "af3" / "virtualfold_bf16_tf32" / "n8" / "seed-1" / "record.json").read_text())
+    assert rec["status"] == "fit"
+    assert rec["config_signature"]["diffusion_allow_tf32"] is True
+    assert rec["virtualfold_telemetry"]["diffusion_allow_tf32"] is True
+
+    # Slurm wrapper refuses boltz2 + virtualfold_bf16_tf32 upfront and accepts af3 + virtualfold_bf16_tf32.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("SLURM_", "SF_", "STAGE", "MODELS", "ARMS", "OUT_DIR", "CASES"))
+    }
+    env.update({
+        "SF_REPO": str(REPO),
+        "SF_DATA": str(tmp_path / "sf_data"),
+        "PY": sys.executable,
+        "STAGE": "check",
+        "OUT_DIR": str(tmp_path / "sf_data" / "runs" / "check_tf32"),
+    })
+    for bad_models in ("boltz2", "af3+boltz2", "openfold3"):
+        proc_bad = subprocess.run(
+            ["bash", str(SLURM_WRAPPER)],
+            env={**env, "MODELS": bad_models, "ARMS": "virtualfold_bf16_tf32"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode != 0
+        assert "virtualfold_bf16_tf32" in proc_bad.stderr or "openfold3" in proc_bad.stderr
+
+    proc_ok = subprocess.run(
+        ["bash", str(SLURM_WRAPPER)],
+        env={**env, "MODELS": "af3", "ARMS": "virtualfold_bf16_tf32"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, f"stdout:\n{proc_ok.stdout}\nstderr:\n{proc_ok.stderr}"
+
+
+def test_render_markdown_cold_vs_warm_header(tmp_path):
+    """Step 2B: Markdown summary renders 'Cold (s)' when no row has warm_median_s, else 'Warm (s)'."""
+    base_row = {
+        "case": "2k_30gd",
+        "tokens": 2248,
+        "model": "af3",
+        "arm": "virtualfold_bf16",
+        "status": "fit",
+        "gpu_name": "NVIDIA H100 PCIe",
+        "resfold_commit": "abc1234",
+        "peak_allocated_gib": 12.34,
+        "trunk_s": 10.0,
+        "diffusion_s": 20.0,
+        "cold_s": 35.0,
+        "warm_median_s": None,
+        "speedup_vs_control": 2.0,
+        "tm_score": 0.91,
+        "lddt": 0.88,
+        "geometry_status": "skipped",
+    }
+    csv_p = tmp_path / "benchmark_summary.csv"
+    json_p = tmp_path / "benchmark_summary.json"
+
+    md_cold = "\n".join(bench._render_markdown({"rows": [dict(base_row)], "ceilings": {}}, csv_p, json_p))
+    assert "| Cold (s) |" in md_cold
+    assert "| Warm (s) |" not in md_cold
+
+    row_warm = dict(base_row, warm_median_s=31.2)
+    md_warm = "\n".join(bench._render_markdown({"rows": [dict(base_row), row_warm], "ceilings": {}}, csv_p, json_p))
+    assert "| Warm (s) |" in md_warm
+    assert "| Cold (s) |" not in md_warm
+
+
+def test_official_baseline_job_plus_to_comma_conversion(tmp_path):
+    """Step 2B: official_baseline_job.sh converts '+' to ',' for MODELS/CASES/CROPS/SEEDS while keeping commas."""
+    official_wrapper = REPO / "benchmarks" / "cluster" / "official_baseline_job.sh"
+    assert official_wrapper.is_file()
+    proc_syn = subprocess.run(["bash", "-n", str(official_wrapper)], capture_output=True, text=True, check=False)
+    assert proc_syn.returncode == 0, proc_syn.stderr
+
+    # Stub repo with an echo-only run_official_baseline.sh to inspect the exact CLI arguments forwarded.
+    stub_repo = tmp_path / "repo"
+    stub_script = stub_repo / "benchmarks" / "accuracy" / "run_official_baseline.sh"
+    stub_script.parent.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(stub_repo)], check=True)
+    stub_script.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    stub_script.chmod(0o755)
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("SLURM_", "SF_", "BASELINE_"))
+    }
+    base_env.update({
+        "SF_REPO": str(stub_repo),
+        "SF_DATA": str(tmp_path / "sf_data"),
+        "BASELINE_STAGE": "score",
+        "BASELINE_OUT": str(tmp_path / "out"),
+    })
+
+    for models_in, cases_in, crops_in, seeds_in in (
+        ("af3+boltz2", "2k_30gd+4k_10fd", "1024+2048", "1+2+3"),
+        ("af3,boltz2", "2k_30gd,4k_10fd", "1024,2048", "1,2,3"),
+    ):
+        proc = subprocess.run(
+            ["bash", str(official_wrapper)],
+            env={
+                **base_env,
+                "BASELINE_MODELS": models_in,
+                "BASELINE_CASES": cases_in,
+                "BASELINE_CROPS": crops_in,
+                "BASELINE_SEEDS": seeds_in,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        lines = proc.stdout.splitlines()
+        pairs = {lines[i]: lines[i + 1] for i in range(len(lines) - 1) if lines[i].startswith("--")}
+        assert pairs["--models"] == "af3,boltz2"
+        assert pairs["--cases"] == "2k_30gd,4k_10fd"
+        assert pairs["--crops"] == "1024,2048"
+        assert pairs["--seeds"] == "1,2,3"
+
+
+def test_score_cells_usalign_fast_cache_isolation_and_benchmark_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Decision 78a: score_cells separates fast=False vs fast=True caches, spawns with -fast, and keeps 65 CSV cols."""
+    from benchmarks.run import score_cells
+
+    # 1) CLI parser defaults to False, opt-in sets True, and --dry-run exposes usalign_fast.
+    p = bench.build_parser()
+    assert p.parse_args(["--synthetic", "--out", str(tmp_path / "d")]).usalign_fast is False
+    assert p.parse_args(["--synthetic", "--out", str(tmp_path / "d"), "--usalign-fast"]).usalign_fast is True
+
+    rc_dry = bench.main([
+        "--synthetic",
+        "--tokens", "8",
+        "--models", "af3",
+        "--arms", "virtualfold_bf16",
+        "--device", "cpu",
+        "--backend", "torch",
+        "--usalign-fast",
+        "--out", str(tmp_path / "dry_fast"),
+        "--dry-run",
+    ])
+    assert rc_dry == 0
+    assert json.loads(capsys.readouterr().out)["usalign_fast"] is True
+
+    # 2) Real 2-chain fitted cell fixture + stub USalign logging every call & argv across spawn workers.
+    cif_text = "\n".join([
+        "data_dimer",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.pdbx_PDB_model_num",
+        "ATOM CA ALA A 1 0.0 0.0 0.0 1",
+        "ATOM CA GLY A 2 3.8 0.0 0.0 1",
+        "ATOM CA ALA B 1 0.0 5.0 0.0 1",
+        "ATOM CA GLY B 2 3.8 5.0 0.0 1",
+        "#",
+    ]) + "\n"
+    out_dir = tmp_path / "bench_score"
+    ref_cif = tmp_path / "ref.cif"
+    ref_cif.write_text(cif_text, encoding="utf-8")
+
+    case_spec = bench.CaseSpec(
+        name="16k_stub", pdb_id="8WHT", tokens=4,
+        case_dir=None, fold_input=None, reference_cif=ref_cif,
+        af3_batch=None, boltz2_batch=None, openfold3_batch=None,
+    )
+    sroots: dict[int, Path] = {}
+    for seed in (1, 2):
+        cell_dir = out_dir / "af3" / "virtualfold_bf16" / case_spec.name / f"seed-{seed}"
+        sroot = cell_dir / "structures" / case_spec.name
+        sample_dir = sroot / f"seed-{seed}_sample-0"
+        sample_dir.mkdir(parents=True)
+        (sroot / f"{case_spec.name}_ranking_scores.csv").write_text(
+            f"seed,sample,ranking_score\n{seed},0,0.92\n", encoding="utf-8",
+        )
+        (sample_dir / f"{case_spec.name}_seed-{seed}_sample-0_model.cif").write_text(cif_text, encoding="utf-8")
+        (cell_dir / "record.json").write_text(
+            json.dumps({
+                "status": "fit",
+                "tokens": 4,
+                "reference_cif": str(ref_cif),
+                "structures": {"structure_root": str(sroot), "top_sample": 0},
+            }),
+            encoding="utf-8",
+        )
+        (cell_dir / "status.json").write_text(json.dumps({"status": "fit"}), encoding="utf-8")
+        sroots[seed] = sroot
+
+    call_log = tmp_path / "usalign_calls.jsonl"
+    fake_usalign = tmp_path / "fake_usalign"
+    fake_usalign.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"with Path({str(call_log)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "pred, ref = sys.argv[1], sys.argv[2]\n"
+        "tm = '0.93000' if '-fast' in sys.argv else '0.96000'\n"
+        "print('#PDBchain1\\tPDBchain2\\tTM1\\tTM2\\tRMSD\\tID1\\tID2\\tIDali\\tL1\\tL2\\tLali')\n"
+        "print(f'{pred}:1,A:1,B\\t{ref}:1,A:1,B\\t{tm}\\t{tm}\\t0.40\\t1.0\\t1.0\\t1.0\\t4\\t4\\t4')\n",
+        encoding="utf-8",
+    )
+    fake_usalign.chmod(0o755)
+
+    # Cache identity must differ strictly on usalign_fast.
+    id_default = score_cells.build_score_cache_identity(
+        sroot=sroots[1], seed=1, top_sample_hint=0, ref_path=ref_cif,
+        usalign_bin=str(fake_usalign), usalign_available=True, monlib_dir=None, usalign_fast=False,
+    )
+    id_fast = score_cells.build_score_cache_identity(
+        sroot=sroots[1], seed=1, top_sample_hint=0, ref_path=ref_cif,
+        usalign_bin=str(fake_usalign), usalign_available=True, monlib_dir=None, usalign_fast=True,
+    )
+    assert id_default is not None and id_fast is not None and id_default != id_fast
+    assert id_default["usalign_fast"] is False and id_fast["usalign_fast"] is True
+
+    # Run 1 (default, 2 cells + spawn workers=2): exercises ProcessPoolExecutor(spawn), misses cache, no -fast.
+    p_def_1 = bench._score_and_aggregate(
+        out_dir=out_dir, models=["af3"], arms=["virtualfold_bf16"], cases=[case_spec], seeds=[1, 2],
+        usalign_bin=str(fake_usalign), monlib_dir=None, score_workers=2, use_score_cache=True, usalign_fast=False,
+    )
+    calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 2 and all("-fast" not in c for c in calls)
+    assert p_def_1["usalign_fast"] is False
+    assert all(r["tm_score"] == pytest.approx(0.96) and r["usalign_options"] == "-mm 1 -ter 0" for r in p_def_1["rows"])
+    assert bench.SCHEMA_VERSION == 1 and len(bench.CSV_COLUMNS) == 65
+    with (out_dir / "summary" / "benchmark_summary.csv").open(encoding="utf-8") as fh:
+        assert tuple(csv.DictReader(fh).fieldnames or ()) == bench.CSV_COLUMNS
+
+    # Run 2 (default again): hits cache (0 new calls) and preserves usalign_options.
+    p_def_2 = bench._score_and_aggregate(
+        out_dir=out_dir, models=["af3"], arms=["virtualfold_bf16"], cases=[case_spec], seeds=[1, 2],
+        usalign_bin=str(fake_usalign), monlib_dir=None, score_workers=2, use_score_cache=True, usalign_fast=False,
+    )
+    assert len(call_log.read_text(encoding="utf-8").splitlines()) == 2
+    assert all(r["usalign_options"] == "-mm 1 -ter 0" for r in p_def_2["rows"])
+
+    # Run 3 (usalign_fast=True, spawn workers=2): MUST miss default cache, run WITH -fast, record -mm 1 -ter 0 -fast.
+    p_fast_1 = bench._score_and_aggregate(
+        out_dir=out_dir, models=["af3"], arms=["virtualfold_bf16"], cases=[case_spec], seeds=[1, 2],
+        usalign_bin=str(fake_usalign), monlib_dir=None, score_workers=2, use_score_cache=True, usalign_fast=True,
+    )
+    calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 4 and all(c[-5:] == ["-mm", "1", "-ter", "0", "-fast"] for c in calls[2:])
+    assert p_fast_1["usalign_fast"] is True
+    assert all(
+        r["tm_score"] == pytest.approx(0.93) and r["usalign_options"] == "-mm 1 -ter 0 -fast"
+        for r in p_fast_1["rows"]
+    )
+
+    # Run 4 (usalign_fast=True again): hits -fast cache (0 new calls).
+    p_fast_2 = bench._score_and_aggregate(
+        out_dir=out_dir, models=["af3"], arms=["virtualfold_bf16"], cases=[case_spec], seeds=[1, 2],
+        usalign_bin=str(fake_usalign), monlib_dir=None, score_workers=2, use_score_cache=True, usalign_fast=True,
+    )
+    assert len(call_log.read_text(encoding="utf-8").splitlines()) == 4
+    assert all(r["usalign_options"] == "-mm 1 -ter 0 -fast" for r in p_fast_2["rows"])
+
+    # Run 5 (back to usalign_fast=False): MUST miss -fast cache (never reuse -fast score for default!).
+    p_def_3 = bench._score_and_aggregate(
+        out_dir=out_dir, models=["af3"], arms=["virtualfold_bf16"], cases=[case_spec], seeds=[1, 2],
+        usalign_bin=str(fake_usalign), monlib_dir=None, score_workers=2, use_score_cache=True, usalign_fast=False,
+    )
+    calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 6 and all("-fast" not in c for c in calls[4:])
+    assert all(r["tm_score"] == pytest.approx(0.96) and r["usalign_options"] == "-mm 1 -ter 0" for r in p_def_3["rows"])
+
+    # 3) virtualfold_benchmark_job.sh forwards --usalign-fast iff USALIGN_FAST=1 on STAGE=check and STAGE=score.
+    echo_py = tmp_path / "echo_py.sh"
+    echo_py.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    echo_py.chmod(0o755)
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("SLURM_", "SF_", "STAGE", "MODELS", "ARMS", "OUT_DIR", "CASES", "USALIGN"))
+    }
+    base_env.update({
+        "SF_REPO": str(REPO),
+        "SF_DATA": str(tmp_path / "sf_data"),
+        "MODELS": "af3",
+        "ARMS": "virtualfold_bf16",
+        "OUT_DIR": str(tmp_path / "sf_data" / "runs" / "vf_fast_check"),
+    })
+    for fast_val, expect_flag in (("0", False), ("1", True)):
+        proc_chk = subprocess.run(
+            ["bash", str(SLURM_WRAPPER)],
+            env={**base_env, "PY": sys.executable, "STAGE": "check", "USALIGN_FAST": fast_val},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_chk.returncode == 0, f"stdout={proc_chk.stdout}\nstderr={proc_chk.stderr}"
+        assert f'"usalign_fast": {"true" if expect_flag else "false"}' in proc_chk.stdout
+
+        proc_sc = subprocess.run(
+            ["bash", str(SLURM_WRAPPER)],
+            env={**base_env, "SCORE_PY": str(echo_py), "STAGE": "score", "USALIGN_FAST": fast_val},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_sc.returncode == 0, f"stdout={proc_sc.stdout}\nstderr={proc_sc.stderr}"
+        assert ("--usalign-fast" in proc_sc.stdout.splitlines()) is expect_flag

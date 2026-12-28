@@ -196,6 +196,7 @@ RESUME="${RESUME:-1}"
 SCORE_TARGET="${SCORE_TARGET:-auto}"
 SCORE_WORKERS="${SCORE_WORKERS:-1}"
 USALIGN="${USALIGN:-$SF_DATA/tools/USalign/USalign}"
+USALIGN_FAST="${USALIGN_FAST:-0}"
 MONLIB="${MONLIB:-$SF_DATA/data/ccp4_monlib}"
 
 MODELS_CSV="${MODELS//+/,}"
@@ -210,7 +211,7 @@ GIT_DIRTY="$(git -C "$REPO" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
 
 echo "=== ResFold Gate 107 VirtualPair ($STAGE / $RUN_TAG) ==="
 echo "STAGE: $STAGE  MODELS: $MODELS  CASES: $CASES  SEEDS: $SEEDS  SHAPES: $SHAPES"
-echo "MODE_POLICY: $MODE_POLICY  A1_SUMMARY: ${A1_SUMMARY:-unset}  DIFF_L_DTYPE: $DIFF_L_DTYPE  AF3_ATOM_LAYOUT: $AF3_ATOM_LAYOUT"
+echo "MODE_POLICY: $MODE_POLICY  A1_SUMMARY: ${A1_SUMMARY:-unset}  DIFF_L_DTYPE: $DIFF_L_DTYPE  AF3_ATOM_LAYOUT: $AF3_ATOM_LAYOUT  USALIGN_FAST: $USALIGN_FAST"
 echo "SF_NODE: ${SF_NODE:-unset}  SF_CARD: ${SF_CARD:-unset}  SF_CARD_BUS: ${SF_CARD_BUS:-unset}  SF_REQUIRE_PCI_BUS: ${SF_REQUIRE_PCI_BUS:-unset}"
 echo "Commit: $GIT_HEAD  GitDirty: $GIT_DIRTY"
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  SLURM_JOB_ID: $JOB_TAG"
@@ -426,6 +427,9 @@ case "$STAGE" in
         --monlib "$MONLIB"
         --score-workers "$SCORE_WORKERS"
       )
+    fi
+    if [[ "$USALIGN_FAST" == "1" ]]; then
+      CMD+=(--usalign-fast)
     fi
     if (( $# > 0 )); then
       CMD+=("$@")

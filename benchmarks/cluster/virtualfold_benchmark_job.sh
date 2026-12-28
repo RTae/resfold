@@ -83,6 +83,7 @@ STOP_AFTER_OOM="${STOP_AFTER_OOM:-0}"
 WRITE_STRUCTURES="${WRITE_STRUCTURES:-1}"
 NO_COMM_EVENTS="${NO_COMM_EVENTS:-0}"
 NO_SCORE_CACHE="${NO_SCORE_CACHE:-0}"
+USALIGN_FAST="${USALIGN_FAST:-0}"
 TRACE_TIMELINE="${TRACE_TIMELINE:-0}"
 TRACE_INTERVAL_S="${TRACE_INTERVAL_S:-}"
 SCORE_WORKERS="${SCORE_WORKERS:-1}"
@@ -98,6 +99,10 @@ TOKENS_CSV="${TOKENS//+/,}"
 # Mirror Python model-arm refusal up front so dry-run checks never hide an invalid combo.
 if [[ ",$MODELS_CSV," == *",openfold3,"* ]] && [[ ",$ARMS_CSV," == *",virtualfold_"* ]]; then
   echo "ERROR: VirtualFold arms ($ARMS_CSV) support models af3 and boltz2 only (openfold3 refused)" >&2
+  exit 2
+fi
+if [[ ",$ARMS_CSV," == *",virtualfold_bf16_tf32,"* ]] && [[ ",$MODELS_CSV," == *",boltz2,"* || ",$MODELS_CSV," == *",openfold3,"* ]]; then
+  echo "ERROR: arm virtualfold_bf16_tf32 supports model af3 only until Boltz-2 Step 2 lands (got MODELS=$MODELS_CSV)" >&2
   exit 2
 fi
 
@@ -242,7 +247,7 @@ fi
 echo "=== VirtualFold Production Benchmark ($STAGE / $RUN_TAG) ==="
 echo "STAGE: $STAGE  MODELS: $MODELS_CSV  ARMS: $ARMS_CSV  SEEDS: $SEEDS_CSV"
 echo "CASES: ${CASES_CSV:-auto}  CASES_FILE: ${CASES_FILE:-unset}  SYNTHETIC: $SYNTHETIC"
-echo "BACKEND: $BACKEND  WARMUP: $WARMUP  REPEATS: $REPEATS  STOP_AFTER_OOM: $STOP_AFTER_OOM"
+echo "BACKEND: $BACKEND  WARMUP: $WARMUP  REPEATS: $REPEATS  STOP_AFTER_OOM: $STOP_AFTER_OOM  USALIGN_FAST: $USALIGN_FAST"
 echo "SF_NODE: ${SF_NODE:-unset}  SF_CARD: ${SF_CARD:-unset}  SF_CARD_BUS: ${SF_CARD_BUS:-unset}  SF_REQUIRE_PCI_BUS: ${SF_REQUIRE_PCI_BUS:-unset}"
 echo "Commit: $commit ($GIT_HEAD)  GitDirty: $GIT_DIRTY"
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  SLURM_JOB_ID: $JOB_TAG"
@@ -300,6 +305,7 @@ if [[ "$STAGE" == "check" ]]; then
     --out "$OUT_DIR/check_dry_run"
     --dry-run
   )
+  [[ "$USALIGN_FAST" != "1" ]] || CHECK_ARGS+=(--usalign-fast)
   "${CHECK_ARGS[@]}"
   echo "== done virtualfold_benchmark: dry-run check exit 0"
   exit 0
@@ -339,6 +345,7 @@ fi
 [[ "$WRITE_STRUCTURES" != "0" ]] || BENCH_ARGS+=(--no-write-structures)
 [[ "$NO_COMM_EVENTS" != "1" ]] || BENCH_ARGS+=(--no-comm-events)
 [[ "$NO_SCORE_CACHE" != "1" ]] || BENCH_ARGS+=(--no-score-cache)
+[[ "$USALIGN_FAST" != "1" ]] || BENCH_ARGS+=(--usalign-fast)
 [[ "$TRACE_TIMELINE" != "1" ]] || BENCH_ARGS+=(--trace-timeline)
 [[ -z "$TRACE_INTERVAL_S" ]] || BENCH_ARGS+=(--trace-interval-s "$TRACE_INTERVAL_S")
 

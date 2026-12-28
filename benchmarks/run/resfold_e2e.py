@@ -93,6 +93,7 @@ class ArmSpec(NamedTuple):
     tier_u2_3d_frac: float | None = None
     virtualfold: bool = False
     force_ooc: bool = False
+    diffusion_allow_tf32: bool | None = None
 
 
 ARM_SPECS: dict[str, ArmSpec] = {
@@ -106,6 +107,9 @@ ARM_SPECS: dict[str, ArmSpec] = {
     "resfold_int4_u2_only": ArmSpec("resfold_int4_u2_only", "int4_i8lo", "u2max-3d-tiered", 0.0, 0.0),
     "virtualfold_bf16": ArmSpec("virtualfold_bf16", None, None, virtualfold=True, force_ooc=False),
     "virtualfold_bf16_force_ooc": ArmSpec("virtualfold_bf16_force_ooc", None, None, virtualfold=True, force_ooc=True),
+    "virtualfold_bf16_tf32": ArmSpec(
+        "virtualfold_bf16_tf32", None, None, virtualfold=True, force_ooc=False, diffusion_allow_tf32=True
+    ),
 }
 
 DEFAULT_ARMS = ("control_bf16", "resfold_mxfp8_u2_pruned", "resfold_mxfp8_head_mixed")
@@ -736,6 +740,11 @@ def _run_resfold_arm(
 
 
 def _validate_model_arm(model_name: str, arm: ArmSpec) -> None:
+    if arm.virtualfold and arm.diffusion_allow_tf32 is True and model_name != "af3":
+        raise ValueError(
+            f"arm {arm.name!r} (VirtualFold TF32 diffusion) supports model 'af3' only until "
+            f"Boltz-2 Step 2 lands; got model={model_name!r} (no silent fallback)"
+        )
     if arm.virtualfold and model_name not in ("af3", "boltz2"):
         raise ValueError(
             f"arm {arm.name!r} (VirtualFold) supports models ('af3', 'boltz2') only; "
@@ -781,6 +790,7 @@ def _run_virtualfold_arm(
         band_rows=band_rows,
         trimul_band_rows=trimul_band,
         force_ooc=arm.force_ooc,
+        diffusion_allow_tf32=arm.diffusion_allow_tf32,
     )
     tracker = _PhaseTracker(device)
     tracker.start_run()

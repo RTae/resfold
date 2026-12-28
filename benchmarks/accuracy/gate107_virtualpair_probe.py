@@ -2411,6 +2411,7 @@ def run_stage_score(
         cases=cases,
         seeds=seeds,
     )
+    usalign_fast = bool(getattr(args, "usalign_fast", False))
     payload = bench_driver._score_and_aggregate(
         out_dir=stage_root,
         models=list(models),
@@ -2422,6 +2423,7 @@ def run_stage_score(
         ceilings=None,
         score_workers=int(args.score_workers),
         use_score_cache=True,
+        usalign_fast=usalign_fast,
     )
     enriched = gate70.augment_rows_with_records_and_dockq(
         payload["rows"],
@@ -2464,6 +2466,8 @@ def run_stage_score(
         "models": list(models),
         "cases": [c.name for c in cases],
         "seeds": [int(s) for s in seeds],
+        "usalign_fast": usalign_fast,
+        "usalign_options": sorted({str(r["usalign_options"]) for r in kept if r.get("usalign_options")}),
         "per_case": per_case,
         "overall_pass": overall_pass,
         "rows": kept,
@@ -2595,6 +2599,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--weights", type=Path, default=None)
     p.add_argument("--cell-timeout-s", type=int, default=7200)
     p.add_argument("--usalign", type=Path, default=DEFAULT_USALIGN_BIN)
+    p.add_argument(
+        "--usalign-fast",
+        action="store_true",
+        help="Pass -fast to US-align (opt-in heuristic alignment for large >=30-chain complexes)",
+    )
     p.add_argument("--monlib", type=Path, default=DEFAULT_MONLIB_DIR)
     p.add_argument("--dockq-bin", type=Path, default=None)
     p.add_argument("--dockq-n-cpu", type=int, default=1)

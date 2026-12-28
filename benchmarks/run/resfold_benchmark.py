@@ -956,6 +956,7 @@ def _make_virtualfold_cfg(args, arm) -> VirtualFoldConfig:
         band_rows=args.band_rows,
         trimul_band_rows=args.trimul_band,
         force_ooc=bool(arm.force_ooc),
+        diffusion_allow_tf32=arm.diffusion_allow_tf32,
     )
 
 
@@ -1501,6 +1502,8 @@ def _cell_config_signature(args, arm_name: str, case: CaseSpec, seed: int) -> di
     if arm.virtualfold:
         sig["virtualfold"] = True
         sig["force_ooc"] = bool(arm.force_ooc)
+        if arm.diffusion_allow_tf32 is not None:
+            sig["diffusion_allow_tf32"] = bool(arm.diffusion_allow_tf32)
     return sig
 
 
@@ -2057,6 +2060,7 @@ def _score_and_aggregate(
     ceilings: Mapping[str, Any] | None = None,
     score_workers: int = 1,
     use_score_cache: bool = True,
+    usalign_fast: bool = False,
 ) -> dict[str, Any]:
     if int(score_workers) < 1:
         raise ValueError(f"score_workers must be >= 1, got {score_workers}")
@@ -2105,6 +2109,7 @@ def _score_and_aggregate(
                             "reference_cif": None if ref_path is None else str(ref_path),
                             "usalign_bin": str(usalign_bin),
                             "usalign_available": usalign_available,
+                            "usalign_fast": bool(usalign_fast),
                             "monlib_dir": None if monlib_dir is None else str(monlib_dir),
                             "use_score_cache": bool(use_score_cache),
                         })
@@ -2288,6 +2293,7 @@ def _score_and_aggregate(
         "arms": list(arms),
         "cases": [{"name": c.name, "pdb_id": c.pdb_id, "tokens": c.tokens} for c in cases],
         "seeds": [int(s) for s in seeds],
+        "usalign_fast": bool(usalign_fast),
         "ceilings": ceilings,
         "rows": rows,
     }
@@ -2344,11 +2350,12 @@ def _render_markdown(payload: Mapping[str, Any], csv_path: Path, json_path: Path
             f"| `{c.get('model')}` | `{c.get('arm')}` | {c.get('seed')} | {fit_s} | {oom_s} | {br} | {st_s} |"
         )
 
+    time_col = "Cold (s)" if all(r.get("warm_median_s") is None for r in rows) else "Warm (s)"
     lines.extend([
         "",
         "## Per-Case Results (Speed, Memory, Accuracy)",
         "",
-        "| Case (Tokens) | Model | Arm | Status | Alloc Peak (GiB) | Trunk / Diff (s) | Warm (s) | Speedup vs ctrl | TM-score | CA lDDT | Clashes/Bond/Ang |",
+        f"| Case (Tokens) | Model | Arm | Status | Alloc Peak (GiB) | Trunk / Diff (s) | {time_col} | Speedup vs ctrl | TM-score | CA lDDT | Clashes/Bond/Ang |",
         "| --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | --- |",
     ])
     for r in rows:
@@ -2491,6 +2498,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Host sampling period in seconds when --trace-timeline is enabled",
     )
     p.add_argument("--usalign", type=str, default=DEFAULT_USALIGN, help="Path to USalign executable")
+    p.add_argument(
+        "--usalign-fast",
+        action="store_true",
+        help="Pass -fast to US-align (opt-in heuristic alignment for large >=30-chain complexes)",
+    )
     p.add_argument("--monlib", type=Path, default=None, help="Optional CCP4 monomer library for geometry checks")
     p.add_argument(
         "--score-workers",
@@ -2571,6 +2583,7 @@ def main(argv: list[str] | None = None) -> int:
             "seeds": seeds,
             "backend": args.backend,
             "device": args.device,
+            "usalign_fast": bool(args.usalign_fast),
             "cases": [{"name": c.name, "pdb_id": c.pdb_id, "tokens": c.tokens} for c in cases],
             "out": str(args.out),
         }
@@ -2633,6 +2646,7 @@ def main(argv: list[str] | None = None) -> int:
             ceilings=ceilings or None,
             score_workers=args.score_workers,
             use_score_cache=not args.no_score_cache,
+            usalign_fast=bool(args.usalign_fast),
         )
         print(
             f"resfold bench summary: {len(payload['rows'])} cell(s) -> {args.out / 'summary' / 'benchmark_summary.json'}"

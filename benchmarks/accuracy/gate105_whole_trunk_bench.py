@@ -3595,6 +3595,7 @@ def run_stage_score_l3(args: argparse.Namespace) -> dict[str, Any]:
         cases=cases,
         seeds=seeds,
     )
+    usalign_fast = bool(getattr(args, "usalign_fast", False))
     payload = bench_driver._score_and_aggregate(
         out_dir=stage_root,
         models=models,
@@ -3606,6 +3607,7 @@ def run_stage_score_l3(args: argparse.Namespace) -> dict[str, Any]:
         ceilings=None,
         score_workers=int(args.score_workers),
         use_score_cache=True,
+        usalign_fast=usalign_fast,
     )
     enriched = gate70.augment_rows_with_records_and_dockq(
         payload["rows"],
@@ -3653,6 +3655,7 @@ def run_stage_score_l3(args: argparse.Namespace) -> dict[str, Any]:
             "status": rec_status,
             "tm_score": row.get("tm_score"),
             "lddt": row.get("lddt"),
+            "usalign_options": row.get("usalign_options"),
             "clashes": row.get("clashes_top", row.get("clashes")),
             "bond_outliers": row.get("bond_outliers_top", row.get("bond_outliers")),
             "angle_outliers": row.get("angle_outliers_top", row.get("angle_outliers")),
@@ -3669,6 +3672,7 @@ def run_stage_score_l3(args: argparse.Namespace) -> dict[str, Any]:
         "seed": int(args.seed),
         "samples": int(args.samples),
         "steps": int(args.steps),
+        "usalign_fast": usalign_fast,
         "l4_rows": l4_rows,
         "l3_rows": l3_rows,
     }
@@ -3723,6 +3727,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--resume", action="store_true")
     # Scoring args
     p.add_argument("--usalign", default=DEFAULT_USALIGN_BIN)
+    p.add_argument(
+        "--usalign-fast",
+        action="store_true",
+        help="Pass -fast to US-align (opt-in heuristic alignment for large >=30-chain complexes)",
+    )
     p.add_argument("--monlib", type=Path, default=Path(DEFAULT_MONLIB_DIR))
     p.add_argument("--dockq-bin", default=None)
     p.add_argument("--dockq-n-cpu", type=int, default=4)

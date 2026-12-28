@@ -38,6 +38,7 @@ def default_acc_info() -> dict[str, Any]:
         "lddt": None,
         "lddt_matched_residues": None,
         "lddt_reference_residues": None,
+        "usalign_options": None,
         "geometry_status": "not_requested",
         "clashes_top": None,
         "bond_outliers_top": None,
@@ -83,6 +84,7 @@ def build_score_cache_identity(
     usalign_bin: str,
     usalign_available: bool,
     monlib_dir: Path | None,
+    usalign_fast: bool = False,
 ) -> dict[str, Any] | None:
     """Build exact input identity for per-cell score caching, or None if inputs are incomplete."""
     from benchmarks.accuracy import score_structures
@@ -124,6 +126,7 @@ def build_score_cache_identity(
         "sample_cifs": sample_cifs,
         "usalign_available": bool(usalign_available),
         "usalign": usalign_fp,
+        "usalign_fast": bool(usalign_fast),
         "reference_cif": ref_fp,
         "monlib_dir": str(monlib_dir.resolve()) if monlib_dir is not None else None,
         "monlib_exists": bool(monlib_dir.is_dir()) if monlib_dir is not None else False,
@@ -153,8 +156,11 @@ def is_cacheable_score_result(
             return False
         if lddt_val is not None and not _is_finite_number(lddt_val):
             return False
+        usalign_opts = acc_info.get("usalign_options")
+        if not isinstance(usalign_opts, str) or not usalign_opts.strip():
+            return False
     else:
-        if acc_info.get("tm_score") is not None:
+        if acc_info.get("tm_score") is not None or acc_info.get("usalign_options") is not None:
             return False
 
     geom_status = acc_info.get("geometry_status")
@@ -230,6 +236,7 @@ def score_cell_task(task: dict[str, Any]) -> dict[str, Any]:
     top_sample = int(task["top_sample"])
     usalign_bin = str(task["usalign_bin"])
     usalign_available = bool(task["usalign_available"])
+    usalign_fast = bool(task.get("usalign_fast", False))
     use_score_cache = bool(task["use_score_cache"])
     expect_tm_lddt, expect_geometry, ref_path, monlib_dir = _task_expect_flags(task)
 
@@ -242,6 +249,7 @@ def score_cell_task(task: dict[str, Any]) -> dict[str, Any]:
         usalign_bin=usalign_bin,
         usalign_available=usalign_available,
         monlib_dir=monlib_dir,
+        usalign_fast=usalign_fast,
     )
     if use_score_cache:
         cached = load_valid_score_cache(
@@ -266,7 +274,15 @@ def score_cell_task(task: dict[str, Any]) -> dict[str, Any]:
     if expect_tm_lddt and ref_path is not None:
         try:
             top_m, _ = score_baseline._score_tm_lddt(
-                sroot, int(seed), ref_path, usalign_bin, "align", "label", 0.05, all_samples=False
+                sroot,
+                int(seed),
+                ref_path,
+                usalign_bin,
+                "align",
+                "label",
+                0.05,
+                all_samples=False,
+                usalign_fast=usalign_fast,
             )
             tm_v = float(top_m["tm_score"])
             rmsd_v = float(top_m["rmsd"])
@@ -276,6 +292,7 @@ def score_cell_task(task: dict[str, Any]) -> dict[str, Any]:
             acc_info["lddt"] = None if math.isnan(lddt_v) else round(lddt_v, 5)
             acc_info["lddt_matched_residues"] = int(top_m["lddt_matched_residues"])
             acc_info["lddt_reference_residues"] = int(top_m["lddt_reference_residues"])
+            acc_info["usalign_options"] = top_m.get("usalign_options")
             top_sample = int(top_m["sample"])
         except (Exception, SystemExit) as exc:
             warnings.append(f"warning: TM/lDDT scoring failed for {model}/{arm}/{case_name}/seed-{seed}: {exc}")
@@ -345,6 +362,7 @@ def score_cells_batch(
                 usalign_bin=str(task["usalign_bin"]),
                 usalign_available=bool(task["usalign_available"]),
                 monlib_dir=monlib_dir,
+                usalign_fast=bool(task.get("usalign_fast", False)),
             )
             cached = load_valid_score_cache(
                 Path(task["cell_dir"]) / SCORE_CACHE_FILENAME,

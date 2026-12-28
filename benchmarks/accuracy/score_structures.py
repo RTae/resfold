@@ -159,8 +159,10 @@ def ordered(residues: dict) -> list:
 # ------------------------------------------------------------------ US-align
 
 
-def usalign(binary: str, pred: Path, ref: Path, multichain: bool) -> dict:
+def usalign(binary: str, pred: Path, ref: Path, multichain: bool, *, fast: bool = False) -> dict:
     options = ["-mm", "1", "-ter", "0"] if multichain else []
+    if fast:
+        options.append("-fast")
     cmd = [binary, str(pred), str(ref), "-outfmt", "2", *options]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     rows = [line.split("\t") for line in proc.stdout.splitlines() if line and not line.startswith("#")]
@@ -464,6 +466,8 @@ def main() -> None:
     parser.add_argument("--targets", required=True, type=Path)
     parser.add_argument("--csv", type=Path, help="default: <root>/accuracy.csv")
     parser.add_argument("--usalign", default=DEFAULT_USALIGN)
+    parser.add_argument("--usalign-fast", action="store_true",
+                        help="pass -fast to US-align for large multi-chain complexes")
     parser.add_argument("--programs", nargs="+", choices=[d for _, d in PROGRAMS], default=[d for _, d in PROGRAMS])
     parser.add_argument("--residue-match", choices=["number", "align"], default="number")
     parser.add_argument("--reference-numbering", choices=["label", "auth"], default="label",
@@ -501,7 +505,7 @@ def main() -> None:
                     raise SystemExit(f"{path} is compressed; rerun without --compress_large_output_files")
                 pred = polymer_ca(path)
                 multichain = max(len(pred), len(ref)) > 1
-                tm = usalign(args.usalign, path, reference, multichain)
+                tm = usalign(args.usalign, path, reference, multichain, fast=args.usalign_fast)
                 if not pred or not ref:
                     chain_map = []
                 elif multichain:

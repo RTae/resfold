@@ -739,3 +739,248 @@ def test_check_packer_46_parity_accepts_reciprocal_ulp_and_rejects_faults() -> N
         g107_sm120.check_packer_46_parity(
             x_bll, g_sc, q_ref, s_ref, q_tail_bad, s_ref, length_l=length_l, l_pad=l_pad, k_pad=k_pad,
         )
+
+
+def _write_fake_usalign_script(tmp_path: Path, argv_log: Path) -> Path:
+    script = tmp_path / "fake_usalign"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        "pred, ref = sys.argv[1], sys.argv[2]\n"
+        "if '-ter' in sys.argv:\n"
+        "    p_tag, r_tag = f'{pred}:1,A:1,B', f'{ref}:1,A:1,B'\n"
+        "else:\n"
+        "    p_tag, r_tag = f'{pred}:A', f'{ref}:A'\n"
+        "print('#PDBchain1\\tPDBchain2\\tTM1\\tTM2\\tRMSD\\tID1\\tID2\\tIDali\\tL1\\tL2\\tLali')\n"
+        "print(f'{p_tag}\\t{r_tag}\\t0.95\\t0.96\\t0.42\\t1.0\\t1.0\\t1.0\\t4\\t4\\t4')\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_usalign_fast_option_default_and_opt_in(tmp_path: Path) -> None:
+    """Verify score_structures.usalign keeps default args unchanged and appends -fast only on opt-in."""
+    from benchmarks.accuracy import score_structures
+
+    argv_log = tmp_path / "argv.json"
+    fake_bin = _write_fake_usalign_script(tmp_path, argv_log)
+    pred = tmp_path / "pred.cif"
+    ref = tmp_path / "ref.cif"
+    pred.write_text("data_pred\n", encoding="utf-8")
+    ref.write_text("data_ref\n", encoding="utf-8")
+
+    res_mc_default = score_structures.usalign(str(fake_bin), pred, ref, multichain=True)
+    assert json.loads(argv_log.read_text(encoding="utf-8")) == [
+        str(pred), str(ref), "-outfmt", "2", "-mm", "1", "-ter", "0",
+    ]
+    assert res_mc_default["options"] == "-mm 1 -ter 0"
+
+    res_mc_fast = score_structures.usalign(str(fake_bin), pred, ref, multichain=True, fast=True)
+    assert json.loads(argv_log.read_text(encoding="utf-8")) == [
+        str(pred), str(ref), "-outfmt", "2", "-mm", "1", "-ter", "0", "-fast",
+    ]
+    assert res_mc_fast["options"] == "-mm 1 -ter 0 -fast"
+
+    res_mono_default = score_structures.usalign(str(fake_bin), pred, ref, multichain=False)
+    assert json.loads(argv_log.read_text(encoding="utf-8")) == [str(pred), str(ref), "-outfmt", "2"]
+    assert res_mono_default["options"] == "(default)"
+
+    res_mono_fast = score_structures.usalign(str(fake_bin), pred, ref, multichain=False, fast=True)
+    assert json.loads(argv_log.read_text(encoding="utf-8")) == [str(pred), str(ref), "-outfmt", "2", "-fast"]
+    assert res_mono_fast["options"] == "-fast"
+
+
+def test_score_baseline_usalign_fast_opt_in_and_options_recording(tmp_path: Path) -> None:
+    """Verify score_baseline CLI --usalign-fast and _score_tm_lddt option forwarding and provenance."""
+    from tools.official_baseline import score_baseline
+
+    ns_default = score_baseline.parse_args(["--baseline-root", str(tmp_path), "--out-dir", str(tmp_path / "out")])
+    assert ns_default.usalign_fast is False
+    ns_fast = score_baseline.parse_args([
+        "--baseline-root", str(tmp_path), "--out-dir", str(tmp_path / "out"), "--usalign-fast",
+    ])
+    assert ns_fast.usalign_fast is True
+
+    cif_text = "\n".join([
+        "data_dimer",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.pdbx_PDB_model_num",
+        "ATOM CA ALA A 1 0.0 0.0 0.0 1",
+        "ATOM CA GLY A 2 3.8 0.0 0.0 1",
+        "ATOM CA ALA B 1 0.0 5.0 0.0 1",
+        "ATOM CA GLY B 2 3.8 5.0 0.0 1",
+        "#",
+    ]) + "\n"
+    sroot = tmp_path / "fold"
+    sample_dir = sroot / "seed-1_sample-0"
+    sample_dir.mkdir(parents=True)
+    (sroot / "demo_ranking_scores.csv").write_text("seed,sample,ranking_score\n1,0,0.91\n", encoding="utf-8")
+    (sample_dir / "demo_seed-1_sample-0_model.cif").write_text(cif_text, encoding="utf-8")
+    ref_cif = tmp_path / "ref.cif"
+    ref_cif.write_text(cif_text, encoding="utf-8")
+
+    argv_log = tmp_path / "baseline_argv.json"
+    fake_bin = _write_fake_usalign_script(tmp_path, argv_log)
+
+    top_default, samples_default = score_baseline._score_tm_lddt(
+        sroot, 1, ref_cif, str(fake_bin), "align", "label", 0.05, all_samples=False,
+    )
+    assert top_default["usalign_options"] == "-mm 1 -ter 0"
+    assert samples_default[0]["usalign_options"] == "-mm 1 -ter 0"
+    assert "-fast" not in json.loads(argv_log.read_text(encoding="utf-8"))
+
+    top_fast, samples_fast = score_baseline._score_tm_lddt(
+        sroot, 1, ref_cif, str(fake_bin), "align", "label", 0.05, all_samples=False, usalign_fast=True,
+    )
+    assert top_fast["usalign_options"] == "-mm 1 -ter 0 -fast"
+    assert samples_fast[0]["usalign_options"] == "-mm 1 -ter 0 -fast"
+    assert json.loads(argv_log.read_text(encoding="utf-8"))[-5:] == ["-mm", "1", "-ter", "0", "-fast"]
+
+
+def test_gate107_and_gate105_usalign_fast_cli_scoring_and_job_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify --usalign-fast parsing, score propagation/provenance, and USALIGN_FAST job forwarding."""
+    from benchmarks.accuracy import gate105_whole_trunk_bench as g105
+    from benchmarks.run import resfold_benchmark as bench_driver
+
+    # 1) CLI parsing defaults to False and opt-in sets True in both Gate 107 and Gate 105.
+    assert g107.parse_args([]).usalign_fast is False
+    assert g107.parse_args(["--stage", "score", "--usalign-fast"]).usalign_fast is True
+    assert g105.parse_args(["--stage", "score_l3"]).usalign_fast is False
+    assert g105.parse_args(["--stage", "score_l3", "--usalign-fast"]).usalign_fast is True
+
+    # 2) run_stage_score (Gate 107) and run_stage_score_l3 (Gate 105) forward usalign_fast and keep usalign_options.
+    g107_out = tmp_path / "g107_out"
+    cand_dir = g107_out / "l3_folds" / "af3" / g107.ARM_NAME / "8k_8vb4" / "seed-1"
+    cand_dir.mkdir(parents=True)
+    (cand_dir / "record.json").write_text(json.dumps({"status": "fit", "coords_finite": True}), encoding="utf-8")
+
+    seen_fast: list[bool] = []
+
+    def _fake_score_agg(**kw):
+        fast_flag = bool(kw.get("usalign_fast", False))
+        seen_fast.append(fast_flag)
+        opts = "-mm 1 -ter 0 -fast" if fast_flag else "-mm 1 -ter 0"
+        return {
+            "rows": [
+                {
+                    "model": "af3",
+                    "arm": kw["arms"][-1],
+                    "case": kw["cases"][0].name,
+                    "seed": int(kw["seeds"][0]),
+                    "status": "fit",
+                    "tm_score": 0.92,
+                    "lddt": 0.75,
+                    "usalign_options": opts,
+                    "geometry_status": "ok",
+                    "bond_outliers_top": 0,
+                    "angle_outliers_top": 2,
+                    "clashes_top": 140,
+                    "record_path": str(cand_dir / "record.json"),
+                }
+            ]
+        }
+
+    monkeypatch.setattr(bench_driver, "_score_and_aggregate", _fake_score_agg)
+    case_spec = bench_driver.CaseSpec(
+        name="8k_8vb4", pdb_id="8VB4", tokens=8256,
+        case_dir=None, fold_input=None, reference_cif=None,
+        af3_batch=None, boltz2_batch=None, openfold3_batch=None,
+    )
+    args_107 = g107.parse_args([
+        "--stage", "score",
+        "--out-dir", str(g107_out),
+        "--ctrl-dir", str(tmp_path / "no_ctrl"),
+        "--usalign-fast",
+    ])
+    doc_107 = g107.run_stage_score(args_107, models=["af3"], cases=[case_spec], seeds=[1])
+    assert seen_fast == [True]
+    assert doc_107["usalign_fast"] is True
+    assert doc_107["usalign_options"] == ["-mm 1 -ter 0 -fast"]
+    assert doc_107["rows"][0]["usalign_options"] == "-mm 1 -ter 0 -fast"
+    saved_107 = json.loads((g107_out / "gate107_score_summary.json").read_text(encoding="utf-8"))
+    assert saved_107["usalign_fast"] is True
+    assert saved_107["rows"][0]["usalign_options"] == "-mm 1 -ter 0 -fast"
+
+    g105_out = tmp_path / "g105_out"
+    g105_fold = g105_out / "l4_folds" / "af3" / "stage2_whole_trunk_cyclic" / "16k_8wht" / "seed-1"
+    g105_fold.mkdir(parents=True)
+    (g105_fold / "record.json").write_text(
+        json.dumps({"status": "fit", "gate105_arm": "stage2_whole_trunk_cyclic"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        g105.gate79,
+        "discover_cases_multi_root",
+        lambda *_a, **_kw: [bench_driver.CaseSpec(
+            name="16k_8wht", pdb_id="8WHT", tokens=15522,
+            case_dir=None, fold_input=None, reference_cif=None,
+            af3_batch=None, boltz2_batch=None, openfold3_batch=None,
+        )],
+    )
+    args_105 = g105.parse_args([
+        "--stage", "score_l3",
+        "--out", str(g105_out),
+        "--ctrl-folds-dir", str(tmp_path / "no_ctrl"),
+        "--cases", "16k_8wht",
+        "--models", "af3",
+        "--arms", "stage2_whole_trunk_cyclic",
+        "--usalign-fast",
+    ])
+    doc_105 = g105.run_stage_score_l3(args_105)
+    assert seen_fast == [True, True]
+    assert doc_105["usalign_fast"] is True
+    assert doc_105["l3_rows"][0]["usalign_options"] == "-mm 1 -ter 0 -fast"
+    saved_105 = json.loads((g105_out / "gate105_summary.json").read_text(encoding="utf-8"))
+    assert saved_105["usalign_fast"] is True
+    assert saved_105["l3_rows"][0]["usalign_options"] == "-mm 1 -ter 0 -fast"
+
+    # 3) gate107_virtualpair_job.sh forwards --usalign-fast iff USALIGN_FAST=1 on both a2 and c_16k score routes.
+    job_script = Path(__file__).resolve().parents[2] / "benchmarks" / "cluster" / "gate107_virtualpair_job.sh"
+    echo_py = tmp_path / "echo_py.sh"
+    echo_py.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    echo_py.chmod(0o755)
+    base_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "SF_REPO": str(Path(__file__).resolve().parents[2]),
+        "SF_DATA": str(tmp_path / "sf_data"),
+        "STAGE": "score",
+        "SCORE_PY": str(echo_py),
+        "MODELS": "af3",
+        "SEEDS": "1",
+        "OUT_DIR": str(tmp_path / "sf_data" / "run_score"),
+    }
+    for target, cases_str, script_name in (
+        ("a2", "8k_8vb4", "gate107_virtualpair_probe.py"),
+        ("c_16k", "16k_8wht", "gate105_whole_trunk_bench.py"),
+    ):
+        for fast_val, expect_flag in (("0", False), ("1", True)):
+            proc = subprocess.run(
+                ["bash", str(job_script)],
+                env={
+                    **base_env,
+                    "SCORE_TARGET": target,
+                    "CASES": cases_str,
+                    "USALIGN_FAST": fast_val,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+            lines = proc.stdout.splitlines()
+            assert any(script_name in line for line in lines)
+            assert ("--usalign-fast" in lines) is expect_flag

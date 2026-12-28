@@ -61,6 +61,7 @@ CSV_COLUMNS = (
     "lddt",
     "lddt_matched_residues",
     "lddt_reference_residues",
+    "usalign_options",
     "geometry_status",
     "clashes_top",
     "bond_outliers_top",
@@ -83,6 +84,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--models", default="af3,boltz2,openfold3", help="Comma-separated models or 'all'")
     parser.add_argument("--seeds", default="1", help="Comma-separated integer seeds")
     parser.add_argument("--usalign", default=DEFAULT_USALIGN, help="Path to USalign executable")
+    parser.add_argument("--usalign-fast", action="store_true", help="Pass -fast to US-align for large multi-chain complexes")
     parser.add_argument("--monlib", type=Path, default=None, help="Optional verified CCP4 monomer library directory")
     parser.add_argument("--with-interfaces", action="store_true", help="Also run score_interfaces_ligands.py")
     parser.add_argument("--ccd", type=Path, default=None, help="CCD extract required when --with-interfaces is set")
@@ -605,6 +607,7 @@ def _score_tm_lddt(
     max_mismatch: float,
     *,
     all_samples: bool = False,
+    usalign_fast: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     csv_path = _ranking_csv_in(struct_root)
     if csv_path is None:
@@ -625,7 +628,7 @@ def _score_tm_lddt(
         cif_path = score_structures.model_cif(struct_root, name, s_seed, s_idx)
         pred_ca = score_structures.polymer_ca(cif_path, "label")
         multichain = len(pred_ca) > 1 or len(ref_ca) > 1
-        align = score_structures.usalign(usalign_bin, cif_path, reference, multichain)
+        align = score_structures.usalign(usalign_bin, cif_path, reference, multichain, fast=usalign_fast)
         chain_map, _added = score_structures.complete_chain_map(pred_ca, ref_ca, align["chain_map"], residue_match)
         l_stats = score_structures.lddt(pred_ca, ref_ca, chain_map, residue_match)
         mismatch_frac = l_stats["mismatches"] / l_stats["matched"] if l_stats["matched"] else 0.0
@@ -643,6 +646,7 @@ def _score_tm_lddt(
             "lddt": float(l_stats["lddt"]),
             "lddt_matched_residues": int(l_stats["matched"]),
             "lddt_reference_residues": int(l_stats["residues"]),
+            "usalign_options": str(align["options"]),
             "model_cif": str(cif_path),
         }
         per_sample.append(entry)
@@ -872,6 +876,7 @@ def main(argv: list[str] | None = None) -> int:
                             "lddt": None,
                             "lddt_matched_residues": None,
                             "lddt_reference_residues": None,
+                            "usalign_options": "",
                             "geometry_status": "not_scored",
                             "clashes_top": None,
                             "bond_outliers_top": None,
@@ -920,6 +925,7 @@ def main(argv: list[str] | None = None) -> int:
                     "lddt": None,
                     "lddt_matched_residues": None,
                     "lddt_reference_residues": None,
+                    "usalign_options": "",
                     "geometry_status": "not_scored",
                     "clashes_top": None,
                     "bond_outliers_top": None,
@@ -969,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.reference_numbering,
                     args.max_mismatch,
                     all_samples=args.all_samples,
+                    usalign_fast=args.usalign_fast,
                 )
                 geom = _score_geometry_for_seed(struct_root, seed, int(top_metrics["sample"]), args.monlib)
                 row.update(
@@ -980,6 +987,7 @@ def main(argv: list[str] | None = None) -> int:
                         "lddt": top_metrics["lddt"],
                         "lddt_matched_residues": top_metrics["lddt_matched_residues"],
                         "lddt_reference_residues": top_metrics["lddt_reference_residues"],
+                        "usalign_options": top_metrics["usalign_options"],
                         "top_model_cif": top_metrics["model_cif"],
                         **geom,
                     }
@@ -1020,6 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
             "lddt",
             "lddt_matched_residues",
             "lddt_reference_residues",
+            "usalign_options",
             "model_cif",
         )
         with all_samples_out.open("w", newline="", encoding="utf-8") as handle:
@@ -1035,6 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
         "seeds": seeds,
         "residue_match": args.residue_match,
         "reference_numbering": args.reference_numbering,
+        "usalign_fast": bool(args.usalign_fast),
         "monlib_dir": str(args.monlib) if args.monlib else None,
         "failures": failures,
         "rows": summary_rows,
