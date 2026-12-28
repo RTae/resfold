@@ -38,9 +38,11 @@ from src.models.af3 import (
 )
 from src.models.af3.features import atom_cross_att_gathers, batch_from_arrays, padded_num_atoms
 from src.models.af3.model import resfold_fold as af3_resfold_fold
+from src.models.af3.virtualfold import virtualfold_fold as af3_virtualfold_fold
 from src.models.boltz2 import diffusion as boltz2_dm
 from src.models.boltz2 import model as boltz2_model
 from src.models.boltz2.config import Boltz2Config
+from src.models.boltz2.virtualfold import virtualfold_fold as boltz2_virtualfold_fold
 from src.models.boltz2.weights import (
     _committed_inventory as boltz2_committed_inventory,
 )
@@ -76,6 +78,7 @@ from src.runtime.packed_logits import (
 )
 from src.runtime.policy import FastPolicy
 from src.runtime.resfold import ResFoldConfig
+from src.runtime.virtualfold import VirtualFoldConfig
 
 GIB = float(2**30)
 MODELS = ("af3", "boltz2", "openfold3")
@@ -88,6 +91,8 @@ class ArmSpec(NamedTuple):
     packed_cache: str | None
     tier_int4_frac: float | None = None
     tier_u2_3d_frac: float | None = None
+    virtualfold: bool = False
+    force_ooc: bool = False
 
 
 ARM_SPECS: dict[str, ArmSpec] = {
@@ -99,6 +104,8 @@ ARM_SPECS: dict[str, ArmSpec] = {
     "resfold_int4_int4": ArmSpec("resfold_int4_int4", "int4_i8lo", "int4"),
     "resfold_int4_head_mixed": ArmSpec("resfold_int4_head_mixed", "int4_i8lo", "u2max-3d-tiered"),
     "resfold_int4_u2_only": ArmSpec("resfold_int4_u2_only", "int4_i8lo", "u2max-3d-tiered", 0.0, 0.0),
+    "virtualfold_bf16": ArmSpec("virtualfold_bf16", None, None, virtualfold=True, force_ooc=False),
+    "virtualfold_bf16_force_ooc": ArmSpec("virtualfold_bf16_force_ooc", None, None, virtualfold=True, force_ooc=True),
 }
 
 DEFAULT_ARMS = ("control_bf16", "resfold_mxfp8_u2_pruned", "resfold_mxfp8_head_mixed")
@@ -728,6 +735,88 @@ def _run_resfold_arm(
     return coords, telemetry, tracker
 
 
+def _validate_model_arm(model_name: str, arm: ArmSpec) -> None:
+    if arm.virtualfold and model_name not in ("af3", "boltz2"):
+        raise ValueError(
+            f"arm {arm.name!r} (VirtualFold) supports models ('af3', 'boltz2') only; "
+            f"got model={model_name!r} (no silent fallback)"
+        )
+
+
+def _resolve_arm_backend(requested_backend: str, arm: ArmSpec, device: torch.device) -> str:
+    """Resolve ``--backend`` for one arm without silently routing VirtualFold to unfused PyTorch on CUDA."""
+    if requested_backend == "auto":
+        if device.type != "cuda":
+            return "torch"
+        return "cute" if arm.virtualfold else "triton"
+    if requested_backend == "triton" and arm.virtualfold and device.type == "cuda":
+        raise RuntimeError(
+            f"arm {arm.name!r} (VirtualFold) on CUDA refuses --backend triton (no silent fallback to unfused "
+            "PyTorch offset-bias attention); pass --backend cute or --backend auto"
+        )
+    return requested_backend
+
+
+def _run_virtualfold_arm(
+    model_name: str,
+    params,
+    config,
+    batch: dict[str, torch.Tensor],
+    arm: ArmSpec,
+    *,
+    backend: str,
+    band_rows: int,
+    trimul_band: int,
+    recycles: int,
+    steps: int,
+    samples: int,
+    seed: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
+    _validate_model_arm(model_name, arm)
+    cfg = VirtualFoldConfig(
+        backend=backend,
+        pair_dtype=torch.bfloat16,
+        l_orb_dtype=torch.bfloat16,
+        band_rows=band_rows,
+        trimul_band_rows=trimul_band,
+        force_ooc=arm.force_ooc,
+    )
+    tracker = _PhaseTracker(device)
+    tracker.start_run()
+    if model_name == "af3":
+        gen = _cpu_generator(seed)
+        out = af3_virtualfold_fold(
+            params,
+            batch,
+            cfg,
+            config=config,
+            num_recycles=recycles,
+            num_samples=samples,
+            steps=steps,
+            generator=gen,
+            on_phase=tracker.mark,
+        )
+    else:
+        draws = boltz2_dm.SamplerDraws(generator=_cpu_generator(seed + 1))
+        out = boltz2_virtualfold_fold(
+            params,
+            batch,
+            cfg,
+            config=config,
+            recycling_steps=recycles,
+            sampling_steps=steps,
+            samples=samples,
+            msa_indices=None,
+            draws=draws,
+            phase_hook=tracker.mark,
+        )
+    telemetry = dict(out.get("virtualfold_telemetry") or {})
+    coords = _extract_coords(model_name, out)
+    del out
+    return coords, telemetry, tracker
+
+
 # ------------------------------------------------------------------ CLI & Orchestration
 
 
@@ -890,6 +979,18 @@ def _load_batch_for_case(
 
 def _verify_arm(arm: ArmSpec, steps: int, coords: torch.Tensor, telemetry: dict[str, Any]) -> tuple[dict[str, bool], bool]:
     coords_finite = bool(coords.isfinite().all().item())
+    if arm.virtualfold:
+        bypassed = bool(telemetry.get("bypassed_m1"))
+        checks = {
+            "coords_finite": coords_finite,
+            "telemetry_present": bool(telemetry),
+            "pure_cs_ok": telemetry.get("pure_cs") is True,
+            "trimul_engine_ok": telemetry.get("trimul_engine") == ("dense_bypass" if bypassed else "ring_window"),
+            "msa_engine_ok": telemetry.get("msa_engine") == ("dense_bypass" if bypassed else "spatial"),
+            "opm_mode_ok": telemetry.get("opm_mode") == ("dense_bypass" if bypassed else "exact_per_copy"),
+            "active_pinned_zero": telemetry.get("active_pinned_bytes_after") == 0,
+        }
+        return checks, all(checks.values())
     if arm.packed_cache is None:
         checks = {
             "coords_finite": coords_finite,
@@ -923,6 +1024,8 @@ def main(argv: list[str] | None = None) -> int:
         arms = parse_arms(args.arms)
     except ValueError as exc:
         parser.error(str(exc))
+    for arm in arms:
+        _validate_model_arm(args.model, arm)
 
     explicit_paths: list[Path] | None = None
     if args.input is not None:
@@ -946,9 +1049,12 @@ def main(argv: list[str] | None = None) -> int:
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         parser.error("--device cuda requested, but CUDA is unavailable")
-    backend = ("triton" if device.type == "cuda" else "torch") if args.backend == "auto" else args.backend
-    if backend in ("triton", "cute") and device.type != "cuda":
-        parser.error(f"--backend {backend} requires a CUDA device")
+    arm_backends = {arm.name: _resolve_arm_backend(args.backend, arm, device) for arm in arms}
+    for arm_name, arm_backend in arm_backends.items():
+        if arm_backend in ("triton", "cute") and device.type != "cuda":
+            parser.error(f"--backend {arm_backend} requires a CUDA device (arm {arm_name!r})")
+    unique_backends = tuple(dict.fromkeys(arm_backends.values()))
+    backend = unique_backends[0] if len(unique_backends) == 1 else "auto"
     if args.recycles < 0 or args.steps < 2 or args.samples < 1:
         parser.error("--recycles must be >= 0, --steps >= 2, and --samples >= 1")
 
@@ -961,30 +1067,38 @@ def main(argv: list[str] | None = None) -> int:
     def run_arm(arm: ArmSpec, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, Any], _PhaseTracker]:
         if device.type == "cuda":
             torch.cuda.empty_cache()
+        arm_backend = arm_backends[arm.name]
+        if arm.virtualfold:
+            return _run_virtualfold_arm(
+                args.model, params, config, batch, arm,
+                backend=arm_backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
+                recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
+                device=device,
+            )
         if arm.residual_pair_format is None:
             if args.model == "af3":
                 return _run_af3_legacy_control(
                     params, config, batch,
-                    backend=backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
+                    backend=arm_backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
                     recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
                     device=device,
                 )
             if args.model == "boltz2":
                 return _run_boltz2_legacy_control(
                     params, config, batch,
-                    backend=backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
+                    backend=arm_backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
                     recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
                     device=device,
                 )
             return _run_of3_legacy_control(
                 params, config, batch,
-                backend=backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
+                backend=arm_backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
                 recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
                 device=device,
             )
         return _run_resfold_arm(
             args.model, params, config, batch, arm,
-            backend=backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
+            backend=arm_backend, band_rows=args.band_rows, trimul_band=args.trimul_band,
             recycles=args.recycles, steps=args.steps, samples=args.samples, seed=args.seed,
             packed_r_cut=args.r_cut, packed_sigma_cut=args.sigma_cut,
             packed_res_keep_frac=args.res_keep_frac, packed_tier_int4_frac=args.tier_int4_frac,
@@ -1007,6 +1121,7 @@ def main(argv: list[str] | None = None) -> int:
             if arm.name == "control_bf16":
                 ctrl_coords = coords
             arm_results[arm.name] = {
+                "backend": arm_backends[arm.name],
                 "residual_pair_format": arm.residual_pair_format,
                 "packed_cache": arm.packed_cache,
                 "wall_s": tracker.wall_seconds(),
@@ -1016,7 +1131,8 @@ def main(argv: list[str] | None = None) -> int:
                 "coords_finite": checks["coords_finite"],
                 "checks": checks,
                 "passed": passed,
-                "diffusion_telemetry": telemetry if telemetry else None,
+                "diffusion_telemetry": None if arm.virtualfold else (telemetry if telemetry else None),
+                "virtualfold_telemetry": telemetry if (arm.virtualfold and telemetry) else None,
                 "_coords": coords,
             }
 

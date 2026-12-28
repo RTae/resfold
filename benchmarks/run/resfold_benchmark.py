@@ -43,9 +43,11 @@ from benchmarks.run import score_cells, timeline_trace  # noqa: E402
 from src.models.af3.model import Model as AF3Model  # noqa: E402
 from src.models.af3.model import PrecisionPolicy as AF3PrecisionPolicy  # noqa: E402
 from src.models.af3.model import resfold_fold as af3_resfold_fold  # noqa: E402
+from src.models.af3.virtualfold import virtualfold_fold as af3_virtualfold_fold  # noqa: E402
 from src.models.boltz2 import diffusion as boltz2_dm  # noqa: E402
 from src.models.boltz2 import model as boltz2_model  # noqa: E402
 from src.models.boltz2.offload_rules import RULES as BOLTZ2_RULES  # noqa: E402
+from src.models.boltz2.virtualfold import virtualfold_fold as boltz2_virtualfold_fold  # noqa: E402
 from src.models.openfold3 import model as openfold3_model  # noqa: E402
 from src.models.openfold3.config import DEFAULT_RELEASE as OF3_DEFAULT_RELEASE  # noqa: E402
 from src.models.openfold3.config import RELEASES as OF3_RELEASES  # noqa: E402
@@ -63,6 +65,7 @@ from src.runtime.packed_logits import (  # noqa: E402
 )
 from src.runtime.policy import FastPolicy  # noqa: E402
 from src.runtime.resfold import ResFoldConfig  # noqa: E402
+from src.runtime.virtualfold import VirtualFoldConfig  # noqa: E402
 from tools.official_baseline._common import timing_summary  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -313,6 +316,26 @@ def parse_csv_strings(text: str | None, *, flag_name: str) -> list[str]:
     items = [part.strip() for part in text.split(",") if part.strip()]
     if not items:
         raise ValueError(f"{flag_name} must name at least one item")
+    return items
+
+
+def parse_cases_file(path: Path) -> list[str]:
+    """Read case names from a text file (one per line or comma/whitespace-separated; ``#`` comments ignored)."""
+    if not path.is_file():
+        raise FileNotFoundError(f"--cases-file not found: {path}")
+    items: list[str] = []
+    seen: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for tok in re.split(r"[\s,]+", line):
+            name = tok.strip()
+            if name and name not in seen:
+                seen.add(name)
+                items.append(name)
+    if not items:
+        raise ValueError(f"--cases-file contains no case names: {path}")
     return items
 
 
@@ -925,6 +948,17 @@ def _make_resfold_cfg(args, arm) -> ResFoldConfig:
     )
 
 
+def _make_virtualfold_cfg(args, arm) -> VirtualFoldConfig:
+    return VirtualFoldConfig(
+        backend=args.backend,
+        pair_dtype=torch.bfloat16,
+        l_orb_dtype=torch.bfloat16,
+        band_rows=args.band_rows,
+        trimul_band_rows=args.trimul_band,
+        force_ooc=bool(arm.force_ooc),
+    )
+
+
 _COMM_SCALAR_KEYS = (
     "h2d_gib",
     "d2h_gib",
@@ -1227,6 +1261,7 @@ def _execute_one_forward(
     *,
     trace_out: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], e2e_driver._PhaseTracker, dict[str, Any] | None, float, dict[str, Any]]:
+    e2e_driver._validate_model_arm(model_name, arm)
     tracker = e2e_driver._PhaseTracker(device)
     telemetry: dict[str, Any] = {}
     plan_dict: dict[str, Any] | None = None
@@ -1259,7 +1294,39 @@ def _execute_one_forward(
         if recorder is not None:
             recorder.phase("seg_0")
 
-        if arm.residual_pair_format is None:
+        if arm.virtualfold:
+            cfg = _make_virtualfold_cfg(args, arm)
+            if model_name == "af3":
+                gen = _cpu_generator(args.seed)
+                out = af3_virtualfold_fold(
+                    params,
+                    batch,
+                    cfg,
+                    config=config,
+                    num_recycles=args.recycles,
+                    num_samples=args.samples,
+                    steps=args.steps,
+                    generator=gen,
+                    on_phase=mark_phase,
+                )
+            else:
+                # Keep all MSA rows (msa_indices=None) to match native boltz predict and bioir-boltz2.
+                draws = boltz2_dm.SamplerDraws(generator=_cpu_generator(args.seed + 1))
+                out = boltz2_virtualfold_fold(
+                    params,
+                    batch,
+                    cfg,
+                    config=config,
+                    recycling_steps=args.recycles,
+                    sampling_steps=args.steps,
+                    samples=args.samples,
+                    msa_indices=None,
+                    draws=draws,
+                    phase_hook=mark_phase,
+                )
+            telemetry = dict(out.get("virtualfold_telemetry") or {})
+            plan_dict = telemetry.get("plan") if isinstance(telemetry.get("plan"), dict) else None
+        elif arm.residual_pair_format is None:
             # control_bf16 legacy offload baseline
             if model_name == "af3":
                 policy = FastPolicy(
@@ -1344,7 +1411,7 @@ def _execute_one_forward(
         wall = tracker.wall_seconds() if device.type == "cuda" else round(time.perf_counter() - t0, 6)
         if sampler is not None:
             sampler.stop()
-        comm = summarize_communication(recorder, seg_to_phase, wall, telemetry)
+        comm = summarize_communication(recorder, seg_to_phase, wall, None if arm.virtualfold else telemetry)
         if trace_out is not None and sampler is not None:
             raw_events = recorder.timeline(seg_to_phase) if recorder is not None else None
             trace_out.clear()
@@ -1366,6 +1433,18 @@ def _execute_one_forward(
 
 def _verify_cell_arm(arm, steps: int, coords: torch.Tensor, telemetry: Mapping[str, Any]) -> tuple[dict[str, bool], bool]:
     coords_finite = bool(coords.isfinite().all().item())
+    if arm.virtualfold:
+        bypassed = bool(telemetry.get("bypassed_m1"))
+        checks = {
+            "coords_finite": coords_finite,
+            "telemetry_present": bool(telemetry),
+            "pure_cs_ok": telemetry.get("pure_cs") is True,
+            "trimul_engine_ok": telemetry.get("trimul_engine") == ("dense_bypass" if bypassed else "ring_window"),
+            "msa_engine_ok": telemetry.get("msa_engine") == ("dense_bypass" if bypassed else "spatial"),
+            "opm_mode_ok": telemetry.get("opm_mode") == ("dense_bypass" if bypassed else "exact_per_copy"),
+            "active_pinned_zero": telemetry.get("active_pinned_bytes_after") == 0,
+        }
+        return checks, all(checks.values())
     if arm.packed_cache is None:
         checks = {
             "coords_finite": coords_finite,
@@ -1395,7 +1474,7 @@ def _cell_config_signature(args, arm_name: str, case: CaseSpec, seed: int) -> di
     arm = e2e_driver.ARM_SPECS[arm_name]
     eff_i4 = args.tier_int4_frac if arm.tier_int4_frac is None else arm.tier_int4_frac
     eff_u2 = args.tier_u2_3d_frac if arm.tier_u2_3d_frac is None else arm.tier_u2_3d_frac
-    return {
+    sig: dict[str, Any] = {
         "model": args.model,
         "arm": arm_name,
         "backend": args.backend,
@@ -1419,16 +1498,21 @@ def _cell_config_signature(args, arm_name: str, case: CaseSpec, seed: int) -> di
         "tier_u2_3d_frac": float(eff_u2),
         "comm_events": not bool(getattr(args, "no_comm_events", False)),
     }
+    if arm.virtualfold:
+        sig["virtualfold"] = True
+        sig["force_ooc"] = bool(arm.force_ooc)
+    return sig
 
 
 def _run_worker(args) -> int:
     args.model = args.worker_model
     args.seed = int(args.worker_seed)
     arm = e2e_driver.ARM_SPECS[args.worker_arm]
+    e2e_driver._validate_model_arm(args.model, arm)
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable for --device cuda")
-    backend = ("triton" if device.type == "cuda" else "torch") if args.backend == "auto" else args.backend
+    backend = e2e_driver._resolve_arm_backend(args.backend, arm, device)
     if backend in ("triton", "cute") and device.type != "cuda":
         raise RuntimeError(f"--backend {backend} requires CUDA")
     if backend == "cute":
@@ -1472,7 +1556,11 @@ def _run_worker(args) -> int:
 
     base_record: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "program": f"resfold-{arm.name}" if arm.residual_pair_format else "streamfold-control-bf16",
+        "program": (
+            f"virtualfold-{arm.name}"
+            if arm.virtualfold
+            else (f"resfold-{arm.name}" if arm.residual_pair_format else "streamfold-control-bf16")
+        ),
         "resfold_commit": e2e_driver._git_commit(),
         "model": args.model,
         "arm": arm.name,
@@ -1637,7 +1725,8 @@ def _run_worker(args) -> int:
             "communication": comm_record,
             "checks": checks,
             "coords_finite": True,
-            "diffusion_telemetry": last_telemetry or None,
+            "diffusion_telemetry": None if arm.virtualfold else (last_telemetry or None),
+            "virtualfold_telemetry": (last_telemetry or None) if arm.virtualfold else None,
             "structures": struct_info or None,
         }
         _write_json_atomic(record_path, record)
@@ -1772,8 +1861,11 @@ def _run_cell_subprocess(
     status_path = cell_dir / "status.json"
     record_path = cell_dir / "record.json"
     wl = _effective_workload(args, model_name)
+    arm_spec = e2e_driver.ARM_SPECS[arm_name]
+    arm_backend = e2e_driver._resolve_arm_backend(args.backend, arm_spec, torch.device(args.device))
     w_args = argparse.Namespace(**vars(args))
     w_args.model = model_name
+    w_args.backend = arm_backend
     w_args.recycles = wl["recycles"]
     w_args.steps = wl["steps"]
     w_args.samples = wl["samples"]
@@ -1817,7 +1909,7 @@ def _run_cell_subprocess(
         "--repeats", str(args.repeats),
         "--worker-seed", str(seed),
         "--device", args.device,
-        "--backend", args.backend,
+        "--backend", arm_backend,
         "--r-cut", str(args.r_cut),
         "--sigma-cut", str(args.sigma_cut),
         "--tier-int4-frac", str(args.tier_int4_frac),
@@ -1906,15 +1998,26 @@ def _write_skipped_after_oom(
         if existing.get("status") == "fit":
             return
     wl = _effective_workload(args, model_name)
+    arm_spec = e2e_driver.ARM_SPECS.get(arm_name)
+    arm_backend = (
+        e2e_driver._resolve_arm_backend(args.backend, arm_spec, torch.device(args.device))
+        if arm_spec is not None
+        else args.backend
+    )
+    program_name = (
+        f"virtualfold-{arm_name}"
+        if (arm_spec is not None and arm_spec.virtualfold)
+        else (f"resfold-{arm_name}" if arm_name != "control_bf16" else "streamfold-control-bf16")
+    )
     _write_json_atomic(
         record_path,
         {
             "schema_version": SCHEMA_VERSION,
-            "program": f"resfold-{arm_name}" if arm_name != "control_bf16" else "streamfold-control-bf16",
+            "program": program_name,
             "resfold_commit": e2e_driver._git_commit(),
             "model": model_name,
             "arm": arm_name,
-            "backend": args.backend,
+            "backend": arm_backend,
             "case": case.name,
             "pdb_id": case.pdb_id,
             "tokens": case.tokens,
@@ -2335,6 +2438,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--prepared-dir", type=Path, default=None, help="Root created by benchmarks/inputs/prepare_inputs.sh")
     p.add_argument("--cases", type=str, default=None, help="Comma-separated case names under --prepared-dir")
+    p.add_argument(
+        "--cases-file",
+        type=Path,
+        default=None,
+        help="File listing case names under --prepared-dir (one per line or comma-separated; '#' comments ignored)",
+    )
     p.add_argument("--synthetic", action="store_true", help="Generate deterministic synthetic inputs for --tokens")
     p.add_argument("--tokens", default=DEFAULT_TOKENS, help="Comma-separated synthetic token lengths")
     p.add_argument("--models", default="af3", help="Comma-separated models from af3,boltz2,openfold3")
@@ -2419,16 +2528,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.out is None:
         parser.error("--out is required")
-    if args.backend == "auto":
-        args.backend = "triton" if torch.device(args.device).type == "cuda" else "torch"
 
     models = parse_csv_strings(args.models, flag_name="--models")
     for m in models:
         if m not in e2e_driver.MODELS:
             parser.error(f"unknown model {m!r}; valid: {e2e_driver.MODELS}")
-    arms = [spec.name for spec in e2e_driver.parse_arms(args.arms)]
+    arm_specs = e2e_driver.parse_arms(args.arms)
+    for m in models:
+        for spec in arm_specs:
+            e2e_driver._validate_model_arm(m, spec)
+    dev = torch.device(args.device)
+    arm_backends = {spec.name: e2e_driver._resolve_arm_backend(args.backend, spec, dev) for spec in arm_specs}
+    unique_backends = tuple(dict.fromkeys(arm_backends.values()))
+    if len(unique_backends) == 1:
+        args.backend = unique_backends[0]
+    arms = [spec.name for spec in arm_specs]
     seeds = parse_csv_nonneg_ints(args.seeds, flag_name="--seeds")
     cases_filter = parse_csv_strings(args.cases, flag_name="--cases") if args.cases else []
+    if args.cases_file is not None:
+        for cname in parse_cases_file(args.cases_file):
+            if cname not in cases_filter:
+                cases_filter.append(cname)
     syn_tokens = parse_csv_tokens(args.tokens) if args.synthetic else []
     cases = discover_cases(
         prepared_dir=args.prepared_dir,
