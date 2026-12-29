@@ -303,29 +303,26 @@ def test_render_writes_four_new_e2e_png_and_header_free_pdf(tmp_path: Path, caps
     stdout = capsys.readouterr().out
     for expected in (
         f"[{plot_mod.STEM_E2E_MEMORY}]",
-        "Official_XLA=17.98 (18.0) | ResFirst_fuse1=7.79 (7.8) | FastOOC_fuse2=5.48 (5.5)",
-        "Official_XLA=44.26 (44.3) | ResFirst_fuse1=16.14 (16.1) | FastOOC_fuse2=8.47 (8.5)",
-        "Official_XLA=OOM | ResFirst_fuse1=36.86 (36.9) | FastOOC_fuse2=22.14 (22.1)",
-        "Official_XLA=SKIP | ResFirst_fuse1=39.59 (39.6) | FastOOC_fuse2=37.35 (37.3)",
+        "Official_XLA=17.98 (18.0) | Ours_alloc=5.48 (5.5)",
+        "Official_XLA=44.26 (44.3) | Ours_alloc=8.47 (8.5)",
+        "Official_XLA=OOM | Ours_alloc=22.14 (22.1)",
+        "Official_XLA=SKIP | Ours_alloc=37.35 (37.3)",
         f"[{plot_mod.STEM_E2E_SPEED}]",
-        "fuse1 2k  | Official=397.8 s | VF_ResFirst=251.1 s (1.58x)",
-        "fuse1 4k  | Official=1290.2 s | VF_ResFirst=620.0 s (2.08x)",
-        "fuse1 8k  | Official=OOM | VF_ResFirst=1427.0 s",
-        "fuse1 16k | Official=SKIP | VF_ResFirst=6177.9 s",
-        "fuse2 4k  | OldOOC=1053 s -> FastOOC=575 s (1.83x) | ResFirst=492 s",
-        "fuse2 8k  | OldOOC=1559 s -> FastOOC=1188 s (1.31x) | ResFirst=1047 s",
-        "fuse2 16k | FastOOC=5073 s (Trunk=1174, Diff=1743, Heads=2155)",
+        "2k  | Official(fuse1)=397.8 s | Ours(fuse2)=224 s (Trunk=126, Diff=77, Confidence=20 | share=56%/35%/9%)",
+        "4k  | Official(fuse1)=1290.2 s | Ours(fuse2)=575 s (Trunk=366, Diff=159, Confidence=50 | share=64%/28%/9%)",
+        "8k  | Official(fuse1)=OOM | Ours(fuse2)=1188 s (Trunk=434, Diff=541, Confidence=213 | share=37%/46%/18%)",
+        "16k | Official(fuse1)=SKIP | Ours(fuse2)=5073 s (Trunk=1174, Diff=1743, Confidence=2155 | share=23%/34%/42%)",
         f"[{plot_mod.STEM_E2E_ACCURACY}]",
-        "VF 0-bond=9/9, FastOOC 0-bond=3/3",
-        "2k   | Off TM=0.990 lDDT=0.933 | VF_f1 TM=0.991 lDDT=0.937 | FastOOC TM=0.992 lDDT=0.937",
-        "4k   | Off TM=0.819 lDDT=0.811 | VF_f1 TM=0.816 lDDT=0.815 | FastOOC TM=0.817 lDDT=0.819",
-        "8k   | Off TM=OOM lDDT=OOM | VF_f1 TM=0.931 lDDT=0.766 | FastOOC TM=0.931 lDDT=0.767",
-        "16k* | Off TM=SKIP lDDT=SKIP | VF_f1 TM=0.273 lDDT=0.704 | FastOOC TM=0.273 lDDT=0.704",
-        "2k   clashes | Off=11 | VF_f1=11 | FastOOC=11",
-        "4k   clashes | Off=81 | VF_f1=86 | FastOOC=57",
-        "8k   clashes | Off=OOM | VF_f1=173 | FastOOC=173",
+        "Ours 0-bond=3/3",
+        "2k   | Off TM=0.990 lDDT=0.933 | Ours TM=0.992 lDDT=0.937",
+        "4k   | Off TM=0.819 lDDT=0.811 | Ours TM=0.817 lDDT=0.819",
+        "8k   | Off TM=OOM lDDT=OOM | Ours TM=0.931 lDDT=0.767",
+        "16k* | Off TM=SKIP lDDT=SKIP | Ours TM=0.273 lDDT=0.704",
+        "2k   clashes | Off=11 | Ours=11",
+        "4k   clashes | Off=81 | Ours=57",
+        "8k   clashes | Off=OOM | Ours=173",
         f"[{plot_mod.STEM_BATCHA_ACCURACY}]",
-        "8QK8 (CoW  , M=3)",
+        "8QK8 (Dedup, M=3)",
         "8FEF (Dense, M=1)",
     ):
         assert expected in stdout, f"missing {expected!r} in stdout:\n{stdout}"
@@ -346,26 +343,28 @@ def test_render_writes_four_new_e2e_png_and_header_free_pdf(tmp_path: Path, caps
             assert plot_mod.TITLES[stem] not in pdf_txt, f"header title leaked into {pdf}"
             assert "H100 80 GB" not in pdf_txt, f"subtitle leaked into {pdf}"
             assert "USalign & CCP4" not in pdf_txt, f"subtitle leaked into {pdf}"
+            assert "virtualfold" not in pdf_txt.lower(), f"banned 'VirtualFold' name in {pdf}"
+            assert "VF " not in pdf_txt, f"banned 'VF' label in {pdf}"
+            assert "CoW" not in pdf_txt, f"banned 'CoW' label in {pdf}"
+            assert "4090" not in pdf_txt, f"banned '4090' label in {pdf}"
+            assert "Heads" not in pdf_txt, f"banned 'Heads' label in {pdf}"
 
 
 def test_new_e2e_plotted_artists_match_csvs_and_json_exactly(tmp_path: Path, monkeypatch) -> None:
     off = plot_mod._summarize_official(plot_mod.load_csv_rows(DATA_DIR / plot_mod.CSV_OFFICIAL_AF3))
-    vf_f1 = plot_mod._summarize_vf_multi(
-        plot_mod.load_csv_rows(DATA_DIR / plot_mod.CSV_VF_2K8K)
-        + plot_mod.load_csv_rows(DATA_DIR / plot_mod.CSV_VF_16K)
-    )
-    ooc_fast = plot_mod._index_vf_rows(
+    ours = plot_mod._index_vf_rows(
         plot_mod.load_csv_rows(DATA_DIR / plot_mod.CSV_FORCE_OOC_FAST)
         + plot_mod.load_csv_rows(DATA_DIR / plot_mod.CSV_16K_OOC_FAST)
     )
-    ooc_old = plot_mod._index_vf_rows(plot_mod.load_csv_rows(DATA_DIR / plot_mod.CSV_FORCE_OOC))
-    s2 = plot_mod._index_vf_rows(plot_mod.load_csv_rows(DATA_DIR / plot_mod.CSV_STEP2))
     batcha = plot_mod.load_csv_rows(DATA_DIR / plot_mod.CSV_BATCHA)
 
     captured: dict[str, dict[str, object]] = {}
     orig_save = plot_mod.fs.save
 
     def _spy_save(fig, out_dir, stem, **kwargs):
+        all_labels = [t.get_text() for t in fig.texts]
+        for leg in fig.legends:
+            all_labels.extend(t.get_text() for t in leg.get_texts())
         axes_info = []
         for ax in fig.axes:
             bars = [[p.get_height() for p in c.patches] for c in ax.containers if hasattr(c, "patches")]
@@ -373,6 +372,8 @@ def test_new_e2e_plotted_artists_match_csvs_and_json_exactly(tmp_path: Path, mon
             boxed_texts = [t.get_text() for t in ax.texts if t.get_text() and t.get_bbox_patch() is not None]
             xticks = [t.get_text() for t in ax.get_xticklabels()]
             hlines = [list(line.get_ydata()) for line in ax.lines]
+            leg_txts = [t.get_text() for t in ax.get_legend().get_texts()] if ax.get_legend() else []
+            all_labels.extend([ax.get_title(), ax.get_ylabel(), *texts, *xticks, *leg_txts])
             axes_info.append(
                 {
                     "bars": bars,
@@ -382,75 +383,108 @@ def test_new_e2e_plotted_artists_match_csvs_and_json_exactly(tmp_path: Path, mon
                     "hlines": hlines,
                     "yscale": ax.get_yscale(),
                     "ylabel": ax.get_ylabel(),
+                    "legend": leg_txts,
                 }
             )
-        captured[stem] = {"axes": axes_info}
+        captured[stem] = {"axes": axes_info, "all_text": "\n".join(all_labels)}
         return orig_save(fig, out_dir, stem, **kwargs)
 
     monkeypatch.setattr(plot_mod.fs, "save", _spy_save)
     plot_mod.plot_all(COMMITTED_JSON, tmp_path, data_dir=DATA_DIR)
 
-    # Zero floating boxes across all 4 E2E/Batch A figures.
+    # Zero floating boxes and zero "VirtualFold" / "VF" / "Res-First" / "Old OOC" / "CoW" / "4090" across all 4 E2E figures.
     for stem in plot_mod.E2E_STEMS:
+        joined_all = captured[stem]["all_text"]
+        assert "virtualfold" not in joined_all.lower(), f"banned 'VirtualFold' name in {stem}: {joined_all}"
+        assert "VF " not in joined_all and "VF\n" not in joined_all, f"banned 'VF' label in {stem}: {joined_all}"
+        assert "Res-First" not in joined_all and "Old OOC" not in joined_all, f"dropped arm leaked into {stem}"
+        assert "CoW" not in joined_all, f"banned 'CoW' jargon in {stem}: {joined_all}"
+        assert "4090" not in joined_all, f"banned '4090' reference in {stem}: {joined_all}"
+        assert "Heads" not in joined_all, f"banned 'Heads' label in {stem}: {joined_all}"
         for ax_info in captured[stem]["axes"]:
             assert ax_info["boxed_texts"] == [], f"unexpected floating text box in {stem}: {ax_info['boxed_texts']}"
 
     cases4 = ("2k_30gd", "4k_10fd", "8k_8vb4", "16k_8wht")
 
-    # 1. fig-virtualfold-e2e-memory (single-panel AF3 2k-16k; zero XLA-to-PyTorch ratios!)
+    # 1. fig-virtualfold-e2e-memory (2 series only: Official AF3 vs Ours; H100 80 GiB line only; zero XLA/PyTorch ratios!)
     assert len(captured[plot_mod.STEM_E2E_MEMORY]["axes"]) == 1
     mem_ax0 = captured[plot_mod.STEM_E2E_MEMORY]["axes"][0]
+    assert len(mem_ax0["bars"]) == 2
     assert mem_ax0["bars"][0] == pytest.approx(
         [off["2k_30gd"]["xla_peak_in_use_gib"][0], off["4k_10fd"]["xla_peak_in_use_gib"][0]], abs=1e-6
     )
-    assert mem_ax0["bars"][1] == pytest.approx([vf_f1[c]["peak_allocated_gib"][0] for c in cases4], abs=1e-6)
-    assert mem_ax0["bars"][2] == pytest.approx(
-        [float(ooc_fast[("virtualfold_bf16_force_ooc", c)]["peak_allocated_gib"]) for c in cases4], abs=1e-6
+    assert mem_ax0["bars"][1] == pytest.approx(
+        [float(ours[("virtualfold_bf16_force_ooc", c)]["peak_allocated_gib"]) for c in cases4], abs=1e-6
     )
     assert [80.0, 80.0] in mem_ax0["hlines"]
-    assert [24.0, 24.0] in mem_ax0["hlines"]
+    assert [24.0, 24.0] not in mem_ax0["hlines"]
     assert mem_ax0["texts"].count("OOM") == 1
     assert mem_ax0["texts"].count("Skip") == 1
     assert all("×" not in t for t in mem_ax0["texts"]), f"forbidden ratio in memory figure: {mem_ax0['texts']}"
 
-    # 2. fig-virtualfold-e2e-speed (same-card fuse1 in Panel a; same-card fuse2 in Panels b1+b2)
-    spd_ax0, spd_ax1, spd_ax2 = captured[plot_mod.STEM_E2E_SPEED]["axes"]
+    # 2. fig-virtualfold-e2e-speed (2 panels: wall time + unified 100% stacked phase share for 2k–16k)
+    assert len(captured[plot_mod.STEM_E2E_SPEED]["axes"]) == 2
+    spd_ax0, spd_ax1 = captured[plot_mod.STEM_E2E_SPEED]["axes"]
     assert spd_ax0["yscale"] == "log"
     assert "log scale" in spd_ax0["ylabel"]
+    assert len(spd_ax0["bars"]) == 2
     assert spd_ax0["bars"][0] == pytest.approx([off["2k_30gd"]["cold_s"][0], off["4k_10fd"]["cold_s"][0]], abs=1e-6)
-    assert spd_ax0["bars"][1] == pytest.approx([vf_f1[c]["cold_s"][0] for c in cases4], abs=1e-6)
+    assert spd_ax0["bars"][1] == pytest.approx(
+        [float(ours[("virtualfold_bf16_force_ooc", c)]["cold_s"]) for c in cases4], abs=1e-6
+    )
     assert spd_ax0["texts"].count("OOM") == 1
     assert spd_ax0["texts"].count("Skip") == 1
-    for tok in ("398", "251", "1.58×", "1,290", "620", "2.08×", "1,427", "6,178"):
+    assert all("×" not in t and "as fast" not in t for t in spd_ax0["texts"]), f"forbidden cross-card ratio: {spd_ax0['texts']}"
+    for tok in ("398", "224", "1,290", "575", "1,188", "5,073"):
         assert tok in spd_ax0["texts"]
+    assert spd_ax1["ylabel"] == "Phase time share (%)"
+    assert spd_ax1["legend"] == ["Trunk", "Diffusion", "Confidence"]
+    assert spd_ax1["xticks"] == ["2k", "4k", "8k", "16k"]
     assert len(spd_ax1["bars"]) == 3
-    assert spd_ax1["bars"][0] == pytest.approx(
-        [
-            float(ooc_old[("virtualfold_bf16_force_ooc", "4k_10fd")]["trunk_s"]),
-            float(ooc_fast[("virtualfold_bf16_force_ooc", "4k_10fd")]["trunk_s"]),
-            float(s2[("virtualfold_bf16", "4k_10fd")]["trunk_s"]),
-            float(ooc_old[("virtualfold_bf16_force_ooc", "8k_8vb4")]["trunk_s"]),
-            float(ooc_fast[("virtualfold_bf16_force_ooc", "8k_8vb4")]["trunk_s"]),
-            float(s2[("virtualfold_bf16", "8k_8vb4")]["trunk_s"]),
-        ],
-        abs=1e-6,
-    )
-    for tok in ("1,053", "575", "1.83×", "492", "1,559", "1,188", "1.31×", "1,047"):
+    expected_t_pcts = []
+    expected_d_pcts = []
+    expected_c_pcts = []
+    for c in cases4:
+        r = ours[("virtualfold_bf16_force_ooc", c)]
+        t_s, d_s, c_s = float(r["trunk_s"]), float(r["diffusion_s"]), float(r["heads_s"])
+        p_sum = t_s + d_s + c_s
+        expected_t_pcts.append(100.0 * t_s / p_sum)
+        expected_d_pcts.append(100.0 * d_s / p_sum)
+        expected_c_pcts.append(100.0 * c_s / p_sum)
+    assert spd_ax1["bars"][0] == pytest.approx(expected_t_pcts, abs=1e-6)
+    assert spd_ax1["bars"][1] == pytest.approx(expected_d_pcts, abs=1e-6)
+    assert spd_ax1["bars"][2] == pytest.approx(expected_c_pcts, abs=1e-6)
+    assert [t + d + c for t, d, c in zip(*spd_ax1["bars"])] == pytest.approx([100.0] * 4, abs=1e-6)
+    for tok in ("224 s", "575 s", "1,188 s", "5,073 s", "56%", "35%", "9%", "64%", "28%", "37%", "46%", "18%", "23%", "34%", "42%"):
         assert tok in spd_ax1["texts"]
-    assert spd_ax2["bars"][0] == pytest.approx(
-        [float(ooc_fast[("virtualfold_bf16_force_ooc", "16k_8wht")]["trunk_s"])], abs=1e-6
-    )
-    for tok in ("1,174", "1,743", "2,155", "5,073"):
-        assert tok in spd_ax2["texts"]
 
-    # 3. fig-virtualfold-e2e-accuracy (2k-16k* TM & lDDT + 2k-8k linear CCP4 clashes)
+    # 3. fig-virtualfold-e2e-accuracy (clean 2-series Official AF3 vs Ours across all 3 panels)
     acc_ax0, acc_ax1, acc_ax2 = captured[plot_mod.STEM_E2E_ACCURACY]["axes"]
     assert acc_ax0["xticks"] == ["2k", "4k", "8k", "16k*"]
     assert acc_ax1["xticks"] == ["2k", "4k", "8k", "16k*"]
+    assert len(acc_ax0["bars"]) == 2 and len(acc_ax1["bars"]) == 2 and len(acc_ax2["bars"]) == 2
     assert acc_ax0["bars"][0] == pytest.approx([off["2k_30gd"]["tm_score"][0], off["4k_10fd"]["tm_score"][0]], abs=1e-6)
-    assert acc_ax0["bars"][1] == pytest.approx([vf_f1[c]["tm_score"][0] for c in cases4], abs=1e-6)
+    assert acc_ax0["bars"][1] == pytest.approx(
+        [
+            float(
+                ours[("virtualfold_bf16_force_ooc", c)].get("tm_score")
+                or ours[("virtualfold_bf16_force_ooc", c)]["ost_tm_score"]
+            )
+            for c in cases4
+        ],
+        abs=1e-6,
+    )
     assert acc_ax1["bars"][0] == pytest.approx([off["2k_30gd"]["lddt"][0], off["4k_10fd"]["lddt"][0]], abs=1e-6)
-    assert acc_ax1["bars"][1] == pytest.approx([vf_f1[c]["lddt"][0] for c in cases4], abs=1e-6)
+    assert acc_ax1["bars"][1] == pytest.approx(
+        [
+            float(
+                ours[("virtualfold_bf16_force_ooc", c)].get("lddt")
+                or ours[("virtualfold_bf16_force_ooc", c)]["ost_bb_lddt"]
+            )
+            for c in cases4
+        ],
+        abs=1e-6,
+    )
     assert acc_ax0["texts"].count("OOM") == 1 and acc_ax0["texts"].count("Skip") == 1
     assert acc_ax1["texts"].count("OOM") == 1 and acc_ax1["texts"].count("Skip") == 1
     assert acc_ax2["yscale"] == "linear"
@@ -458,18 +492,17 @@ def test_new_e2e_plotted_artists_match_csvs_and_json_exactly(tmp_path: Path, mon
         [off["2k_30gd"]["clashes_top"][0], off["4k_10fd"]["clashes_top"][0]], abs=1e-6
     )
     assert acc_ax2["bars"][1] == pytest.approx(
-        [vf_f1[c]["clashes_top"][0] for c in ("2k_30gd", "4k_10fd", "8k_8vb4")], abs=1e-6
-    )
-    assert acc_ax2["bars"][2] == pytest.approx(
-        [float(ooc_fast[("virtualfold_bf16_force_ooc", c)]["clashes_top"]) for c in ("2k_30gd", "4k_10fd", "8k_8vb4")],
+        [float(ours[("virtualfold_bf16_force_ooc", c)]["clashes_top"]) for c in ("2k_30gd", "4k_10fd", "8k_8vb4")],
         abs=1e-6,
     )
     joined_c = "\n".join(acc_ax2["texts"])
-    for tok in ("11", "81", "86", "57", "173", "OOM", "VF Res-First (9/9)", "VF Fast OOC (3/3)"):
+    for tok in ("11", "81", "57", "173", "OOM", "Ours (3/3)"):
         assert tok in joined_c
+    assert "191k CCP4 clashes, 41 CCP4 / 0 OST bad bonds" in captured[plot_mod.STEM_E2E_ACCURACY]["all_text"]
 
-    # 4. fig-virtualfold-batcha-accuracy (unchanged; all 6 unseen targets ordered CoW -> Dense)
+    # 4. fig-virtualfold-batcha-accuracy (Ours legend labels; exact Batch A bars & bond counts)
     ba_ax0, ba_ax1 = captured[plot_mod.STEM_BATCHA_ACCURACY]["axes"]
+    assert ba_ax1["legend"] == ["Ours (Dedup, M ≥ 2)", "Ours (Dense fallback, M = 1)"]
     assert ba_ax0["xticks"] == [
         "8QK8\n(M=3)",
         "8QVC\n(M=2)",
@@ -491,7 +524,7 @@ def test_new_e2e_plotted_artists_match_csvs_and_json_exactly(tmp_path: Path, mon
         for c in ("n495_8qk8", "n944_8qvc", "n1464_8h6q", "n1596_8uxt", "n2624_9h1g", "n4592_8fef")
     ]
     assert ba_ax1["bars"][0] == pytest.approx(expected_vrams, abs=1e-6)
-    assert [24.0, 24.0] in ba_ax1["hlines"]
+    assert [24.0, 24.0] not in ba_ax1["hlines"]
 
 
 def test_new_e2e_figures_recompute_all_numbers_from_csvs_without_hardcoding(tmp_path: Path, monkeypatch) -> None:
@@ -521,36 +554,16 @@ def test_new_e2e_figures_recompute_all_numbers_from_csvs_without_hardcoding(tmp_
             r["clashes_top"] = "19" if r["target"] == "2k_30gd" else "91"
             r["bond_outliers_top"] = "4"
 
-    def _mut_vf2k8k(r: dict[str, str]) -> None:
-        r["peak_allocated_gib"] = "12.3" if r["case"] == "4k_10fd" else ("9.1" if r["case"] == "2k_30gd" else "27.8")
-        r["cold_s"] = "300.0" if r["case"] == "2k_30gd" else ("500.0" if r["case"] == "4k_10fd" else "900.0")
-        r["clashes_top"] = "22" if r["case"] == "2k_30gd" else ("44" if r["case"] == "4k_10fd" else "144")
-
     def _mut_vf16k(r: dict[str, str]) -> None:
-        r["peak_allocated_gib"] = "41.2"
-        r["cold_s"] = "4444.0"
-        r["clashes_top"] = "222000"
-        r["bond_outliers_top"] = "77"
-
-    def _mut_s2(r: dict[str, str]) -> None:
-        r["cold_s"] = "333.0"
-        r["trunk_s"] = "150.0"
-        r["diffusion_s"] = "100.0"
-        r["heads_s"] = "83.0"
-
-    def _mut_ooc_old(r: dict[str, str]) -> None:
-        r["cold_s"] = "800.0"
-        r["trunk_s"] = "500.0"
-        r["diffusion_s"] = "200.0"
-        r["heads_s"] = "100.0"
+        r["ost_model_bad_bonds"] = "2"
 
     def _mut_ooc_fast(r: dict[str, str]) -> None:
-        r["peak_allocated_gib"] = "6.7"
-        r["cold_s"] = "400.0"
-        r["trunk_s"] = "200.0"
-        r["diffusion_s"] = "120.0"
-        r["heads_s"] = "80.0"
-        r["clashes_top"] = "66"
+        r["peak_allocated_gib"] = "6.7" if r["case"] == "2k_30gd" else ("12.3" if r["case"] == "4k_10fd" else "27.8")
+        r["cold_s"] = "300.0" if r["case"] == "2k_30gd" else ("400.0" if r["case"] == "4k_10fd" else "900.0")
+        r["trunk_s"] = "150.0"
+        r["diffusion_s"] = "100.0"
+        r["heads_s"] = "50.0"
+        r["clashes_top"] = "22" if r["case"] == "2k_30gd" else ("44" if r["case"] == "4k_10fd" else "144")
 
     def _mut_16k_ooc(r: dict[str, str]) -> None:
         r["peak_allocated_gib"] = "31.9"
@@ -558,6 +571,8 @@ def test_new_e2e_figures_recompute_all_numbers_from_csvs_without_hardcoding(tmp_
         r["trunk_s"] = "1000.0"
         r["diffusion_s"] = "1200.0"
         r["heads_s"] = "1400.0"
+        r["clashes_top"] = "222000"
+        r["bond_outliers_top"] = "77"
 
     def _mut_ba(r: dict[str, str]) -> None:
         r["peak_allocated_gib"] = "9.9"
@@ -566,10 +581,7 @@ def test_new_e2e_figures_recompute_all_numbers_from_csvs_without_hardcoding(tmp_
         r["lddt"] = "0.77"
 
     _write_csv(plot_mod.CSV_OFFICIAL_AF3, _mut_off)
-    _write_csv(plot_mod.CSV_VF_2K8K, _mut_vf2k8k)
     _write_csv(plot_mod.CSV_VF_16K, _mut_vf16k)
-    _write_csv(plot_mod.CSV_STEP2, _mut_s2)
-    _write_csv(plot_mod.CSV_FORCE_OOC, _mut_ooc_old)
     _write_csv(plot_mod.CSV_FORCE_OOC_FAST, _mut_ooc_fast)
     _write_csv(plot_mod.CSV_16K_OOC_FAST, _mut_16k_ooc)
     _write_csv(plot_mod.CSV_BATCHA, _mut_ba)
@@ -589,19 +601,19 @@ def test_new_e2e_figures_recompute_all_numbers_from_csvs_without_hardcoding(tmp_
     monkeypatch.setattr(plot_mod.fs, "save", _spy_save)
     plot_mod.plot_all(p_json, tmp_path / "out", data_dir=pdir)
 
-    for tok in ("33.3", "55.5", "9.1", "12.3", "27.8", "41.2", "6.7", "31.9"):
+    for tok in ("33.3", "55.5", "6.7", "12.3", "27.8", "31.9"):
         assert tok in captured[plot_mod.STEM_E2E_MEMORY]
-    for old in ("44.3", "39.6", "37.3", "Boltz-2"):
+    for old in ("44.3", "37.3", "22.1"):
         assert old not in captured[plot_mod.STEM_E2E_MEMORY]
 
-    for tok in ("600", "300", "2.00×", "4,444", "800", "400", "333", "3,600"):
+    for tok in ("600", "1,000", "300 s", "400 s", "900 s", "3,600 s", "50%", "33%", "17%", "28%", "39%"):
         assert tok in captured[plot_mod.STEM_E2E_SPEED]
-    for old in ("1,290", "6,178", "1.58×", "2.08×", "1.83×", "1.31×", "5,073"):
+    for old in ("1,290", "1,188", "5,073", "224", "56%", "64%", "42%"):
         assert old not in captured[plot_mod.STEM_E2E_SPEED]
 
-    for tok in ("19", "91", "22", "44", "144", "66", "222k CCP4 med clashes", "77 CCP4"):
+    for tok in ("19", "91", "22", "44", "144", "222k CCP4 clashes", "77 CCP4 / 2 OST"):
         assert tok in captured[plot_mod.STEM_E2E_ACCURACY]
-    for old in ("173", "180k CCP4 med clashes", "56 CCP4"):
+    for old in ("173", "191k CCP4 clashes", "41 CCP4"):
         assert old not in captured[plot_mod.STEM_E2E_ACCURACY]
 
     assert "9.9" in captured[plot_mod.STEM_BATCHA_ACCURACY]

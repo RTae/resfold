@@ -1,0 +1,37 @@
+molecule_type,length_bin,min_tokens,max_tokens_excl,total_assemblies,inspected_assemblies,sampling_mode,n_exact_am,n_partial_am_b1,n_unique_m1,pct_dedup_total,pct_exact_am,pct_partial_am_b1,pct_unique_m1,median_m_given_ge2,p75_m_given_ge2,p90_m_given_ge2
+Protein-only,<2k,1,2000,319820,2000,uniform_strided_sample,695,10,1295,35.25,34.75,0.5,64.75,2.0,3.0,4.0
+Protein-only,2k-4k,2000,4000,16280,2000,uniform_strided_sample,1565,211,224,88.8,78.25,10.55,11.2,4.0,6.0,10.0
+Protein-only,4k-8k,4000,8000,7735,7735,exhaustive,5564,1343,828,89.3,71.93,17.36,10.7,6.0,12.0,24.0
+Protein-only,8k-16k,8000,16000,2233,2233,exhaustive,1382,461,390,82.53,61.89,20.64,17.47,12.0,23.0,60.0
+Protein-only,16k-32k,16000,32000,954,954,exhaustive,809,121,24,97.48,84.8,12.68,2.52,12.0,60.0,150.8
+Protein-only,>=32k,32000,-1,1828,1828,exhaustive,1679,132,17,99.07,91.85,7.22,0.93,60.0,180.0,240.0
+Protein + DNA,<2k,1,2000,9439,2000,uniform_strided_sample,777,68,1155,42.25,38.85,3.4,57.75,2.0,2.0,4.0
+Protein + DNA,2k-4k,2000,4000,1130,1130,exhaustive,450,406,274,75.75,39.82,35.93,24.25,2.0,6.0,8.0
+Protein + DNA,4k-8k,4000,8000,505,505,exhaustive,120,135,250,50.5,23.76,26.73,49.5,4.0,8.0,17.2
+Protein + DNA,8k-16k,8000,16000,199,199,exhaustive,52,42,105,47.24,26.13,21.11,52.76,2.0,12.0,25.0
+Protein + DNA,16k-32k,16000,32000,42,42,exhaustive,22,6,14,66.67,52.38,14.29,33.33,60.0,60.0,60.0
+Protein + DNA,>=32k,32000,-1,21,21,exhaustive,15,2,4,80.95,71.43,9.52,19.05,60.0,60.0,60.0
+Protein + RNA (incl. DNA),<2k,1,2000,4085,2000,uniform_strided_sample,386,45,1569,21.55,19.3,2.25,78.45,2.0,2.0,6.0
+Protein + RNA (incl. DNA),2k-4k,2000,4000,1206,1206,exhaustive,240,272,694,42.45,19.9,22.55,57.55,4.0,6.0,9.0
+Protein + RNA (incl. DNA),4k-8k,4000,8000,1416,1416,exhaustive,110,82,1224,13.56,7.77,5.79,86.44,9.5,14.75,40.9
+Protein + RNA (incl. DNA),8k-16k,8000,16000,2002,2002,exhaustive,48,15,1939,3.15,2.4,0.75,96.85,32.5,51.75,60.0
+Protein + RNA (incl. DNA),16k-32k,16000,32000,886,886,exhaustive,53,17,816,7.9,5.98,1.92,92.1,180.0,180.0,180.0
+Protein + RNA (incl. DNA),>=32k,32000,-1,97,97,exhaustive,40,9,48,50.52,41.24,9.28,49.48,60.0,180.0,180.0
+Protein + RNA (no DNA),<2k,1,2000,3351,2000,uniform_strided_sample,410,47,1543,22.85,20.5,2.35,77.15,2.0,4.0,6.0
+Protein + RNA (no DNA),2k-4k,2000,4000,794,794,exhaustive,193,176,425,46.47,24.31,22.17,53.53,4.0,6.0,8.0
+Protein + RNA (no DNA),4k-8k,4000,8000,895,895,exhaustive,81,36,778,13.07,9.05,4.02,86.93,11.0,20.0,49.0
+Protein + RNA (no DNA),8k-16k,8000,16000,1862,1862,exhaustive,45,9,1808,2.9,2.42,0.48,97.1,36.0,60.0,60.0
+Protein + RNA (no DNA),16k-32k,16000,32000,864,864,exhaustive,53,15,796,7.87,6.13,1.74,92.13,180.0,180.0,180.0
+Protein + RNA (no DNA),>=32k,32000,-1,97,97,exhaustive,40,9,48,50.52,41.24,9.28,49.48,60.0,180.0,180.0
+Protein + RNA + DNA,<2k,1,2000,734,734,exhaustive,64,17,653,11.04,8.72,2.32,88.96,2.0,2.0,4.0
+Protein + RNA + DNA,2k-4k,2000,4000,412,412,exhaustive,47,96,269,34.71,11.41,23.3,65.29,3.0,4.0,10.4
+Protein + RNA + DNA,4k-8k,4000,8000,521,521,exhaustive,29,46,446,14.4,5.57,8.83,85.6,4.0,4.0,4.4
+Protein + RNA + DNA,8k-16k,8000,16000,140,140,exhaustive,3,6,131,6.43,2.14,4.29,93.57,2.0,5.0,6.8
+Protein + RNA + DNA,16k-32k,16000,32000,22,22,exhaustive,0,2,20,9.09,0.0,9.09,90.91,0.0,0.0,0.0
+Protein + RNA + DNA,>=32k,32000,-1,0,0,exhaustive,0,0,0,0.0,0.0,0.0,0.0,0.0,0.0,0.0
+Nucleic-acid only,<2k,1,2000,6393,2000,uniform_strided_sample,830,0,1170,41.5,41.5,0.0,58.5,2.0,2.0,2.0
+Nucleic-acid only,2k-4k,2000,4000,20,20,exhaustive,7,0,13,35.0,35.0,0.0,65.0,6.0,8.0,52.0
+Nucleic-acid only,4k-8k,4000,8000,11,11,exhaustive,6,0,5,54.55,54.55,0.0,45.45,8.0,9.5,10.0
+Nucleic-acid only,8k-16k,8000,16000,7,7,exhaustive,3,0,4,42.86,42.86,0.0,57.14,14.0,14.0,14.0
+Nucleic-acid only,16k-32k,16000,32000,3,3,exhaustive,0,0,3,0.0,0.0,0.0,100.0,0.0,0.0,0.0
+Nucleic-acid only,>=32k,32000,-1,1,1,exhaustive,0,0,1,0.0,0.0,0.0,100.0,0.0,0.0,0.0

@@ -1,0 +1,6 @@
+cohort,n_targets,overall_repeated_pct,large_subset_label,large_repeated_pct,source,doi_or_id,notes
+FoldBench ALL,1519,32.0,≥1.5k,70.4,"Xu et al., Nat. Commun. 2025",10.1038/s41467-025-67127-3,58.6% multi-chain; 45.4% single-chain; 91.6% <1k
+FoldBench PPI,237,81.9,1k–2k,95.8,"Xu et al., Nat. Commun. 2025",10.1038/s41467-025-67127-3,100% at >=2k
+CASP15 Assemblies,41,63.4,≥1.5k,88.9,"Ozden et al., Proteins 2023",10.1002/prot.26598,65.9% overall / 100% >=1.5k any repeat
+CASP16 Oligomers,40,75.0,≥1.5k,93.3,"Zhang et al., Proteins 2026",10.1002/prot.70068,90.9% at >=2k
+RCSB PDB ≥4k,12750,90.13,≥16k,98.53,RCSB PDB census (Dec 2026),rcsb.org,"11491/12750 >=4k; 2741/2782 >=16k (97.48% 16k-32k, 99.07% >=32k)"

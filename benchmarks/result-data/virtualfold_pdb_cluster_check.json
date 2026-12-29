@@ -1,0 +1,2516 @@
+{
+  "generated_utc": "2026-12-29T05:44:32Z",
+  "source": "RCSB PDB Search API v2 + Data GraphQL API (live)",
+  "subset": "protein_only",
+  "exhaustive_min_tokens": 4000,
+  "modern_cutoff_year": 2023,
+  "identity_cutoffs": [
+    70,
+    30
+  ],
+  "cluster_modes": {
+    "stoichiometry_cluster": "Canonical sorted multiset of (rcsb_sequence_identity_cluster_id_T, copy_count) across all polymer entities present in the biological assembly; collapses duplicate apo/holo depositions of the same complex stoichiometry into 1 deterministic representative (lexicographically first assembly rcsb_id).",
+    "subunit_set_cluster": "Canonical sorted unique set of rcsb_sequence_identity_cluster_id_T across all polymer entities in the biological assembly (ignoring copy counts); collapses all stoichiometric variants of the same protein family into 1 cluster. Main rows use lexicographically first rcsb_id; tie_break_sensitivity reports lex_last and exact uniform-cluster expectation."
+  },
+  "missing_cluster_policy": "Polymer entities without an official RCSB sequence_identity cluster ID at cutoff T (e.g., short peptides or unclustered chains) fall back to unique key UNCLUSTERED:<entry_id>_<entity_id> and are counted in audit_counts and missing_cluster_assemblies.",
+  "elapsed_s": 103.88,
+  "baseline_parity_check": {
+    "compared_against": "benchmarks/result-data/virtualfold_pdb_modern_breakdown.csv",
+    "exact_match": true,
+    "deltas": [
+      {
+        "cohort": "all_time",
+        "length_bin": ">=4k_all",
+        "delta_assemblies": 0,
+        "delta_pct_dedup_total": 0.0,
+        "delta_median_m": 0.0,
+        "delta_flop_weighted_redundant_frac": 0.0
+      },
+      {
+        "cohort": "all_time",
+        "length_bin": "4k-8k",
+        "delta_assemblies": 0,
+        "delta_pct_dedup_total": 0.0,
+        "delta_median_m": 0.0,
+        "delta_flop_weighted_redundant_frac": 0.0
+      },
+      {
+        "cohort": "all_time",
+        "length_bin": "8k-16k",
+        "delta_assemblies": 0,
+        "delta_pct_dedup_total": 0.0,
+        "delta_median_m": 0.0,
+        "delta_flop_weighted_redundant_frac": 0.0
+      },
+      {
+        "cohort": "all_time",
+        "length_bin": "16k-32k",
+        "delta_assemblies": 0,
+        "delta_pct_dedup_total": 0.0,
+        "delta_median_m": 0.0,
+        "delta_flop_weighted_redundant_frac": 0.0
+      },
+      {
+        "cohort": "all_time",
+        "length_bin": ">=32k",
+        "delta_assemblies": 0,
+        "delta_pct_dedup_total": 0.0,
+        "delta_median_m": 0.0,
+        "delta_flop_weighted_redundant_frac": 0.0
+      },
+      {
+        "cohort": "non_viral",
+        "length_bin": ">=4k_all",
+        "delta_assemblies": 0,
+        "delta_pct_dedup_total": 0.0,
+        "delta_median_m": 0.0,
+        "delta_flop_weighted_redundant_frac": 0.0
+      },
+      {
+        "cohort": "viral",
+        "length_bin": ">=4k_all",
+        "delta_assemblies": 0,
+        "delta_pct_dedup_total": 0.0,
+        "delta_median_m": 0.0,
+        "delta_flop_weighted_redundant_frac": 0.0
+      },
+      {
+        "cohort": "2023-2026",
+        "length_bin": ">=4k_all",
+        "delta_assemblies": 0,
+        "delta_pct_dedup_total": 0.0,
+        "delta_median_m": 0.0,
+        "delta_flop_weighted_redundant_frac": 0.0
+      },
+      {
+        "cohort": "non_viral_2023_2026",
+        "length_bin": ">=4k_all",
+        "delta_assemblies": 0,
+        "delta_pct_dedup_total": 0.0,
+        "delta_median_m": 0.0,
+        "delta_flop_weighted_redundant_frac": 0.0
+      }
+    ]
+  },
+  "audit_counts": {
+    "total_ge4k_assemblies": 12750,
+    "distinct_used_polymer_entities": 72881,
+    "n_instance_count_mismatch": 0,
+    "n_gen_fallback": 0,
+    "missing_cluster_entities_count_70": 1407,
+    "missing_cluster_entities_count_30": 1407,
+    "missing_cluster_assemblies_count_70": 662,
+    "missing_cluster_assemblies_count_30": 662,
+    "viral_tax_10239_search_count": 3512
+  },
+  "tie_break_sensitivity": [
+    {
+      "identity_cutoff": 70,
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=4k_all",
+      "clustered_assemblies": 4978,
+      "lex_first_pct_dedup_total": 88.07,
+      "lex_last_pct_dedup_total": 88.17,
+      "uniform_expectation_pct_dedup_total": 88.18,
+      "lex_first_pct_exact_am": 67.68,
+      "lex_last_pct_exact_am": 67.5,
+      "uniform_expectation_pct_exact_am": 67.65,
+      "lex_first_median_m": 8.0,
+      "lex_last_median_m": 8.0,
+      "uniform_expectation_median_m": 7.0
+    },
+    {
+      "identity_cutoff": 70,
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "non_viral",
+      "length_bin": ">=4k_all",
+      "clustered_assemblies": 3268,
+      "lex_first_pct_dedup_total": 82.68,
+      "lex_last_pct_dedup_total": 82.68,
+      "uniform_expectation_pct_dedup_total": 82.77,
+      "lex_first_pct_exact_am": 59.42,
+      "lex_last_pct_exact_am": 59.03,
+      "uniform_expectation_pct_exact_am": 59.3,
+      "lex_first_median_m": 6.0,
+      "lex_last_median_m": 6.0,
+      "uniform_expectation_median_m": 6.0
+    },
+    {
+      "identity_cutoff": 30,
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=4k_all",
+      "clustered_assemblies": 4165,
+      "lex_first_pct_dedup_total": 86.36,
+      "lex_last_pct_dedup_total": 86.43,
+      "uniform_expectation_pct_dedup_total": 86.49,
+      "lex_first_pct_exact_am": 64.35,
+      "lex_last_pct_exact_am": 64.11,
+      "uniform_expectation_pct_exact_am": 64.26,
+      "lex_first_median_m": 7.0,
+      "lex_last_median_m": 7.0,
+      "uniform_expectation_median_m": 6.0
+    },
+    {
+      "identity_cutoff": 30,
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "non_viral",
+      "length_bin": ">=4k_all",
+      "clustered_assemblies": 2871,
+      "lex_first_pct_dedup_total": 81.02,
+      "lex_last_pct_dedup_total": 81.02,
+      "uniform_expectation_pct_dedup_total": 81.13,
+      "lex_first_pct_exact_am": 55.83,
+      "lex_last_pct_exact_am": 55.45,
+      "uniform_expectation_pct_exact_am": 55.65,
+      "lex_first_median_m": 6.0,
+      "lex_last_median_m": 6.0,
+      "uniform_expectation_median_m": 6.0
+    }
+  ],
+  "largest_clusters_30": {
+    "stoichiometry_cluster__all_time": [
+      {
+        "cluster_size": 301,
+        "rep_rcsb_id": "1BG7-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 24,
+        "rep_tokens": 4224,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "IRON STORAGE",
+        "rep_title": "LOCALIZED UNFOLDING AT THE JUNCTION OF THREE FERRITIN SUBUNITS. A MECHANISM FOR IRON RELEASE?",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "436_30",
+            24
+          ]
+        ]
+      },
+      {
+        "cluster_size": 251,
+        "rep_rcsb_id": "1G0U-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 2,
+        "rep_tokens": 6506,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "HYDROLASE",
+        "rep_title": "A GATED CHANNEL INTO THE PROTEASOME CORE PARTICLE",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "182_30",
+            2
+          ],
+          [
+            "208_30",
+            2
+          ],
+          [
+            "210_30",
+            2
+          ],
+          [
+            "211_30",
+            2
+          ],
+          [
+            "212_30",
+            2
+          ],
+          [
+            "221_30",
+            2
+          ],
+          [
+            "228_30",
+            2
+          ],
+          [
+            "415_30",
+            2
+          ],
+          [
+            "421_30",
+            2
+          ],
+          [
+            "433_30",
+            2
+          ],
+          [
+            "51_30",
+            2
+          ],
+          [
+            "51_30",
+            2
+          ],
+          [
+            "52_30",
+            2
+          ],
+          [
+            "52_30",
+            2
+          ]
+        ]
+      },
+      {
+        "cluster_size": 186,
+        "rep_rcsb_id": "1AYM-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 60,
+        "rep_tokens": 51120,
+        "rep_is_viral": true,
+        "rep_pdbx_keywords": "VIRUS",
+        "rep_title": "HUMAN RHINOVIRUS 16 COAT PROTEIN AT HIGH RESOLUTION",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "13_30",
+            60
+          ],
+          [
+            "13_30",
+            60
+          ],
+          [
+            "13_30",
+            60
+          ],
+          [
+            "13_30",
+            60
+          ]
+        ]
+      },
+      {
+        "cluster_size": 180,
+        "rep_rcsb_id": "1AEW-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 24,
+        "rep_tokens": 4176,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "IRON STORAGE",
+        "rep_title": "L-CHAIN HORSE APOFERRITIN",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "763_30",
+            24
+          ]
+        ]
+      },
+      {
+        "cluster_size": 137,
+        "rep_rcsb_id": "1POV-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 60,
+        "rep_tokens": 52800,
+        "rep_is_viral": true,
+        "rep_pdbx_keywords": "VIRUS",
+        "rep_title": "ROLE AND MECHANISM OF THE MATURATION CLEAVAGE OF VP0 IN POLIOVIRUS ASSEMBLY: STRUCTURE OF THE EMPTY CAPSID ASSEMBLY INTE",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "13_30",
+            60
+          ],
+          [
+            "13_30",
+            60
+          ],
+          [
+            "13_30",
+            60
+          ]
+        ]
+      },
+      {
+        "cluster_size": 133,
+        "rep_rcsb_id": "6QA9-1",
+        "rep_regime": "unique_m1",
+        "rep_gcd_m": 1,
+        "rep_tokens": 8509,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "ELECTRON TRANSPORT",
+        "rep_title": "Isolated complex I class refinement from Ovine respiratory supercomplex I+III2",
+        "member_pct_dedup": 0.0,
+        "signature": [
+          [
+            "1010_30",
+            1
+          ],
+          [
+            "121_30",
+            1
+          ],
+          [
+            "198_30",
+            1
+          ],
+          [
+            "229_30",
+            1
+          ],
+          [
+            "267_30",
+            1
+          ],
+          [
+            "356_30",
+            1
+          ],
+          [
+            "373_30",
+            1
+          ],
+          [
+            "424_30",
+            1
+          ],
+          [
+            "454_30",
+            1
+          ],
+          [
+            "493_30",
+            1
+          ],
+          [
+            "519_30",
+            2
+          ],
+          [
+            "532_30",
+            1
+          ],
+          [
+            "539_30",
+            1
+          ],
+          [
+            "540_30",
+            1
+          ],
+          [
+            "549_30",
+            1
+          ],
+          [
+            "565_30",
+            1
+          ],
+          [
+            "566_30",
+            1
+          ],
+          [
+            "587_30",
+            1
+          ],
+          [
+            "662_30",
+            1
+          ],
+          [
+            "665_30",
+            1
+          ],
+          [
+            "675_30",
+            1
+          ],
+          [
+            "697_30",
+            1
+          ],
+          [
+            "703_30",
+            1
+          ],
+          [
+            "716_30",
+            1
+          ],
+          [
+            "723_30",
+            1
+          ],
+          [
+            "725_30",
+            1
+          ],
+          [
+            "733_30",
+            1
+          ],
+          [
+            "735_30",
+            1
+          ],
+          [
+            "747_30",
+            1
+          ],
+          [
+            "757_30",
+            1
+          ],
+          [
+            "760_30",
+            1
+          ],
+          [
+            "770_30",
+            1
+          ],
+          [
+            "776_30",
+            1
+          ],
+          [
+            "781_30",
+            1
+          ],
+          [
+            "786_30",
+            1
+          ],
+          [
+            "790_30",
+            1
+          ],
+          [
+            "795_30",
+            1
+          ],
+          [
+            "797_30",
+            1
+          ],
+          [
+            "803_30",
+            1
+          ],
+          [
+            "804_30",
+            1
+          ],
+          [
+            "806_30",
+            1
+          ],
+          [
+            "810_30",
+            1
+          ],
+          [
+            "820_30",
+            1
+          ],
+          [
+            "845_30",
+            1
+          ]
+        ]
+      },
+      {
+        "cluster_size": 116,
+        "rep_rcsb_id": "6CO7-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 6240,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "MEMBRANE PROTEIN",
+        "rep_title": "Structure of the nvTRPM2 channel in complex with Ca2+",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "1406_30",
+            4
+          ]
+        ]
+      },
+      {
+        "cluster_size": 108,
+        "rep_rcsb_id": "1DP0-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 4092,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "HYDROLASE",
+        "rep_title": "E. COLI BETA-GALACTOSIDASE AT 1.7 ANGSTROM",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "1215_30",
+            4
+          ]
+        ]
+      },
+      {
+        "cluster_size": 102,
+        "rep_rcsb_id": "12KJ-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 60,
+        "rep_tokens": 30600,
+        "rep_is_viral": true,
+        "rep_pdbx_keywords": "VIRUS",
+        "rep_title": "AAV2 Rep68(delta1-209)/capsid complex; icosahedrally-averaged map",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "1171_30",
+            60
+          ]
+        ]
+      },
+      {
+        "cluster_size": 97,
+        "rep_rcsb_id": "26IO-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 20568,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "MEMBRANE PROTEIN",
+        "rep_title": "Structure of recombinant RyR2 in the open state (Ca2+ dataset)",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "1307_30",
+            4
+          ],
+          [
+            "592_30",
+            4
+          ]
+        ]
+      }
+    ],
+    "stoichiometry_cluster__non_viral": [
+      {
+        "cluster_size": 298,
+        "rep_rcsb_id": "1BG7-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 24,
+        "rep_tokens": 4224,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "IRON STORAGE",
+        "rep_title": "LOCALIZED UNFOLDING AT THE JUNCTION OF THREE FERRITIN SUBUNITS. A MECHANISM FOR IRON RELEASE?",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "436_30",
+            24
+          ]
+        ]
+      },
+      {
+        "cluster_size": 251,
+        "rep_rcsb_id": "1G0U-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 2,
+        "rep_tokens": 6506,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "HYDROLASE",
+        "rep_title": "A GATED CHANNEL INTO THE PROTEASOME CORE PARTICLE",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "182_30",
+            2
+          ],
+          [
+            "208_30",
+            2
+          ],
+          [
+            "210_30",
+            2
+          ],
+          [
+            "211_30",
+            2
+          ],
+          [
+            "212_30",
+            2
+          ],
+          [
+            "221_30",
+            2
+          ],
+          [
+            "228_30",
+            2
+          ],
+          [
+            "415_30",
+            2
+          ],
+          [
+            "421_30",
+            2
+          ],
+          [
+            "433_30",
+            2
+          ],
+          [
+            "51_30",
+            2
+          ],
+          [
+            "51_30",
+            2
+          ],
+          [
+            "52_30",
+            2
+          ],
+          [
+            "52_30",
+            2
+          ]
+        ]
+      },
+      {
+        "cluster_size": 180,
+        "rep_rcsb_id": "1AEW-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 24,
+        "rep_tokens": 4176,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "IRON STORAGE",
+        "rep_title": "L-CHAIN HORSE APOFERRITIN",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "763_30",
+            24
+          ]
+        ]
+      },
+      {
+        "cluster_size": 133,
+        "rep_rcsb_id": "6QA9-1",
+        "rep_regime": "unique_m1",
+        "rep_gcd_m": 1,
+        "rep_tokens": 8509,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "ELECTRON TRANSPORT",
+        "rep_title": "Isolated complex I class refinement from Ovine respiratory supercomplex I+III2",
+        "member_pct_dedup": 0.0,
+        "signature": [
+          [
+            "1010_30",
+            1
+          ],
+          [
+            "121_30",
+            1
+          ],
+          [
+            "198_30",
+            1
+          ],
+          [
+            "229_30",
+            1
+          ],
+          [
+            "267_30",
+            1
+          ],
+          [
+            "356_30",
+            1
+          ],
+          [
+            "373_30",
+            1
+          ],
+          [
+            "424_30",
+            1
+          ],
+          [
+            "454_30",
+            1
+          ],
+          [
+            "493_30",
+            1
+          ],
+          [
+            "519_30",
+            2
+          ],
+          [
+            "532_30",
+            1
+          ],
+          [
+            "539_30",
+            1
+          ],
+          [
+            "540_30",
+            1
+          ],
+          [
+            "549_30",
+            1
+          ],
+          [
+            "565_30",
+            1
+          ],
+          [
+            "566_30",
+            1
+          ],
+          [
+            "587_30",
+            1
+          ],
+          [
+            "662_30",
+            1
+          ],
+          [
+            "665_30",
+            1
+          ],
+          [
+            "675_30",
+            1
+          ],
+          [
+            "697_30",
+            1
+          ],
+          [
+            "703_30",
+            1
+          ],
+          [
+            "716_30",
+            1
+          ],
+          [
+            "723_30",
+            1
+          ],
+          [
+            "725_30",
+            1
+          ],
+          [
+            "733_30",
+            1
+          ],
+          [
+            "735_30",
+            1
+          ],
+          [
+            "747_30",
+            1
+          ],
+          [
+            "757_30",
+            1
+          ],
+          [
+            "760_30",
+            1
+          ],
+          [
+            "770_30",
+            1
+          ],
+          [
+            "776_30",
+            1
+          ],
+          [
+            "781_30",
+            1
+          ],
+          [
+            "786_30",
+            1
+          ],
+          [
+            "790_30",
+            1
+          ],
+          [
+            "795_30",
+            1
+          ],
+          [
+            "797_30",
+            1
+          ],
+          [
+            "803_30",
+            1
+          ],
+          [
+            "804_30",
+            1
+          ],
+          [
+            "806_30",
+            1
+          ],
+          [
+            "810_30",
+            1
+          ],
+          [
+            "820_30",
+            1
+          ],
+          [
+            "845_30",
+            1
+          ]
+        ]
+      },
+      {
+        "cluster_size": 116,
+        "rep_rcsb_id": "6CO7-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 6240,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "MEMBRANE PROTEIN",
+        "rep_title": "Structure of the nvTRPM2 channel in complex with Ca2+",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "1406_30",
+            4
+          ]
+        ]
+      },
+      {
+        "cluster_size": 108,
+        "rep_rcsb_id": "1DP0-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 4092,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "HYDROLASE",
+        "rep_title": "E. COLI BETA-GALACTOSIDASE AT 1.7 ANGSTROM",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "1215_30",
+            4
+          ]
+        ]
+      },
+      {
+        "cluster_size": 97,
+        "rep_rcsb_id": "26IO-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 20568,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "MEMBRANE PROTEIN",
+        "rep_title": "Structure of recombinant RyR2 in the open state (Ca2+ dataset)",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "1307_30",
+            4
+          ],
+          [
+            "592_30",
+            4
+          ]
+        ]
+      },
+      {
+        "cluster_size": 75,
+        "rep_rcsb_id": "1JCN-3",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 8,
+        "rep_tokens": 4112,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "OXIDOREDUCTASE",
+        "rep_title": "BINARY COMPLEX OF HUMAN TYPE-I INOSINE MONOPHOSPHATE DEHYDROGENASE WITH 6-CL-IMP",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "431_30",
+            8
+          ]
+        ]
+      },
+      {
+        "cluster_size": 73,
+        "rep_rcsb_id": "10QR-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 6,
+        "rep_tokens": 4836,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "CHAPERONE",
+        "rep_title": "Structure of human VCP/p97 hexamer bound to ADP (DMSO control)",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "637_30",
+            6
+          ]
+        ]
+      },
+      {
+        "cluster_size": 65,
+        "rep_rcsb_id": "1GR5-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 14,
+        "rep_tokens": 7658,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "CHAPERONE",
+        "rep_title": "Solution Structure of apo GroEL by Cryo-Electron microscopy",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          [
+            "44_30",
+            14
+          ]
+        ]
+      }
+    ],
+    "subunit_set_cluster__all_time": [
+      {
+        "cluster_size": 337,
+        "rep_rcsb_id": "1AYM-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 60,
+        "rep_tokens": 51120,
+        "rep_is_viral": true,
+        "rep_pdbx_keywords": "VIRUS",
+        "rep_title": "HUMAN RHINOVIRUS 16 COAT PROTEIN AT HIGH RESOLUTION",
+        "member_pct_dedup": 99.7,
+        "signature": [
+          "13_30"
+        ]
+      },
+      {
+        "cluster_size": 305,
+        "rep_rcsb_id": "1BG7-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 24,
+        "rep_tokens": 4224,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "IRON STORAGE",
+        "rep_title": "LOCALIZED UNFOLDING AT THE JUNCTION OF THREE FERRITIN SUBUNITS. A MECHANISM FOR IRON RELEASE?",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "436_30"
+        ]
+      },
+      {
+        "cluster_size": 254,
+        "rep_rcsb_id": "1G0U-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 2,
+        "rep_tokens": 6506,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "HYDROLASE",
+        "rep_title": "A GATED CHANNEL INTO THE PROTEASOME CORE PARTICLE",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "182_30",
+          "208_30",
+          "210_30",
+          "211_30",
+          "212_30",
+          "221_30",
+          "228_30",
+          "415_30",
+          "421_30",
+          "433_30",
+          "51_30",
+          "52_30"
+        ]
+      },
+      {
+        "cluster_size": 181,
+        "rep_rcsb_id": "1AEW-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 24,
+        "rep_tokens": 4176,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "IRON STORAGE",
+        "rep_title": "L-CHAIN HORSE APOFERRITIN",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "763_30"
+        ]
+      },
+      {
+        "cluster_size": 133,
+        "rep_rcsb_id": "6QA9-1",
+        "rep_regime": "unique_m1",
+        "rep_gcd_m": 1,
+        "rep_tokens": 8509,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "ELECTRON TRANSPORT",
+        "rep_title": "Isolated complex I class refinement from Ovine respiratory supercomplex I+III2",
+        "member_pct_dedup": 0.0,
+        "signature": [
+          "1010_30",
+          "121_30",
+          "198_30",
+          "229_30",
+          "267_30",
+          "356_30",
+          "373_30",
+          "424_30",
+          "454_30",
+          "493_30",
+          "519_30",
+          "532_30",
+          "539_30",
+          "540_30",
+          "549_30",
+          "565_30",
+          "566_30",
+          "587_30",
+          "662_30",
+          "665_30",
+          "675_30",
+          "697_30",
+          "703_30",
+          "716_30",
+          "723_30",
+          "725_30",
+          "733_30",
+          "735_30",
+          "747_30",
+          "757_30",
+          "760_30",
+          "770_30",
+          "776_30",
+          "781_30",
+          "786_30",
+          "790_30",
+          "795_30",
+          "797_30",
+          "803_30",
+          "804_30",
+          "806_30",
+          "810_30",
+          "820_30",
+          "845_30"
+        ]
+      },
+      {
+        "cluster_size": 127,
+        "rep_rcsb_id": "6ACG-1",
+        "rep_regime": "partial_am_b1",
+        "rep_gcd_m": 1,
+        "rep_tokens": 4212,
+        "rep_is_viral": true,
+        "rep_pdbx_keywords": "VIRAL PROTEIN/HYDROLASE",
+        "rep_title": "Trypsin-cleaved and low pH-treated SARS-CoV spike glycoprotein and ACE2 complex, ACE2-bound conformation 1",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "24_30",
+          "316_30"
+        ]
+      },
+      {
+        "cluster_size": 116,
+        "rep_rcsb_id": "6CO7-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 6240,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "MEMBRANE PROTEIN",
+        "rep_title": "Structure of the nvTRPM2 channel in complex with Ca2+",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "1406_30"
+        ]
+      },
+      {
+        "cluster_size": 112,
+        "rep_rcsb_id": "1DP0-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 4092,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "HYDROLASE",
+        "rep_title": "E. COLI BETA-GALACTOSIDASE AT 1.7 ANGSTROM",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "1215_30"
+        ]
+      },
+      {
+        "cluster_size": 103,
+        "rep_rcsb_id": "12KJ-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 60,
+        "rep_tokens": 30600,
+        "rep_is_viral": true,
+        "rep_pdbx_keywords": "VIRUS",
+        "rep_title": "AAV2 Rep68(delta1-209)/capsid complex; icosahedrally-averaged map",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "1171_30"
+        ]
+      },
+      {
+        "cluster_size": 97,
+        "rep_rcsb_id": "26IO-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 20568,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "MEMBRANE PROTEIN",
+        "rep_title": "Structure of recombinant RyR2 in the open state (Ca2+ dataset)",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "1307_30",
+          "592_30"
+        ]
+      }
+    ],
+    "subunit_set_cluster__non_viral": [
+      {
+        "cluster_size": 302,
+        "rep_rcsb_id": "1BG7-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 24,
+        "rep_tokens": 4224,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "IRON STORAGE",
+        "rep_title": "LOCALIZED UNFOLDING AT THE JUNCTION OF THREE FERRITIN SUBUNITS. A MECHANISM FOR IRON RELEASE?",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "436_30"
+        ]
+      },
+      {
+        "cluster_size": 254,
+        "rep_rcsb_id": "1G0U-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 2,
+        "rep_tokens": 6506,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "HYDROLASE",
+        "rep_title": "A GATED CHANNEL INTO THE PROTEASOME CORE PARTICLE",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "182_30",
+          "208_30",
+          "210_30",
+          "211_30",
+          "212_30",
+          "221_30",
+          "228_30",
+          "415_30",
+          "421_30",
+          "433_30",
+          "51_30",
+          "52_30"
+        ]
+      },
+      {
+        "cluster_size": 181,
+        "rep_rcsb_id": "1AEW-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 24,
+        "rep_tokens": 4176,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "IRON STORAGE",
+        "rep_title": "L-CHAIN HORSE APOFERRITIN",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "763_30"
+        ]
+      },
+      {
+        "cluster_size": 133,
+        "rep_rcsb_id": "6QA9-1",
+        "rep_regime": "unique_m1",
+        "rep_gcd_m": 1,
+        "rep_tokens": 8509,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "ELECTRON TRANSPORT",
+        "rep_title": "Isolated complex I class refinement from Ovine respiratory supercomplex I+III2",
+        "member_pct_dedup": 0.0,
+        "signature": [
+          "1010_30",
+          "121_30",
+          "198_30",
+          "229_30",
+          "267_30",
+          "356_30",
+          "373_30",
+          "424_30",
+          "454_30",
+          "493_30",
+          "519_30",
+          "532_30",
+          "539_30",
+          "540_30",
+          "549_30",
+          "565_30",
+          "566_30",
+          "587_30",
+          "662_30",
+          "665_30",
+          "675_30",
+          "697_30",
+          "703_30",
+          "716_30",
+          "723_30",
+          "725_30",
+          "733_30",
+          "735_30",
+          "747_30",
+          "757_30",
+          "760_30",
+          "770_30",
+          "776_30",
+          "781_30",
+          "786_30",
+          "790_30",
+          "795_30",
+          "797_30",
+          "803_30",
+          "804_30",
+          "806_30",
+          "810_30",
+          "820_30",
+          "845_30"
+        ]
+      },
+      {
+        "cluster_size": 116,
+        "rep_rcsb_id": "6CO7-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 6240,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "MEMBRANE PROTEIN",
+        "rep_title": "Structure of the nvTRPM2 channel in complex with Ca2+",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "1406_30"
+        ]
+      },
+      {
+        "cluster_size": 112,
+        "rep_rcsb_id": "1DP0-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 4092,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "HYDROLASE",
+        "rep_title": "E. COLI BETA-GALACTOSIDASE AT 1.7 ANGSTROM",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "1215_30"
+        ]
+      },
+      {
+        "cluster_size": 97,
+        "rep_rcsb_id": "26IO-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 20568,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "MEMBRANE PROTEIN",
+        "rep_title": "Structure of recombinant RyR2 in the open state (Ca2+ dataset)",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "1307_30",
+          "592_30"
+        ]
+      },
+      {
+        "cluster_size": 92,
+        "rep_rcsb_id": "11VV-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 4,
+        "rep_tokens": 4208,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "MEMBRANE PROTEIN",
+        "rep_title": "GluA2-STZ apo state (full-length composite)",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "207_30"
+        ]
+      },
+      {
+        "cluster_size": 90,
+        "rep_rcsb_id": "10QQ-1",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 12,
+        "rep_tokens": 9672,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "CHAPERONE",
+        "rep_title": "Structure of human VCP/p97 dodecamer bound to ADP (DMSO control)",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "637_30"
+        ]
+      },
+      {
+        "cluster_size": 85,
+        "rep_rcsb_id": "1JCN-3",
+        "rep_regime": "exact_am",
+        "rep_gcd_m": 8,
+        "rep_tokens": 4112,
+        "rep_is_viral": false,
+        "rep_pdbx_keywords": "OXIDOREDUCTASE",
+        "rep_title": "BINARY COMPLEX OF HUMAN TYPE-I INOSINE MONOPHOSPHATE DEHYDROGENASE WITH 6-CL-IMP",
+        "member_pct_dedup": 100.0,
+        "signature": [
+          "431_30"
+        ]
+      }
+    ]
+  },
+  "rows": [
+    {
+      "identity_cutoff": "none",
+      "cluster_mode": "unclustered",
+      "cohort": "all_time",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 12750,
+      "clustered_assemblies": 12750,
+      "reduction_ratio": 1.0,
+      "n_exact_am": 9434,
+      "n_partial_am_b1": 2057,
+      "n_unique_m1": 1259,
+      "pct_exact_am": 73.99,
+      "pct_partial_am_b1": 16.13,
+      "pct_dedup_total": 90.13,
+      "pct_unique_m1": 9.87,
+      "median_m_given_ge2": 8.0,
+      "p75_m_given_ge2": 24.0,
+      "p90_m_given_ge2": 60.0,
+      "median_redundant_frac_given_ge2": 0.875,
+      "mean_redundant_frac_all": 0.6067,
+      "token_weighted_redundant_frac_all": 0.7877,
+      "pair_mem_weighted_redundant_frac_all": 0.8555,
+      "flop_weighted_redundant_frac_all": 0.8896,
+      "missing_cluster_assemblies": 0
+    },
+    {
+      "identity_cutoff": "none",
+      "cluster_mode": "unclustered",
+      "cohort": "all_time",
+      "length_bin": "4k-8k",
+      "raw_assemblies": 7735,
+      "clustered_assemblies": 7735,
+      "reduction_ratio": 1.0,
+      "n_exact_am": 5564,
+      "n_partial_am_b1": 1343,
+      "n_unique_m1": 828,
+      "pct_exact_am": 71.93,
+      "pct_partial_am_b1": 17.36,
+      "pct_dedup_total": 89.3,
+      "pct_unique_m1": 10.7,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 12.0,
+      "p90_m_given_ge2": 24.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.5537,
+      "token_weighted_redundant_frac_all": 0.5535,
+      "pair_mem_weighted_redundant_frac_all": 0.5551,
+      "flop_weighted_redundant_frac_all": 0.5588,
+      "missing_cluster_assemblies": 0
+    },
+    {
+      "identity_cutoff": "none",
+      "cluster_mode": "unclustered",
+      "cohort": "all_time",
+      "length_bin": "8k-16k",
+      "raw_assemblies": 2233,
+      "clustered_assemblies": 2233,
+      "reduction_ratio": 1.0,
+      "n_exact_am": 1382,
+      "n_partial_am_b1": 461,
+      "n_unique_m1": 390,
+      "pct_exact_am": 61.89,
+      "pct_partial_am_b1": 20.64,
+      "pct_dedup_total": 82.53,
+      "pct_unique_m1": 17.47,
+      "median_m_given_ge2": 12.0,
+      "p75_m_given_ge2": 23.0,
+      "p90_m_given_ge2": 60.0,
+      "median_redundant_frac_given_ge2": 0.9167,
+      "mean_redundant_frac_all": 0.5041,
+      "token_weighted_redundant_frac_all": 0.508,
+      "pair_mem_weighted_redundant_frac_all": 0.511,
+      "flop_weighted_redundant_frac_all": 0.5127,
+      "missing_cluster_assemblies": 0
+    },
+    {
+      "identity_cutoff": "none",
+      "cluster_mode": "unclustered",
+      "cohort": "all_time",
+      "length_bin": "16k-32k",
+      "raw_assemblies": 954,
+      "clustered_assemblies": 954,
+      "reduction_ratio": 1.0,
+      "n_exact_am": 809,
+      "n_partial_am_b1": 121,
+      "n_unique_m1": 24,
+      "pct_exact_am": 84.8,
+      "pct_partial_am_b1": 12.68,
+      "pct_dedup_total": 97.48,
+      "pct_unique_m1": 2.52,
+      "median_m_given_ge2": 12.0,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 150.8,
+      "median_redundant_frac_given_ge2": 0.9167,
+      "mean_redundant_frac_all": 0.7304,
+      "token_weighted_redundant_frac_all": 0.7432,
+      "pair_mem_weighted_redundant_frac_all": 0.7574,
+      "flop_weighted_redundant_frac_all": 0.7726,
+      "missing_cluster_assemblies": 0
+    },
+    {
+      "identity_cutoff": "none",
+      "cluster_mode": "unclustered",
+      "cohort": "all_time",
+      "length_bin": ">=32k",
+      "raw_assemblies": 1828,
+      "clustered_assemblies": 1828,
+      "reduction_ratio": 1.0,
+      "n_exact_am": 1679,
+      "n_partial_am_b1": 132,
+      "n_unique_m1": 17,
+      "pct_exact_am": 91.85,
+      "pct_partial_am_b1": 7.22,
+      "pct_dedup_total": 99.07,
+      "pct_unique_m1": 0.93,
+      "median_m_given_ge2": 60.0,
+      "p75_m_given_ge2": 180.0,
+      "p90_m_given_ge2": 240.0,
+      "median_redundant_frac_given_ge2": 0.9833,
+      "mean_redundant_frac_all": 0.8914,
+      "token_weighted_redundant_frac_all": 0.8592,
+      "pair_mem_weighted_redundant_frac_all": 0.8568,
+      "flop_weighted_redundant_frac_all": 0.8896,
+      "missing_cluster_assemblies": 0
+    },
+    {
+      "identity_cutoff": "none",
+      "cluster_mode": "unclustered",
+      "cohort": "non_viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 9030,
+      "clustered_assemblies": 9030,
+      "reduction_ratio": 1.0,
+      "n_exact_am": 6307,
+      "n_partial_am_b1": 1511,
+      "n_unique_m1": 1212,
+      "pct_exact_am": 69.84,
+      "pct_partial_am_b1": 16.73,
+      "pct_dedup_total": 86.58,
+      "pct_unique_m1": 13.42,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 16.0,
+      "p90_m_given_ge2": 24.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.5505,
+      "token_weighted_redundant_frac_all": 0.5357,
+      "pair_mem_weighted_redundant_frac_all": 0.5216,
+      "flop_weighted_redundant_frac_all": 0.5875,
+      "missing_cluster_assemblies": 0
+    },
+    {
+      "identity_cutoff": "none",
+      "cluster_mode": "unclustered",
+      "cohort": "viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 3720,
+      "clustered_assemblies": 3720,
+      "reduction_ratio": 1.0,
+      "n_exact_am": 3127,
+      "n_partial_am_b1": 546,
+      "n_unique_m1": 47,
+      "pct_exact_am": 84.06,
+      "pct_partial_am_b1": 14.68,
+      "pct_dedup_total": 98.74,
+      "pct_unique_m1": 1.26,
+      "median_m_given_ge2": 60.0,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 180.0,
+      "median_redundant_frac_given_ge2": 0.9833,
+      "mean_redundant_frac_all": 0.7431,
+      "token_weighted_redundant_frac_all": 0.8964,
+      "pair_mem_weighted_redundant_frac_all": 0.8788,
+      "flop_weighted_redundant_frac_all": 0.8947,
+      "missing_cluster_assemblies": 0
+    },
+    {
+      "identity_cutoff": "none",
+      "cluster_mode": "unclustered",
+      "cohort": "2023-2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 5886,
+      "clustered_assemblies": 5886,
+      "reduction_ratio": 1.0,
+      "n_exact_am": 4115,
+      "n_partial_am_b1": 1092,
+      "n_unique_m1": 679,
+      "pct_exact_am": 69.91,
+      "pct_partial_am_b1": 18.55,
+      "pct_dedup_total": 88.46,
+      "pct_unique_m1": 11.54,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 24.0,
+      "p90_m_given_ge2": 60.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.5617,
+      "token_weighted_redundant_frac_all": 0.6624,
+      "pair_mem_weighted_redundant_frac_all": 0.5655,
+      "flop_weighted_redundant_frac_all": 0.4464,
+      "missing_cluster_assemblies": 0
+    },
+    {
+      "identity_cutoff": "none",
+      "cluster_mode": "unclustered",
+      "cohort": "non_viral_2023_2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 4223,
+      "clustered_assemblies": 4223,
+      "reduction_ratio": 1.0,
+      "n_exact_am": 2793,
+      "n_partial_am_b1": 791,
+      "n_unique_m1": 639,
+      "pct_exact_am": 66.14,
+      "pct_partial_am_b1": 18.73,
+      "pct_dedup_total": 84.87,
+      "pct_unique_m1": 15.13,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 14.0,
+      "p90_m_given_ge2": 26.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.5173,
+      "token_weighted_redundant_frac_all": 0.4598,
+      "pair_mem_weighted_redundant_frac_all": 0.3645,
+      "flop_weighted_redundant_frac_all": 0.4674,
+      "missing_cluster_assemblies": 0
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 12750,
+      "clustered_assemblies": 5973,
+      "reduction_ratio": 2.135,
+      "n_exact_am": 4083,
+      "n_partial_am_b1": 1244,
+      "n_unique_m1": 646,
+      "pct_exact_am": 68.36,
+      "pct_partial_am_b1": 20.83,
+      "pct_dedup_total": 89.18,
+      "pct_unique_m1": 10.82,
+      "median_m_given_ge2": 8.0,
+      "p75_m_given_ge2": 36.0,
+      "p90_m_given_ge2": 64.0,
+      "median_redundant_frac_given_ge2": 0.875,
+      "mean_redundant_frac_all": 0.5579,
+      "token_weighted_redundant_frac_all": 0.7608,
+      "pair_mem_weighted_redundant_frac_all": 0.8439,
+      "flop_weighted_redundant_frac_all": 0.8856,
+      "missing_cluster_assemblies": 662
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": "4k-8k",
+      "raw_assemblies": 7735,
+      "clustered_assemblies": 3234,
+      "reduction_ratio": 2.392,
+      "n_exact_am": 2068,
+      "n_partial_am_b1": 745,
+      "n_unique_m1": 421,
+      "pct_exact_am": 63.95,
+      "pct_partial_am_b1": 23.04,
+      "pct_dedup_total": 86.98,
+      "pct_unique_m1": 13.02,
+      "median_m_given_ge2": 4.0,
+      "p75_m_given_ge2": 12.0,
+      "p90_m_given_ge2": 21.0,
+      "median_redundant_frac_given_ge2": 0.75,
+      "mean_redundant_frac_all": 0.4814,
+      "token_weighted_redundant_frac_all": 0.4889,
+      "pair_mem_weighted_redundant_frac_all": 0.4976,
+      "flop_weighted_redundant_frac_all": 0.5072,
+      "missing_cluster_assemblies": 378
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": "8k-16k",
+      "raw_assemblies": 2233,
+      "clustered_assemblies": 1270,
+      "reduction_ratio": 1.758,
+      "n_exact_am": 807,
+      "n_partial_am_b1": 273,
+      "n_unique_m1": 190,
+      "pct_exact_am": 63.54,
+      "pct_partial_am_b1": 21.5,
+      "pct_dedup_total": 85.04,
+      "pct_unique_m1": 14.96,
+      "median_m_given_ge2": 10.0,
+      "p75_m_given_ge2": 21.0,
+      "p90_m_given_ge2": 48.0,
+      "median_redundant_frac_given_ge2": 0.9,
+      "mean_redundant_frac_all": 0.5127,
+      "token_weighted_redundant_frac_all": 0.5067,
+      "pair_mem_weighted_redundant_frac_all": 0.5001,
+      "flop_weighted_redundant_frac_all": 0.4932,
+      "missing_cluster_assemblies": 156
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": "16k-32k",
+      "raw_assemblies": 954,
+      "clustered_assemblies": 526,
+      "reduction_ratio": 1.814,
+      "n_exact_am": 406,
+      "n_partial_am_b1": 99,
+      "n_unique_m1": 21,
+      "pct_exact_am": 77.19,
+      "pct_partial_am_b1": 18.82,
+      "pct_dedup_total": 96.01,
+      "pct_unique_m1": 3.99,
+      "median_m_given_ge2": 22.5,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 180.0,
+      "median_redundant_frac_given_ge2": 0.9555,
+      "mean_redundant_frac_all": 0.6729,
+      "token_weighted_redundant_frac_all": 0.6829,
+      "pair_mem_weighted_redundant_frac_all": 0.6937,
+      "flop_weighted_redundant_frac_all": 0.7051,
+      "missing_cluster_assemblies": 32
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=32k",
+      "raw_assemblies": 1828,
+      "clustered_assemblies": 991,
+      "reduction_ratio": 1.845,
+      "n_exact_am": 848,
+      "n_partial_am_b1": 127,
+      "n_unique_m1": 16,
+      "pct_exact_am": 85.57,
+      "pct_partial_am_b1": 12.82,
+      "pct_dedup_total": 98.39,
+      "pct_unique_m1": 1.61,
+      "median_m_given_ge2": 60.0,
+      "p75_m_given_ge2": 180.0,
+      "p90_m_given_ge2": 266.5,
+      "median_redundant_frac_given_ge2": 0.9833,
+      "mean_redundant_frac_all": 0.8203,
+      "token_weighted_redundant_frac_all": 0.8152,
+      "pair_mem_weighted_redundant_frac_all": 0.8448,
+      "flop_weighted_redundant_frac_all": 0.8856,
+      "missing_cluster_assemblies": 96
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "non_viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 9030,
+      "clustered_assemblies": 3901,
+      "reduction_ratio": 2.315,
+      "n_exact_am": 2399,
+      "n_partial_am_b1": 887,
+      "n_unique_m1": 615,
+      "pct_exact_am": 61.5,
+      "pct_partial_am_b1": 22.74,
+      "pct_dedup_total": 84.23,
+      "pct_unique_m1": 15.77,
+      "median_m_given_ge2": 7.0,
+      "p75_m_given_ge2": 16.0,
+      "p90_m_given_ge2": 33.0,
+      "median_redundant_frac_given_ge2": 0.8571,
+      "mean_redundant_frac_all": 0.48,
+      "token_weighted_redundant_frac_all": 0.469,
+      "pair_mem_weighted_redundant_frac_all": 0.4734,
+      "flop_weighted_redundant_frac_all": 0.5487,
+      "missing_cluster_assemblies": 584
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 3720,
+      "clustered_assemblies": 2094,
+      "reduction_ratio": 1.777,
+      "n_exact_am": 1705,
+      "n_partial_am_b1": 358,
+      "n_unique_m1": 31,
+      "pct_exact_am": 81.42,
+      "pct_partial_am_b1": 17.1,
+      "pct_dedup_total": 98.52,
+      "pct_unique_m1": 1.48,
+      "median_m_given_ge2": 19.0,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 180.0,
+      "median_redundant_frac_given_ge2": 0.9474,
+      "mean_redundant_frac_all": 0.7056,
+      "token_weighted_redundant_frac_all": 0.8691,
+      "pair_mem_weighted_redundant_frac_all": 0.8682,
+      "flop_weighted_redundant_frac_all": 0.8907,
+      "missing_cluster_assemblies": 78
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "2023-2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 5886,
+      "clustered_assemblies": 3189,
+      "reduction_ratio": 1.846,
+      "n_exact_am": 2070,
+      "n_partial_am_b1": 726,
+      "n_unique_m1": 393,
+      "pct_exact_am": 64.91,
+      "pct_partial_am_b1": 22.77,
+      "pct_dedup_total": 87.68,
+      "pct_unique_m1": 12.32,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 24.0,
+      "p90_m_given_ge2": 60.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.5204,
+      "token_weighted_redundant_frac_all": 0.623,
+      "pair_mem_weighted_redundant_frac_all": 0.5389,
+      "flop_weighted_redundant_frac_all": 0.4371,
+      "missing_cluster_assemblies": 227
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "non_viral_2023_2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 4223,
+      "clustered_assemblies": 2074,
+      "reduction_ratio": 2.036,
+      "n_exact_am": 1206,
+      "n_partial_am_b1": 502,
+      "n_unique_m1": 366,
+      "pct_exact_am": 58.15,
+      "pct_partial_am_b1": 24.2,
+      "pct_dedup_total": 82.35,
+      "pct_unique_m1": 17.65,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 16.0,
+      "p90_m_given_ge2": 34.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.448,
+      "token_weighted_redundant_frac_all": 0.3725,
+      "pair_mem_weighted_redundant_frac_all": 0.3459,
+      "flop_weighted_redundant_frac_all": 0.4683,
+      "missing_cluster_assemblies": 201
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 12750,
+      "clustered_assemblies": 4978,
+      "reduction_ratio": 2.561,
+      "n_exact_am": 3369,
+      "n_partial_am_b1": 1015,
+      "n_unique_m1": 594,
+      "pct_exact_am": 67.68,
+      "pct_partial_am_b1": 20.39,
+      "pct_dedup_total": 88.07,
+      "pct_unique_m1": 11.93,
+      "median_m_given_ge2": 8.0,
+      "p75_m_given_ge2": 32.0,
+      "p90_m_given_ge2": 60.0,
+      "median_redundant_frac_given_ge2": 0.875,
+      "mean_redundant_frac_all": 0.5496,
+      "token_weighted_redundant_frac_all": 0.7689,
+      "pair_mem_weighted_redundant_frac_all": 0.9006,
+      "flop_weighted_redundant_frac_all": 0.9628,
+      "missing_cluster_assemblies": 662
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": "4k-8k",
+      "raw_assemblies": 7735,
+      "clustered_assemblies": 2869,
+      "reduction_ratio": 2.696,
+      "n_exact_am": 1859,
+      "n_partial_am_b1": 607,
+      "n_unique_m1": 403,
+      "pct_exact_am": 64.8,
+      "pct_partial_am_b1": 21.16,
+      "pct_dedup_total": 85.95,
+      "pct_unique_m1": 14.05,
+      "median_m_given_ge2": 4.0,
+      "p75_m_given_ge2": 12.0,
+      "p90_m_given_ge2": 20.0,
+      "median_redundant_frac_given_ge2": 0.75,
+      "mean_redundant_frac_all": 0.4867,
+      "token_weighted_redundant_frac_all": 0.4927,
+      "pair_mem_weighted_redundant_frac_all": 0.5,
+      "flop_weighted_redundant_frac_all": 0.508,
+      "missing_cluster_assemblies": 378
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": "8k-16k",
+      "raw_assemblies": 2233,
+      "clustered_assemblies": 1135,
+      "reduction_ratio": 1.967,
+      "n_exact_am": 713,
+      "n_partial_am_b1": 243,
+      "n_unique_m1": 179,
+      "pct_exact_am": 62.82,
+      "pct_partial_am_b1": 21.41,
+      "pct_dedup_total": 84.23,
+      "pct_unique_m1": 15.77,
+      "median_m_given_ge2": 8.0,
+      "p75_m_given_ge2": 18.0,
+      "p90_m_given_ge2": 48.0,
+      "median_redundant_frac_given_ge2": 0.875,
+      "mean_redundant_frac_all": 0.505,
+      "token_weighted_redundant_frac_all": 0.4981,
+      "pair_mem_weighted_redundant_frac_all": 0.4905,
+      "flop_weighted_redundant_frac_all": 0.4827,
+      "missing_cluster_assemblies": 156
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": "16k-32k",
+      "raw_assemblies": 954,
+      "clustered_assemblies": 458,
+      "reduction_ratio": 2.083,
+      "n_exact_am": 356,
+      "n_partial_am_b1": 81,
+      "n_unique_m1": 21,
+      "pct_exact_am": 77.73,
+      "pct_partial_am_b1": 17.69,
+      "pct_dedup_total": 95.41,
+      "pct_unique_m1": 4.59,
+      "median_m_given_ge2": 16.0,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 180.0,
+      "median_redundant_frac_given_ge2": 0.9375,
+      "mean_redundant_frac_all": 0.6728,
+      "token_weighted_redundant_frac_all": 0.6831,
+      "pair_mem_weighted_redundant_frac_all": 0.6943,
+      "flop_weighted_redundant_frac_all": 0.7059,
+      "missing_cluster_assemblies": 32
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=32k",
+      "raw_assemblies": 1828,
+      "clustered_assemblies": 872,
+      "reduction_ratio": 2.096,
+      "n_exact_am": 740,
+      "n_partial_am_b1": 119,
+      "n_unique_m1": 13,
+      "pct_exact_am": 84.86,
+      "pct_partial_am_b1": 13.65,
+      "pct_dedup_total": 98.51,
+      "pct_unique_m1": 1.49,
+      "median_m_given_ge2": 60.0,
+      "p75_m_given_ge2": 180.0,
+      "p90_m_given_ge2": 360.0,
+      "median_redundant_frac_given_ge2": 0.9833,
+      "mean_redundant_frac_all": 0.8128,
+      "token_weighted_redundant_frac_all": 0.8279,
+      "pair_mem_weighted_redundant_frac_all": 0.9019,
+      "flop_weighted_redundant_frac_all": 0.9628,
+      "missing_cluster_assemblies": 96
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "non_viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 9030,
+      "clustered_assemblies": 3268,
+      "reduction_ratio": 2.763,
+      "n_exact_am": 1942,
+      "n_partial_am_b1": 760,
+      "n_unique_m1": 566,
+      "pct_exact_am": 59.42,
+      "pct_partial_am_b1": 23.26,
+      "pct_dedup_total": 82.68,
+      "pct_unique_m1": 17.32,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 14.0,
+      "p90_m_given_ge2": 26.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.4595,
+      "token_weighted_redundant_frac_all": 0.4415,
+      "pair_mem_weighted_redundant_frac_all": 0.4783,
+      "flop_weighted_redundant_frac_all": 0.56,
+      "missing_cluster_assemblies": 584
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 3720,
+      "clustered_assemblies": 1731,
+      "reduction_ratio": 2.149,
+      "n_exact_am": 1447,
+      "n_partial_am_b1": 256,
+      "n_unique_m1": 28,
+      "pct_exact_am": 83.59,
+      "pct_partial_am_b1": 14.79,
+      "pct_dedup_total": 98.38,
+      "pct_unique_m1": 1.62,
+      "median_m_given_ge2": 18.0,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 180.0,
+      "median_redundant_frac_given_ge2": 0.9444,
+      "mean_redundant_frac_all": 0.7232,
+      "token_weighted_redundant_frac_all": 0.8887,
+      "pair_mem_weighted_redundant_frac_all": 0.9302,
+      "flop_weighted_redundant_frac_all": 0.9695,
+      "missing_cluster_assemblies": 78
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "2023-2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 5886,
+      "clustered_assemblies": 2682,
+      "reduction_ratio": 2.195,
+      "n_exact_am": 1704,
+      "n_partial_am_b1": 618,
+      "n_unique_m1": 360,
+      "pct_exact_am": 63.53,
+      "pct_partial_am_b1": 23.04,
+      "pct_dedup_total": 86.58,
+      "pct_unique_m1": 13.42,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 24.0,
+      "p90_m_given_ge2": 60.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.5064,
+      "token_weighted_redundant_frac_all": 0.6285,
+      "pair_mem_weighted_redundant_frac_all": 0.6934,
+      "flop_weighted_redundant_frac_all": 0.7892,
+      "missing_cluster_assemblies": 227
+    },
+    {
+      "identity_cutoff": "70",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "non_viral_2023_2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 4223,
+      "clustered_assemblies": 1743,
+      "reduction_ratio": 2.423,
+      "n_exact_am": 970,
+      "n_partial_am_b1": 438,
+      "n_unique_m1": 335,
+      "pct_exact_am": 55.65,
+      "pct_partial_am_b1": 25.13,
+      "pct_dedup_total": 80.78,
+      "pct_unique_m1": 19.22,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 14.0,
+      "p90_m_given_ge2": 26.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.4243,
+      "token_weighted_redundant_frac_all": 0.3364,
+      "pair_mem_weighted_redundant_frac_all": 0.339,
+      "flop_weighted_redundant_frac_all": 0.4683,
+      "missing_cluster_assemblies": 201
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 12750,
+      "clustered_assemblies": 5310,
+      "reduction_ratio": 2.401,
+      "n_exact_am": 3507,
+      "n_partial_am_b1": 1176,
+      "n_unique_m1": 627,
+      "pct_exact_am": 66.05,
+      "pct_partial_am_b1": 22.15,
+      "pct_dedup_total": 88.19,
+      "pct_unique_m1": 11.81,
+      "median_m_given_ge2": 8.0,
+      "p75_m_given_ge2": 32.0,
+      "p90_m_given_ge2": 60.4,
+      "median_redundant_frac_given_ge2": 0.875,
+      "mean_redundant_frac_all": 0.5352,
+      "token_weighted_redundant_frac_all": 0.7425,
+      "pair_mem_weighted_redundant_frac_all": 0.8368,
+      "flop_weighted_redundant_frac_all": 0.8822,
+      "missing_cluster_assemblies": 662
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": "4k-8k",
+      "raw_assemblies": 7735,
+      "clustered_assemblies": 2830,
+      "reduction_ratio": 2.733,
+      "n_exact_am": 1749,
+      "n_partial_am_b1": 679,
+      "n_unique_m1": 402,
+      "pct_exact_am": 61.8,
+      "pct_partial_am_b1": 23.99,
+      "pct_dedup_total": 85.8,
+      "pct_unique_m1": 14.2,
+      "median_m_given_ge2": 4.0,
+      "p75_m_given_ge2": 12.0,
+      "p90_m_given_ge2": 21.0,
+      "median_redundant_frac_given_ge2": 0.75,
+      "mean_redundant_frac_all": 0.4625,
+      "token_weighted_redundant_frac_all": 0.4703,
+      "pair_mem_weighted_redundant_frac_all": 0.4793,
+      "flop_weighted_redundant_frac_all": 0.4891,
+      "missing_cluster_assemblies": 378
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": "8k-16k",
+      "raw_assemblies": 2233,
+      "clustered_assemblies": 1218,
+      "reduction_ratio": 1.833,
+      "n_exact_am": 756,
+      "n_partial_am_b1": 271,
+      "n_unique_m1": 191,
+      "pct_exact_am": 62.07,
+      "pct_partial_am_b1": 22.25,
+      "pct_dedup_total": 84.32,
+      "pct_unique_m1": 15.68,
+      "median_m_given_ge2": 8.0,
+      "p75_m_given_ge2": 20.0,
+      "p90_m_given_ge2": 48.0,
+      "median_redundant_frac_given_ge2": 0.875,
+      "mean_redundant_frac_all": 0.4975,
+      "token_weighted_redundant_frac_all": 0.491,
+      "pair_mem_weighted_redundant_frac_all": 0.4839,
+      "flop_weighted_redundant_frac_all": 0.4764,
+      "missing_cluster_assemblies": 156
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": "16k-32k",
+      "raw_assemblies": 954,
+      "clustered_assemblies": 485,
+      "reduction_ratio": 1.967,
+      "n_exact_am": 365,
+      "n_partial_am_b1": 99,
+      "n_unique_m1": 21,
+      "pct_exact_am": 75.26,
+      "pct_partial_am_b1": 20.41,
+      "pct_dedup_total": 95.67,
+      "pct_unique_m1": 4.33,
+      "median_m_given_ge2": 23.0,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 180.0,
+      "median_redundant_frac_given_ge2": 0.9565,
+      "mean_redundant_frac_all": 0.655,
+      "token_weighted_redundant_frac_all": 0.6645,
+      "pair_mem_weighted_redundant_frac_all": 0.6748,
+      "flop_weighted_redundant_frac_all": 0.6857,
+      "missing_cluster_assemblies": 32
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=32k",
+      "raw_assemblies": 1828,
+      "clustered_assemblies": 842,
+      "reduction_ratio": 2.171,
+      "n_exact_am": 700,
+      "n_partial_am_b1": 127,
+      "n_unique_m1": 15,
+      "pct_exact_am": 83.14,
+      "pct_partial_am_b1": 15.08,
+      "pct_dedup_total": 98.22,
+      "pct_unique_m1": 1.78,
+      "median_m_given_ge2": 60.0,
+      "p75_m_given_ge2": 180.0,
+      "p90_m_given_ge2": 243.4,
+      "median_redundant_frac_given_ge2": 0.9833,
+      "mean_redundant_frac_all": 0.7918,
+      "token_weighted_redundant_frac_all": 0.7978,
+      "pair_mem_weighted_redundant_frac_all": 0.8377,
+      "flop_weighted_redundant_frac_all": 0.8822,
+      "missing_cluster_assemblies": 96
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "non_viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 9030,
+      "clustered_assemblies": 3602,
+      "reduction_ratio": 2.507,
+      "n_exact_am": 2128,
+      "n_partial_am_b1": 873,
+      "n_unique_m1": 601,
+      "pct_exact_am": 59.08,
+      "pct_partial_am_b1": 24.24,
+      "pct_dedup_total": 83.31,
+      "pct_unique_m1": 16.69,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 16.0,
+      "p90_m_given_ge2": 35.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.4562,
+      "token_weighted_redundant_frac_all": 0.455,
+      "pair_mem_weighted_redundant_frac_all": 0.4725,
+      "flop_weighted_redundant_frac_all": 0.5487,
+      "missing_cluster_assemblies": 584
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 3720,
+      "clustered_assemblies": 1731,
+      "reduction_ratio": 2.149,
+      "n_exact_am": 1401,
+      "n_partial_am_b1": 304,
+      "n_unique_m1": 26,
+      "pct_exact_am": 80.94,
+      "pct_partial_am_b1": 17.56,
+      "pct_dedup_total": 98.5,
+      "pct_unique_m1": 1.5,
+      "median_m_given_ge2": 18.0,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 180.0,
+      "median_redundant_frac_given_ge2": 0.9444,
+      "mean_redundant_frac_all": 0.7034,
+      "token_weighted_redundant_frac_all": 0.8579,
+      "pair_mem_weighted_redundant_frac_all": 0.8619,
+      "flop_weighted_redundant_frac_all": 0.8874,
+      "missing_cluster_assemblies": 78
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "2023-2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 5886,
+      "clustered_assemblies": 2945,
+      "reduction_ratio": 1.999,
+      "n_exact_am": 1858,
+      "n_partial_am_b1": 707,
+      "n_unique_m1": 380,
+      "pct_exact_am": 63.09,
+      "pct_partial_am_b1": 24.01,
+      "pct_dedup_total": 87.1,
+      "pct_unique_m1": 12.9,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 24.0,
+      "p90_m_given_ge2": 60.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.5033,
+      "token_weighted_redundant_frac_all": 0.6075,
+      "pair_mem_weighted_redundant_frac_all": 0.5349,
+      "flop_weighted_redundant_frac_all": 0.4366,
+      "missing_cluster_assemblies": 227
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "stoichiometry_cluster",
+      "cohort": "non_viral_2023_2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 4223,
+      "clustered_assemblies": 1955,
+      "reduction_ratio": 2.16,
+      "n_exact_am": 1100,
+      "n_partial_am_b1": 499,
+      "n_unique_m1": 356,
+      "pct_exact_am": 56.27,
+      "pct_partial_am_b1": 25.52,
+      "pct_dedup_total": 81.79,
+      "pct_unique_m1": 18.21,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 16.0,
+      "p90_m_given_ge2": 35.1,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.4306,
+      "token_weighted_redundant_frac_all": 0.361,
+      "pair_mem_weighted_redundant_frac_all": 0.3448,
+      "flop_weighted_redundant_frac_all": 0.4682,
+      "missing_cluster_assemblies": 201
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 12750,
+      "clustered_assemblies": 4165,
+      "reduction_ratio": 3.061,
+      "n_exact_am": 2680,
+      "n_partial_am_b1": 917,
+      "n_unique_m1": 568,
+      "pct_exact_am": 64.35,
+      "pct_partial_am_b1": 22.02,
+      "pct_dedup_total": 86.36,
+      "pct_unique_m1": 13.64,
+      "median_m_given_ge2": 7.0,
+      "p75_m_given_ge2": 24.0,
+      "p90_m_given_ge2": 60.0,
+      "median_redundant_frac_given_ge2": 0.8571,
+      "mean_redundant_frac_all": 0.5161,
+      "token_weighted_redundant_frac_all": 0.747,
+      "pair_mem_weighted_redundant_frac_all": 0.9007,
+      "flop_weighted_redundant_frac_all": 0.9648,
+      "missing_cluster_assemblies": 662
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": "4k-8k",
+      "raw_assemblies": 7735,
+      "clustered_assemblies": 2396,
+      "reduction_ratio": 3.228,
+      "n_exact_am": 1489,
+      "n_partial_am_b1": 526,
+      "n_unique_m1": 381,
+      "pct_exact_am": 62.15,
+      "pct_partial_am_b1": 21.95,
+      "pct_dedup_total": 84.1,
+      "pct_unique_m1": 15.9,
+      "median_m_given_ge2": 4.0,
+      "p75_m_given_ge2": 12.0,
+      "p90_m_given_ge2": 22.0,
+      "median_redundant_frac_given_ge2": 0.75,
+      "mean_redundant_frac_all": 0.4624,
+      "token_weighted_redundant_frac_all": 0.4689,
+      "pair_mem_weighted_redundant_frac_all": 0.4767,
+      "flop_weighted_redundant_frac_all": 0.4853,
+      "missing_cluster_assemblies": 378
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": "8k-16k",
+      "raw_assemblies": 2233,
+      "clustered_assemblies": 1060,
+      "reduction_ratio": 2.107,
+      "n_exact_am": 647,
+      "n_partial_am_b1": 236,
+      "n_unique_m1": 177,
+      "pct_exact_am": 61.04,
+      "pct_partial_am_b1": 22.26,
+      "pct_dedup_total": 83.3,
+      "pct_unique_m1": 16.7,
+      "median_m_given_ge2": 7.0,
+      "p75_m_given_ge2": 18.0,
+      "p90_m_given_ge2": 48.0,
+      "median_redundant_frac_given_ge2": 0.8571,
+      "mean_redundant_frac_all": 0.4854,
+      "token_weighted_redundant_frac_all": 0.4785,
+      "pair_mem_weighted_redundant_frac_all": 0.4708,
+      "flop_weighted_redundant_frac_all": 0.4627,
+      "missing_cluster_assemblies": 156
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": "16k-32k",
+      "raw_assemblies": 954,
+      "clustered_assemblies": 408,
+      "reduction_ratio": 2.338,
+      "n_exact_am": 309,
+      "n_partial_am_b1": 78,
+      "n_unique_m1": 21,
+      "pct_exact_am": 75.74,
+      "pct_partial_am_b1": 19.12,
+      "pct_dedup_total": 94.85,
+      "pct_unique_m1": 5.15,
+      "median_m_given_ge2": 16.0,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 180.0,
+      "median_redundant_frac_given_ge2": 0.9375,
+      "mean_redundant_frac_all": 0.6521,
+      "token_weighted_redundant_frac_all": 0.6616,
+      "pair_mem_weighted_redundant_frac_all": 0.6719,
+      "flop_weighted_redundant_frac_all": 0.6827,
+      "missing_cluster_assemblies": 32
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "all_time",
+      "length_bin": ">=32k",
+      "raw_assemblies": 1828,
+      "clustered_assemblies": 698,
+      "reduction_ratio": 2.619,
+      "n_exact_am": 570,
+      "n_partial_am_b1": 116,
+      "n_unique_m1": 12,
+      "pct_exact_am": 81.66,
+      "pct_partial_am_b1": 16.62,
+      "pct_dedup_total": 98.28,
+      "pct_unique_m1": 1.72,
+      "median_m_given_ge2": 60.0,
+      "p75_m_given_ge2": 180.0,
+      "p90_m_given_ge2": 279.0,
+      "median_redundant_frac_given_ge2": 0.9833,
+      "mean_redundant_frac_all": 0.7759,
+      "token_weighted_redundant_frac_all": 0.8099,
+      "pair_mem_weighted_redundant_frac_all": 0.9018,
+      "flop_weighted_redundant_frac_all": 0.9647,
+      "missing_cluster_assemblies": 96
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "non_viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 9030,
+      "clustered_assemblies": 2871,
+      "reduction_ratio": 3.145,
+      "n_exact_am": 1603,
+      "n_partial_am_b1": 723,
+      "n_unique_m1": 545,
+      "pct_exact_am": 55.83,
+      "pct_partial_am_b1": 25.18,
+      "pct_dedup_total": 81.02,
+      "pct_unique_m1": 18.98,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 14.0,
+      "p90_m_given_ge2": 26.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.4234,
+      "token_weighted_redundant_frac_all": 0.4192,
+      "pair_mem_weighted_redundant_frac_all": 0.4768,
+      "flop_weighted_redundant_frac_all": 0.56,
+      "missing_cluster_assemblies": 584
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "viral",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 3720,
+      "clustered_assemblies": 1321,
+      "reduction_ratio": 2.816,
+      "n_exact_am": 1102,
+      "n_partial_am_b1": 196,
+      "n_unique_m1": 23,
+      "pct_exact_am": 83.42,
+      "pct_partial_am_b1": 14.84,
+      "pct_dedup_total": 98.26,
+      "pct_unique_m1": 1.74,
+      "median_m_given_ge2": 13.0,
+      "p75_m_given_ge2": 60.0,
+      "p90_m_given_ge2": 180.0,
+      "median_redundant_frac_given_ge2": 0.9231,
+      "mean_redundant_frac_all": 0.7241,
+      "token_weighted_redundant_frac_all": 0.8837,
+      "pair_mem_weighted_redundant_frac_all": 0.9336,
+      "flop_weighted_redundant_frac_all": 0.972,
+      "missing_cluster_assemblies": 78
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "2023-2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 5886,
+      "clustered_assemblies": 2351,
+      "reduction_ratio": 2.504,
+      "n_exact_am": 1436,
+      "n_partial_am_b1": 575,
+      "n_unique_m1": 340,
+      "pct_exact_am": 61.08,
+      "pct_partial_am_b1": 24.46,
+      "pct_dedup_total": 85.54,
+      "pct_unique_m1": 14.46,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 21.25,
+      "p90_m_given_ge2": 60.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.4827,
+      "token_weighted_redundant_frac_all": 0.6056,
+      "pair_mem_weighted_redundant_frac_all": 0.6875,
+      "flop_weighted_redundant_frac_all": 0.7885,
+      "missing_cluster_assemblies": 227
+    },
+    {
+      "identity_cutoff": "30",
+      "cluster_mode": "subunit_set_cluster",
+      "cohort": "non_viral_2023_2026",
+      "length_bin": ">=4k_all",
+      "raw_assemblies": 4223,
+      "clustered_assemblies": 1572,
+      "reduction_ratio": 2.686,
+      "n_exact_am": 829,
+      "n_partial_am_b1": 425,
+      "n_unique_m1": 318,
+      "pct_exact_am": 52.74,
+      "pct_partial_am_b1": 27.04,
+      "pct_dedup_total": 79.77,
+      "pct_unique_m1": 20.23,
+      "median_m_given_ge2": 6.0,
+      "p75_m_given_ge2": 14.0,
+      "p90_m_given_ge2": 30.0,
+      "median_redundant_frac_given_ge2": 0.8333,
+      "mean_redundant_frac_all": 0.396,
+      "token_weighted_redundant_frac_all": 0.317,
+      "pair_mem_weighted_redundant_frac_all": 0.3376,
+      "flop_weighted_redundant_frac_all": 0.4682,
+      "missing_cluster_assemblies": 201
+    }
+  ]
+}

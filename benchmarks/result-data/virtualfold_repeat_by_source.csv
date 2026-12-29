@@ -1,0 +1,6 @@
+cohort,n_targets,n_m1_unique,n_partial,n_m2,n_m3_4,n_m5_12,n_m_ge13,n_dedup_total,n_any_repeat,pct_m1_unique,pct_partial,pct_m2,pct_m3_4,pct_m5_12,pct_m_ge13,pct_dedup_total,pct_any_repeat,median_m_given_ge2,source_provenance
+FoldBench ALL,1519,1033,21,357,94,14,0,486,487,68.01,1.38,23.5,6.19,0.92,0.0,31.99,32.06,2.0,"FoldBench (Xu et al., Nat. Commun. 2025; Zenodo 17180806, n=1519) + RCSB PDB asm-1 GraphQL"
+FoldBench PPI,237,43,9,124,52,9,0,194,194,18.14,3.8,52.32,21.94,3.8,0.0,81.86,81.86,2.0,FoldBench interface_protein_protein (n=237) + RCSB PDB asm-1 GraphQL
+CASP15 Assemblies,41,15,1,14,5,5,1,26,27,36.59,2.44,34.15,12.2,12.2,2.44,63.41,65.85,2.0,"PredictionCenter CASP15 multimer results + targetlist (Ozden et al., Proteins 2023; n=41)"
+CASP16 Oligomers,40,10,3,13,7,5,2,30,30,25.0,7.5,32.5,17.5,12.5,5.0,75.0,75.0,2.0,"PredictionCenter CASP16 Phase-1 protein oligomers (Zhang et al., Proteins 2026; n=40; T1269->9GVQ-1)"
+RCSB PDB ≥4k,12750,1259,2057,1454,2025,2198,3757,11491,11491,9.87,16.13,11.4,15.88,17.24,29.47,90.13,90.13,8.0,Aggregated verbatim from virtualfold_pdb_symmetry_census.csv (protein_only >=4k exhaustive) + virtualfold_pdb_modern_breakdown.json (exact median_m_given_ge2)

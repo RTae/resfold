@@ -1,0 +1,1221 @@
+{
+  "generated_utc": "2026-12-29T07:59:57Z",
+  "source": "FoldBench (Zenodo 17180806) + PredictionCenter CASP15/16 + RCSB PDB live GraphQL + committed PDB census",
+  "bucket_definition": "Mutually exclusive partition summing to 100%: m1_unique (unique_m1), partial (partial_am_b1, gcd=1 with >=50% repeated chains), m2 (exact gcd=2), m3_4 (exact gcd 3-4), m5_12 (exact gcd 5-12), m_ge13 (exact gcd >=13 or open filamentous An without fixed PDB stoichiometry).",
+  "casp16_an_policy": "CASP16 An targets with a PredictionCenter-linked PDB entry (T1269 -> 9GVQ-1, A8, M=8) use their exact RCSB assembly stoichiometry; unlinked open filaments (T1219 HD6 nanonet, T1279 Bd1369) are binned in m_ge13 and excluded from finite median_m_given_ge2 (finite n=25 exact_am median is 2.0; 3.0 if both open filaments T1219 and T1279 are included at M>=13, n=27).",
+  "foldbench_subset_checks": {
+    "foldbench_all_ge1500_n": 54,
+    "foldbench_all_ge1500_dedup_pct": 70.37,
+    "foldbench_ppi_1k_2k_n": 24,
+    "foldbench_ppi_1k_2k_dedup_pct": 95.83,
+    "foldbench_ppi_ge2k_n": 3,
+    "foldbench_ppi_ge2k_dedup_pct": 100.0
+  },
+  "public_benchmarks_parity": [
+    {
+      "cohort": "FoldBench ALL",
+      "expected_n_targets": 1519,
+      "actual_n_targets": 1519,
+      "delta_n": 0,
+      "expected_overall_repeated_pct": 32.0,
+      "actual_pct_dedup_total": 31.99,
+      "delta_pct": -0.01
+    },
+    {
+      "cohort": "FoldBench PPI",
+      "expected_n_targets": 237,
+      "actual_n_targets": 237,
+      "delta_n": 0,
+      "expected_overall_repeated_pct": 81.9,
+      "actual_pct_dedup_total": 81.86,
+      "delta_pct": -0.04
+    },
+    {
+      "cohort": "CASP15 Assemblies",
+      "expected_n_targets": 41,
+      "actual_n_targets": 41,
+      "delta_n": 0,
+      "expected_overall_repeated_pct": 63.4,
+      "actual_pct_dedup_total": 63.41,
+      "delta_pct": 0.01
+    },
+    {
+      "cohort": "CASP16 Oligomers",
+      "expected_n_targets": 40,
+      "actual_n_targets": 40,
+      "delta_n": 0,
+      "expected_overall_repeated_pct": 75.0,
+      "actual_pct_dedup_total": 75.0,
+      "delta_pct": 0.0
+    },
+    {
+      "cohort": "RCSB PDB \u22654k",
+      "expected_n_targets": 12750,
+      "actual_n_targets": 12750,
+      "delta_n": 0,
+      "expected_overall_repeated_pct": 90.13,
+      "actual_pct_dedup_total": 90.13,
+      "delta_pct": 0.0
+    }
+  ],
+  "casp15_targets": [
+    {
+      "target_id": "H1106",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1111",
+      "stoichiometry": "A9B9C9",
+      "copies": [
+        9,
+        9,
+        9
+      ],
+      "regime": "exact_am",
+      "gcd_m": 9,
+      "bucket": "m5_12",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "H1114",
+      "stoichiometry": "A4B8C8",
+      "copies": [
+        4,
+        8,
+        8
+      ],
+      "regime": "exact_am",
+      "gcd_m": 4,
+      "bucket": "m3_4",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "H1129",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1134",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1135",
+      "stoichiometry": "A9B3",
+      "copies": [
+        9,
+        3
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "H1137",
+      "stoichiometry": "A1B1C1D1 E1F1G2H1I1",
+      "copies": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "H1140",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1141",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1142",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1143",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1144",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1151",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1157",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1166",
+      "stoichiometry": "A1B1C1",
+      "copies": [
+        1,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1167",
+      "stoichiometry": "A1B1C1",
+      "copies": [
+        1,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1168",
+      "stoichiometry": "A1B1C1",
+      "copies": [
+        1,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "H1171",
+      "stoichiometry": "A6B1",
+      "copies": [
+        6,
+        1
+      ],
+      "regime": "partial_am_b1",
+      "gcd_m": 1,
+      "bucket": "partial",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "H1172",
+      "stoichiometry": "A6B2",
+      "copies": [
+        6,
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "H1185",
+      "stoichiometry": "A1B1C1D1",
+      "copies": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false
+    },
+    {
+      "target_id": "T1109",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1110",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1113",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1115",
+      "stoichiometry": "A16",
+      "copies": [
+        16
+      ],
+      "regime": "exact_am",
+      "gcd_m": 16,
+      "bucket": "m_ge13",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1121",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1123",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1124",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1127",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1132",
+      "stoichiometry": "A6",
+      "copies": [
+        6
+      ],
+      "regime": "exact_am",
+      "gcd_m": 6,
+      "bucket": "m5_12",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1153",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1160",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1161",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1170",
+      "stoichiometry": "A6",
+      "copies": [
+        6
+      ],
+      "regime": "exact_am",
+      "gcd_m": 6,
+      "bucket": "m5_12",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1173",
+      "stoichiometry": "A3",
+      "copies": [
+        3
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1174",
+      "stoichiometry": "A3",
+      "copies": [
+        3
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1176",
+      "stoichiometry": "A8",
+      "copies": [
+        8
+      ],
+      "regime": "exact_am",
+      "gcd_m": 8,
+      "bucket": "m5_12",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1178",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1179",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1181",
+      "stoichiometry": "A3",
+      "copies": [
+        3
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1187",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true
+    },
+    {
+      "target_id": "T1192",
+      "stoichiometry": "A10",
+      "copies": [
+        10
+      ],
+      "regime": "exact_am",
+      "gcd_m": 10,
+      "bucket": "m5_12",
+      "has_any_repeat": true
+    }
+  ],
+  "casp16_targets": [
+    {
+      "target_id": "H1202",
+      "raw_target_id": "H1202",
+      "stoichiometry": "A2B2",
+      "copies": [
+        2,
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1204",
+      "raw_target_id": "H1204",
+      "stoichiometry": "A2B2C2",
+      "copies": [
+        2,
+        2,
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1208",
+      "raw_target_id": "H1208",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1213",
+      "raw_target_id": "H1213",
+      "stoichiometry": "A1B1C1D1E1",
+      "copies": [
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1215",
+      "raw_target_id": "H1215",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1217",
+      "raw_target_id": "H1217",
+      "stoichiometry": "A2B2C2D2E2F2",
+      "copies": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1220",
+      "raw_target_id": "H1220",
+      "stoichiometry": "A1B4",
+      "copies": [
+        1,
+        4
+      ],
+      "regime": "partial_am_b1",
+      "gcd_m": 1,
+      "bucket": "partial",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1222",
+      "raw_target_id": "H1222",
+      "stoichiometry": "A1B1C1",
+      "copies": [
+        1,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1223",
+      "raw_target_id": "H1223",
+      "stoichiometry": "A1B1C1",
+      "copies": [
+        1,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1225",
+      "raw_target_id": "H1225",
+      "stoichiometry": "A1B1C1",
+      "copies": [
+        1,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1227",
+      "raw_target_id": "H1227",
+      "stoichiometry": "A1B6",
+      "copies": [
+        1,
+        6
+      ],
+      "regime": "partial_am_b1",
+      "gcd_m": 1,
+      "bucket": "partial",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1229",
+      "raw_target_id": "H1229",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1230",
+      "raw_target_id": "H1230",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1232",
+      "raw_target_id": "H1232",
+      "stoichiometry": "A2B2",
+      "copies": [
+        2,
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1233",
+      "raw_target_id": "H1233",
+      "stoichiometry": "A2B2C2",
+      "copies": [
+        2,
+        2,
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1236",
+      "raw_target_id": "H1236",
+      "stoichiometry": "A3B6",
+      "copies": [
+        3,
+        6
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1244",
+      "raw_target_id": "H1244",
+      "stoichiometry": "A2B2C2",
+      "copies": [
+        2,
+        2,
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1245",
+      "raw_target_id": "H1245",
+      "stoichiometry": "A1B1",
+      "copies": [
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1258",
+      "raw_target_id": "H1258",
+      "stoichiometry": "A1B2",
+      "copies": [
+        1,
+        2
+      ],
+      "regime": "partial_am_b1",
+      "gcd_m": 1,
+      "bucket": "partial",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1265",
+      "raw_target_id": "H1265",
+      "stoichiometry": "A9B18",
+      "copies": [
+        9,
+        18
+      ],
+      "regime": "exact_am",
+      "gcd_m": 9,
+      "bucket": "m5_12",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1267",
+      "raw_target_id": "H1267",
+      "stoichiometry": "A2B2",
+      "copies": [
+        2,
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "H1272",
+      "raw_target_id": "H1272",
+      "stoichiometry": "A1B1C1D1E1F1G1H1I1",
+      "copies": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "regime": "unique_m1",
+      "gcd_m": 1,
+      "bucket": "m1_unique",
+      "has_any_repeat": false,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1201",
+      "raw_target_id": "T1201",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1206",
+      "raw_target_id": "T1206",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1218",
+      "raw_target_id": "T1218",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1219",
+      "raw_target_id": "T1219v1",
+      "stoichiometry": "An",
+      "copies": [],
+      "regime": "exact_am",
+      "gcd_m": null,
+      "bucket": "m_ge13",
+      "has_any_repeat": true,
+      "resolution_source": "open_filament_An_m_ge13"
+    },
+    {
+      "target_id": "T1234",
+      "raw_target_id": "T1234",
+      "stoichiometry": "A3",
+      "copies": [
+        3
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1235",
+      "raw_target_id": "T1235",
+      "stoichiometry": "A6",
+      "copies": [
+        6
+      ],
+      "regime": "exact_am",
+      "gcd_m": 6,
+      "bucket": "m5_12",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1237",
+      "raw_target_id": "T1237",
+      "stoichiometry": "A4",
+      "copies": [
+        4
+      ],
+      "regime": "exact_am",
+      "gcd_m": 4,
+      "bucket": "m3_4",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1240",
+      "raw_target_id": "T1240",
+      "stoichiometry": "A3",
+      "copies": [
+        3
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1249",
+      "raw_target_id": "T1249v1",
+      "stoichiometry": "A3",
+      "copies": [
+        3
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1257",
+      "raw_target_id": "T1257",
+      "stoichiometry": "A3",
+      "copies": [
+        3
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1259",
+      "raw_target_id": "T1259",
+      "stoichiometry": "A3",
+      "copies": [
+        3
+      ],
+      "regime": "exact_am",
+      "gcd_m": 3,
+      "bucket": "m3_4",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1269",
+      "raw_target_id": "T1269v1",
+      "stoichiometry": "An",
+      "copies": [
+        8
+      ],
+      "regime": "exact_am",
+      "gcd_m": 8,
+      "bucket": "m5_12",
+      "has_any_repeat": true,
+      "resolution_source": "rcsb_9GVQ-1"
+    },
+    {
+      "target_id": "T1270",
+      "raw_target_id": "T1270",
+      "stoichiometry": "A6",
+      "copies": [
+        6
+      ],
+      "regime": "exact_am",
+      "gcd_m": 6,
+      "bucket": "m5_12",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1279",
+      "raw_target_id": "T1279",
+      "stoichiometry": "An",
+      "copies": [],
+      "regime": "exact_am",
+      "gcd_m": null,
+      "bucket": "m_ge13",
+      "has_any_repeat": true,
+      "resolution_source": "open_filament_An_m_ge13"
+    },
+    {
+      "target_id": "T1292",
+      "raw_target_id": "T1292",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1294",
+      "raw_target_id": "T1294v1",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1295",
+      "raw_target_id": "T1295",
+      "stoichiometry": "A8",
+      "copies": [
+        8
+      ],
+      "regime": "exact_am",
+      "gcd_m": 8,
+      "bucket": "m5_12",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    },
+    {
+      "target_id": "T1298",
+      "raw_target_id": "T1298",
+      "stoichiometry": "A2",
+      "copies": [
+        2
+      ],
+      "regime": "exact_am",
+      "gcd_m": 2,
+      "bucket": "m2",
+      "has_any_repeat": true,
+      "resolution_source": "predictioncenter"
+    }
+  ],
+  "elapsed_s": 14.32,
+  "rows": [
+    {
+      "cohort": "FoldBench ALL",
+      "n_targets": 1519,
+      "n_m1_unique": 1033,
+      "n_partial": 21,
+      "n_m2": 357,
+      "n_m3_4": 94,
+      "n_m5_12": 14,
+      "n_m_ge13": 0,
+      "n_dedup_total": 486,
+      "n_any_repeat": 487,
+      "pct_m1_unique": 68.01,
+      "pct_partial": 1.38,
+      "pct_m2": 23.5,
+      "pct_m3_4": 6.19,
+      "pct_m5_12": 0.92,
+      "pct_m_ge13": 0.0,
+      "pct_dedup_total": 31.99,
+      "pct_any_repeat": 32.06,
+      "median_m_given_ge2": 2.0,
+      "source_provenance": "FoldBench (Xu et al., Nat. Commun. 2025; Zenodo 17180806, n=1519) + RCSB PDB asm-1 GraphQL"
+    },
+    {
+      "cohort": "FoldBench PPI",
+      "n_targets": 237,
+      "n_m1_unique": 43,
+      "n_partial": 9,
+      "n_m2": 124,
+      "n_m3_4": 52,
+      "n_m5_12": 9,
+      "n_m_ge13": 0,
+      "n_dedup_total": 194,
+      "n_any_repeat": 194,
+      "pct_m1_unique": 18.14,
+      "pct_partial": 3.8,
+      "pct_m2": 52.32,
+      "pct_m3_4": 21.94,
+      "pct_m5_12": 3.8,
+      "pct_m_ge13": 0.0,
+      "pct_dedup_total": 81.86,
+      "pct_any_repeat": 81.86,
+      "median_m_given_ge2": 2.0,
+      "source_provenance": "FoldBench interface_protein_protein (n=237) + RCSB PDB asm-1 GraphQL"
+    },
+    {
+      "cohort": "CASP15 Assemblies",
+      "n_targets": 41,
+      "n_m1_unique": 15,
+      "n_partial": 1,
+      "n_m2": 14,
+      "n_m3_4": 5,
+      "n_m5_12": 5,
+      "n_m_ge13": 1,
+      "n_dedup_total": 26,
+      "n_any_repeat": 27,
+      "pct_m1_unique": 36.59,
+      "pct_partial": 2.44,
+      "pct_m2": 34.15,
+      "pct_m3_4": 12.2,
+      "pct_m5_12": 12.2,
+      "pct_m_ge13": 2.44,
+      "pct_dedup_total": 63.41,
+      "pct_any_repeat": 65.85,
+      "median_m_given_ge2": 2.0,
+      "source_provenance": "PredictionCenter CASP15 multimer results + targetlist (Ozden et al., Proteins 2023; n=41)"
+    },
+    {
+      "cohort": "CASP16 Oligomers",
+      "n_targets": 40,
+      "n_m1_unique": 10,
+      "n_partial": 3,
+      "n_m2": 13,
+      "n_m3_4": 7,
+      "n_m5_12": 5,
+      "n_m_ge13": 2,
+      "n_dedup_total": 30,
+      "n_any_repeat": 30,
+      "pct_m1_unique": 25.0,
+      "pct_partial": 7.5,
+      "pct_m2": 32.5,
+      "pct_m3_4": 17.5,
+      "pct_m5_12": 12.5,
+      "pct_m_ge13": 5.0,
+      "pct_dedup_total": 75.0,
+      "pct_any_repeat": 75.0,
+      "median_m_given_ge2": 2.0,
+      "source_provenance": "PredictionCenter CASP16 Phase-1 protein oligomers (Zhang et al., Proteins 2026; n=40; T1269->9GVQ-1)"
+    },
+    {
+      "cohort": "RCSB PDB \u22654k",
+      "n_targets": 12750,
+      "n_m1_unique": 1259,
+      "n_partial": 2057,
+      "n_m2": 1454,
+      "n_m3_4": 2025,
+      "n_m5_12": 2198,
+      "n_m_ge13": 3757,
+      "n_dedup_total": 11491,
+      "n_any_repeat": 11491,
+      "pct_m1_unique": 9.87,
+      "pct_partial": 16.13,
+      "pct_m2": 11.4,
+      "pct_m3_4": 15.88,
+      "pct_m5_12": 17.24,
+      "pct_m_ge13": 29.47,
+      "pct_dedup_total": 90.13,
+      "pct_any_repeat": 90.13,
+      "median_m_given_ge2": 8.0,
+      "source_provenance": "Aggregated verbatim from virtualfold_pdb_symmetry_census.csv (protein_only >=4k exhaustive) + virtualfold_pdb_modern_breakdown.json (exact median_m_given_ge2)"
+    }
+  ]
+}
