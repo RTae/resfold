@@ -11,7 +11,7 @@ Proof figures (``STEMS``):
 
 End-to-end and Batch A figures (``E2E_STEMS``):
 4. ``fig-virtualfold-e2e-memory.{png,pdf}``: AF3 (2k–16k) peak GPU memory.
-5. ``fig-virtualfold-e2e-speed.{png,pdf}``: AF3 end-to-end wall time & fuse2 phase breakdown.
+5. ``fig-virtualfold-e2e-speed.{png,pdf}``: AF3 end-to-end wall time & phase breakdown.
 6. ``fig-virtualfold-e2e-accuracy.{png,pdf}``: AF3 internal TM-score, CA lDDT, and CCP4 clashes.
 7. ``fig-virtualfold-batcha-accuracy.{png,pdf}``: External FoldBench & CASP Batch A accuracy,
    peak VRAM, and CCP4 bond counts.
@@ -41,14 +41,12 @@ DEFAULT_DATA = DEFAULT_DATA_DIR / "virtualfold_h100_proofs.json"
 DEFAULT_OUT_DIR = REPO / "benchmarks" / "figures" / "out"
 
 CSV_OFFICIAL_AF3 = "official_af3_h100_2k_8k.csv"
-CSV_BATCHA = "virtualfold_h100_batcha.csv"
-CSV_VF_16K = "virtualfold_h100_16k.csv"
+CSV_BATCHA_OOC_FAST = "virtualfold_h100_batcha_ooc_fast.csv"
 CSV_FORCE_OOC_FAST = "virtualfold_h100_force_ooc_fast.csv"
 CSV_16K_OOC_FAST = "virtualfold_h100_16k_ooc_fast.csv"
 REQUIRED_CSVS = (
     CSV_OFFICIAL_AF3,
-    CSV_BATCHA,
-    CSV_VF_16K,
+    CSV_BATCHA_OOC_FAST,
     CSV_FORCE_OOC_FAST,
     CSV_16K_OOC_FAST,
 )
@@ -814,11 +812,51 @@ def _summarize_official(rows: list[dict[str, str]]) -> dict[str, dict[str, Any]]
     return out
 
 
-def _index_vf_rows(rows: list[dict[str, str]]) -> dict[tuple[str, str], dict[str, str]]:
-    """Index single-seed VirtualFold CSV rows by ``(arm, case)``."""
-    out: dict[tuple[str, str], dict[str, str]] = {}
+def _summarize_vf(rows: list[dict[str, str]]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Group VirtualFold CSV rows by ``(arm, case)`` and compute n-seed median [min, max]."""
+    grouped: dict[tuple[str, str], list[dict[str, str]]] = {}
     for row in rows:
-        out[(row["arm"], row["case"])] = row
+        grouped.setdefault((row["arm"], row["case"]), []).append(row)
+
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, grows in grouped.items():
+        fit_rows = [r for r in grows if r.get("status", "fit") == "fit"]
+        if not fit_rows:
+            statuses = {r.get("status", "") for r in grows}
+            out[key] = {
+                "status": "oom" if "oom" in statuses else next(iter(statuses), "unknown"),
+                "n_seeds": len(grows),
+            }
+            continue
+
+        def _vals(primary: str, fallback: str | None = None) -> list[float]:
+            collected: list[float] = []
+            for r in fit_rows:
+                v = _opt_float(r, primary)
+                if v is None and fallback is not None:
+                    v = _opt_float(r, fallback)
+                if v is not None:
+                    collected.append(v)
+            return collected
+
+        bond_vals = _vals("bond_outliers_top")
+        ost_bad_vals = _vals("ost_model_bad_bonds")
+        out[key] = {
+            "status": "fit",
+            "n_seeds": len(fit_rows),
+            "cold_s": _median_minmax(_vals("cold_s")),
+            "trunk_s": _median_minmax(_vals("trunk_s")),
+            "diffusion_s": _median_minmax(_vals("diffusion_s")),
+            "heads_s": _median_minmax(_vals("heads_s")),
+            "peak_allocated_gib": _median_minmax(_vals("peak_allocated_gib")),
+            "tm_score": _median_minmax(_vals("tm_score", "ost_tm_score")),
+            "lddt": _median_minmax(_vals("lddt", "ost_bb_lddt")),
+            "clashes_top": _median_minmax(_vals("clashes_top")),
+            "bond_outliers_top": _median_minmax(bond_vals),
+            "zero_bond_seeds": sum(1 for v in bond_vals if int(round(v)) == 0),
+            "n_bond_seeds": len(bond_vals),
+            "ost_model_bad_bonds": _median_minmax(ost_bad_vals) if ost_bad_vals else None,
+        }
     return out
 
 
@@ -876,23 +914,25 @@ def plot_e2e_memory(
     steps = int(common["steps"])
 
     off = _summarize_official(official_rows)
-    ours = _index_vf_rows(force_ooc_fast_rows + ooc_16k_fast_rows)
+    ours = _summarize_vf(force_ooc_fast_rows + ooc_16k_fast_rows)
+    arm = "virtualfold_bf16_force_ooc"
 
     cases = ("2k_30gd", "4k_10fd", "8k_8vb4", "16k_8wht")
     case_labels = ["2k", "4k", "8k", "16k"]
     off_n = int(off["4k_10fd"]["n_seeds"])
+    ours_n = int(ours[(arm, "4k_10fd")]["n_seeds"])
 
     off_vals = [off[c]["xla_peak_in_use_gib"][0] if off[c]["status"] == "fit" else None for c in cases]
-    ours_vals = [float(ours[("virtualfold_bf16_force_ooc", c)]["peak_allocated_gib"]) for c in cases]
+    ours_vals = [ours[(arm, c)]["peak_allocated_gib"][0] for c in cases]
 
-    print(f"[{STEM_E2E_MEMORY}] ceiling={ceiling_gib:.0f} GiB")
+    print(f"[{STEM_E2E_MEMORY}] ceiling={ceiling_gib:.0f} GiB | Official(fuse1 n={off_n}) vs Ours(fuse1 n={ours_n})")
     for c, lbl, ov, uv in zip(cases, case_labels, off_vals, ours_vals):
         ov_str = f"{ov:.2f} ({_fmt_num(ov, 1)})" if ov is not None else ("SKIP" if off[c]["status"] == "skipped_after_oom" else "OOM")
         print(f"  AF3 {lbl:3s} | Official_XLA={ov_str} | Ours_alloc={uv:.2f} ({_fmt_num(uv, 1)})")
 
     fs.apply("compact")
-    fig, ax0 = plt.subplots(1, 1, figsize=(10.8, 5.2))
-    fig.subplots_adjust(left=0.090, right=0.975, top=0.725, bottom=0.140)
+    fig, ax0 = plt.subplots(1, 1, figsize=(11.8, 5.2))
+    fig.subplots_adjust(left=0.085, right=0.978, top=0.725, bottom=0.140)
 
     col_off = fs.PALETTE["red_strong"]
     col_ours = fs.PALETTE["blue_main"]
@@ -947,7 +987,7 @@ def plot_e2e_memory(
 
     handles = [
         Patch(facecolor=col_off, edgecolor="black", linewidth=1.3, hatch="///", label=f"Official AF3 (XLA in-use, fuse1 n={off_n})"),
-        Patch(facecolor=col_ours, edgecolor="black", linewidth=1.3, label="Ours (PyTorch alloc, fuse2 n=1)"),
+        Patch(facecolor=col_ours, edgecolor="black", linewidth=1.3, label=f"Ours (PyTorch alloc, fuse1 n={ours_n})"),
     ]
     ax0.legend(
         handles=handles,
@@ -960,9 +1000,10 @@ def plot_e2e_memory(
         handletextpad=0.4,
     )
 
+    n_label = f"n={ours_n}" if off_n == ours_n else f"n={off_n}/{ours_n}"
     subtitle = (
-        f"H100 {ceiling_gib:.0f} GB, AF3 ({samples} samples, {steps} steps). "
-        "Official AF3: XLA in-use (fuse1); Ours: PyTorch alloc (fuse2). No XLA/PyTorch ratios."
+        f"H100 {ceiling_gib:.0f} GB (fuse1 27:00.0), AF3 ({samples} samples, {steps} steps, {n_label}). "
+        "Official AF3: XLA in-use; Ours: PyTorch alloc. No XLA/PyTorch ratios."
     )
     fs.header(fig, TITLES[STEM_E2E_MEMORY], subtitle)
     return fs.save(fig, out_dir, STEM_E2E_MEMORY)
@@ -975,7 +1016,7 @@ def plot_e2e_speed(
     ooc_16k_fast_rows: list[dict[str, str]],
     out_dir: Path,
 ) -> list[Path]:
-    """Render Figure 5: AF3 E2E wall time (Official AF3 vs. Ours, zero cross-card ratios) and Ours phases."""
+    """Render Figure 5: AF3 E2E wall time (same-card fuse1 Official AF3 vs. Ours) and Ours phases."""
     hw = proofs_doc["hardware_summary"]
     ceiling_gib = float(hw["gpu_vram_ceiling_gib"])
     common = proofs_doc["e2e_h100"]["common_settings"]
@@ -983,28 +1024,34 @@ def plot_e2e_speed(
     steps = int(common["steps"])
 
     off = _summarize_official(official_rows)
-    ours = _index_vf_rows(force_ooc_fast_rows + ooc_16k_fast_rows)
+    ours = _summarize_vf(force_ooc_fast_rows + ooc_16k_fast_rows)
+    arm = "virtualfold_bf16_force_ooc"
 
     cases_all = ("2k_30gd", "4k_10fd", "8k_8vb4", "16k_8wht")
     labels_all = ["2k", "4k", "8k", "16k"]
     off_n = int(off["4k_10fd"]["n_seeds"])
+    ours_n = int(ours[(arm, "4k_10fd")]["n_seeds"])
 
     off_t = [off[c]["cold_s"] if off[c]["status"] == "fit" else None for c in cases_all]
-    ours_rows = [ours[("virtualfold_bf16_force_ooc", c)] for c in cases_all]
-    ours_t = [float(r["cold_s"]) for r in ours_rows]
+    ours_stats = [ours[(arm, c)] for c in cases_all]
+    ours_t = [s["cold_s"] for s in ours_stats]
 
     ours_phases = []
-    for lbl, r in zip(labels_all, ours_rows):
-        t_s, d_s, c_s, w_s = float(r["trunk_s"]), float(r["diffusion_s"]), float(r["heads_s"]), float(r["cold_s"])
+    for lbl, s in zip(labels_all, ours_stats):
+        t_s, d_s, c_s, w_s = s["trunk_s"][0], s["diffusion_s"][0], s["heads_s"][0], s["cold_s"][0]
         p_sum = t_s + d_s + c_s
         ours_phases.append((lbl, 100.0 * t_s / p_sum, 100.0 * d_s / p_sum, 100.0 * c_s / p_sum, w_s))
 
-    print(f"[{STEM_E2E_SPEED}] Official AF3 (fuse1 n={off_n}) vs. Ours (fuse2 n=1); zero cross-card ratios")
-    for c, lbl, ot, r, ph in zip(cases_all, labels_all, off_t, ours_rows, ours_phases):
-        ot_s = f"{ot[0]:.1f} s" if ot is not None else ("SKIP" if off[c]["status"] == "skipped_after_oom" else "OOM")
+    print(f"[{STEM_E2E_SPEED}] Official AF3 (fuse1 n={off_n}) vs. Ours (fuse1 n={ours_n}); separate jobs, no cross-job ratios")
+    for c, lbl, ot, s, ph in zip(cases_all, labels_all, off_t, ours_stats, ours_phases):
+        ut = s["cold_s"]
+        if ot is not None:
+            ot_s = f"{ot[0]:.2f} [{ot[1]:.2f}, {ot[2]:.2f}] s"
+        else:
+            ot_s = "SKIP" if off[c]["status"] == "skipped_after_oom" else "OOM"
         print(
-            f"  {lbl:3s} | Official(fuse1)={ot_s} | Ours(fuse2)={float(r['cold_s']):.0f} s "
-            f"(Trunk={float(r['trunk_s']):.0f}, Diff={float(r['diffusion_s']):.0f}, Confidence={float(r['heads_s']):.0f}"
+            f"  {lbl:3s} | Official(fuse1)={ot_s} | Ours(fuse1)={ut[0]:.2f} [{ut[1]:.2f}, {ut[2]:.2f}] s "
+            f"(Trunk={s['trunk_s'][0]:.0f}, Diff={s['diffusion_s'][0]:.0f}, Confidence={s['heads_s'][0]:.0f}"
             f" | share={int(round(ph[1]))}%/{int(round(ph[2]))}%/{int(round(ph[3]))}%)"
         )
 
@@ -1016,7 +1063,7 @@ def plot_e2e_speed(
     col_ours = fs.PALETTE["blue_main"]
 
     # ------------------------------------------------------------------
-    # Panel (a): End-to-end wall time (2k–16k, log scale; NO cross-card ratios)
+    # Panel (a): End-to-end wall time (2k–16k, log scale; separate jobs, no ratios)
     # ------------------------------------------------------------------
     xs_a = [0.0, 1.0, 2.0, 3.0]
     w_a = 0.34
@@ -1025,7 +1072,7 @@ def plot_e2e_speed(
     ax0.set_yscale("log")
     off_fit_a = [(x - off_a, t) for x, t in zip(xs_a, off_t) if t is not None]
     ax0.bar([x for x, _ in off_fit_a], [t[0] for _, t in off_fit_a], width=w_a, color=col_off, edgecolor="black", linewidth=1.4, zorder=3)
-    ax0.bar([x + off_a for x in xs_a], ours_t, width=w_a, color=col_ours, edgecolor="black", linewidth=1.4, zorder=3)
+    ax0.bar([x + off_a for x in xs_a], [ut[0] for ut in ours_t], width=w_a, color=col_ours, edgecolor="black", linewidth=1.4, zorder=3)
 
     for x, t in off_fit_a:
         ax0.errorbar(
@@ -1039,16 +1086,28 @@ def plot_e2e_speed(
             capthick=1.4,
             zorder=5,
         )
-        ax0.text(x, t[2] * 1.10, f"{int(round(t[0])):,}", ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=fs.INK, zorder=5)
+        ax0.text(x, t[2] * 1.11, f"{int(round(t[0])):,}", ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=fs.INK, zorder=5)
 
-    for x, uv in zip(xs_a, ours_t):
-        ax0.text(x + off_a, uv * 1.10, f"{int(round(uv)):,}", ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=fs.INK, zorder=5)
+    for x, ut in zip(xs_a, ours_t):
+        ax0.errorbar(
+            [x + off_a],
+            [ut[0]],
+            yerr=[[max(0.0, ut[0] - ut[1])], [max(0.0, ut[2] - ut[0])]],
+            fmt="none",
+            ecolor="black",
+            elinewidth=1.4,
+            capsize=3.2,
+            capthick=1.4,
+            zorder=5,
+        )
+        ax0.text(x + off_a, ut[2] * 1.11, f"{int(round(ut[0])):,}", ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=fs.INK, zorder=5)
 
     for x, c, t in zip(xs_a, cases_all, off_t):
         if t is None:
             _draw_nonfit_marker(ax0, x - off_a, 145.0, 195.0, off[c]["status"], vertical=False, fontsize=9.4)
 
-    y_hi_a = max(17300.0, max(ours_t) * 2.4)
+    max_t = max([t[2] for t in off_t if t is not None] + [ut[2] for ut in ours_t])
+    y_hi_a = max(17300.0, max_t * 2.5)
     ax0.set_xlim(-0.55, 3.55)
     ax0.set_ylim(100.0, y_hi_a)
     ax0.spines["left"].set_bounds(100.0, 10000.0)
@@ -1063,7 +1122,7 @@ def plot_e2e_speed(
 
     handles_a = [
         Patch(facecolor=col_off, edgecolor="black", linewidth=1.3, label=f"Official AF3 (fuse1, n={off_n})"),
-        Patch(facecolor=col_ours, edgecolor="black", linewidth=1.3, label="Ours (fuse2, n=1)"),
+        Patch(facecolor=col_ours, edgecolor="black", linewidth=1.3, label=f"Ours (fuse1, n={ours_n})"),
     ]
     ax0.legend(
         handles=handles_a,
@@ -1092,12 +1151,12 @@ def plot_e2e_speed(
     ax1.bar(px, c_pcts, bottom=c_bots, width=p_w, color=fs.PHASE["confidence"], edgecolor="black", linewidth=1.4, zorder=3)
 
     for x, tp, dp, cp, wall in zip(px, t_pcts, d_pcts, c_pcts, p_walls):
-        if tp >= 8.0:
-            ax1.text(x, tp * 0.5, f"{int(round(tp))}%", ha="center", va="center", fontsize=10.0, fontweight="bold", color="white", zorder=5)
-        if dp >= 8.0:
-            ax1.text(x, tp + dp * 0.5, f"{int(round(dp))}%", ha="center", va="center", fontsize=10.0, fontweight="bold", color=fs.INK, zorder=5)
-        if cp >= 8.0:
-            ax1.text(x, tp + dp + cp * 0.5, f"{int(round(cp))}%", ha="center", va="center", fontsize=10.0, fontweight="bold", color=fs.INK, zorder=5)
+        if tp >= 6.0:
+            ax1.text(x, tp * 0.5, f"{int(round(tp))}%", ha="center", va="center", fontsize=10.0 if tp >= 8.0 else 9.0, fontweight="bold", color="white", zorder=5)
+        if dp >= 6.0:
+            ax1.text(x, tp + dp * 0.5, f"{int(round(dp))}%", ha="center", va="center", fontsize=10.0 if dp >= 8.0 else 9.0, fontweight="bold", color=fs.INK, zorder=5)
+        if cp >= 6.0:
+            ax1.text(x, tp + dp + cp * 0.5, f"{int(round(cp))}%", ha="center", va="center", fontsize=10.0 if cp >= 8.0 else 9.0, fontweight="bold", color=fs.INK, zorder=5)
         ax1.text(x, 102.0, f"{int(round(wall)):,} s", ha="center", va="bottom", fontsize=10.2, fontweight="bold", color=fs.INK, zorder=5)
 
     y_top_b = 112.0
@@ -1127,9 +1186,10 @@ def plot_e2e_speed(
         handletextpad=0.35,
     )
 
+    n_label = f"n={ours_n}" if off_n == ours_n else f"n={off_n}/{ours_n}"
     subtitle = (
-        f"H100 {ceiling_gib:.0f} GB, AF3 ({samples} samples, {steps} steps). "
-        f"Official AF3 on fuse1 (n={off_n}); Ours on fuse2 (n=1, no cross-card ratios)."
+        f"H100 {ceiling_gib:.0f} GB (fuse1 27:00.0, separate jobs), "
+        f"AF3 ({samples} samples, {steps} steps, {n_label} median [min, max])."
     )
     fs.header(fig, TITLES[STEM_E2E_SPEED], subtitle)
     return fs.save(fig, out_dir, STEM_E2E_SPEED)
@@ -1140,13 +1200,13 @@ def plot_e2e_accuracy(
     official_rows: list[dict[str, str]],
     force_ooc_fast_rows: list[dict[str, str]],
     ooc_16k_fast_rows: list[dict[str, str]],
-    vf_16k_rows: list[dict[str, str]],
     out_dir: Path,
 ) -> list[Path]:
     """Render Figure 6: Clean 2-series AF3 accuracy (Official AF3 vs. Ours) across 2k–16k*."""
-    _ = proofs_doc
+    ceiling_gib = float(proofs_doc["hardware_summary"]["gpu_vram_ceiling_gib"])
     off = _summarize_official(official_rows)
-    ours = _index_vf_rows(force_ooc_fast_rows + ooc_16k_fast_rows)
+    ours = _summarize_vf(force_ooc_fast_rows + ooc_16k_fast_rows)
+    arm = "virtualfold_bf16_force_ooc"
 
     cases_all = ("2k_30gd", "4k_10fd", "8k_8vb4", "16k_8wht")
     labels_all = ["2k", "4k", "8k", "16k*"]
@@ -1154,47 +1214,42 @@ def plot_e2e_accuracy(
     labels_geom = ["2k", "4k", "8k"]
 
     off_n = int(off["4k_10fd"]["n_seeds"])
+    ours_n = int(ours[(arm, "4k_10fd")]["n_seeds"])
     off_4k_bonds = int(round(off["4k_10fd"]["bond_outliers_top"][0]))
 
-    ours_zero_bonds = sum(
-        1
-        for c in cases_geom
-        if int(round(float(ours[("virtualfold_bf16_force_ooc", c)]["bond_outliers_top"]))) == 0
+    ours_zero_bonds = sum(int(ours[(arm, c)]["zero_bond_seeds"]) for c in cases_geom)
+    ours_tot_geom = sum(int(ours[(arm, c)]["n_bond_seeds"]) for c in cases_geom)
+    ours_geom_med_bonds = max(int(round(ours[(arm, c)]["bond_outliers_top"][0])) for c in cases_geom)
+
+    r16 = ours[(arm, "16k_8wht")]
+    ours_16k_clashes = int(round(r16["clashes_top"][0]))
+    ours_16k_ccp4_bonds = int(round(r16["bond_outliers_top"][0]))
+    ost_bad_stats = r16["ost_model_bad_bonds"]
+    ours_16k_ost_bonds = int(round(ost_bad_stats[0])) if ost_bad_stats is not None else 0
+
+    print(
+        f"[{STEM_E2E_ACCURACY}] AF3 2k-8k (USalign/CCP4) & 16k* (OST) | "
+        f"Official(fuse1 n={off_n}) vs Ours(fuse1 n={ours_n}) | Ours 0-bond={ours_zero_bonds}/{ours_tot_geom}"
     )
-    ours_tot_geom = len(cases_geom)
-
-    r16 = ours[("virtualfold_bf16_force_ooc", "16k_8wht")]
-    ours_16k_clashes = int(round(float(r16["clashes_top"])))
-    ours_16k_ccp4_bonds = int(round(float(r16["bond_outliers_top"])))
-    ost_bad_raw = _opt_float(r16, "ost_model_bad_bonds")
-    if ost_bad_raw is None:
-        seed16 = str(r16.get("seed", "1"))
-        matching = [r for r in vf_16k_rows if str(r.get("seed", "")) == seed16 and _opt_float(r, "ost_model_bad_bonds") is not None]
-        ost_bad_raw = float(matching[0]["ost_model_bad_bonds"]) if matching else 0.0
-    ours_16k_ost_bonds = int(round(ost_bad_raw))
-
-    def _ours_tm(case: str) -> float:
-        r = ours[("virtualfold_bf16_force_ooc", case)]
-        return float(r["tm_score"] if r.get("tm_score") else r["ost_tm_score"])
-
-    def _ours_lddt(case: str) -> float:
-        r = ours[("virtualfold_bf16_force_ooc", case)]
-        return float(r["lddt"] if r.get("lddt") else r["ost_bb_lddt"])
-
-    def _ours_clashes(case: str) -> float:
-        return float(ours[("virtualfold_bf16_force_ooc", case)]["clashes_top"])
-
-    print(f"[{STEM_E2E_ACCURACY}] AF3 2k-8k (USalign/CCP4) & 16k* (OST) | Ours 0-bond={ours_zero_bonds}/{ours_tot_geom}")
     for lbl, c in zip(labels_all, cases_all):
         ov = off[c]
+        uv = ours[(arm, c)]
         nonfit_lbl = "SKIP" if ov["status"] == "skipped_after_oom" else "OOM"
-        otm = f"{ov['tm_score'][0]:.3f}" if ov["status"] == "fit" else nonfit_lbl
-        old = f"{ov['lddt'][0]:.3f}" if ov["status"] == "fit" else nonfit_lbl
-        print(f"  {lbl:4s} | Off TM={otm} lDDT={old} | Ours TM={_ours_tm(c):.3f} lDDT={_ours_lddt(c):.3f}")
+        otm = f"{ov['tm_score'][0]:.3f} [{ov['tm_score'][1]:.3f}, {ov['tm_score'][2]:.3f}]" if ov["status"] == "fit" else nonfit_lbl
+        old = f"{ov['lddt'][0]:.3f} [{ov['lddt'][1]:.3f}, {ov['lddt'][2]:.3f}]" if ov["status"] == "fit" else nonfit_lbl
+        utm = f"{uv['tm_score'][0]:.3f} [{uv['tm_score'][1]:.3f}, {uv['tm_score'][2]:.3f}]"
+        uld = f"{uv['lddt'][0]:.3f} [{uv['lddt'][1]:.3f}, {uv['lddt'][2]:.3f}]"
+        print(f"  {lbl:4s} | Off TM={otm} lDDT={old} | Ours TM={utm} lDDT={uld}")
     for lbl, c in zip(labels_geom, cases_geom):
         ov = off[c]
-        oc = str(int(round(ov["clashes_top"][0]))) if ov["status"] == "fit" else "OOM"
-        print(f"  {lbl:4s} clashes | Off={oc} | Ours={int(round(_ours_clashes(c)))}")
+        uv = ours[(arm, c)]
+        oc = f"{int(round(ov['clashes_top'][0]))} [{int(round(ov['clashes_top'][1]))}, {int(round(ov['clashes_top'][2]))}]" if ov["status"] == "fit" else "OOM"
+        uc = f"{int(round(uv['clashes_top'][0]))} [{int(round(uv['clashes_top'][1]))}, {int(round(uv['clashes_top'][2]))}]"
+        print(f"  {lbl:4s} clashes | Off={oc} | Ours={uc}")
+    print(
+        f"  16k* geom    | Ours clashes={ours_16k_clashes} ({round(ours_16k_clashes / 1000)}k) | "
+        f"CCP4_bonds={ours_16k_ccp4_bonds} | OST_bad_bonds={ours_16k_ost_bonds}"
+    )
 
     fs.apply("compact")
     fig, (ax0, ax1, ax2) = plt.subplots(1, 3, figsize=(15.4, 5.4))
@@ -1209,17 +1264,30 @@ def plot_e2e_accuracy(
     off2 = 0.185
 
     # Panels (a) TM-score & (b) CA / bb-lDDT across 2k, 4k, 8k, 16k*
-    for ax, key, ours_fn, y_lo, y_hi, yticks, ylabel, title in (
-        (ax0, "tm_score", _ours_tm, 0.0, 1.08, [0.0, 0.2, 0.4, 0.6, 0.8, 1.0], "TM-score", "(a) TM-score (16k*: OST TM)"),
-        (ax1, "lddt", _ours_lddt, 0.50, 1.06, [0.5, 0.6, 0.7, 0.8, 0.9, 1.0], "CA / bb lDDT", "(b) lDDT (16k*: OST bb-lDDT)"),
+    for ax, key, y_lo, y_hi, yticks, ylabel, title in (
+        (ax0, "tm_score", 0.0, 1.08, [0.0, 0.2, 0.4, 0.6, 0.8, 1.0], "TM-score", "(a) TM-score (16k*: OST TM)"),
+        (ax1, "lddt", 0.50, 1.06, [0.5, 0.6, 0.7, 0.8, 0.9, 1.0], "CA / bb lDDT", "(b) lDDT (16k*: OST bb-lDDT)"),
     ):
         off_fit = [(x - off2, off[c][key]) for x, c in zip(xs4, cases_all) if off[c]["status"] == "fit"]
-        ours_pts = [(x + off2, ours_fn(c)) for x, c in zip(xs4, cases_all)]
+        ours_pts = [(x + off2, ours[(arm, c)][key]) for x, c in zip(xs4, cases_all)]
 
         ax.bar([x for x, _ in off_fit], [v[0] for _, v in off_fit], width=w2, color=col_off, edgecolor="black", linewidth=1.4, zorder=3)
-        ax.bar([x for x, _ in ours_pts], [v for _, v in ours_pts], width=w2, color=col_ours, edgecolor="black", linewidth=1.4, zorder=3)
+        ax.bar([x for x, _ in ours_pts], [v[0] for _, v in ours_pts], width=w2, color=col_ours, edgecolor="black", linewidth=1.4, zorder=3)
 
         for x, v in off_fit:
+            ax.errorbar(
+                [x],
+                [v[0]],
+                yerr=[[max(0.0, v[0] - v[1])], [max(0.0, v[2] - v[0])]],
+                fmt="none",
+                ecolor="black",
+                elinewidth=1.4,
+                capsize=3.2,
+                capthick=1.4,
+                zorder=5,
+            )
+
+        for x, v in ours_pts:
             ax.errorbar(
                 [x],
                 [v[0]],
@@ -1258,15 +1326,17 @@ def plot_e2e_accuracy(
     # Panel (c): Linear CCP4 clashes across 2k–8k + explicit 0-bond callout
     xs3 = [0.0, 1.0, 2.0]
     off_cl_fit = [(x - off2, off[c]["clashes_top"]) for x, c in zip(xs3, cases_geom) if off[c]["status"] == "fit"]
-    ours_cl = [(x + off2, _ours_clashes(c)) for x, c in zip(xs3, cases_geom)]
+    ours_cl = [(x + off2, ours[(arm, c)]["clashes_top"]) for x, c in zip(xs3, cases_geom)]
 
-    max_cl = max([v[2] for _, v in off_cl_fit] + [v for _, v in ours_cl])
-    top_tick_c = _nice_top_tick(max_cl + 20.0, 50.0)
-    y_top_c = max(top_tick_c * 1.12, max_cl * 1.24)
-    yticks_c = list(range(0, int(top_tick_c) + 1, 50))
+    max_cl = max([v[2] for _, v in off_cl_fit] + [v[2] for _, v in ours_cl])
+    step_c = 100.0 if max_cl >= 220.0 else 50.0
+    top_tick_c = _nice_top_tick(max_cl + step_c * 0.55, step_c)
+    y_top_c = max(top_tick_c * 1.05, max_cl * 1.35)
+    yticks_c = list(range(0, int(top_tick_c) + 1, int(step_c)))
+    label_mask = {"boxstyle": "square,pad=0.06", "facecolor": "white", "edgecolor": "none"}
 
     ax2.bar([x for x, _ in off_cl_fit], [v[0] for _, v in off_cl_fit], width=w2, color=col_off, edgecolor="black", linewidth=1.4, zorder=3)
-    ax2.bar([x for x, _ in ours_cl], [v for _, v in ours_cl], width=w2, color=col_ours, edgecolor="black", linewidth=1.4, zorder=3)
+    ax2.bar([x for x, _ in ours_cl], [v[0] for _, v in ours_cl], width=w2, color=col_ours, edgecolor="black", linewidth=1.4, zorder=3)
 
     for x, v in off_cl_fit:
         ax2.errorbar(
@@ -1280,10 +1350,21 @@ def plot_e2e_accuracy(
             capthick=1.4,
             zorder=5,
         )
-        ax2.text(x, v[2] + y_top_c * 0.022, str(int(round(v[0]))), ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=fs.INK, zorder=6)
+        ax2.text(x, v[2] + y_top_c * 0.020, str(int(round(v[0]))), ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=fs.INK, bbox=label_mask, zorder=6)
 
     for x, v in ours_cl:
-        ax2.text(x, v + y_top_c * 0.022, str(int(round(v))), ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=fs.INK, zorder=6)
+        ax2.errorbar(
+            [x],
+            [v[0]],
+            yerr=[[max(0.0, v[0] - v[1])], [max(0.0, v[2] - v[0])]],
+            fmt="none",
+            ecolor="black",
+            elinewidth=1.4,
+            capsize=3.2,
+            capthick=1.4,
+            zorder=5,
+        )
+        ax2.text(x, v[2] + y_top_c * 0.020, str(int(round(v[0]))), ha="center", va="bottom", fontsize=9.8, fontweight="bold", color=fs.INK, bbox=label_mask, zorder=6)
 
     for x, c in zip(xs3, cases_geom):
         if off[c]["status"] != "fit":
@@ -1291,7 +1372,7 @@ def plot_e2e_accuracy(
 
     ax2.text(
         -0.46,
-        y_top_c * 0.855,
+        float(yticks_c[-1]) * 0.94,
         f"0 broken bonds:\nOurs ({ours_zero_bonds}/{ours_tot_geom})",
         ha="left",
         va="top",
@@ -1313,7 +1394,7 @@ def plot_e2e_accuracy(
 
     handles = [
         Patch(facecolor=col_off, edgecolor="black", linewidth=1.3, label=f"Official AF3 (fuse1, n={off_n})"),
-        Patch(facecolor=col_ours, edgecolor="black", linewidth=1.3, label="Ours (fuse2, n=1)"),
+        Patch(facecolor=col_ours, edgecolor="black", linewidth=1.3, label=f"Ours (fuse1, n={ours_n})"),
     ]
     fig.legend(
         handles=handles,
@@ -1326,10 +1407,14 @@ def plot_e2e_accuracy(
         handletextpad=0.45,
     )
 
+    n_label = f"n={ours_n}" if off_n == ours_n else f"n={off_n}/{ours_n}"
+    off_bond_lbl = f"{off_4k_bonds} bond{'' if off_4k_bonds == 1 else 's'}"
+    ours_bond_lbl = f"{ours_geom_med_bonds} bond{'' if ours_geom_med_bonds == 1 else 's'}, {ours_zero_bonds}/{ours_tot_geom}"
     subtitle = (
-        f"2k–8k: USalign & CCP4 (Official 4k: {off_4k_bonds} bond; Ours: 0 bonds). "
-        f"16k*: OST TM/bb-lDDT ({round(ours_16k_clashes / 1000)}k CCP4 clashes, "
-        f"{ours_16k_ccp4_bonds} CCP4 / {ours_16k_ost_bonds} OST bad bonds)."
+        f"H100 {ceiling_gib:.0f} GB (fuse1, {n_label} median [min, max]). "
+        f"2k–8k: USalign/CCP4 (Official 4k: {off_bond_lbl}; Ours: {ours_bond_lbl}). "
+        f"16k*: OST ({round(ours_16k_clashes / 1000)}k clashes, "
+        f"{ours_16k_ccp4_bonds} CCP4 / {ours_16k_ost_bonds} OST bonds)."
     )
     fs.header(fig, TITLES[STEM_E2E_ACCURACY], subtitle)
     return fs.save(fig, out_dir, STEM_E2E_ACCURACY)
@@ -1343,14 +1428,16 @@ def plot_batcha_accuracy(batcha_rows: list[dict[str, str]], out_dir: Path) -> li
 
     targets: list[dict[str, Any]] = []
     for case, rows in grouped.items():
+        if case not in BATCHA_STOICH_M:
+            raise ValueError(f"missing stoichiometry copy count M for Batch A case {case!r}")
         tokens = int(rows[0]["tokens"])
         pdb_id = str(rows[0]["pdb_id"])
         tm_m, tm_lo, tm_hi = _median_minmax([float(r["tm_score"]) for r in rows])
         ld_m, ld_lo, ld_hi = _median_minmax([float(r["lddt"]) for r in rows])
         vram_m, _, _ = _median_minmax([float(r["peak_allocated_gib"]) for r in rows])
         bonds_m, _, _ = _median_minmax([float(r["bond_outliers_top"]) for r in rows])
-        is_dedup = any(float(r.get("comm_d2h_gib", "0") or 0.0) > 0.0 for r in rows)
-        m_copies = BATCHA_STOICH_M.get(case, 2 if is_dedup else 1)
+        m_copies = BATCHA_STOICH_M[case]
+        is_dedup = m_copies >= 2
         targets.append(
             {
                 "case": case,
@@ -1438,7 +1525,7 @@ def plot_batcha_accuracy(batcha_rows: list[dict[str, str]], out_dir: Path) -> li
     if split_x is not None:
         ax0.plot([split_x, split_x], [0.0, 1.08], color=col_dense, linestyle=":", linewidth=1.6, zorder=2)
         ax0.text((split_x - 0.5) / 2.0, 1.07, "Dedup (M ≥ 2)", ha="center", va="bottom", fontsize=10.8, fontweight="bold", color=col_tm, zorder=5)
-        ax0.text((split_x + len(targets) - 0.5) / 2.0, 1.07, "Dense Fallback (M = 1)", ha="center", va="bottom", fontsize=10.8, fontweight="bold", color=col_dense, zorder=5)
+        ax0.text((split_x + len(targets) - 0.5) / 2.0, 1.07, "Dense fallback (M = 1)", ha="center", va="bottom", fontsize=10.8, fontweight="bold", color=col_dense, zorder=5)
 
     ax0.set_xlim(-0.55, len(targets) - 0.45)
     ax0.set_ylim(0.0, 1.18)
@@ -1472,7 +1559,8 @@ def plot_batcha_accuracy(batcha_rows: list[dict[str, str]], out_dir: Path) -> li
     bar_colors = [col_tm if t["is_dedup"] else col_dense for t in targets]
     ax1.bar(xs, vrams, width=0.56, color=bar_colors, edgecolor="black", linewidth=1.5, zorder=3)
 
-    top_tick_b = _nice_top_tick(max(vrams) + 3.0, 8.0)
+    step_b = 4.0 if max(vrams) <= 24.0 else 8.0
+    top_tick_b = _nice_top_tick(max(vrams) + step_b * 0.45, step_b)
     y_top_b = max(top_tick_b * 1.12, max(vrams) * 1.22)
 
     for x, v in zip(xs, vrams):
@@ -1481,15 +1569,15 @@ def plot_batcha_accuracy(batcha_rows: list[dict[str, str]], out_dir: Path) -> li
     if split_x is not None:
         ax1.plot([split_x, split_x], [0.0, top_tick_b], color=col_dense, linestyle=":", linewidth=1.6, zorder=2)
 
-    yticks_b = list(range(0, int(top_tick_b) + 1, 8))
+    yticks_b = list(range(0, int(top_tick_b) + 1, int(step_b)))
     ax1.set_xlim(-0.55, len(targets) - 0.45)
     ax1.set_ylim(0.0, y_top_b)
     ax1.spines["left"].set_bounds(0.0, float(yticks_b[-1]))
     ax1.set_xticks(xs)
     ax1.set_xticklabels([f"{t['pdb_id']}\nM={t['m_copies']} · {t['bonds']}b" for t in targets], fontsize=10.5)
     ax1.set_yticks(yticks_b)
-    ax1.set_ylabel("Peak GPU VRAM (GiB)", fontsize=13.5, y=(yticks_b[-1] * 0.5) / y_top_b)
-    ax1.set_title("(b) Peak GPU VRAM and CCP4 bonds", loc="left", fontsize=14.0, fontweight="bold", pad=26)
+    ax1.set_ylabel("Peak allocated VRAM (GiB)", fontsize=13.5, y=(yticks_b[-1] * 0.5) / y_top_b)
+    ax1.set_title("(b) Peak allocated VRAM and CCP4 broken bonds", loc="left", fontsize=14.0, fontweight="bold", pad=26)
     fs.light_grid(ax1, axis="y")
 
     handles_b = [
@@ -1510,7 +1598,7 @@ def plot_batcha_accuracy(batcha_rows: list[dict[str, str]], out_dir: Path) -> li
     samples = int(batcha_rows[0]["samples"]) if batcha_rows else 5
     steps = int(batcha_rows[0]["steps"]) if batcha_rows else 200
     subtitle = (
-        f"H100 80 GB (fuse2). Ours (AF3, BF16), n={n_seeds} seeds median [min, max], "
+        f"H100 80 GB (fuse1 27:00.0). Ours (AF3, BF16, PyTorch alloc.), n={n_seeds} median [min, max], "
         f"{samples} samples, {steps} steps."
     )
     fs.header(fig, TITLES[STEM_BATCHA_ACCURACY], subtitle)
@@ -1536,14 +1624,13 @@ def plot_all(data_path: Path, out_dir: Path, *, data_dir: Path | None = None) ->
 
     csv_dir = _resolve_data_dir(data_path, data_dir)
     official_rows = load_csv_rows(csv_dir / CSV_OFFICIAL_AF3)
-    batcha_rows = load_csv_rows(csv_dir / CSV_BATCHA)
-    vf_16k_rows = load_csv_rows(csv_dir / CSV_VF_16K)
+    batcha_rows = load_csv_rows(csv_dir / CSV_BATCHA_OOC_FAST)
     force_ooc_fast_rows = load_csv_rows(csv_dir / CSV_FORCE_OOC_FAST)
     ooc_16k_fast_rows = load_csv_rows(csv_dir / CSV_16K_OOC_FAST)
 
     out.extend(plot_e2e_memory(doc, official_rows, force_ooc_fast_rows, ooc_16k_fast_rows, out_dir))
     out.extend(plot_e2e_speed(doc, official_rows, force_ooc_fast_rows, ooc_16k_fast_rows, out_dir))
-    out.extend(plot_e2e_accuracy(doc, official_rows, force_ooc_fast_rows, ooc_16k_fast_rows, vf_16k_rows, out_dir))
+    out.extend(plot_e2e_accuracy(doc, official_rows, force_ooc_fast_rows, ooc_16k_fast_rows, out_dir))
     out.extend(plot_batcha_accuracy(batcha_rows, out_dir))
     return out
 

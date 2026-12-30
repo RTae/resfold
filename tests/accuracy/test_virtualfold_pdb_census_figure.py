@@ -111,6 +111,8 @@ def test_render_writes_png_and_header_free_pdf(tmp_path: Path, capsys) -> None:
     assert "all_macromol N=376,313" in stdout
     assert "exhaustive_ge4k=12,750" in stdout
     assert "exhaustive_ge4k=17,940" in stdout
+    assert "full_grid_zl=   6.25 (6.25)" in stdout
+    assert "(9E7Z, 32.9k, M=60)" in stdout
 
     expected_pdf_markers = {
         plot_mod.STEM: ("(a) Share with repeated chains", "(b) Median copy count (M) when repeated"),
@@ -134,12 +136,14 @@ def test_render_writes_png_and_header_free_pdf(tmp_path: Path, capsys) -> None:
             "Assembly length (residues)",
         ),
         plot_mod.STEM_MEMORY_CLIFF: (
-            "Dense (Z + L)",
+            "Full grid (Z + L)",
             "Deduplicated",
             "Confidence (t = 0)",
             "80 GiB (H100)",
             "288 GiB (B300)",
             "9CGQ (M=4)",
+            "32.9k",
+            "9E7Z (M=60)",
             "Real PDB assembly (length, PDB ID, M)",
         ),
         plot_mod.STEM_BENCHMARKS: (
@@ -169,7 +173,9 @@ def test_render_writes_png_and_header_free_pdf(tmp_path: Path, capsys) -> None:
         plot_mod.STEM_PROTEIN_RNA: (
             "Assembly length (residues / nt)",
             "Share with repeated chains (%)",
+            "Protein + RNA (incl. DNA)",
             "(N=4,085)",
+            "3.1%",
             "50.5%",
         ),
     }
@@ -192,6 +198,8 @@ def test_render_writes_png_and_header_free_pdf(tmp_path: Path, capsys) -> None:
                 assert "CASP16 (2026)" not in pdf_txt, f"subtitle leaked into PDF for {stem}"
             assert "Exact AlphaFold 3 BF16 2D state" not in pdf_txt, f"cliff subtitle leaked into PDF for {stem}"
             assert "Official AF3 OOMs" not in pdf_txt, f"cliff subtitle leaked into PDF for {stem}"
+            if stem == plot_mod.STEM_MEMORY_CLIFF:
+                assert "dense" not in pdf_txt.lower(), f"banned 'Dense' wording leaked into PDF for {stem}: {pdf_txt}"
             assert _FORBIDDEN_RE.search(pdf_txt) is None, f"forbidden branding text in PDF for {stem}: {pdf_txt}"
             for marker in expected_pdf_markers[stem]:
                 assert marker in pdf_txt, f"missing marker {marker!r} in PDF for {stem}"
@@ -510,11 +518,12 @@ def test_memory_cliff_figure_matches_committed_csv_exactly(tmp_path: Path, monke
 
     joined = "\n".join(captured["all_strings"])
     assert _FORBIDDEN_RE.search(joined) is None, f"forbidden text in memory-cliff figure: {joined}"
+    assert "dense" not in joined.lower(), f"banned 'Dense' wording in memory-cliff figure: {joined}"
     for jargon in ("Z_orb", "L_orb", "Z_conf", "copy factor"):
         assert jargon not in joined, f"unexpected jargon {jargon!r} in memory-cliff figure: {joined}"
 
     assert captured["fig_texts"] == ["AlphaFold 3 Persistent BF16 2D State"]
-    assert captured["legend"] == ["Dense (Z + L)", "Deduplicated", "Confidence (t = 0)"]
+    assert captured["legend"] == ["Full grid (Z + L)", "Deduplicated", "Confidence (t = 0)"]
     assert captured["xlabel"] == "Real PDB assembly (length, PDB ID, M)"
 
     assert captured["yscale"] == "log"
@@ -534,8 +543,10 @@ def test_memory_cliff_figure_matches_committed_csv_exactly(tmp_path: Path, monke
         "8k\n8VB4 (M=12)",
         "16k\n8WHT (M=26)",
         "20.6k\n9CGQ (M=4)",
-        "32k\n9E7Z (M=60)",
+        "32.9k\n9E7Z (M=60)",
     ]
+    assert "6.25" in captured["texts"]
+    assert "6.2" not in captured["texts"]
     for val in exp_dense + exp_unique + exp_conf:
         assert plot_mod._fmt_gib(val) in captured["texts"]
 
@@ -645,13 +656,14 @@ def test_repeat_by_source_figure_matches_committed_csv_exactly(tmp_path: Path, m
 
 
 @pytest.mark.parametrize(
-    ("plot_fn", "mol_type", "expected_title", "expected_subtitle", "expected_ticks"),
+    ("plot_fn", "mol_type", "expected_title", "expected_subtitle", "expected_legend", "expected_ticks"),
     [
         (
             plot_mod.plot_protein_dna,
             "Protein + DNA",
             "Repeated Chains in Protein + DNA Complexes",
             "RCSB PDB Protein + DNA assemblies (N = 11,336, through Dec 2026)",
+            None,
             [
                 "<2k\n(N=9,439)",
                 "2k-4k\n(N=1,130)",
@@ -665,7 +677,8 @@ def test_repeat_by_source_figure_matches_committed_csv_exactly(tmp_path: Path, m
             plot_mod.plot_protein_rna,
             "Protein + RNA (incl. DNA)",
             "Repeated Chains in Protein + RNA Complexes",
-            "RCSB PDB Protein + RNA assemblies (N = 9,692, through Dec 2026)",
+            "RCSB PDB Protein + RNA (incl. DNA) assemblies (N = 9,692, through Dec 2026)",
+            ["Protein + RNA (incl. DNA)"],
             [
                 "<2k\n(N=4,085)",
                 "2k-4k\n(N=1,206)",
@@ -684,6 +697,7 @@ def test_protein_dna_and_rna_figures_match_committed_csv_exactly(
     mol_type: str,
     expected_title: str,
     expected_subtitle: str,
+    expected_legend: list[str] | None,
     expected_ticks: list[str],
 ) -> None:
     mol_rows = sorted(
@@ -699,8 +713,10 @@ def test_protein_dna_and_rna_figures_match_committed_csv_exactly(
         _assert_clean_chrome(fig, stem)
         assert len(fig.axes) == 1
         ax = fig.axes[0]
+        leg = ax.get_legend()
         captured["fig_texts"] = [t.get_text() for t in fig.texts]
         captured["all_strings"] = _collect_all_rendered_strings(fig)
+        captured["legend"] = [t.get_text() for t in leg.get_texts()] if leg is not None else None
         captured["xlabel"] = ax.get_xlabel()
         captured["ylabel"] = ax.get_ylabel()
         captured["bars"] = [[p.get_height() for p in c.patches] for c in ax.containers]
@@ -715,6 +731,7 @@ def test_protein_dna_and_rna_figures_match_committed_csv_exactly(
     assert _FORBIDDEN_RE.search(joined) is None, f"forbidden text in {mol_type} figure: {joined}"
     assert captured["fig_texts"][0] == expected_title
     assert captured["fig_texts"][1] == expected_subtitle
+    assert captured["legend"] == expected_legend
     assert captured["xlabel"] == "Assembly length (residues / nt)"
     assert captured["ylabel"] == "Share with repeated chains (%)"
     assert captured["xticklabels"] == expected_ticks
@@ -723,6 +740,8 @@ def test_protein_dna_and_rna_figures_match_committed_csv_exactly(
     assert len(captured["bars"]) == 1
     assert captured["bars"][0] == pytest.approx(exp_pcts, abs=1e-9)
     assert captured["texts"] == [f"{v:.1f}%" for v in exp_pcts]
+    if mol_type == "Protein + RNA (incl. DNA)":
+        assert captured["texts"] == ["21.6%", "42.5%", "13.6%", "3.1%", "7.9%", "50.5%"]
 
 
 def test_script_reads_all_numbers_from_csv_with_zero_hardcoding(tmp_path: Path, monkeypatch) -> None:
@@ -795,7 +814,7 @@ def test_script_reads_all_numbers_from_csv_with_zero_hardcoding(tmp_path: Path, 
         row["unique_zl_gib"] = "9.4"
         row["z_conf_bf16_gib"] = "31.0"
     cliff_rows[0]["label"] = "3k"
-    cliff_rows[-1]["label"] = "48k"
+    cliff_rows[-1]["tokens"] = "34500"
 
     perturbed_cliff = tmp_path / "virtualfold_memory_cliff_2k_32k.csv"
     with perturbed_cliff.open("w", encoding="utf-8", newline="") as fh:
@@ -867,6 +886,7 @@ def test_script_reads_all_numbers_from_csv_with_zero_hardcoding(tmp_path: Path, 
                     "bars": [[p.get_height() for p in c.patches] for c in ax.containers],
                     "widths": [[p.get_width() for p in c.patches] for c in ax.containers],
                     "lines": [list(line.get_ydata()) for line in ax.lines],
+                    "xticklabels": [t.get_text() for t in ax.get_xticklabels()],
                     "texts": [t.get_text() for t in ax.texts],
                 }
                 for ax in fig.axes
@@ -930,6 +950,9 @@ def test_script_reads_all_numbers_from_csv_with_zero_hardcoding(tmp_path: Path, 
     assert s6["axes"][0]["texts"].count("9.4") == 6
     assert s6["axes"][0]["texts"].count("31") == 6
     assert "1,031" not in s6["axes"][0]["texts"]
+    assert "6.25" not in s6["axes"][0]["texts"]
+    assert s6["axes"][0]["xticklabels"][-1] == "34.5k\n9E7Z (M=60)"
+    assert all("32.9k" not in lbl for lbl in s6["axes"][0]["xticklabels"])
 
     # Figure 7 (Public benchmarks) checks
     s7 = captured[plot_mod.STEM_BENCHMARKS]
@@ -955,7 +978,7 @@ def test_script_reads_all_numbers_from_csv_with_zero_hardcoding(tmp_path: Path, 
 
     # Figure 10 (Protein + RNA) checks
     s10 = captured[plot_mod.STEM_PROTEIN_RNA]
-    assert s10["fig_texts"][1] == "RCSB PDB Protein + RNA assemblies (N = 1,500, through Dec 2026)"
+    assert s10["fig_texts"][1] == "RCSB PDB Protein + RNA (incl. DNA) assemblies (N = 1,500, through Dec 2026)"
     assert s10["axes"][0]["bars"][0] == pytest.approx([22.2] * 6)
     assert s10["axes"][0]["texts"] == ["22.2%"] * 6
 

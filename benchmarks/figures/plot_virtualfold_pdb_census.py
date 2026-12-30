@@ -25,7 +25,7 @@ memory-cliff CSVs (defaults under ``benchmarks/result-data/``) and writes ten
      FLOP-weighted all-assembly waste, diamonds for median waste among repeated assemblies).
 6. ``fig-empirical-virtualfold-memory-cliff``:
    - Single-panel log-scale grouped bar chart of persistent BF16 2D pair and bias state across
-     all real ``2k`` to ``32k`` PDB assemblies (including low-``M`` ``20.6k`` ``9CGQ``), with
+     all real ``2k`` to ``32.9k`` PDB assemblies (including low-``M`` ``20.6k`` ``9CGQ``), with
      ``80 GiB (H100)`` and ``288 GiB (B300)`` reference lines.
 7. ``fig-empirical-virtualfold-benchmarks``:
    - Single-panel grouped bar chart comparing repeated-chain share across FoldBench, CASP15,
@@ -36,7 +36,7 @@ memory-cliff CSVs (defaults under ``benchmarks/result-data/``) and writes ten
 9. ``fig-empirical-virtualfold-protein-dna``:
    - Single-panel bar chart of repeated-chain share across length bins for ``Protein + DNA`` assemblies.
 10. ``fig-empirical-virtualfold-protein-rna``:
-    - Single-panel bar chart of repeated-chain share across length bins for ``Protein + RNA`` assemblies.
+    - Single-panel bar chart of repeated-chain share across length bins for ``Protein + RNA (incl. DNA)`` assemblies.
 """
 
 from __future__ import annotations
@@ -368,7 +368,19 @@ def _fmt_gib(val: float) -> str:
         return f"{val:.0f}"
     if val >= 10.0 and abs(val - round(val)) < 0.05:
         return f"{val:.0f}"
+    # Preserve exact quarter-GiB values (e.g., 6.25) instead of half-to-even rounding to 6.2.
+    if val < 10.0 and abs(val * 4.0 - round(val * 4.0)) < 1e-6 and abs(val * 2.0 - round(val * 2.0)) > 1e-6:
+        return f"{val:.2f}"
     return f"{val:.1f}"
+
+
+def _cliff_length_label(row: dict[str, Any]) -> str:
+    """Format the memory-cliff x-tick length label, reporting 1-decimal k from exact tokens for >=32k."""
+    label = str(row["label"])
+    tokens = int(row["tokens"])
+    if label == "32k" and tokens >= 32000:
+        return f"{tokens / 1000.0:.1f}k"
+    return label
 
 
 def _clean_family_name(raw: str) -> str:
@@ -1489,19 +1501,20 @@ def plot_flop_waste(modern_path: Path, out_dir: Path) -> list[Path]:
 
 
 def plot_memory_cliff(cliff_path: Path, out_dir: Path) -> list[Path]:
-    """Render Figure 6: single-panel log-scale BF16 2D pair and bias state across 2k–32k."""
+    """Render Figure 6: single-panel log-scale BF16 2D pair and bias state across 2k–32.9k."""
     cliff_rows = load_cliff_csv(cliff_path)
 
     xs = list(range(len(cliff_rows)))
-    x_labels = [f"{r['label']}\n{r['pdb_id']} (M={r['m_copies']})" for r in cliff_rows]
-    dense_zl = [r["dense_zl_gib"] for r in cliff_rows]
+    x_labels = [f"{_cliff_length_label(r)}\n{r['pdb_id']} (M={r['m_copies']})" for r in cliff_rows]
+    full_grid_zl = [r["dense_zl_gib"] for r in cliff_rows]
     unique_zl = [r["unique_zl_gib"] for r in cliff_rows]
     z_conf = [r["z_conf_bf16_gib"] for r in cliff_rows]
 
     print(f"[{STEM_MEMORY_CLIFF}] targets={len(cliff_rows)}")
     for r in cliff_rows:
         print(
-            f"  {r['case']:10s} ({r['pdb_id']}, M={r['m_copies']:2d}) | dense_zl={r['dense_zl_gib']:7.2f} "
+            f"  {r['case']:10s} ({r['pdb_id']}, {_cliff_length_label(r):5s}, M={r['m_copies']:2d}) | "
+            f"full_grid_zl={r['dense_zl_gib']:7.2f} ({_fmt_gib(r['dense_zl_gib'])}) "
             f"unique_zl={r['unique_zl_gib']:6.2f} z_conf={r['z_conf_bf16_gib']:6.2f} GiB"
         )
 
@@ -1522,13 +1535,13 @@ def plot_memory_cliff(cliff_path: Path, out_dir: Path) -> list[Path]:
 
     ax.bar(
         xs_d,
-        dense_zl,
+        full_grid_zl,
         width=bar_w,
         color=col_red,
         edgecolor="black",
         linewidth=1.45,
         zorder=3,
-        label="Dense (Z + L)",
+        label="Full grid (Z + L)",
     )
     ax.bar(
         xs_u,
@@ -1552,7 +1565,7 @@ def plot_memory_cliff(cliff_path: Path, out_dir: Path) -> list[Path]:
     )
 
     ax.set_yscale("log")
-    max_gib = max(dense_zl + unique_zl + z_conf)
+    max_gib = max(full_grid_zl + unique_zl + z_conf)
     base_ticks = [1, 3, 10, 30, 80, 288, 1000]
     ticks_y = [t for t in base_ticks if t <= max(max_gib * 1.1, 1000.0)]
     if max_gib > ticks_y[-1] * 1.25:
@@ -1589,7 +1602,7 @@ def plot_memory_cliff(cliff_path: Path, out_dir: Path) -> list[Path]:
     )
 
     halo = [pe.withStroke(linewidth=3.0, foreground="white"), pe.Normal()]
-    for xd, vd, xu, vu, xc, vc in zip(xs_d, dense_zl, xs_u, unique_zl, xs_c, z_conf):
+    for xd, vd, xu, vu, xc, vc in zip(xs_d, full_grid_zl, xs_u, unique_zl, xs_c, z_conf):
         for xpos, val, col in ((xd, vd, col_red), (xu, vu, col_blue), (xc, vc, col_green)):
             collides_ref = any(val < ref and val * 1.48 >= ref for ref in ref_lines)
             if collides_ref and val >= 15.0:
@@ -1631,7 +1644,7 @@ def plot_memory_cliff(cliff_path: Path, out_dir: Path) -> list[Path]:
     fs.light_grid(ax, axis="y")
 
     handles = [
-        Patch(facecolor=col_red, edgecolor="black", linewidth=1.3, label="Dense (Z + L)"),
+        Patch(facecolor=col_red, edgecolor="black", linewidth=1.3, label="Full grid (Z + L)"),
         Patch(facecolor=col_blue, edgecolor="black", linewidth=1.3, label="Deduplicated"),
         Patch(facecolor=col_green, edgecolor="black", linewidth=1.3, label="Confidence (t = 0)"),
     ]
@@ -1879,6 +1892,7 @@ def _plot_molecule_type_bars(
     title: str,
     stem: str,
     out_dir: Path,
+    legend_label: str | None = None,
 ) -> list[Path]:
     """Render a standalone single-panel repeated-chain share bar chart for one molecule class."""
     grouped = load_molecule_type_csv(molecule_path)
@@ -1901,7 +1915,7 @@ def _plot_molecule_type_bars(
 
     fs.apply("compact")
     fig, ax = plt.subplots(1, 1, figsize=(9.6, 5.45))
-    fig.subplots_adjust(left=0.100, right=0.980, top=0.790, bottom=0.195)
+    fig.subplots_adjust(left=0.100, right=0.980, top=0.755 if legend_label else 0.790, bottom=0.195)
 
     col_blue = fs.PALETTE["blue_main"]
     bar_w = 0.56
@@ -1938,6 +1952,17 @@ def _plot_molecule_type_bars(
     ax.set_ylabel("Share with repeated chains (%)", fontsize=14.0, y=50.0 / 108.0)
     fs.light_grid(ax, axis="y")
 
+    if legend_label is not None:
+        ax.legend(
+            handles=[Patch(facecolor=col_blue, edgecolor="black", linewidth=1.3, label=legend_label)],
+            loc="lower left",
+            bbox_to_anchor=(-0.01, 1.005),
+            ncol=1,
+            fontsize=11.5,
+            frameon=False,
+            handletextpad=0.45,
+        )
+
     fs.header(fig, title, _build_molecule_subtitle(display_name, mol_rows))
     return fs.save(fig, out_dir, stem)
 
@@ -1955,14 +1980,15 @@ def plot_protein_dna(molecule_path: Path, out_dir: Path) -> list[Path]:
 
 
 def plot_protein_rna(molecule_path: Path, out_dir: Path) -> list[Path]:
-    """Render Figure 10: repeated-chain share in RCSB PDB Protein + RNA complexes."""
+    """Render Figure 10: repeated-chain share in RCSB PDB Protein + RNA (incl. DNA) complexes."""
     return _plot_molecule_type_bars(
         molecule_path,
         molecule_type="Protein + RNA (incl. DNA)",
-        display_name="Protein + RNA",
+        display_name="Protein + RNA (incl. DNA)",
         title=TITLE_PROTEIN_RNA,
         stem=STEM_PROTEIN_RNA,
         out_dir=out_dir,
+        legend_label="Protein + RNA (incl. DNA)",
     )
 
 
