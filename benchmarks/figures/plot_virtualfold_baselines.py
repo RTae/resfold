@@ -329,7 +329,7 @@ def _draw_h100_af3(
     t8 = h100_agg["8k_8vb4"]
     targets_abc = ("2k_30gd", "4k_10fd", "8k_8vb4")
     x_abc = np.arange(len(targets_abc), dtype=float)
-    x_labels = [f"{_short_target(tgt)}\n({h100_agg[tgt]['tokens']:,})" for tgt in targets_abc]
+    x_labels = [f"{tgt.split('_', 1)[1].upper()}\n(N={h100_agg[tgt]['tokens']:,})" for tgt in targets_abc]
     bar_w = 0.50
 
     fig, (ax_time, ax_mem) = plt.subplots(1, 2, figsize=(11.4, 5.1))

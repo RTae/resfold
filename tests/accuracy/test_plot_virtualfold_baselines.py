@@ -144,7 +144,9 @@ def test_plotted_artists_match_both_json_datasets_exactly(tmp_path: Path, monkey
     # Figure 1: concise 2-panel H100 official-af3 (no Panel c, no floating callouts, no footnotes)
     assert len(captured[pvb.STEM_H100]["axes"]) == 2
     ax_time, ax_mem = captured[pvb.STEM_H100]["axes"]
-    assert ax_time["xticks"] == ["2k\n(2,248)", "4k\n(3,802)", "8k\n(8,256)"]
+    expected_h100_xticks = ["30GD\n(N=2,248)", "10FD\n(N=3,802)", "8VB4\n(N=8,256)"]
+    assert ax_time["xticks"] == expected_h100_xticks
+    assert ax_mem["xticks"] == expected_h100_xticks
     assert ax_time["bars"][0] == pytest.approx(
         [h100_agg["2k_30gd"]["cold_s"]["median"], h100_agg["4k_10fd"]["cold_s"]["median"]], abs=1e-9
     )
@@ -236,13 +238,17 @@ def test_script_recomputes_all_values_when_inputs_are_perturbed(tmp_path: Path, 
     p_pro.write_text(json.dumps(pro_doc), encoding="utf-8")
 
     captured: dict[str, str] = {}
+    captured_xticks: dict[str, list[str]] = {}
     orig_save = pvb.fs.save
 
     def _spy_save(fig, out_dir, stem, **kwargs):
         parts = [t.get_text() for t in fig.texts]
+        ticks: list[str] = []
         for ax in fig.axes:
             parts.extend(t.get_text() for t in ax.texts)
+            ticks.extend(t.get_text() for t in ax.get_xticklabels())
         captured[stem] = "\n".join(parts)
+        captured_xticks[stem] = ticks
         return orig_save(fig, out_dir, stem, **kwargs)
 
     monkeypatch.setattr(pvb.fs, "save", _spy_save)
@@ -253,6 +259,7 @@ def test_script_recomputes_all_values_when_inputs_are_perturbed(tmp_path: Path, 
     assert "1,000 s" in captured[pvb.STEM_H100]
     assert "21.5 GiB" in captured[pvb.STEM_H100]
     assert "51.3 GiB" in captured[pvb.STEM_H100]
+    assert "8VB4\n(N=8,400)" in captured_xticks[pvb.STEM_H100]
     assert "398 s" not in captured[pvb.STEM_H100]
 
     assert "[3,802, 8,400)" in captured[pvb.STEM_CEILINGS]
