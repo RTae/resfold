@@ -40,6 +40,9 @@ def _clean_env(tmp_path: Path, extra: dict[str, str] | None = None) -> dict[str,
         "DTYPE",
         "BAND_ROWS",
         "TRIMUL_BAND",
+        "ATOL",
+        "RTOL",
+        "REL_RMSE_TOL",
         "WEIGHTS",
         "MIN_FREE_RAM_GIB",
         "OUT_DIR",
@@ -185,6 +188,7 @@ def test_synthetic_smoke_cpu_end_to_end_ab_and_ooc(tmp_path: Path) -> None:
     assert doc["input_source"] == "synthetic_smoke"
     assert doc["backend"] == "torch"
     assert doc["dtype"] == "float32"
+    assert (doc["atol"], doc["rtol"], doc["rel_rmse_tol"]) == bench.DEFAULT_TOL_FP32
     assert doc["active_pinned_bytes_after"] == 0
     assert len(doc["cases"]) == 1
 
@@ -206,10 +210,19 @@ def test_synthetic_smoke_cpu_end_to_end_ab_and_ooc(tmp_path: Path) -> None:
         eq = case["equivalence"][eq_key]
         assert eq is not None
         assert eq["passed"] is True
+        assert eq["pair_passed"] is True
+        assert eq["single_passed"] is True
+        assert eq["finite"] is True
+        assert eq["single_finite"] is True
         assert eq["max_abs"] < 1e-4
+        assert eq["ref_max_abs"] > 0.0
+        assert eq["max_scaled_err"] <= 1.0
         assert eq["rel_rmse"] < 1e-4
         assert eq["single_max_abs"] < 1e-4
+        assert eq["single_ref_max_abs"] > 0.0
+        assert eq["single_max_scaled_err"] <= 1.0
         assert eq["single_rel_rmse"] < 1e-4
+        assert (eq["atol"], eq["rtol"], eq["rel_rmse_tol"]) == bench.DEFAULT_TOL_FP32
 
     # Alternating round orders: round 0 dense -> dedup -> ooc, round 1 reversed, round 2 forward.
     assert case["round_orders"] == [
@@ -270,11 +283,17 @@ def test_synthetic_smoke_cpu_end_to_end_ab_and_ooc(tmp_path: Path) -> None:
         "redundant_memory_pct",
         "pair_state_reduction_ratio",
         "redundant_pair_state_pct",
+        "eq_pair_ref_max_abs",
+        "eq_pair_max_scaled_err",
+        "eq_single_max_scaled_err",
         "eq_passed",
     ):
         assert by_arm["dense_gpu"][col] == ""
     for dedup_arm in ("dedup_gpu", "dedup_ooc"):
         assert by_arm[dedup_arm]["eq_passed"] == "True"
+        assert float(by_arm[dedup_arm]["eq_pair_ref_max_abs"]) > 0.0
+        assert float(by_arm[dedup_arm]["eq_pair_max_scaled_err"]) <= 1.0
+        assert float(by_arm[dedup_arm]["eq_single_max_scaled_err"]) <= 1.0
         assert float(by_arm[dedup_arm]["speedup_dense_over_dedup"]) > 0.0
         assert float(by_arm[dedup_arm]["pair_state_reduction_ratio"]) == pytest.approx(2.0, rel=1e-4)
 
@@ -358,44 +377,259 @@ def test_check_block_equivalence_passes_valid_and_rejects_corrupted_standins() -
     ok_z = ref_z + 1e-6 * torch.randn_like(ref_z)
     ok_s = ref_s + 1e-6 * torch.randn_like(ref_s)
     res = bench.check_block_equivalence(
-        ref_z, ok_z, max_abs_tol=1e-4, rel_rmse_tol=1e-4, dense_s_u=ref_s, dedup_s_u=ok_s,
+        ref_z, ok_z, atol=1e-4, rtol=1e-4, rel_rmse_tol=1e-4, dense_s_u=ref_s, dedup_s_u=ok_s,
     )
     assert res["passed"] is True
+    assert res["pair_passed"] is True
+    assert res["single_passed"] is True
+    assert res["finite"] is True
+    assert res["single_finite"] is True
     assert res["max_abs"] < 1e-4
+    assert res["ref_max_abs"] > 0.0
+    assert res["max_scaled_err"] <= 1.0
     assert res["rel_rmse"] < 1e-4
     assert res["single_max_abs"] < 1e-4
+    assert res["single_ref_max_abs"] > 0.0
+    assert res["single_max_scaled_err"] <= 1.0
     assert res["single_rel_rmse"] < 1e-4
+    assert (res["atol"], res["rtol"], res["rel_rmse_tol"]) == (1e-4, 1e-4, 1e-4)
 
     # 2. Swapped rows fail cleanly.
     swapped_rows = ref_z.clone()
     swapped_rows[:, 0], swapped_rows[:, 1] = ref_z[:, 1].clone(), ref_z[:, 0].clone()
     with pytest.raises(ValueError, match="block equivalence check failed"):
-        bench.check_block_equivalence(ref_z, swapped_rows, max_abs_tol=1e-2, rel_rmse_tol=1e-2)
+        bench.check_block_equivalence(ref_z, swapped_rows, atol=1e-2, rtol=1e-4, rel_rmse_tol=1e-2)
 
     # 3. Swapped channels fail cleanly.
     swapped_ch = ref_z.clone()
     swapped_ch[..., 0], swapped_ch[..., 1] = ref_z[..., 1].clone(), ref_z[..., 0].clone()
     with pytest.raises(ValueError, match="block equivalence check failed"):
-        bench.check_block_equivalence(ref_z, swapped_ch, max_abs_tol=1e-2, rel_rmse_tol=1e-2)
+        bench.check_block_equivalence(ref_z, swapped_ch, atol=1e-2, rtol=1e-4, rel_rmse_tol=1e-2)
 
     # 4. Perturbation exceeding tolerance fails cleanly (both pair and single).
     perturbed_z = ref_z.clone()
     perturbed_z[0, 0, 0, 0] += 0.25
     with pytest.raises(ValueError, match="block equivalence check failed"):
-        bench.check_block_equivalence(ref_z, perturbed_z, max_abs_tol=1e-2, rel_rmse_tol=1.0)
+        bench.check_block_equivalence(ref_z, perturbed_z, atol=1e-2, rtol=1e-4, rel_rmse_tol=1.0)
 
     perturbed_s = ref_s.clone()
     perturbed_s[0, 0] += 0.5
     with pytest.raises(ValueError, match="block equivalence check failed"):
         bench.check_block_equivalence(
-            ref_z, ref_z, max_abs_tol=1e-2, rel_rmse_tol=1e-2, dense_s_u=ref_s, dedup_s_u=perturbed_s,
+            ref_z, ref_z, atol=1e-2, rtol=1e-4, rel_rmse_tol=1e-2, dense_s_u=ref_s, dedup_s_u=perturbed_s,
         )
 
     # 5. NaN / Inf injection fails cleanly.
     nan_z = ref_z.clone()
     nan_z[0, 0, 0, 0] = float("nan")
     with pytest.raises(ValueError, match="block equivalence check failed"):
-        bench.check_block_equivalence(ref_z, nan_z, max_abs_tol=1e6, rel_rmse_tol=1e6)
+        bench.check_block_equivalence(ref_z, nan_z, atol=1e6, rtol=1e6, rel_rmse_tol=1e6)
+
+
+def test_check_block_equivalence_bf16_ulp_calibration_control_and_faults() -> None:
+    """Calibrated BF16 ULP rule passes 1-ULP real-scale outliers and rejects 5 isolated fault classes."""
+    assert bench.DEFAULT_TOL_BF16 == (0.5, 0.016, 0.01)
+    assert bench.DEFAULT_TOL_FP32 == (1e-3, 1e-4, 1e-3)
+    atol, rtol, rel_rmse_tol = bench.DEFAULT_TOL_BF16
+
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    # 4,194,304 BF16 elements (8 MB): realistic RMS ~26 with +-2048.0 outliers (1 BF16 ULP = 16.0)
+    # and a known ~1.0 small entry so single-element spikes keep rel_rmse < 0.001.
+    ref_z_f32 = (torch.randn((2, 128, 128, 128), generator=gen, dtype=torch.float32) * 26.2).clamp(-80.0, 80.0)
+    ref_z_f32[0, 0, 0, 0] = 2048.0
+    ref_z_f32[1, 0, 0, 0] = -2048.0
+    ref_z_f32[0, 0, 0, 1] = 1.0
+    ref_z = ref_z_f32.to(dtype=torch.bfloat16)
+
+    ref_s_f32 = (torch.randn((128, 384), generator=gen, dtype=torch.float32) * 5.0).clamp(-20.0, 20.0)
+    ref_s_f32[0, 0] = 1.0
+    ref_s = ref_s_f32.to(dtype=torch.bfloat16)
+
+    def _bf16_relative_drift(t: torch.Tensor, frac: float, max_rel: float) -> torch.Tensor:
+        """Apply a genuine BF16 relative perturbation bounded elementwise by ``max_rel * |ref|``."""
+        cand = (t.float() * (1.0 + frac)).to(dtype=torch.bfloat16)
+        over = (cand.float() - t.float()).abs() > (max_rel * t.float().abs())
+        return torch.where(over, torch.nextafter(cand, t), cand)
+
+    # Control (must PASS): 1-ULP (16.0) perturbation on 2048.0 outliers + ~0.44% BF16 background noise.
+    cand_ctrl_z = _bf16_relative_drift(ref_z, frac=0.0031, max_rel=0.008)
+    cand_ctrl_z[0, 0, 0, 0] = torch.tensor(2064.0, dtype=torch.bfloat16)
+    cand_ctrl_z[1, 0, 0, 0] = torch.tensor(-2064.0, dtype=torch.bfloat16)
+    cand_ctrl_s = ref_s.clone()
+    ctrl_res = bench.check_block_equivalence(
+        ref_z,
+        cand_ctrl_z,
+        atol=atol,
+        rtol=rtol,
+        rel_rmse_tol=rel_rmse_tol,
+        dense_s_u=ref_s,
+        dedup_s_u=cand_ctrl_s,
+        raise_on_fail=True,
+    )
+    assert ctrl_res["passed"] is True
+    assert ctrl_res["pair_passed"] is True
+    assert ctrl_res["single_passed"] is True
+    assert ctrl_res["finite"] is True
+    assert ctrl_res["ref_max_abs"] == 2048.0
+    assert ctrl_res["max_abs"] == 16.0
+    assert 24.0 <= ctrl_res["ref_rms"] <= 28.0
+    assert 0.0035 <= ctrl_res["rel_rmse"] <= 0.0055
+    assert ctrl_res["max_scaled_err"] <= 1.0
+    assert ctrl_res["rel_rmse"] <= rel_rmse_tol
+    assert ctrl_res["single_max_abs"] == 0.0
+    assert ctrl_res["single_max_scaled_err"] == 0.0
+
+    # Fault 1 (must FAIL): 3-ULP spike (48.0 on 2048.0 outlier -> 48.0 > 0.5 + 0.016 * 2048 = 33.268)
+    # even though global rel_rmse < 0.001.
+    cand_f1 = ref_z.clone()
+    cand_f1[0, 0, 0, 0] = torch.tensor(2000.0, dtype=torch.bfloat16)
+    f1_res = bench.check_block_equivalence(
+        ref_z, cand_f1, atol=atol, rtol=rtol, rel_rmse_tol=rel_rmse_tol, raise_on_fail=False,
+    )
+    assert f1_res["passed"] is False
+    assert f1_res["pair_passed"] is False
+    assert f1_res["finite"] is True
+    assert f1_res["max_abs"] == 48.0
+    assert f1_res["rel_rmse"] < 0.001
+    assert f1_res["max_scaled_err"] > 1.0
+    with pytest.raises(ValueError, match="block equivalence check failed"):
+        bench.check_block_equivalence(ref_z, cand_f1, atol=atol, rtol=rtol, rel_rmse_tol=rel_rmse_tol)
+
+    # Fault 2 (must FAIL): Broad ~1.5% relative drift (0.01 < rel_rmse < 0.05) even though every
+    # element satisfies |diff| <= 0.016 * |ref| (proving rel_rmse <= 0.01 is strictly stronger than 0.05).
+    cand_f2 = _bf16_relative_drift(ref_z, frac=0.0155, max_rel=rtol)
+    assert bool(((cand_f2.float() - ref_z.float()).abs() <= (rtol * ref_z.float().abs())).all().item())
+    f2_res = bench.check_block_equivalence(
+        ref_z, cand_f2, atol=atol, rtol=rtol, rel_rmse_tol=rel_rmse_tol, raise_on_fail=False,
+    )
+    assert f2_res["passed"] is False
+    assert f2_res["pair_passed"] is False
+    assert f2_res["finite"] is True
+    assert f2_res["max_scaled_err"] < 1.0
+    assert 0.01 < f2_res["rel_rmse"] < 0.05
+    with pytest.raises(ValueError, match="block equivalence check failed"):
+        bench.check_block_equivalence(ref_z, cand_f2, atol=atol, rtol=rtol, rel_rmse_tol=rel_rmse_tol)
+
+    # Fault 3 (must FAIL): 0.6 error on small ~1.0 entry (0.6015625 > 0.5 + 0.016 * 1.6015625 = 0.525625)
+    # proving atol=0.5 preserves small-magnitude sensitivity even when rel_rmse < 0.001.
+    cand_f3 = ref_z.clone()
+    cand_f3[0, 0, 0, 1] = torch.tensor(1.6, dtype=torch.bfloat16)
+    f3_res = bench.check_block_equivalence(
+        ref_z, cand_f3, atol=atol, rtol=rtol, rel_rmse_tol=rel_rmse_tol, raise_on_fail=False,
+    )
+    assert f3_res["passed"] is False
+    assert f3_res["pair_passed"] is False
+    assert f3_res["finite"] is True
+    assert f3_res["max_abs"] == pytest.approx(0.6015625, abs=1e-6)
+    assert f3_res["rel_rmse"] < 0.001
+    assert f3_res["max_scaled_err"] > 1.0
+    with pytest.raises(ValueError, match="block equivalence check failed"):
+        bench.check_block_equivalence(ref_z, cand_f3, atol=atol, rtol=rtol, rel_rmse_tol=rel_rmse_tol)
+
+    # Fault 4 (must FAIL): NaN, +Inf, and -Inf injection.
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        cand_f4 = ref_z.clone()
+        cand_f4[0, 1, 1, 1] = torch.tensor(bad_val, dtype=torch.bfloat16)
+        f4_res = bench.check_block_equivalence(
+            ref_z, cand_f4, atol=atol, rtol=rtol, rel_rmse_tol=rel_rmse_tol, raise_on_fail=False,
+        )
+        assert f4_res["passed"] is False
+        assert f4_res["finite"] is False
+        with pytest.raises(ValueError, match="block equivalence check failed"):
+            bench.check_block_equivalence(ref_z, cand_f4, atol=atol, rtol=rtol, rel_rmse_tol=rel_rmse_tol)
+
+    # Fault 5 (must FAIL): Single-track error exceeding tolerance while pair passes (both spike and drift).
+    cand_s_spike = ref_s.clone()
+    cand_s_spike[0, 0] = torch.tensor(1.6, dtype=torch.bfloat16)
+    f5a_res = bench.check_block_equivalence(
+        ref_z,
+        cand_ctrl_z,
+        atol=atol,
+        rtol=rtol,
+        rel_rmse_tol=rel_rmse_tol,
+        dense_s_u=ref_s,
+        dedup_s_u=cand_s_spike,
+        raise_on_fail=False,
+    )
+    assert f5a_res["pair_passed"] is True
+    assert f5a_res["single_passed"] is False
+    assert f5a_res["passed"] is False
+    assert f5a_res["single_max_scaled_err"] > 1.0
+    with pytest.raises(ValueError, match="block equivalence check failed"):
+        bench.check_block_equivalence(
+            ref_z,
+            cand_ctrl_z,
+            atol=atol,
+            rtol=rtol,
+            rel_rmse_tol=rel_rmse_tol,
+            dense_s_u=ref_s,
+            dedup_s_u=cand_s_spike,
+        )
+
+    cand_s_drift = _bf16_relative_drift(ref_s, frac=0.0155, max_rel=rtol)
+    assert bool(((cand_s_drift.float() - ref_s.float()).abs() <= (rtol * ref_s.float().abs())).all().item())
+    f5b_res = bench.check_block_equivalence(
+        ref_z,
+        cand_ctrl_z,
+        atol=atol,
+        rtol=rtol,
+        rel_rmse_tol=rel_rmse_tol,
+        dense_s_u=ref_s,
+        dedup_s_u=cand_s_drift,
+        raise_on_fail=False,
+    )
+    assert f5b_res["pair_passed"] is True
+    assert f5b_res["single_passed"] is False
+    assert f5b_res["passed"] is False
+    assert f5b_res["single_max_scaled_err"] < 1.0
+    assert 0.01 < f5b_res["single_rel_rmse"] < 0.05
+    with pytest.raises(ValueError, match="block equivalence check failed"):
+        bench.check_block_equivalence(
+            ref_z,
+            cand_ctrl_z,
+            atol=atol,
+            rtol=rtol,
+            rel_rmse_tol=rel_rmse_tol,
+            dense_s_u=ref_s,
+            dedup_s_u=cand_s_drift,
+        )
+
+
+def test_cli_tolerance_overrides_and_validation(tmp_path: Path) -> None:
+    """CLI ``--atol``/``--rtol``/``--rel-rmse-tol`` flags propagate to JSON and enforce stricter gates."""
+    out_json = tmp_path / "strict_tol.json"
+    out_csv = tmp_path / "strict_tol.csv"
+    rc = bench.main([
+        "--synthetic-smoke",
+        "--device", "cpu",
+        "--backend", "torch",
+        "--dtype", "fp32",
+        "--band-rows", "4",
+        "--trimul-band", "8",
+        "--warmup", "0",
+        "--repeats", "1",
+        "--atol", "0.0",
+        "--rtol", "0.0",
+        "--rel-rmse-tol", "0.0",
+        "--out-json", str(out_json),
+        "--out-csv", str(out_csv),
+    ])
+    # Dense vs dedup FP32 differs at ~1e-7 rounding, so strict 0.0 tolerances must fail the gate.
+    assert rc == 1
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert (doc["atol"], doc["rtol"], doc["rel_rmse_tol"]) == (0.0, 0.0, 0.0)
+    assert doc["status"] == "failed"
+    c0 = doc["cases"][0]
+    assert c0["failure_class"] == "equivalence_failed"
+    eq = c0["equivalence"]["dense_vs_dedup_gpu"]
+    assert eq["passed"] is False
+    assert (eq["atol"], eq["rtol"], eq["rel_rmse_tol"]) == (0.0, 0.0, 0.0)
+    assert eq["max_scaled_err"] == float("inf") or eq["max_scaled_err"] > 1.0
+
+    with pytest.raises(ValueError, match="atol must be finite and >= 0"):
+        bench.check_block_equivalence(
+            torch.zeros(4), torch.zeros(4), atol=-1e-3, rtol=0.0, rel_rmse_tol=0.0,
+        )
 
 
 # ------------------------------------------------------------------ 5. Dense OOM Isolation Test
@@ -652,7 +886,7 @@ def test_shell_wrapper_stage_check_and_error_paths(tmp_path: Path) -> None:
     out_dir = tmp_path / "block_ab_check"
     base = _clean_env(tmp_path, {"PY": sys.executable, "OUT_DIR": str(out_dir)})
 
-    # 1. STAGE=check dry-run exits 0 and prints sentinel.
+    # 1. STAGE=check dry-run exits 0 and prints sentinel (default and explicit tolerance env vars).
     proc_ok = subprocess.run(
         ["bash", str(WRAPPER)],
         env={**base, "STAGE": "check"},
@@ -661,8 +895,24 @@ def test_shell_wrapper_stage_check_and_error_paths(tmp_path: Path) -> None:
         check=False,
     )
     assert proc_ok.returncode == 0, f"stdout:\n{proc_ok.stdout}\nstderr:\n{proc_ok.stderr}"
+    assert "TOLERANCES: ATOL=auto  RTOL=auto  REL_RMSE_TOL=auto" in proc_ok.stdout
     assert "== done virtualfold_block_ab: dry-run check exit 0" in proc_ok.stdout
     assert out_dir.is_dir()
+
+    proc_tol = subprocess.run(
+        ["bash", str(WRAPPER)],
+        env={**base, "STAGE": "check", "ATOL": "0.5", "RTOL": "0.016", "REL_RMSE_TOL": "0.01"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_tol.returncode == 0, f"stdout:\n{proc_tol.stdout}\nstderr:\n{proc_tol.stderr}"
+    assert "TOLERANCES: ATOL=0.5  RTOL=0.016  REL_RMSE_TOL=0.01" in proc_tol.stdout
+    assert "== done virtualfold_block_ab: dry-run check exit 0" in proc_tol.stdout
+
+    help_text = bench.build_parser().format_help()
+    for flag in ("--atol", "--rtol", "--rel-rmse-tol"):
+        assert flag in help_text
 
     # 2. Card-guard conflict: SF_NODE+SF_CARD alongside SF_REQUIRE_PCI_BUS.
     proc_conflict = subprocess.run(

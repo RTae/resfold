@@ -61,6 +61,9 @@ BACKEND="${BACKEND:-cute}"
 DTYPE="${DTYPE:-bf16}"
 BAND_ROWS="${BAND_ROWS:-64}"
 TRIMUL_BAND="${TRIMUL_BAND:-256}"
+ATOL="${ATOL:-}"
+RTOL="${RTOL:-}"
+REL_RMSE_TOL="${REL_RMSE_TOL:-}"
 WEIGHTS="${WEIGHTS:-}"
 MIN_FREE_RAM_GIB="${MIN_FREE_RAM_GIB:-0}"
 
@@ -192,6 +195,7 @@ echo "=== VirtualFold 1-Block Pairformer A/B Profiler ($STAGE / $RUN_TAG) ==="
 echo "STAGE: $STAGE  CASES: $CASES_CSV  BLOCK_INDEX: $BLOCK_INDEX  INCLUDE_DEDUP_OOC: $INCLUDE_DEDUP_OOC"
 echo "WARMUP: $WARMUP  REPEATS: $REPEATS  LARGE_N_THRESHOLD: $LARGE_N_THRESHOLD  LARGE_N_REPEATS: $LARGE_N_REPEATS"
 echo "BACKEND: $BACKEND  DTYPE: $DTYPE  BAND_ROWS: $BAND_ROWS  TRIMUL_BAND: $TRIMUL_BAND"
+echo "TOLERANCES: ATOL=${ATOL:-auto}  RTOL=${RTOL:-auto}  REL_RMSE_TOL=${REL_RMSE_TOL:-auto}"
 echo "SF_NODE: ${SF_NODE:-unset}  SF_CARD: ${SF_CARD:-unset}  SF_CARD_BUS: ${SF_CARD_BUS:-unset}  SF_REQUIRE_PCI_BUS: ${SF_REQUIRE_PCI_BUS:-unset}"
 echo "Commit: $commit ($GIT_HEAD)  GitDirty: $GIT_DIRTY"
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  SLURM_JOB_ID: $JOB_TAG"
@@ -258,6 +262,9 @@ BENCH_ARGS=(
 )
 
 [[ "$INCLUDE_DEDUP_OOC" != "1" ]] || BENCH_ARGS+=(--include-dedup-ooc)
+[[ -z "$ATOL" ]] || BENCH_ARGS+=(--atol "$ATOL")
+[[ -z "$RTOL" ]] || BENCH_ARGS+=(--rtol "$RTOL")
+[[ -z "$REL_RMSE_TOL" ]] || BENCH_ARGS+=(--rel-rmse-tol "$REL_RMSE_TOL")
 [[ -z "$WEIGHTS" ]] || BENCH_ARGS+=(--weights "$WEIGHTS")
 [[ -z "$EXTRA_PREPARED_DIRS_CSV" ]] || BENCH_ARGS+=(--extra-prepared-dirs "$EXTRA_PREPARED_DIRS_CSV")
 

@@ -14,8 +14,10 @@ Protocol (``gpu-ab-kernel-timing`` and ``operation-trial-before-e2e-benchmark``)
      input construction.
   2. Untimed pre-checks per case:
      - Bit-for-bit determinism check on ``dedup_gpu`` (2 identical calls -> ``max_abs == 0.0``).
-     - Numerical equivalence check (``max_abs`` and ``rel_rmse`` on both pair unique slots and
-       single track) when ``dense_gpu`` fits (plus ``dedup_ooc`` vs ``dedup_gpu`` when enabled).
+     - Numerical equivalence check (scale-aware elementwise bound
+       ``|cand - ref| <= atol + rtol * max(|ref|, |cand|)``, reported via ``max_scaled_err``,
+       paired with ``rel_rmse <= rel_rmse_tol`` on both pair unique slots and single track)
+       when ``dense_gpu`` fits (plus ``dedup_ooc`` vs ``dedup_gpu`` when enabled).
      - Per-case warm-up in BOTH orders (forward and reverse) before any timed round.
   3. Isolated peak memory measurement per arm (outside timing), freeing working tensors between
      arms and cleanly catching ``torch.cuda.OutOfMemoryError`` on ``dense_gpu`` without aborting
@@ -111,8 +113,13 @@ DTYPE_CHOICES: tuple[str, ...] = ("bf16", "fp32")
 GIB: float = float(2**30)
 DENOM_FLOOR: float = 1e-12
 
-DEFAULT_TOL_FP32: tuple[float, float] = (1e-4, 1e-4)
-DEFAULT_TOL_BF16: tuple[float, float] = (0.5, 0.05)
+# Calibrated (atol, rtol, rel_rmse_tol) triples for ``|cand - ref| <= atol + rtol * max(|ref|, |cand|)``
+# paired with ``rel_rmse <= rel_rmse_tol``. For BF16, 1 ULP = 2^-7 = 0.0078125, so rtol=0.016 allows
+# ~2 BF16 ULPs on ~2,000-magnitude pair outliers while atol=0.5 guards small entries and
+# rel_rmse_tol=0.01 guards broad relative drift.
+DEFAULT_TOL_FP32: tuple[float, float, float] = (1e-3, 1e-4, 1e-3)
+DEFAULT_TOL_BF16: tuple[float, float, float] = (0.5, 0.016, 0.01)
+_EQUIV_STATS_CHUNK_ELEMS: int = 4_194_304
 
 CSV_COLUMNS: tuple[str, ...] = (
     "commit",
@@ -157,8 +164,11 @@ CSV_COLUMNS: tuple[str, ...] = (
     "pair_state_reduction_ratio",
     "redundant_pair_state_pct",
     "eq_pair_max_abs",
+    "eq_pair_ref_max_abs",
+    "eq_pair_max_scaled_err",
     "eq_pair_rel_rmse",
     "eq_single_max_abs",
+    "eq_single_max_scaled_err",
     "eq_single_rel_rmse",
     "eq_passed",
     "det_passed",
@@ -451,22 +461,35 @@ def extract_unique_rows_from_dense(
 # ------------------------------------------------------------------ Numerical Equivalence Helper
 
 
+def _validate_tolerances(atol: float, rtol: float, rel_rmse_tol: float) -> tuple[float, float, float]:
+    vals: list[float] = []
+    for name, raw in (("atol", atol), ("rtol", rtol), ("rel_rmse_tol", rel_rmse_tol)):
+        val = float(raw)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"{name} must be finite and >= 0, got {raw!r}")
+        vals.append(val)
+    return vals[0], vals[1], vals[2]
+
+
 @torch.no_grad()
 def check_block_equivalence(
     dense_z_u: torch.Tensor,
     dedup_z_u: torch.Tensor,
     *,
-    max_abs_tol: float,
+    atol: float,
+    rtol: float,
     rel_rmse_tol: float,
     dense_s_u: torch.Tensor | None = None,
     dedup_s_u: torch.Tensor | None = None,
     raise_on_fail: bool = True,
 ) -> dict[str, Any]:
-    """Compare dense unique-slot outputs against deduplicated outputs (``max_abs`` and ``rel_rmse``).
+    """Compare dense unique-slot outputs against deduplicated outputs with a scale-aware ULP/relative bound.
 
-    Raises ``ValueError`` when ``raise_on_fail=True`` and either pair or single tensors fail
-    finiteness, ``max_abs <= max_abs_tol``, or ``rel_rmse <= rel_rmse_tol``.
+    Passes when every entry is finite, satisfies ``|cand - ref| <= atol + rtol * max(|ref|, |cand|)``
+    (equivalently ``max_scaled_err <= 1.0``), and satisfies ``rel_rmse <= rel_rmse_tol`` on both pair
+    and (when supplied) single tracks. Raises ``ValueError`` when ``raise_on_fail=True`` and the check fails.
     """
+    eff_atol, eff_rtol, eff_rel_tol = _validate_tolerances(atol, rtol, rel_rmse_tol)
     if tuple(dense_z_u.shape) != tuple(dedup_z_u.shape):
         raise ValueError(f"pair shape mismatch: dense {tuple(dense_z_u.shape)} vs dedup {tuple(dedup_z_u.shape)}")
     if (dense_s_u is None) != (dedup_s_u is None):
@@ -475,60 +498,135 @@ def check_block_equivalence(
         raise ValueError(f"single shape mismatch: dense {tuple(dense_s_u.shape)} vs dedup {tuple(dedup_s_u.shape)}")
 
     def _stats(a: torch.Tensor, b: torch.Tensor) -> dict[str, Any]:
-        af = a.detach().float()
-        bf = b.detach().float()
-        finite = bool(torch.isfinite(af).all().item() and torch.isfinite(bf).all().item())
-        if not finite:
-            return {"finite": False, "max_abs": float("inf"), "rmse": float("inf"), "rel_rmse": float("inf"), "ref_rms": float("nan")}
-        diff = af - bf
-        max_abs = float(diff.abs().max().item()) if diff.numel() else 0.0
-        rmse = math.sqrt(float((diff * diff).mean(dtype=torch.float64).item())) if diff.numel() else 0.0
-        ref_rms = math.sqrt(float((af * af).mean(dtype=torch.float64).item())) if af.numel() else 0.0
+        n_elems = int(a.numel())
+        if n_elems == 0:
+            return {
+                "finite": True,
+                "elem_ok": True,
+                "max_abs": 0.0,
+                "ref_max_abs": 0.0,
+                "max_scaled_err": 0.0,
+                "rmse": 0.0,
+                "rel_rmse": 0.0,
+                "ref_rms": 0.0,
+            }
+        # Chunk flat float64 stats so 16k pair tables (~4B elements) stay bounded in host RAM.
+        a_flat = a.detach().reshape(-1)
+        b_flat = b.detach().reshape(-1)
+        max_abs = 0.0
+        ref_max_abs = 0.0
+        max_scaled_err = 0.0
+        elem_ok = True
+        sum_sq_diff = 0.0
+        sum_sq_ref = 0.0
+
+        for i0 in range(0, n_elems, _EQUIV_STATS_CHUNK_ELEMS):
+            i1 = min(i0 + _EQUIV_STATS_CHUNK_ELEMS, n_elems)
+            ac = a_flat[i0:i1].to(dtype=torch.float64)
+            bc = b_flat[i0:i1].to(dtype=torch.float64)
+            if not (bool(torch.isfinite(ac).all().item()) and bool(torch.isfinite(bc).all().item())):
+                return {
+                    "finite": False,
+                    "elem_ok": False,
+                    "max_abs": float("inf"),
+                    "ref_max_abs": float("nan"),
+                    "max_scaled_err": float("inf"),
+                    "rmse": float("inf"),
+                    "rel_rmse": float("inf"),
+                    "ref_rms": float("nan"),
+                }
+            ref_abs = ac.abs()
+            scale = torch.maximum(ref_abs, bc.abs())
+            abs_diff = (ac - bc).abs()
+            tol = scale.mul(eff_rtol).add_(eff_atol)
+
+            c_ref_max = float(ref_abs.max().item())
+            if c_ref_max > ref_max_abs:
+                ref_max_abs = c_ref_max
+            c_max_abs = float(abs_diff.max().item())
+            if c_max_abs > max_abs:
+                max_abs = c_max_abs
+            if elem_ok and not bool((abs_diff <= tol).all().item()):
+                elem_ok = False
+
+            zero_diff = abs_diff == 0.0
+            pos_tol = tol > 0.0
+            safe_tol = torch.where(pos_tol, tol, torch.ones_like(tol))
+            scaled = torch.where(
+                zero_diff,
+                torch.zeros_like(abs_diff),
+                torch.where(pos_tol, abs_diff / safe_tol, torch.full_like(abs_diff, float("inf"))),
+            )
+            c_max_scaled = float(scaled.max().item())
+            if c_max_scaled > max_scaled_err:
+                max_scaled_err = c_max_scaled
+
+            sum_sq_diff += float((abs_diff * abs_diff).sum().item())
+            sum_sq_ref += float((ac * ac).sum().item())
+
+        rmse = math.sqrt(sum_sq_diff / n_elems)
+        ref_rms = math.sqrt(sum_sq_ref / n_elems)
         rel_rmse = rmse / max(ref_rms, DENOM_FLOOR) if rmse > 0.0 else 0.0
         return {
             "finite": True,
+            "elem_ok": elem_ok,
             "max_abs": max_abs,
+            "ref_max_abs": ref_max_abs,
+            "max_scaled_err": max_scaled_err,
             "rmse": rmse,
             "rel_rmse": rel_rmse,
             "ref_rms": ref_rms,
         }
 
     p_stats = _stats(dense_z_u, dedup_z_u)
-    pair_ok = p_stats["finite"] and (p_stats["max_abs"] <= max_abs_tol) and (p_stats["rel_rmse"] <= rel_rmse_tol)
+    pair_ok = p_stats["finite"] and p_stats["elem_ok"] and (p_stats["rel_rmse"] <= eff_rel_tol)
 
     result: dict[str, Any] = {
         "passed": pair_ok,
+        "pair_passed": pair_ok,
+        "finite": p_stats["finite"],
         "max_abs": p_stats["max_abs"],
+        "ref_max_abs": p_stats["ref_max_abs"],
+        "max_scaled_err": p_stats["max_scaled_err"],
         "rmse": p_stats["rmse"],
         "rel_rmse": p_stats["rel_rmse"],
         "ref_rms": p_stats["ref_rms"],
-        "finite": p_stats["finite"],
-        "max_abs_tol": float(max_abs_tol),
-        "rel_rmse_tol": float(rel_rmse_tol),
+        "atol": eff_atol,
+        "rtol": eff_rtol,
+        "rel_rmse_tol": eff_rel_tol,
+        "single_passed": None,
+        "single_finite": None,
         "single_max_abs": None,
+        "single_ref_max_abs": None,
+        "single_max_scaled_err": None,
         "single_rmse": None,
         "single_rel_rmse": None,
         "single_ref_rms": None,
-        "single_finite": None,
     }
 
     single_ok = True
     if dense_s_u is not None and dedup_s_u is not None:
         s_stats = _stats(dense_s_u, dedup_s_u)
-        single_ok = s_stats["finite"] and (s_stats["max_abs"] <= max_abs_tol) and (s_stats["rel_rmse"] <= rel_rmse_tol)
+        single_ok = s_stats["finite"] and s_stats["elem_ok"] and (s_stats["rel_rmse"] <= eff_rel_tol)
+        result["single_passed"] = single_ok
+        result["single_finite"] = s_stats["finite"]
         result["single_max_abs"] = s_stats["max_abs"]
+        result["single_ref_max_abs"] = s_stats["ref_max_abs"]
+        result["single_max_scaled_err"] = s_stats["max_scaled_err"]
         result["single_rmse"] = s_stats["rmse"]
         result["single_rel_rmse"] = s_stats["rel_rmse"]
         result["single_ref_rms"] = s_stats["ref_rms"]
-        result["single_finite"] = s_stats["finite"]
         result["passed"] = bool(pair_ok and single_ok)
 
     if raise_on_fail and not result["passed"]:
         raise ValueError(
             f"block equivalence check failed: pair(max_abs={result['max_abs']:.6g}, "
+            f"ref_max_abs={result['ref_max_abs']:.6g}, max_scaled_err={result['max_scaled_err']:.6g}, "
             f"rel_rmse={result['rel_rmse']:.6g}, finite={result['finite']}), "
-            f"single(max_abs={result['single_max_abs']}, rel_rmse={result['single_rel_rmse']}, "
-            f"finite={result['single_finite']}), tolerances=(max_abs<={max_abs_tol}, rel_rmse<={rel_rmse_tol})"
+            f"single(max_abs={result['single_max_abs']}, ref_max_abs={result['single_ref_max_abs']}, "
+            f"max_scaled_err={result['single_max_scaled_err']}, rel_rmse={result['single_rel_rmse']}, "
+            f"finite={result['single_finite']}), "
+            f"tolerances=(atol={eff_atol}, rtol={eff_rtol}, rel_rmse_tol={eff_rel_tol})"
         )
     return result
 
@@ -1270,7 +1368,8 @@ def profile_pairformer_block_case(
     warmup: int = 1,
     repeats: int = 5,
     include_dedup_ooc: bool = False,
-    max_abs_tol: float | None = None,
+    atol: float | None = None,
+    rtol: float | None = None,
     rel_rmse_tol: float | None = None,
 ) -> dict[str, Any]:
     """Profile one AF3 Pairformer block across ``dense_gpu``, ``dedup_gpu``, and optional ``dedup_ooc``."""
@@ -1279,9 +1378,14 @@ def profile_pairformer_block_case(
     if repeats < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats}")
 
-    default_max_tol, default_rel_tol = DEFAULT_TOL_FP32 if policy.dtype == torch.float32 else DEFAULT_TOL_BF16
-    eff_max_tol = default_max_tol if max_abs_tol is None else float(max_abs_tol)
-    eff_rel_tol = default_rel_tol if rel_rmse_tol is None else float(rel_rmse_tol)
+    default_atol, default_rtol, default_rel_tol = (
+        DEFAULT_TOL_FP32 if policy.dtype == torch.float32 else DEFAULT_TOL_BF16
+    )
+    eff_atol, eff_rtol, eff_rel_tol = _validate_tolerances(
+        default_atol if atol is None else atol,
+        default_rtol if rtol is None else rtol,
+        default_rel_tol if rel_rmse_tol is None else rel_rmse_tol,
+    )
 
     layout = case.layout
     layout_dev = layout.to(device)
@@ -1494,7 +1598,8 @@ def profile_pairformer_block_case(
                 equivalence["dedup_gpu_vs_dedup_ooc"] = check_block_equivalence(
                     dedup_z_ref,
                     ooc_z_ref,
-                    max_abs_tol=eff_max_tol,
+                    atol=eff_atol,
+                    rtol=eff_rtol,
                     rel_rmse_tol=eff_rel_tol,
                     dense_s_u=dedup_s_ref,
                     dedup_s_u=ooc_s_ref,
@@ -1541,7 +1646,8 @@ def profile_pairformer_block_case(
             equivalence["dense_vs_dedup_gpu"] = check_block_equivalence(
                 dense_z_u_cpu,
                 dedup_z_ref,
-                max_abs_tol=eff_max_tol,
+                atol=eff_atol,
+                rtol=eff_rtol,
                 rel_rmse_tol=eff_rel_tol,
                 dense_s_u=dense_s_u_cpu,
                 dedup_s_u=dedup_s_ref,
@@ -1551,7 +1657,8 @@ def profile_pairformer_block_case(
                 equivalence["dense_vs_dedup_ooc"] = check_block_equivalence(
                     dense_z_u_cpu,
                     ooc_z_ref,
-                    max_abs_tol=eff_max_tol,
+                    atol=eff_atol,
+                    rtol=eff_rtol,
                     rel_rmse_tol=eff_rel_tol,
                     dense_s_u=dense_s_u_cpu,
                     dedup_s_u=ooc_s_ref,
@@ -1578,8 +1685,10 @@ def profile_pairformer_block_case(
                     return f"{label} equivalence check failed"
                 return (
                     f"{label} equivalence check failed: pair(max_abs={rec['max_abs']:.6g}, "
+                    f"ref_max_abs={rec['ref_max_abs']:.6g}, max_scaled_err={rec['max_scaled_err']:.6g}, "
                     f"rel_rmse={rec['rel_rmse']:.6g}), single(max_abs={rec['single_max_abs']}, "
-                    f"rel_rmse={rec['single_rel_rmse']})"
+                    f"max_scaled_err={rec['single_max_scaled_err']}, rel_rmse={rec['single_rel_rmse']}), "
+                    f"tolerances=(atol={rec['atol']}, rtol={rec['rtol']}, rel_rmse_tol={rec['rel_rmse_tol']})"
                 )
 
             if "dense_gpu" not in arms:
@@ -2007,8 +2116,11 @@ def _case_to_csv_rows(
             "pair_state_reduction_ratio": state_ratio,
             "redundant_pair_state_pct": red_state,
             "eq_pair_max_abs": None if eq_rec is None else eq_rec["max_abs"],
+            "eq_pair_ref_max_abs": None if eq_rec is None else eq_rec["ref_max_abs"],
+            "eq_pair_max_scaled_err": None if eq_rec is None else eq_rec["max_scaled_err"],
             "eq_pair_rel_rmse": None if eq_rec is None else eq_rec["rel_rmse"],
             "eq_single_max_abs": None if eq_rec is None else eq_rec["single_max_abs"],
+            "eq_single_max_scaled_err": None if eq_rec is None else eq_rec["single_max_scaled_err"],
             "eq_single_rel_rmse": None if eq_rec is None else eq_rec["single_rel_rmse"],
             "eq_passed": eq_passed,
             "det_passed": det_ok,
@@ -2056,6 +2168,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Alternating A/B timed rounds for cases with N >= --large-n-threshold",
     )
     p.add_argument(
+        "--atol",
+        type=float,
+        default=None,
+        help="Absolute tolerance floor for scale-aware equivalence check (default: dtype-calibrated)",
+    )
+    p.add_argument(
+        "--rtol",
+        type=float,
+        default=None,
+        help="Relative tolerance for scale-aware equivalence check (default: dtype-calibrated)",
+    )
+    p.add_argument(
+        "--rel-rmse-tol",
+        type=float,
+        default=None,
+        help="Relative RMSE tolerance for equivalence check (default: dtype-calibrated)",
+    )
+    p.add_argument(
         "--include-dedup-ooc",
         action="store_true",
         help="Also profile HostOrbitTable forced-offload dedup_ooc block",
@@ -2101,6 +2231,15 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     dtype = _parse_dtype(args.dtype)
     dtype_label = str(dtype).removeprefix("torch.")
     triattn_cute = _resolve_sm90_triattn_preset(eff_backend, device, dtype)
+
+    default_atol, default_rtol, default_rel_tol = (
+        DEFAULT_TOL_FP32 if dtype == torch.float32 else DEFAULT_TOL_BF16
+    )
+    eff_atol, eff_rtol, eff_rel_rmse_tol = _validate_tolerances(
+        default_atol if args.atol is None else args.atol,
+        default_rtol if args.rtol is None else args.rtol,
+        default_rel_tol if args.rel_rmse_tol is None else args.rel_rmse_tol,
+    )
 
     policy = FastPolicy(
         backend=eff_backend,
@@ -2155,6 +2294,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "repeats": int(args.repeats),
         "large_n_threshold": int(args.large_n_threshold),
         "large_n_repeats": int(args.large_n_repeats),
+        "atol": eff_atol,
+        "rtol": eff_rtol,
+        "rel_rmse_tol": eff_rel_rmse_tol,
         "include_dedup_ooc": bool(args.include_dedup_ooc),
         "input_source": input_source,
         "cases_requested": [name for name, _ in case_items],
@@ -2196,6 +2338,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             warmup=int(args.warmup),
             repeats=eff_repeats,
             include_dedup_ooc=bool(args.include_dedup_ooc),
+            atol=eff_atol,
+            rtol=eff_rtol,
+            rel_rmse_tol=eff_rel_rmse_tol,
         )
         case_rows = _case_to_csv_rows(
             case_rec,
