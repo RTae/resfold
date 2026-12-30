@@ -12,7 +12,7 @@
 #
 # Example sbatch invocation (one allowed command per ssh call, comma-free '+' env vars):
 #   ssh -n -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 fuse \
-#     'sbatch -p Star --nodelist=fuse1 --gres=gpu:H100:1 --cpus-per-task=16 --mem=240G -t 04:00:00 -J vf-layersym -o /mnt/fuse4_data/tae/measure/logs/vf-layersym-%j.log --open-mode=append --export=ALL,SF_NODE=fuse1,SF_CARD=h100,STAGE=probe,CASES=4k_10fd+8k_8vb4,MODE=both,BACKEND=cute,OUT_DIR=/mnt/fuse4_data/tae/measure/runs/virtualfold_layer_symmetry_probe /home/tae/resfold/benchmarks/cluster/virtualfold_layer_symmetry_probe_job.sh'
+#     'sbatch -p Star --nodelist=fuse1 --gres=gpu:H100:1 --cpus-per-task=16 --mem=240G -t 04:00:00 -J vf-layersym -o /mnt/fuse4_data/tae/measure/logs/vf-layersym-%j.log --open-mode=append --export=ALL,SF_NODE=fuse1,SF_CARD=h100,STAGE=probe,CASES=4k_10fd+8k_8vb4,MODE=raw+canonical_dedup,RESUME=1,BACKEND=cute,OUT_DIR=/mnt/fuse4_data/tae/measure/runs/virtualfold_layer_symmetry_probe /home/tae/resfold/benchmarks/cluster/virtualfold_layer_symmetry_probe_job.sh'
 
 set -euo pipefail
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -52,6 +52,7 @@ fi
 CASES="${CASES:-4k_10fd+8k_8vb4}"
 EXTRA_PREPARED_DIRS="${EXTRA_PREPARED_DIRS:-}"
 MODE="${MODE:-both}"
+RESUME="${RESUME:-0}"
 RECYCLES="${RECYCLES:-10}"
 STEPS="${STEPS:-200}"
 SAMPLES="${SAMPLES:-1}"
@@ -68,8 +69,17 @@ CUDA_GRAPH="${CUDA_GRAPH:-0}"
 WEIGHTS="${WEIGHTS:-}"
 MIN_FREE_RAM_GIB="${MIN_FREE_RAM_GIB:-0}"
 
+case "$RESUME" in
+  0|1) ;;
+  *)
+    echo "ERROR: invalid RESUME='$RESUME' (expected 0 or 1)" >&2
+    exit 2
+    ;;
+esac
+
 CASES_CSV="${CASES//+/,}"
 EXTRA_PREPARED_DIRS_CSV="${EXTRA_PREPARED_DIRS//+/,}"
+MODE_CSV="${MODE//+/,}"
 
 if [[ "$USE_GPU" == "0" ]]; then
   # 0-GPU dry-run check: skip gpu_env.sh and card_guard.sh cleanly.
@@ -193,7 +203,7 @@ if [[ "$USE_GPU" == "1" && -r /proc/meminfo ]]; then
 fi
 
 echo "=== VirtualFold Layer Symmetry Probe ($STAGE / $RUN_TAG) ==="
-echo "STAGE: $STAGE  CASES: $CASES_CSV  MODE: $MODE  RECYCLES: $RECYCLES  STEPS: $STEPS  SAMPLES: $SAMPLES  SEED: $SEED"
+echo "STAGE: $STAGE  CASES: $CASES_CSV  MODE: $MODE_CSV  RESUME: $RESUME  RECYCLES: $RECYCLES  STEPS: $STEPS  SAMPLES: $SAMPLES  SEED: $SEED"
 echo "BACKEND: $BACKEND  DTYPE: $DTYPE  DIFFUSION_CACHE_DTYPE: $DIFFUSION_CACHE_DTYPE  EXECUTION: $EXECUTION"
 echo "BAND_ROWS: $BAND_ROWS  TRIMUL_BAND: $TRIMUL_BAND  MAX_ROWS: $MAX_ROWS  EXACT_TOL: $EXACT_TOL  CUDA_GRAPH: $CUDA_GRAPH"
 echo "SF_NODE: ${SF_NODE:-unset}  SF_CARD: ${SF_CARD:-unset}  SF_CARD_BUS: ${SF_CARD_BUS:-unset}  SF_REQUIRE_PCI_BUS: ${SF_REQUIRE_PCI_BUS:-unset}"
@@ -237,17 +247,10 @@ _snapshot_node_isolation() {
   } > "$dest"
 }
 
-if [[ "$STAGE" == "check" ]]; then
-  bash -n "${BASH_SOURCE[0]}"
-  "$PY" -u "$REPO/benchmarks/accuracy/virtualfold_layer_symmetry_probe.py" --help >/dev/null
-  echo "== done virtualfold_layer_symmetry_probe: dry-run check exit 0"
-  exit 0
-fi
-
 PROBE_ARGS=(
   --cases "$CASES_CSV"
   --prepared-dir "$PREPARED_DIR"
-  --mode "$MODE"
+  --mode "$MODE_CSV"
   --recycles "$RECYCLES"
   --steps "$STEPS"
   --samples "$SAMPLES"
@@ -265,9 +268,18 @@ PROBE_ARGS=(
   --out-csv "$OUT_DIR/layer_symmetry_probe.csv"
 )
 
+[[ "$RESUME" != "1" ]] || PROBE_ARGS+=(--resume)
 [[ "$CUDA_GRAPH" != "1" ]] || PROBE_ARGS+=(--cuda-graph)
 [[ -z "$WEIGHTS" ]] || PROBE_ARGS+=(--weights "$WEIGHTS")
 [[ -z "$EXTRA_PREPARED_DIRS_CSV" ]] || PROBE_ARGS+=(--extra-prepared-dirs "$EXTRA_PREPARED_DIRS_CSV")
+
+if [[ "$STAGE" == "check" ]]; then
+  bash -n "${BASH_SOURCE[0]}"
+  "$PY" -u "$REPO/benchmarks/accuracy/virtualfold_layer_symmetry_probe.py" --help >/dev/null
+  "$PY" -u -c "import sys; from benchmarks.accuracy import virtualfold_layer_symmetry_probe as p; ns = p.build_parser().parse_args(sys.argv[1:]); print('CHECK_PARSED_MODES=' + ','.join(p._resolve_modes(ns.mode))); print('CHECK_PARSED_RESUME=' + str(int(bool(ns.resume))))" "${PROBE_ARGS[@]}" "$@"
+  echo "== done virtualfold_layer_symmetry_probe: dry-run check exit 0"
+  exit 0
+fi
 
 _snapshot_node_isolation "$OUT_DIR/node_isolation_start.txt"
 trap '_snapshot_node_isolation "$OUT_DIR/node_isolation_end.txt"' EXIT

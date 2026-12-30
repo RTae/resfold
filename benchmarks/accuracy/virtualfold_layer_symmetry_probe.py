@@ -11,7 +11,11 @@ symmetric multi-copy assemblies (``M >= 2`` identical composite units ``U_0..U_{
      running diffusion sampling (capturing the ``t = 0`` symmetry-breaking cliff).
 
 Supports ``--mode raw`` (unmodified AF3), ``--mode cyclic_relpos`` (cyclic ``(v - u) mod M``
-``rel_sym`` wrapping in ``create_relative_encoding`` only), and ``--mode both`` (default).
+``rel_sym`` wrapping in ``create_relative_encoding`` only), ``--mode canonical_dedup`` (cyclic
+``rel_sym`` wrapping plus inter-copy ``target_feat`` canonicalization via
+``expand_unit_to_1d(project_1d_to_unit(target_feat, layout), layout)``), ``--mode both``
+(``raw,cyclic_relpos``, default), ``--mode all`` (all three), or any comma-separated list of valid
+modes, with safe ``--resume`` merging against an existing ``--out-json``.
 Automatically selects dense GPU execution for ``N <= 4096`` and host-streamed execution
 (``offload_whole_trunk=True``, ``host_logits=True``) for larger complexes such as ``8k_8vb4``
 (``N = 8,256, M = 12``) so ``80 GB`` H100 never OOMs.
@@ -63,6 +67,8 @@ from src.runtime.block_table import (  # noqa: E402
     BlockTableLayout,
     copy_consistency_rmse,
     detect_block_table,
+    expand_unit_to_1d,
+    project_1d_to_unit,
     wrap_entity_cyclic_rel_sym,
 )
 from src.runtime.host_grid import HostGrid, active_pinned_bytes  # noqa: E402
@@ -74,8 +80,12 @@ from src.stacks import host as trunk_host  # noqa: E402
 
 # ------------------------------------------------------------------ Constants
 
-VALID_MODES: tuple[str, ...] = ("raw", "cyclic_relpos")
-CLI_MODES: tuple[str, ...] = ("both", "raw", "cyclic_relpos")
+VALID_MODES: tuple[str, ...] = ("raw", "cyclic_relpos", "canonical_dedup")
+MODE_ALIASES: dict[str, tuple[str, ...]] = {
+    "both": ("raw", "cyclic_relpos"),
+    "all": VALID_MODES,
+}
+CLI_MODES: tuple[str, ...] = ("both", "all", *VALID_MODES)
 EXECUTION_MODES: tuple[str, ...] = ("auto", "gpu", "stream")
 DTYPE_CHOICES: tuple[str, ...] = ("bf16", "fp32")
 DIFF_CACHE_DTYPE_CHOICES: tuple[str, ...] = ("auto", "bf16", "fp32")
@@ -204,11 +214,126 @@ def _resolve_execution(requested: str, n_pad: int, device: torch.device) -> str:
 
 
 def _resolve_modes(mode_arg: str) -> list[str]:
-    if mode_arg == "both":
-        return list(VALID_MODES)
-    if mode_arg in VALID_MODES:
-        return [mode_arg]
-    raise ValueError(f"mode must be one of {CLI_MODES}, got {mode_arg!r}")
+    if not isinstance(mode_arg, str) or not mode_arg.strip():
+        raise ValueError(
+            f"mode must be non-empty: one of {CLI_MODES} or a comma-separated subset of {VALID_MODES}, "
+            f"got {mode_arg!r}"
+        )
+    stripped = mode_arg.strip()
+    if stripped in MODE_ALIASES:
+        return list(MODE_ALIASES[stripped])
+
+    tokens = [part.strip() for part in stripped.split(",")]
+    if any(not tok for tok in tokens):
+        raise ValueError(f"mode contains an empty token: {mode_arg!r}")
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if tok not in VALID_MODES:
+            raise ValueError(
+                f"unknown mode token {tok!r} in {mode_arg!r}; "
+                f"expected aliases {tuple(MODE_ALIASES)} or comma-separated values from {VALID_MODES}"
+            )
+        if tok in seen:
+            raise ValueError(f"duplicate mode token {tok!r} in {mode_arg!r}")
+        resolved.append(tok)
+        seen.add(tok)
+    return resolved
+
+
+def _ordered_unique(items: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item not in seen:
+            out.append(item)
+            seen.add(item)
+    return out
+
+
+def _exact_int_eq(value: Any, expected: int) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value == int(expected)
+
+
+def _load_resume_state(out_json: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"existing --out-json {out_json} must be a JSON object, got {type(payload).__name__}")
+    runs = payload.get("runs")
+    rows = payload.get("rows", [])
+    if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
+        raise ValueError(f"existing --out-json {out_json} has invalid 'runs' field")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise ValueError(f"existing --out-json {out_json} has invalid 'rows' field")
+    return list(runs), list(rows)
+
+
+def _is_completed_resume_entry(
+    runs: Sequence[Mapping[str, Any]],
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    case_name: str,
+    mode: str,
+    recycles: int,
+    steps: int,
+    samples: int,
+    seed: int,
+    dtype_name: str | None = None,
+) -> bool:
+    matching_run: Mapping[str, Any] | None = None
+    for run in runs:
+        if run.get("status") != "ok":
+            continue
+        if run.get("case") != case_name or run.get("mode") != mode:
+            continue
+        if not (
+            _exact_int_eq(run.get("recycles"), recycles)
+            and _exact_int_eq(run.get("steps"), steps)
+            and _exact_int_eq(run.get("samples"), samples)
+            and _exact_int_eq(run.get("seed"), seed)
+        ):
+            continue
+        if dtype_name is not None and "dtype" in run and run.get("dtype") != dtype_name:
+            continue
+        matching_run = run
+        break
+    if matching_run is None:
+        return False
+    layers = matching_run.get("layers")
+    if isinstance(layers, list) and len(layers) > 0:
+        matching_rows = [
+            r
+            for r in rows
+            if r.get("case") == case_name
+            and r.get("mode") == mode
+            and _exact_int_eq(r.get("recycles"), recycles)
+            and _exact_int_eq(r.get("steps"), steps)
+            and _exact_int_eq(r.get("samples"), samples)
+            and _exact_int_eq(r.get("seed"), seed)
+        ]
+        if len(matching_rows) != len(layers):
+            return False
+    return True
+
+
+def _upsert_run_and_rows(
+    doc: dict[str, Any],
+    case_name: str,
+    mode: str,
+    run_res: dict[str, Any],
+    run_rows: Sequence[dict[str, Any]],
+) -> None:
+    doc["runs"] = [
+        r for r in doc["runs"] if not (r.get("case") == case_name and r.get("mode") == mode)
+    ]
+    doc["rows"] = [
+        r for r in doc["rows"] if not (r.get("case") == case_name and r.get("mode") == mode)
+    ]
+    doc["runs"].append(run_res)
+    doc["rows"].extend(run_rows)
+    doc["cases"] = _ordered_unique([*[str(r["case"]) for r in doc["runs"] if "case" in r], *doc["cases"]])
+    doc["modes"] = _ordered_unique([*[str(r["mode"]) for r in doc["runs"] if "mode" in r], *doc["modes"]])
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
@@ -784,6 +909,7 @@ def probe_af3_case_mode(
 
     layers: list[dict[str, Any]] = []
     diagnostics: dict[str, Any] = {
+        "raw_target_feat_copy_rmse": None,
         "target_feat_copy_rmse": None,
         "trunk_init": None,
         "diffusion_static_calls": 0,
@@ -913,7 +1039,7 @@ def probe_af3_case_mode(
         return static
 
     patches: list[tuple[Any, str, Any]] = [(af3_dm, "diffusion_static", _hooked_diffusion_static)]
-    if mode == "cyclic_relpos":
+    if mode in ("cyclic_relpos", "canonical_dedup"):
         patches.extend(build_cyclic_relpos_patches(layout))
 
     phase_seconds: dict[str, float] = {}
@@ -930,7 +1056,13 @@ def probe_af3_case_mode(
 
         t0 = time.perf_counter()
         target_feat = model.create_target_feat(batch, gathers=gathers)
-        diagnostics["target_feat_copy_rmse"] = float(copy_consistency_rmse(target_feat, layout))
+        raw_tf_rmse = float(copy_consistency_rmse(target_feat, layout))
+        diagnostics["raw_target_feat_copy_rmse"] = raw_tf_rmse
+        if mode == "canonical_dedup":
+            target_feat = expand_unit_to_1d(project_1d_to_unit(target_feat, layout), layout)
+            diagnostics["target_feat_copy_rmse"] = float(copy_consistency_rmse(target_feat, layout))
+        else:
+            diagnostics["target_feat_copy_rmse"] = raw_tf_rmse
         embeddings = model.run_trunk(
             batch,
             target_feat=target_feat,
@@ -1050,7 +1182,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prepared-dir", type=Path, default=DEFAULT_PREPARED_DIR, help="Prepared input root")
     p.add_argument("--extra-prepared-dirs", default="", help="Optional extra prepared roots (comma/colon separated)")
     p.add_argument("--weights", type=Path, default=None, help="AF3 weights path (defaults to STREAMFOLD_AF3_WEIGHTS)")
-    p.add_argument("--mode", choices=CLI_MODES, default="both", help="RelPos mode: raw, cyclic_relpos, or both")
+    p.add_argument(
+        "--mode",
+        default="both",
+        help=(
+            "Symmetry mode(s): 'raw', 'cyclic_relpos', 'canonical_dedup', "
+            "'both' (raw,cyclic_relpos), 'all', or comma-separated valid modes"
+        ),
+    )
     p.add_argument("--recycles", type=int, default=10, help="Number of trunk recycles (10 => 11 passes)")
     p.add_argument("--steps", type=int, default=200, help="Number of diffusion denoising steps")
     p.add_argument("--samples", type=int, default=1, help="Number of diffusion samples")
@@ -1080,6 +1219,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--exact-tol", type=float, default=DEFAULT_EXACT_TOL, help="Tolerance for exact_match_frac")
     p.add_argument("--cuda-graph", action="store_true", help="Capture denoiser CUDA graph during diffusion sampling")
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "If --out-json exists, load completed 'ok' runs/rows, skip matching (case, mode, "
+            "recycles, steps, samples, seed) pairs, and atomically write merged outputs"
+        ),
+    )
     p.add_argument("--out-json", type=Path, default=None, help="Output JSON report path")
     p.add_argument("--out-csv", type=Path, default=None, help="Output flat CSV path")
     return p
@@ -1118,19 +1265,18 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
 
     eff_backend = _resolve_backend(args.backend, device)
     dtype = _parse_dtype(args.dtype)
+    dtype_name = str(dtype).removeprefix("torch.")
     diff_cache_dtype = None if args.diffusion_cache_dtype == "auto" else _parse_dtype(args.diffusion_cache_dtype)
     modes = _resolve_modes(args.mode)
     inputs = _resolve_inputs(args)
 
-    weights_path = e2e_driver._resolve_weights_path("af3", args.weights, synthetic=False)
-    if weights_path is None:
-        raise FileNotFoundError("AF3 weights required: pass --weights or set STREAMFOLD_AF3_WEIGHTS")
-
     commit = _git_commit()
     gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
 
-    ns = argparse.Namespace(model="af3", weights=args.weights, seed=int(args.seed))
-    params, config = e2e_driver._load_model_params(ns, device, weights_path)
+    existing_runs: list[dict[str, Any]] = []
+    existing_rows: list[dict[str, Any]] = []
+    if args.resume and args.out_json is not None and args.out_json.is_file():
+        existing_runs, existing_rows = _load_resume_state(args.out_json)
 
     doc: dict[str, Any] = {
         "probe": "virtualfold_layer_symmetry_probe",
@@ -1140,7 +1286,7 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
         "allocator": allocator_in_effect(),
         "device": str(device),
         "backend": eff_backend,
-        "dtype": str(dtype).removeprefix("torch."),
+        "dtype": dtype_name,
         "diffusion_cache_dtype": (
             str(torch.bfloat16 if device.type == "cuda" else dtype).removeprefix("torch.")
             if diff_cache_dtype is None
@@ -1153,15 +1299,52 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
         "seed": int(args.seed),
         "exact_tol": float(args.exact_tol),
         "max_rows": int(args.max_rows),
-        "modes": modes,
-        "cases": [name for name, _ in inputs],
-        "runs": [],
-        "rows": [],
+        "modes": _ordered_unique([*[str(r["mode"]) for r in existing_runs if "mode" in r], *modes]),
+        "cases": _ordered_unique([*[str(r["case"]) for r in existing_runs if "case" in r], *[name for name, _ in inputs]]),
+        "runs": existing_runs,
+        "rows": existing_rows,
     }
 
+    pending_by_case: list[tuple[str, Path, list[str]]] = []
     for case_name, bpath in inputs:
-        batch, _tokens, _src = e2e_driver._load_batch_from_path("af3", bpath, device)
+        case_pending: list[str] = []
         for mode in modes:
+            if args.resume and _is_completed_resume_entry(
+                doc["runs"],
+                doc["rows"],
+                case_name=case_name,
+                mode=mode,
+                recycles=int(args.recycles),
+                steps=int(args.steps),
+                samples=int(args.samples),
+                seed=int(args.seed),
+                dtype_name=dtype_name,
+            ):
+                print(
+                    f"[LayerSymProbe] SKIP (resume) case={case_name} mode={mode} "
+                    f"recycles={args.recycles} steps={args.steps} samples={args.samples} seed={args.seed}",
+                    flush=True,
+                )
+            else:
+                case_pending.append(mode)
+        if case_pending:
+            pending_by_case.append((case_name, bpath, case_pending))
+
+    if not pending_by_case:
+        if args.out_csv is not None and not args.out_csv.is_file():
+            _write_csv_atomic(args.out_csv, doc["rows"])
+        return doc
+
+    weights_path = e2e_driver._resolve_weights_path("af3", args.weights, synthetic=False)
+    if weights_path is None:
+        raise FileNotFoundError("AF3 weights required: pass --weights or set STREAMFOLD_AF3_WEIGHTS")
+
+    ns = argparse.Namespace(model="af3", weights=args.weights, seed=int(args.seed))
+    params, config = e2e_driver._load_model_params(ns, device, weights_path)
+
+    for case_name, bpath, case_modes in pending_by_case:
+        batch, _tokens, _src = e2e_driver._load_batch_from_path("af3", bpath, device)
+        for mode in case_modes:
             print(
                 f"[LayerSymProbe] START case={case_name} mode={mode} recycles={args.recycles} "
                 f"steps={args.steps} samples={args.samples}",
@@ -1192,13 +1375,15 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
                     gpu_name=gpu_name,
                 )
                 run_rows = run_res.pop("rows")
-                doc["runs"].append(run_res)
-                doc["rows"].extend(run_rows)
+                _upsert_run_and_rows(doc, case_name, mode, run_res, run_rows)
                 sm = run_res["summary"]
+                diag = run_res["diagnostics"]
                 print(
                     f"[LayerSymProbe] DONE case={case_name} mode={mode} exec={run_res['execution']} "
                     f"M={run_res['m_copies']} L={run_res['unit_len']} wall={run_res['wall_s']}s "
                     f"peak={run_res['peak_allocated_gib']}GiB "
+                    f"raw_tf_rmse={diag['raw_target_feat_copy_rmse']:.6f} "
+                    f"tf_rmse={diag['target_feat_copy_rmse']:.6f} "
                     f"trunk_max_orb={sm['trunk_max_orbit_rel_rmse']:.6f} "
                     f"diff_max_orb={sm['diffusion_max_orbit_rel_rmse']:.6f} "
                     f"conf_init_orb={sm['conf_init_orbit_rel_rmse']:.6f} "
@@ -1206,7 +1391,13 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
                     flush=True,
                 )
             except torch.cuda.OutOfMemoryError as exc:
-                doc["runs"].append({"case": case_name, "mode": mode, "status": "oom", "error": str(exc)})
+                _upsert_run_and_rows(
+                    doc,
+                    case_name,
+                    mode,
+                    {"case": case_name, "mode": mode, "status": "oom", "error": str(exc)},
+                    [],
+                )
                 print(f"[LayerSymProbe] OOM case={case_name} mode={mode}: {exc}", flush=True)
             finally:
                 gc.collect()
