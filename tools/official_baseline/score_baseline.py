@@ -662,6 +662,8 @@ def _score_geometry_for_seed(
     seed: int,
     top_sample: int,
     monlib_dir: Path | None,
+    *,
+    allow_broken_polymer_links: bool = False,
 ) -> dict[str, Any]:
     if monlib_dir is None:
         return {
@@ -685,7 +687,14 @@ def _score_geometry_for_seed(
     try:
         from benchmarks.accuracy import geometry_mapping
 
-        mapping = geometry_mapping.freeze_mapping(top_cif, monlib_dir)
+        if allow_broken_polymer_links:
+            mapping = geometry_mapping.freeze_mapping(
+                top_cif,
+                monlib_dir,
+                allow_broken_polymer_links=True,
+            )
+        else:
+            mapping = geometry_mapping.freeze_mapping(top_cif, monlib_dir)
     except (ImportError, ValueError) as exc:
         return {
             "geometry_status": f"skipped: {first_line_of(str(exc))}",
@@ -726,7 +735,7 @@ def _score_geometry_for_seed(
             top_counts = (c_n, b_n, a_n)
 
     c_top, b_top, a_top = top_counts if top_counts is not None else (clashes[0], bonds[0], angles[0])
-    return {
+    result: dict[str, Any] = {
         "geometry_status": "ok",
         "clashes_top": c_top,
         "bond_outliers_top": b_top,
@@ -735,6 +744,14 @@ def _score_geometry_for_seed(
         "bond_outliers_max": max(bonds),
         "angle_outliers_max": max(angles),
     }
+    if allow_broken_polymer_links:
+        repaired = getattr(mapping, "repaired_polymer_links", ())
+        result["repaired_polymer_links"] = len(repaired)
+        result["repaired_polymer_link_details"] = [
+            {"left": list(left), "right": list(right), "link_id": link_id}
+            for left, right, link_id in repaired
+        ]
+    return result
 
 
 def _score_interfaces(

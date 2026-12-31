@@ -39,6 +39,8 @@ def _clean_env(tmp_path: Path, extra: dict[str, str] | None = None) -> dict[str,
         "REFERENCE_CIF",
         "OUT_DIR",
         "OST_",
+        "ALLOW_BROKEN_POLYMER_LINKS",
+        "USALIGN_",
         "MONLIB",
         "PRINT_OST_HELP",
         "RESUME",
@@ -732,3 +734,272 @@ def test_score_oligomer_ost_resume_skips_valid_and_reruns_error(
     assert by_seed[1]["tm_score"] == pytest.approx(0.95)
     assert by_seed[2]["ost_resumed"] is False and by_seed[2]["geom_resumed"] is False
     assert by_seed[2]["tm_score"] == pytest.approx(0.88)
+
+
+def _write_multichain_ca_cif(path: Path, chain_ids: list[str], *, n_res: int = 4) -> None:
+    lines = [
+        "data_multi",
+        "#",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.pdbx_PDB_ins_code",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.pdbx_PDB_model_num",
+    ]
+    atom_id = 1
+    for c_idx, cid in enumerate(chain_ids):
+        for r_idx in range(1, n_res + 1):
+            lines.append(
+                f"ATOM {atom_id} C CA ALA {cid} {r_idx} . "
+                f"{r_idx * 3.8:.3f} {c_idx * 10.0:.3f} 0.000 {r_idx} {cid} 1"
+            )
+            atom_id += 1
+    lines.append("#")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_score_oligomer_ost_stereochecks_and_broken_links_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_dir = tmp_path / "run"
+    _make_synthetic_run(run_dir)
+    ref_cif = tmp_path / "ref.cif"
+    ref_cif.write_text("data_ref\n", encoding="utf-8")
+    monlib_dir = tmp_path / "monlib"
+    monlib_dir.mkdir()
+    out_dir = tmp_path / "ost_stereo"
+    out_dir.mkdir(parents=True)
+
+    # Pre-seed a non-stereochecked cache: --resume --stereochecks must ignore it and rerun ost.
+    (out_dir / "seed-1_ost.json").write_text(
+        json.dumps({
+            "status": "SUCCESS",
+            "arguments": {"lddt_no_stereochecks": True},
+            "lddt": 0.99,
+            "bb_lddt": 0.99,
+            "tm_score": 0.99,
+        }),
+        encoding="utf-8",
+    )
+
+    call_log = tmp_path / "ost_stereo_calls.jsonl"
+    fake_ost = tmp_path / "fake_ost_stereo"
+    fake_ost.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"CALL_LOG = Path({str(call_log)!r})\n"
+        "args = sys.argv[1:]\n"
+        "with CALL_LOG.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(args) + '\\n')\n"
+        "out_path = Path(args[args.index('-o') + 1])\n"
+        "payload = {\n"
+        "    'status': 'SUCCESS',\n"
+        "    'arguments': {'lddt_no_stereochecks': '--lddt-no-stereochecks' in args},\n"
+        "    'lddt': 0.51,\n"
+        "    'bb_lddt': 0.70,\n"
+        "    'qs_global': 0.14,\n"
+        "    'qs_best': 0.18,\n"
+        "    'dockq_wave': 0.38,\n"
+        "    'dockq_ave': 0.34,\n"
+        "    'tm_score': 0.27,\n"
+        "    'model_clashes': ['c1', 'c2', 'c3'],\n"
+        "    'model_bad_bonds': ['b1'],\n"
+        "    'model_bad_angles': [],\n"
+        "}\n"
+        "out_path.write_text(json.dumps(payload), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fake_ost.chmod(0o755)
+
+    geom_kwargs: list[dict[str, Any]] = []
+
+    def _fake_geom(
+        _sr: Path,
+        _seed: int,
+        _top: int,
+        _ml: Path | None,
+        *,
+        allow_broken_polymer_links: bool = False,
+    ) -> dict[str, Any]:
+        geom_kwargs.append({"allow_broken_polymer_links": allow_broken_polymer_links})
+        return {
+            "geometry_status": "ok",
+            "repaired_polymer_links": 2,
+            "clashes_top": 10,
+            "bond_outliers_top": 2,
+            "angle_outliers_top": 4,
+            "clashes_max": 12,
+            "bond_outliers_max": 3,
+            "angle_outliers_max": 5,
+        }
+
+    monkeypatch.setattr(score_baseline, "_score_geometry_for_seed", _fake_geom)
+
+    rc = score_oligomer_ost.main([
+        "--run-dir", str(run_dir),
+        "--case", "16k_8wht",
+        "--seeds", "1",
+        "--reference-cif", str(ref_cif),
+        "--ost-bin", str(fake_ost),
+        "--monlib", str(monlib_dir),
+        "--out-dir", str(out_dir),
+        "--stereochecks",
+        "--allow-broken-polymer-links",
+        "--resume",
+    ])
+    assert rc == 0
+    calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 1
+    assert "--lddt" in calls[0]
+    assert "--lddt-no-stereochecks" not in calls[0]
+    assert geom_kwargs == [{"allow_broken_polymer_links": True}]
+
+    summary = json.loads((out_dir / "ost_score_summary.json").read_text(encoding="utf-8"))
+    assert summary["ost_stereochecks"] is True
+    assert summary["allow_broken_polymer_links"] is True
+    row = summary["per_seed"][0]
+    assert row["ost_resumed"] is False
+    assert row["lddt"] == pytest.approx(0.51)
+    assert row["ost_model_clashes"] == 3
+    assert row["ost_model_bad_bonds"] == 1
+    assert row["ost_model_bad_angles"] == 0
+    assert row["repaired_polymer_links"] == 2
+
+
+def test_score_oligomer_ost_usalign_chain_map_and_skip_tm(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    specs = _make_synthetic_run(run_dir, case="32k_9e7z")
+    mdl_chains = ["A", "B", "C", "D", "E", "F", "G", "H"]
+    ref_chains = ["A", "A-2", "A-3", "A-4", "A-5", "A-6", "A-7", "A-8"]
+    _write_multichain_ca_cif(specs[1]["top_cif"], mdl_chains)
+    ref_cif = tmp_path / "9e7z-assembly1.cif"
+    _write_multichain_ca_cif(ref_cif, ref_chains)
+
+    # Fake USalign pairs only 2 of 8 identical chains so scalable greedy completion fills the remaining 6.
+    usalign_log = tmp_path / "usalign_calls.jsonl"
+    fake_usalign = tmp_path / "fake_usalign"
+    fake_usalign.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"LOG = Path({str(usalign_log)!r})\n"
+        "args = sys.argv[1:]\n"
+        "with LOG.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(args) + '\\n')\n"
+        "pred, ref = args[0], args[1]\n"
+        "print(f'{pred}:1,A:1,B\\t{ref}:1,A:1,A-2\\t0.6100\\t0.6200\\t4.50\\t0\\t0\\t0\\t32\\t32\\t24')\n",
+        encoding="utf-8",
+    )
+    fake_usalign.chmod(0o755)
+
+    ost_log = tmp_path / "ost_calls.jsonl"
+    fake_ost = _make_fake_ost(tmp_path, call_log=ost_log)
+    out_dir = tmp_path / "ost_fast"
+
+    rc = score_oligomer_ost.main([
+        "--run-dir", str(run_dir),
+        "--case", "32k_9e7z",
+        "--seeds", "1",
+        "--reference-cif", str(ref_cif),
+        "--ost-bin", str(fake_ost),
+        "--out-dir", str(out_dir),
+        "--usalign-chain-map",
+        "--usalign-bin", str(fake_usalign),
+        "--usalign-fast",
+        "--skip-ost-tm-score",
+    ])
+    assert rc == 0
+
+    u_calls = [json.loads(line) for line in usalign_log.read_text(encoding="utf-8").splitlines()]
+    assert len(u_calls) == 1
+    assert "-mm" in u_calls[0] and "-ter" in u_calls[0] and "-fast" in u_calls[0]
+
+    o_calls = [json.loads(line) for line in ost_log.read_text(encoding="utf-8").splitlines()]
+    assert len(o_calls) == 1
+    assert "--tm-score" not in o_calls[0]
+    c_idx = o_calls[0].index("-c")
+    o_idx = o_calls[0].index("-o")
+    injected = o_calls[0][c_idx + 1 : o_idx]
+    assert len(injected) == 8
+    assert injected[:2] == ["A:A", "A-2:B"]
+
+    summary = json.loads((out_dir / "ost_score_summary.json").read_text(encoding="utf-8"))
+    assert summary["skip_ost_tm_score"] is True
+    assert summary["usalign_chain_map"] is True
+    row = summary["per_seed"][0]
+    assert row["usalign_status"] == "ok"
+    assert row["usalign_tm_score"] == pytest.approx(0.62)
+    assert row["usalign_rmsd"] == pytest.approx(4.5)
+    assert row["usalign_ca_lddt"] == pytest.approx(1.0)
+    assert row["usalign_mapped_chains"] == 8
+    assert summary["summary"]["metrics"]["usalign_tm_score"]["median"] == pytest.approx(0.62)
+
+    # Second run with --resume reuses seed-1_usalign.json without re-invoking USalign.
+    rc2 = score_oligomer_ost.main([
+        "--run-dir", str(run_dir),
+        "--case", "32k_9e7z",
+        "--seeds", "1",
+        "--reference-cif", str(ref_cif),
+        "--ost-bin", str(fake_ost),
+        "--out-dir", str(out_dir),
+        "--usalign-chain-map",
+        "--usalign-bin", str(fake_usalign),
+        "--usalign-fast",
+        "--skip-ost-tm-score",
+        "--resume",
+    ])
+    assert rc2 == 0
+    assert len(usalign_log.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_ost_score_wrapper_new_env_forwarding(tmp_path: Path) -> None:
+    echo_py = tmp_path / "echo_py.sh"
+    echo_py.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    echo_py.chmod(0o755)
+    ref_cif = tmp_path / "ref.cif"
+    ref_cif.write_text("data_ref\n", encoding="utf-8")
+
+    proc = subprocess.run(
+        ["bash", str(OST_SCORE_WRAPPER)],
+        env=_clean_env(
+            tmp_path,
+            {
+                "SCORE_PY": str(echo_py),
+                "STAGE": "score",
+                "RUN_DIR": str(tmp_path / "run"),
+                "REFERENCE_CIF": str(ref_cif),
+                "MONLIB": "",
+                "OST_STEREOCHECKS": "1",
+                "OST_SKIP_TM_SCORE": "1",
+                "ALLOW_BROKEN_POLYMER_LINKS": "1",
+                "USALIGN_CHAIN_MAP": "1",
+                "USALIGN_BIN": "/fake/USalign",
+                "USALIGN_FAST": "1",
+                "USALIGN_TIMEOUT_S": "900",
+            },
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    lines = proc.stdout.splitlines()
+    assert "--stereochecks" in lines
+    assert "--skip-ost-tm-score" in lines
+    assert "--allow-broken-polymer-links" in lines
+    assert "--usalign-chain-map" in lines
+    assert "--usalign-bin" in lines and lines[lines.index("--usalign-bin") + 1] == "/fake/USalign"
+    assert "--usalign-fast" in lines
+    assert "--usalign-timeout-s" in lines and lines[lines.index("--usalign-timeout-s") + 1] == "900"

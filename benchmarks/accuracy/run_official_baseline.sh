@@ -60,6 +60,7 @@ Precision and runtime options:
   --of3-chunk-size N          OpenFold3 chunk size (default: 1024)
 
 Scoring options:
+  --summary-dir DIR           Optional score summary directory (default: <out>/summary)
   --monlib DIR                Optional verified CCP4 monomer library directory for geometry scoring
   --usalign BIN               Path to USalign executable
   --with-interfaces           Also run DockQ / ligand RMSD scoring via score_interfaces_ligands.py
@@ -114,6 +115,7 @@ AF3_RECYCLES=10
 B2_RECYCLES=3
 OF3_RECYCLES=3
 OF3_CHUNK_SIZE=1024
+SUMMARY_DIR=""
 MONLIB=""
 USALIGN_ARG="${USALIGN:-}"
 WITH_INTERFACES=0
@@ -161,6 +163,7 @@ while (( $# > 0 )); do
     --b2-recycles) need_val "$@"; B2_RECYCLES="$2"; shift 2 ;;
     --of3-recycles) need_val "$@"; OF3_RECYCLES="$2"; shift 2 ;;
     --of3-chunk-size) need_val "$@"; OF3_CHUNK_SIZE="$2"; shift 2 ;;
+    --summary-dir) need_val "$@"; SUMMARY_DIR="$2"; shift 2 ;;
     --monlib) need_val "$@"; MONLIB="$2"; shift 2 ;;
     --usalign) need_val "$@"; USALIGN_ARG="$2"; shift 2 ;;
     --ccd) need_val "$@"; CCD="$2"; shift 2 ;;
@@ -207,6 +210,7 @@ fi
 
 [[ -z "$TARGETS" ]] || TARGETS=$(resolve_abs "$TARGETS")
 [[ -z "$PREPARED_DIR" ]] || PREPARED_DIR=$(resolve_abs "$PREPARED_DIR")
+[[ -z "$SUMMARY_DIR" ]] || SUMMARY_DIR=$(resolve_abs "$SUMMARY_DIR")
 [[ -z "$MONLIB" ]] || MONLIB=$(resolve_abs "$MONLIB")
 [[ -z "$CCD" ]] || CCD=$(resolve_abs "$CCD")
 [[ -z "$MARKDOWN_OUT" ]] || MARKDOWN_OUT=$(resolve_abs "$MARKDOWN_OUT")
@@ -1091,13 +1095,14 @@ PY
 }
 
 run_score_stage() {
+  local summary_out="${SUMMARY_DIR:-$OUT/summary}"
   local score_cmd=(
     "$SCORE_PY" "$REPO/tools/official_baseline/score_baseline.py"
     --baseline-root "$OUT"
     --targets "$OUT/targets_resolved.tsv"
     --models "$MODELS_RESOLVED"
     --seeds "$SEEDS"
-    --out-dir "$OUT/summary"
+    --out-dir "$summary_out"
   )
   [[ -z "$USALIGN_ARG" ]] || score_cmd+=(--usalign "$USALIGN_ARG")
   [[ -z "$MONLIB" ]] || score_cmd+=(--monlib "$MONLIB")

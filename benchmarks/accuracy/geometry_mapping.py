@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from itertools import pairwise
@@ -43,6 +44,7 @@ class Coverage:
     bonds: int
     angles: int
     expected_polymer_links: int
+    repaired_polymer_links: int = 0
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class FrozenMapping:
     sha256: str
     coverage: Coverage
     gemmi_version: str = GEMMI_VERSION
+    repaired_polymer_links: tuple[tuple[SiteKey, SiteKey, str], ...] = ()
 
     def coordinates(self, path: str | Path) -> NDArray[np.float64]:
         """Read exactly the frozen heavy sites in canonical order, without topology."""
@@ -187,25 +190,211 @@ def _neighbors(chain):
                 yield left, right, True
 
 
-def _polymer_links(structure: gemmi.Structure, library: gemmi.MonLib, indices: dict[SiteKey, int]):
+_CIF_TOKEN = re.compile(r"""'(?:[^']|'(?=\S))*'|"(?:[^"]|"(?=\S))*"|\S+""")
+
+
+def _polymer_links_with_meta(structure: gemmi.Structure, library: gemmi.MonLib, indices: dict[SiteKey, int]):
     group = gemmi.ChemComp.Group
     peptide = {group.Peptide, group.PPeptide, group.MPeptide}
     nucleic = {group.Rna, group.DnaRna, group.Dna}
     required, gaps = set(), set()
+    link_meta: dict[tuple[int, int], tuple[tuple[str, int, str, str], tuple[str, int, str, str], str]] = {}
     for chain in structure[0]:
         for left, right, adjacent in _neighbors(chain):
             a, b = _residue_key(chain, left), _residue_key(chain, right)
             ga, gb = library.monomers[left.name].group, library.monomers[right.name].group
             if ga in peptide and gb in peptide:
                 ends = "C", "N"
+                if gb == group.PPeptide:
+                    link_id = "PTRANS"
+                elif gb == group.MPeptide:
+                    link_id = "NMTRANS"
+                else:
+                    link_id = "TRANS"
             elif ga in nucleic and gb in nucleic:
                 ends = "O3'", "P"
+                link_id = "p"
             else:
                 continue
             ka, kb = (*a, ends[0]), (*b, ends[1])
             if ka in indices and kb in indices:
-                (required if adjacent else gaps).add(tuple(sorted((indices[ka], indices[kb]))))
+                pair = tuple(sorted((indices[ka], indices[kb])))
+                if adjacent:
+                    required.add(pair)
+                    link_meta[pair] = (a, b, link_id)
+                else:
+                    gaps.add(pair)
+    return required, gaps, link_meta
+
+
+def _polymer_links(structure: gemmi.Structure, library: gemmi.MonLib, indices: dict[SiteKey, int]):
+    required, gaps, _ = _polymer_links_with_meta(structure, library, indices)
     return required, gaps
+
+
+def _parse_monlib_link_restraints(
+    links_cif: Path,
+    link_id: str,
+) -> tuple[
+    list[tuple[int, str, int, str, float, float]],
+    list[tuple[int, str, int, str, int, str, float, float]],
+]:
+    """Parse ``_chem_link_bond`` and ``_chem_link_angle`` rows for ``data_link_<link_id>``."""
+    lines = links_cif.read_text(encoding="utf-8").splitlines()
+    block_header = f"data_link_{link_id}"
+    start = None
+    for idx, raw in enumerate(lines):
+        if raw.strip() == block_header:
+            start = idx + 1
+            break
+    if start is None:
+        raise ValueError(f"missing {block_header} in {links_cif}")
+
+    end = len(lines)
+    for idx in range(start, len(lines)):
+        if lines[idx].startswith("data_"):
+            end = idx
+            break
+
+    block_lines = lines[start:end]
+
+    def _read_loop(prefix: str) -> tuple[list[str], list[list[str]]]:
+        i = 0
+        while i < len(block_lines):
+            if block_lines[i].strip() == "loop_" and i + 1 < len(block_lines) and block_lines[i + 1].strip().startswith(prefix):
+                i += 1
+                cols: list[str] = []
+                while i < len(block_lines) and block_lines[i].strip().startswith(prefix):
+                    cols.append(block_lines[i].strip().split()[0][len(prefix) :])
+                    i += 1
+                rows: list[list[str]] = []
+                buf: list[str] = []
+                while i < len(block_lines):
+                    stripped = block_lines[i].strip()
+                    if not stripped or stripped.startswith("#"):
+                        i += 1
+                        continue
+                    if stripped.startswith(("_", "loop_", "data_")):
+                        break
+                    for tok in _CIF_TOKEN.findall(stripped):
+                        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "'\"":
+                            tok = tok[1:-1]
+                        buf.append(tok)
+                        if len(buf) == len(cols):
+                            rows.append(buf)
+                            buf = []
+                    i += 1
+                return cols, rows
+            i += 1
+        return [], []
+
+    bond_cols, bond_rows = _read_loop("_chem_link_bond.")
+    angle_cols, angle_rows = _read_loop("_chem_link_angle.")
+    if not bond_cols or not bond_rows:
+        raise ValueError(f"{block_header} in {links_cif} has no _chem_link_bond loop")
+
+    bcol = {name: i for i, name in enumerate(bond_cols)}
+    bonds_out: list[tuple[int, str, int, str, float, float]] = []
+    for row in bond_rows:
+        if row[bcol["link_id"]] != link_id:
+            continue
+        c1, a1 = int(row[bcol["atom_1_comp_id"]]), row[bcol["atom_id_1"]]
+        c2, a2 = int(row[bcol["atom_2_comp_id"]]), row[bcol["atom_id_2"]]
+        val, esd = float(row[bcol["value_dist"]]), float(row[bcol["value_dist_esd"]])
+        if not (math.isfinite(val) and val > 0 and math.isfinite(esd) and esd > 0):
+            raise ValueError(f"invalid bond restraint in {block_header}: {row}")
+        bonds_out.append((c1, a1, c2, a2, val, esd))
+    if not bonds_out:
+        raise ValueError(f"{block_header} in {links_cif} yielded no bond rows")
+
+    angles_out: list[tuple[int, str, int, str, int, str, float, float]] = []
+    if angle_cols and angle_rows:
+        acol = {name: i for i, name in enumerate(angle_cols)}
+        for row in angle_rows:
+            if row[acol["link_id"]] != link_id:
+                continue
+            c1, a1 = int(row[acol["atom_1_comp_id"]]), row[acol["atom_id_1"]]
+            c2, a2 = int(row[acol["atom_2_comp_id"]]), row[acol["atom_id_2"]]
+            c3, a3 = int(row[acol["atom_3_comp_id"]]), row[acol["atom_id_3"]]
+            val, esd = float(row[acol["value_angle"]]), float(row[acol["value_angle_esd"]])
+            if not (math.isfinite(val) and 0 < val <= 180 and math.isfinite(esd) and esd > 0):
+                raise ValueError(f"invalid angle restraint in {block_header}: {row}")
+            angles_out.append((c1, a1, c2, a2, c3, a3, val, esd))
+
+    return bonds_out, angles_out
+
+
+def _repair_broken_polymer_links(
+    *,
+    missing: set[tuple[int, int]],
+    link_meta: dict[tuple[int, int], tuple[tuple[str, int, str, str], tuple[str, int, str, str], str]],
+    indices: dict[SiteKey, int],
+    keys: tuple[SiteKey, ...],
+    bonds: tuple[Bond, ...],
+    angles: tuple[Angle, ...],
+    links_cif: Path,
+) -> tuple[tuple[Bond, ...], tuple[Angle, ...], tuple[tuple[SiteKey, SiteKey, str], ...]]:
+    """Instantiate exact CCP4 link bonds and angles for stretched consecutive polymer links."""
+    if not links_cif.is_file():
+        raise ValueError(f"cannot repair broken polymer links without {links_cif}")
+
+    bond_rows: dict[tuple[int, int], Bond] = {(a, b): (a, b, ideal, esd) for a, b, ideal, esd in bonds}
+    angle_rows: dict[tuple[int, int, int], Angle] = {(a, b, c): (a, b, c, ideal, esd) for a, b, c, ideal, esd in angles}
+    link_cache: dict[
+        str,
+        tuple[
+            list[tuple[int, str, int, str, float, float]],
+            list[tuple[int, str, int, str, int, str, float, float]],
+        ],
+    ] = {}
+    repaired: list[tuple[SiteKey, SiteKey, str]] = []
+
+    for pair in sorted(missing):
+        if pair not in link_meta:
+            raise ValueError(f"missing link metadata for consecutive polymer bond: {tuple(keys[i] for i in pair)}")
+        left_res, right_res, link_id = link_meta[pair]
+        if link_id not in link_cache:
+            link_cache[link_id] = _parse_monlib_link_restraints(links_cif, link_id)
+        link_bonds, link_angles = link_cache[link_id]
+        res_by_comp = {1: left_res, 2: right_res}
+
+        for c1, a1, c2, a2, ideal, esd in link_bonds:
+            k1 = (*res_by_comp[c1], a1)
+            k2 = (*res_by_comp[c2], a2)
+            if k1 not in indices or k2 not in indices:
+                continue
+            i1, i2 = indices[k1], indices[k2]
+            if i1 == i2:
+                continue
+            bkey = min((i1, i2), (i2, i1))
+            if bkey not in bond_rows:
+                bond_rows[bkey] = (*bkey, ideal, esd)
+
+        if pair not in bond_rows:
+            raise ValueError(
+                f"link {link_id!r} did not supply expected consecutive polymer bond: {tuple(keys[i] for i in pair)}"
+            )
+
+        for c1, a1, c2, a2, c3, a3, ideal, esd in link_angles:
+            k1 = (*res_by_comp[c1], a1)
+            k2 = (*res_by_comp[c2], a2)
+            k3 = (*res_by_comp[c3], a3)
+            if k1 not in indices or k2 not in indices or k3 not in indices:
+                continue
+            i1, i2, i3 = indices[k1], indices[k2], indices[k3]
+            if len({i1, i2, i3}) != 3:
+                continue
+            akey = min((i1, i2, i3), (i3, i2, i1))
+            if akey not in angle_rows:
+                angle_rows[akey] = (*akey, ideal, esd)
+
+        repaired.append((keys[pair[0]], keys[pair[1]], link_id))
+
+    return (
+        tuple(bond_rows[k] for k in sorted(bond_rows)),
+        tuple(angle_rows[k] for k in sorted(angle_rows)),
+        tuple(repaired),
+    )
 
 
 def _restraints(rules, arity: int, serial_to_index: dict[int, int]):
@@ -224,7 +413,12 @@ def _restraints(rules, arity: int, serial_to_index: dict[int, int]):
     return tuple(rows[ids] for ids in sorted(rows))
 
 
-def freeze_mapping(path: str | Path, monlib_dir: str | Path) -> FrozenMapping:
+def freeze_mapping(
+    path: str | Path,
+    monlib_dir: str | Path,
+    *,
+    allow_broken_polymer_links: bool = False,
+) -> FrozenMapping:
     """Use the anchor only to instantiate library restraints, then discard its coordinates."""
     structure = _read(path)
     sites = _sites(_heavy_atoms(structure))
@@ -254,7 +448,7 @@ def freeze_mapping(path: str | Path, monlib_dir: str | Path) -> FrozenMapping:
             raise ValueError(f"unrecognized monomer atom or element at {key}")
 
     indices = {key: i for i, key in enumerate(sites.keys)}
-    expected, gaps = _polymer_links(structure, library, indices)
+    expected, gaps, link_meta = _polymer_links_with_meta(structure, library, indices)
     structure.setup_entities()
     warnings = []
     topology = gemmi.prepare_topology(structure, library, warnings=warnings.append, ignore_unknown_links=False)
@@ -277,15 +471,38 @@ def freeze_mapping(path: str | Path, monlib_dir: str | Path) -> FrozenMapping:
     bond_ids = {row[:2] for row in bonds}
     if gaps & bond_ids:
         raise ValueError("native polymer bond across a labeled sequence gap")
-    if expected - bond_ids:
-        pair = min(expected - bond_ids)
-        raise ValueError(f"missing expected consecutive polymer bond: {tuple(sites.keys[i] for i in pair)}")
+    repaired_links: tuple[tuple[SiteKey, SiteKey, str], ...] = ()
+    missing = expected - bond_ids
+    if missing:
+        if not allow_broken_polymer_links:
+            pair = min(missing)
+            raise ValueError(f"missing expected consecutive polymer bond: {tuple(sites.keys[i] for i in pair)}")
+        bonds, angles, repaired_links = _repair_broken_polymer_links(
+            missing=missing,
+            link_meta=link_meta,
+            indices=indices,
+            keys=sites.keys,
+            bonds=bonds,
+            angles=angles,
+            links_cif=directory / "links_and_mods.cif",
+        )
     bonded = {i for a, b, _, _ in bonds for i in (a, b)}
     angled = {i for a, b, c, _, _ in angles for i in (a, b, c)}
     residues = {key[:4] for key in sites.keys}
     if len(bonded) != len(sites.keys) or not angles or {sites.keys[i][:4] for i in angled} != residues:
         raise ValueError("empty or incomplete heavy-site bond/angle coverage")
-    coverage = Coverage(len(sites.keys), len(residues), len(bonded), len(angled), len(bonds), len(angles), len(expected))
+    coverage = Coverage(
+        len(sites.keys),
+        len(residues),
+        len(bonded),
+        len(angled),
+        len(bonds),
+        len(angles),
+        len(expected),
+        len(repaired_links),
+    )
     payload = ["geometry-map-v1", GEMMI_VERSION, sites.keys, sites.elements, sites.radii, bonds, angles]
+    if repaired_links:
+        payload.append(repaired_links)
     digest = hashlib.sha256(json.dumps(payload, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
-    return FrozenMapping(sites.keys, sites.elements, sites.radii, bonds, angles, digest, coverage)
+    return FrozenMapping(sites.keys, sites.elements, sites.radii, bonds, angles, digest, coverage, repaired_polymer_links=repaired_links)

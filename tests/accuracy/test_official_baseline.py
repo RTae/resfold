@@ -1812,6 +1812,58 @@ def test_score_interfaces_stages_layout_and_forwards_optional_flags(
     assert captured["targets_text"] == f"2k_30gd\t{fold_input}\t{ref_cif}\n"
 
 
+def test_run_official_baseline_summary_dir_override_and_job_env(tmp_path: Path) -> None:
+    fold_json = tmp_path / "t1.json"
+    fold_json.write_text(json.dumps({"name": "T1", "sequences": []}), encoding="utf-8")
+    ref_cif = tmp_path / "t1.cif"
+    ref_cif.write_text(_build_protein_cif([("A", "ALA", 3)]), encoding="utf-8")
+    targets_tsv = tmp_path / "targets.tsv"
+    targets_tsv.write_text(f"T1\t{fold_json}\t{ref_cif}\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    alt_summary = tmp_path / "out" / "summary_geom"
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(RUNNER_SH),
+            "--out",
+            str(out_dir),
+            "--targets",
+            str(targets_tsv),
+            "--stage",
+            "score",
+            "--summary-dir",
+            str(alt_summary),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert f"--out-dir {alt_summary.resolve()}" in proc.stdout
+
+    env = {
+        **os.environ,
+        "SF_REPO": str(REPO),
+        "SF_DATA": str(tmp_path / "scratch"),
+        "BASELINE_STAGE": "score",
+        "BASELINE_OUT": str(out_dir),
+        "BASELINE_TARGETS": str(targets_tsv),
+        "BASELINE_SUMMARY_DIR": str(alt_summary),
+        "BASELINE_DRY_RUN": "1",
+    }
+    proc_job = subprocess.run(
+        ["bash", str(JOB_SH)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_job.returncode == 0, proc_job.stderr
+    assert f"--out-dir {alt_summary.resolve()}" in proc_job.stdout
+
+
 
 
 

@@ -120,3 +120,169 @@ def test_read_real_gemmi_accepts_openfold3_cif_without_occupancy(tmp_path: Path)
     )
     with pytest.raises(ValueError, match="non-unit atom_site occupancy"):
         geometry_mapping._read(bad_occ)
+
+
+_SAMPLE_LINKS_CIF = """data_link_TRANS
+loop_
+_chem_link_bond.link_id
+_chem_link_bond.atom_1_comp_id
+_chem_link_bond.atom_id_1
+_chem_link_bond.atom_2_comp_id
+_chem_link_bond.atom_id_2
+_chem_link_bond.type
+_chem_link_bond.value_dist
+_chem_link_bond.value_dist_esd
+TRANS 1 C 2 N SINGLE 1.337 0.011
+
+loop_
+_chem_link_angle.link_id
+_chem_link_angle.atom_1_comp_id
+_chem_link_angle.atom_id_1
+_chem_link_angle.atom_2_comp_id
+_chem_link_angle.atom_id_2
+_chem_link_angle.atom_3_comp_id
+_chem_link_angle.atom_id_3
+_chem_link_angle.value_angle
+_chem_link_angle.value_angle_esd
+TRANS 1 CA 1 C 2 N 115.917 1.50
+TRANS 1 O 1 C 2 N 123.469 1.50
+TRANS 1 C 2 N 2 CA 122.095 1.76
+TRANS 1 C 2 N 2 H 119.176 1.83
+
+data_link_PTRANS
+loop_
+_chem_link_bond.link_id
+_chem_link_bond.atom_1_comp_id
+_chem_link_bond.atom_id_1
+_chem_link_bond.atom_2_comp_id
+_chem_link_bond.atom_id_2
+_chem_link_bond.type
+_chem_link_bond.value_dist
+_chem_link_bond.value_dist_esd
+PTRANS 1 C 2 N SINGLE 1.352 0.010
+
+loop_
+_chem_link_angle.link_id
+_chem_link_angle.atom_1_comp_id
+_chem_link_angle.atom_id_1
+_chem_link_angle.atom_2_comp_id
+_chem_link_angle.atom_id_2
+_chem_link_angle.atom_3_comp_id
+_chem_link_angle.atom_id_3
+_chem_link_angle.value_angle
+_chem_link_angle.value_angle_esd
+PTRANS 1 CA 1 C 2 N 118.415 1.50
+PTRANS 1 O 1 C 2 N 121.016 1.53
+PTRANS 2 CA 2 N 1 C 120.469 1.50
+PTRANS 2 CD 2 N 1 C 124.005 1.50
+
+data_link_p
+loop_
+_chem_link_bond.link_id
+_chem_link_bond.atom_1_comp_id
+_chem_link_bond.atom_id_1
+_chem_link_bond.atom_2_comp_id
+_chem_link_bond.atom_id_2
+_chem_link_bond.type
+_chem_link_bond.value_dist
+_chem_link_bond.value_dist_esd
+p 1 "O3'" 2 P SINGLE 1.607 0.0100
+
+loop_
+_chem_link_angle.link_id
+_chem_link_angle.atom_1_comp_id
+_chem_link_angle.atom_id_1
+_chem_link_angle.atom_2_comp_id
+_chem_link_angle.atom_id_2
+_chem_link_angle.atom_3_comp_id
+_chem_link_angle.atom_id_3
+_chem_link_angle.value_angle
+_chem_link_angle.value_angle_esd
+p 1 "C3'" 1 "O3'" 2 P 121.082 1.50
+p 2 OP1 2 P 1 "O3'" 109.493 1.50
+p 2 OP2 2 P 1 "O3'" 109.493 1.50
+p 2 "O5'" 2 P 1 "O3'" 100.661 1.50
+"""
+
+
+def test_parse_monlib_link_restraints_peptide_and_nucleic(tmp_path: Path) -> None:
+    links_cif = tmp_path / "links_and_mods.cif"
+    links_cif.write_text(_SAMPLE_LINKS_CIF, encoding="utf-8")
+
+    t_bonds, t_angles = geometry_mapping._parse_monlib_link_restraints(links_cif, "TRANS")
+    assert t_bonds == [(1, "C", 2, "N", 1.337, 0.011)]
+    assert len(t_angles) == 4
+    assert t_angles[0] == (1, "CA", 1, "C", 2, "N", 115.917, 1.5)
+
+    p_bonds, p_angles = geometry_mapping._parse_monlib_link_restraints(links_cif, "p")
+    assert p_bonds == [(1, "O3'", 2, "P", 1.607, 0.01)]
+    assert p_angles[0] == (1, "C3'", 1, "O3'", 2, "P", 121.082, 1.5)
+    assert p_angles[3] == (2, "O5'", 2, "P", 1, "O3'", 100.661, 1.5)
+
+
+def test_repair_broken_polymer_links_counts_stretched_bond_as_outlier(tmp_path: Path) -> None:
+    from benchmarks.accuracy import geometry_counts
+
+    links_cif = tmp_path / "links_and_mods.cif"
+    links_cif.write_text(_SAMPLE_LINKS_CIF, encoding="utf-8")
+
+    left_res = ("A", 359, "", "PRO")
+    right_res = ("A", 360, "", "GLU")
+    keys = tuple(sorted([
+        (*left_res, "CA"),
+        (*left_res, "C"),
+        (*left_res, "O"),
+        (*right_res, "N"),
+        (*right_res, "CA"),
+        (*right_res, "C"),
+    ]))
+    indices = {k: i for i, k in enumerate(keys)}
+    i_ca1 = indices[(*left_res, "CA")]
+    i_c1 = indices[(*left_res, "C")]
+    i_o1 = indices[(*left_res, "O")]
+    i_n2 = indices[(*right_res, "N")]
+    i_ca2 = indices[(*right_res, "CA")]
+    i_c2 = indices[(*right_res, "C")]
+
+    base_bonds = (
+        (*min((i_ca1, i_c1), (i_c1, i_ca1)), 1.525, 0.021),
+        (*min((i_c1, i_o1), (i_o1, i_c1)), 1.231, 0.020),
+        (*min((i_n2, i_ca2), (i_ca2, i_n2)), 1.458, 0.019),
+        (*min((i_ca2, i_c2), (i_c2, i_ca2)), 1.525, 0.021),
+    )
+    base_angles = (
+        (*min((i_ca1, i_c1, i_o1), (i_o1, i_c1, i_ca1)), 120.8, 1.7),
+    )
+    missing_pair = min((i_c1, i_n2), (i_n2, i_c1))
+
+    repaired_bonds, repaired_angles, repaired_links = geometry_mapping._repair_broken_polymer_links(
+        missing={missing_pair},
+        link_meta={missing_pair: (left_res, right_res, "TRANS")},
+        indices=indices,
+        keys=keys,
+        bonds=base_bonds,
+        angles=base_angles,
+        links_cif=links_cif,
+    )
+
+    assert len(repaired_bonds) == len(base_bonds) + 1
+    # 3 heavy-atom inter-residue TRANS angles added; hydrogen angle (2 H) skipped.
+    assert len(repaired_angles) == len(base_angles) + 3
+    assert repaired_links == ((keys[missing_pair[0]], keys[missing_pair[1]], "TRANS"),)
+
+    # Stretch C-N to 3.5 A (ideal 1.337 +/- 0.011 -> > 5*esd): must register as a bond outlier!
+    coords = {
+        (*left_res, "CA"): (-1.525, 0.0, 0.0),
+        (*left_res, "C"): (0.0, 0.0, 0.0),
+        (*left_res, "O"): (0.615, 1.066, 0.0),
+        (*right_res, "N"): (3.500, 0.0, 0.0),
+        (*right_res, "CA"): (4.229, -1.263, 0.0),
+        (*right_res, "C"): (5.754, -1.263, 0.0),
+    }
+    xyz = [coords[k] for k in keys]
+    radii = [1.7] * len(keys)
+    counts = geometry_counts.score_geometry(xyz, radii, repaired_bonds, repaired_angles)
+    assert counts["bond_distance_outliers"]["eligible"] == 5
+    assert counts["bond_distance_outliers"]["affected"] == 1
+    assert counts["atom_pair_clashes"]["eligible"] == 2
+    assert counts["atom_pair_clashes"]["affected"] == 0

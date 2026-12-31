@@ -67,6 +67,13 @@ REFERENCE_CIF="${REFERENCE_CIF:-}"
 OST_BIN="${OST_BIN:-/mnt/fuse4_data/tae/envs/openstructure/bin/ost}"
 MONLIB="${MONLIB-$SF_DATA/data/ccp4_monlib}"
 OST_TIMEOUT_S="${OST_TIMEOUT_S:-1800}"
+OST_STEREOCHECKS="${OST_STEREOCHECKS:-0}"
+OST_SKIP_TM_SCORE="${OST_SKIP_TM_SCORE:-0}"
+ALLOW_BROKEN_POLYMER_LINKS="${ALLOW_BROKEN_POLYMER_LINKS:-0}"
+USALIGN_CHAIN_MAP="${USALIGN_CHAIN_MAP:-0}"
+USALIGN_BIN="${USALIGN_BIN:-/mnt/fuse4_data/tae/tools/USalign/USalign}"
+USALIGN_FAST="${USALIGN_FAST:-0}"
+USALIGN_TIMEOUT_S="${USALIGN_TIMEOUT_S:-}"
 PRINT_OST_HELP="${PRINT_OST_HELP:-0}"
 RESUME="${RESUME:-1}"
 OST_EXTRA_ARGS="${OST_EXTRA_ARGS:-}"
@@ -116,7 +123,8 @@ fi
 echo "=== VirtualFold Oligomer OpenStructure Scorer ($STAGE / $RUN_TAG) ==="
 echo "STAGE: $STAGE  MODEL: $MODEL  ARM: $ARM  CASE: $CASE  SEEDS: $SEEDS_CSV"
 echo "RUN_DIR: ${RUN_DIR:-unset}  REFERENCE_CIF: ${REFERENCE_CIF:-unset}"
-echo "OST_BIN: $OST_BIN  MONLIB: ${MONLIB:-unset}  OST_TIMEOUT_S: $OST_TIMEOUT_S  RESUME: $RESUME  PRINT_OST_HELP: $PRINT_OST_HELP"
+echo "OST_BIN: $OST_BIN  MONLIB: ${MONLIB:-unset}  OST_TIMEOUT_S: $OST_TIMEOUT_S  OST_STEREOCHECKS: $OST_STEREOCHECKS  OST_SKIP_TM_SCORE: $OST_SKIP_TM_SCORE"
+echo "USALIGN_CHAIN_MAP: $USALIGN_CHAIN_MAP  USALIGN_FAST: $USALIGN_FAST  ALLOW_BROKEN_POLYMER_LINKS: $ALLOW_BROKEN_POLYMER_LINKS  RESUME: $RESUME  PRINT_OST_HELP: $PRINT_OST_HELP"
 echo "Commit: $commit ($GIT_HEAD)  GitDirty: $GIT_DIRTY"
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  SLURM_JOB_ID: $JOB_TAG"
 echo "Py: $PY  Out: $OUT_DIR"
@@ -155,6 +163,14 @@ if [[ -n "$MONLIB" ]]; then
   else
     echo "WARNING: MONLIB directory not found ($MONLIB); skipping --monlib" >&2
   fi
+fi
+[[ "$OST_STEREOCHECKS" != "1" ]] || SCORE_ARGS+=(--stereochecks)
+[[ "$OST_SKIP_TM_SCORE" != "1" ]] || SCORE_ARGS+=(--skip-ost-tm-score)
+[[ "$ALLOW_BROKEN_POLYMER_LINKS" != "1" ]] || SCORE_ARGS+=(--allow-broken-polymer-links)
+if [[ "$USALIGN_CHAIN_MAP" == "1" ]]; then
+  SCORE_ARGS+=(--usalign-chain-map --usalign-bin "$USALIGN_BIN")
+  [[ "$USALIGN_FAST" != "1" ]] || SCORE_ARGS+=(--usalign-fast)
+  [[ -z "$USALIGN_TIMEOUT_S" ]] || SCORE_ARGS+=(--usalign-timeout-s "$USALIGN_TIMEOUT_S")
 fi
 [[ "$PRINT_OST_HELP" != "1" ]] || SCORE_ARGS+=(--print-ost-help)
 [[ "$RESUME" != "1" ]] || SCORE_ARGS+=(--resume)
