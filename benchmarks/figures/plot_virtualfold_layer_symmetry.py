@@ -42,7 +42,7 @@ DEFAULT_DATA = REPO / "benchmarks" / "result-data" / "virtualfold_layer_symmetry
 DEFAULT_OUT_DIR = REPO / "benchmarks" / "figures" / "out"
 
 STEM = "fig-empirical-virtualfold-layer-symmetry"
-TITLE = "AlphaFold 3 77-layer inter-copy pair symmetry"
+TITLE = "Pair symmetry across AlphaFold 3 layers"
 
 BF16_EPS = 2.0**-7
 BF16_EPS_PCT = BF16_EPS * 100.0
@@ -96,9 +96,9 @@ def _format_case_label(case: str) -> str:
 def _format_mode_label(mode: str) -> str:
     """Map internal mode tag to plain-English legend wording."""
     if mode == "canonical_dedup":
-        return "canonical"
+        return "copy-aligned"
     if mode == "raw":
-        return "raw"
+        return "unaligned"
     return mode.replace("_", " ")
 
 
@@ -213,13 +213,13 @@ def extract_series(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str,
     return series, phase_bounds
 
 
-def build_subtitle(doc: dict[str, Any]) -> str:
+def build_subtitle(doc: dict[str, Any], n_layers: int) -> str:
     """Build the single settings line from dataset metadata via ``figstyle.settings``."""
     gpu = _format_gpu_label(str(doc["gpu_name"]))
     dtype_label = _format_dtype_label(str(doc["dtype"]))
     samples = int(doc["samples"])
     steps = int(doc["steps"])
-    return fs.settings(gpu, samples, None, steps, f"{dtype_label} full-grid probe")
+    return fs.settings(gpu, samples, None, steps, f"Full-grid {dtype_label} probe across {n_layers} layers")
 
 
 def _print_audited_summary(series: list[dict[str, Any]], bounds: dict[str, int], exact_tol: float) -> None:
@@ -278,8 +278,8 @@ def _decorate_phase_zones(
         "zorder": 6,
     }
     ax.text(trunk_cx, y_label, f"Trunk ({bounds['n_trunk']})", **zone_kw)
-    ax.text(diff_cx, y_label, f"Diff. ({bounds['n_diffusion']})", **zone_kw)
-    ax.text(conf_cx, y_label, f"Conf\n({bounds['n_conf_total']})", linespacing=1.08, **zone_kw)
+    ax.text(diff_cx, y_label, f"Diffusion ({bounds['n_diffusion']})", **zone_kw)
+    ax.text(conf_cx, y_label, f"Conf.\n({bounds['n_conf_total']})", linespacing=1.08, **zone_kw)
 
     ax.set_xlim(x_min, x_max)
     xticks = [step for step in range(0, bounds["n_total"], 12)]
@@ -294,17 +294,17 @@ def draw(doc: dict[str, Any], out_dir: Path) -> list[Path]:
 
     fs.apply()
     fig, (ax_rmse, ax_exact) = plt.subplots(1, 2, figsize=(12.4, 5.35))
-    subtitle = build_subtitle(doc)
+    subtitle = build_subtitle(doc, bounds["n_total"])
     fs.header(fig, TITLE, subtitle)
     fig.subplots_adjust(left=0.072, right=0.985, top=0.68, bottom=0.14, wspace=0.23)
 
     x_min = -1.5
-    x_max = float(bounds["n_total"]) + 1.5
-    # Reserve identical 14.5% top band above top y-tick on both panels so phase zone headers never touch gridlines.
+    x_max = float(bounds["n_total"]) + 1.8
+    # Reserve identical top band above top y-tick on both panels so phase zone headers never touch gridlines.
     headroom_ratio = 1.155
 
     # ------------------------------------------------------------------
-    # Panel (a): Inter-copy orbit relative RMSE (%)
+    # Panel (a): Pair difference across copies (%)
     # ------------------------------------------------------------------
     max_orb = max(float(item["orbit_pct"].max()) for item in series)
     y_top_tick_a = max(5.0, _nice_ceil(max_orb * 1.05, 1.0))
@@ -334,7 +334,7 @@ def draw(doc: dict[str, Any], out_dir: Path) -> list[Path]:
     ax_rmse.text(
         24.0,
         BF16_EPS_PCT - 0.14,
-        f"BF16 eps ({BF16_EPS_PCT:.2f}%)",
+        f"BF16 precision ({BF16_EPS_PCT:.2f}%)",
         fontsize=10.5,
         fontweight="bold",
         color=fs.PALETTE["dark"],
@@ -348,13 +348,13 @@ def draw(doc: dict[str, Any], out_dir: Path) -> list[Path]:
     ax_rmse.set_ylim(0.0, y_top_a)
     ax_rmse.set_yticks(rmse_ticks)
     ax_rmse.spines["left"].set_bounds(0.0, float(rmse_ticks[-1]))
-    ax_rmse.set_ylabel("Orbit relative RMSE (%)", fontsize=14.0, y=(float(rmse_ticks[-1]) * 0.5) / y_top_a)
-    ax_rmse.set_xlabel("Global layer step", fontsize=14.0)
-    ax_rmse.set_title("(a) Inter-copy orbit relative RMSE", loc="left", fontsize=14.2, fontweight="bold", pad=10)
+    ax_rmse.set_ylabel("Relative difference (%)", fontsize=14.0, y=(float(rmse_ticks[-1]) * 0.5) / y_top_a)
+    ax_rmse.set_xlabel("Layer index", fontsize=14.0)
+    ax_rmse.set_title("(a) Pair difference across copies", loc="left", fontsize=14.2, fontweight="bold", pad=10)
     fs.light_grid(ax_rmse, "y")
 
     # ------------------------------------------------------------------
-    # Panel (b): Inter-copy exact-match fraction (%)
+    # Panel (b): Matching entries across copies (%)
     # ------------------------------------------------------------------
     max_ex = max(float(item["exact_pct"].max()) for item in series)
     y_top_tick_b = max(40.0, _nice_ceil(max_ex * 1.05, 10.0))
@@ -379,12 +379,12 @@ def draw(doc: dict[str, Any], out_dir: Path) -> list[Path]:
     ax_exact.spines["left"].set_bounds(0.0, float(exact_ticks[-1]))
     tol_str = _format_tol_label(exact_tol)
     ax_exact.set_ylabel(
-        f"Exact match (|Δ| ≤ {tol_str}, %)",
+        f"Matching entries (|Δ| ≤ {tol_str}, %)",
         fontsize=14.0,
         y=(float(exact_ticks[-1]) * 0.5) / y_top_b,
     )
-    ax_exact.set_xlabel("Global layer step", fontsize=14.0)
-    ax_exact.set_title("(b) Inter-copy exact-match fraction", loc="left", fontsize=14.2, fontweight="bold", pad=10)
+    ax_exact.set_xlabel("Layer index", fontsize=14.0)
+    ax_exact.set_title("(b) Matching entries across copies", loc="left", fontsize=14.2, fontweight="bold", pad=10)
     fs.light_grid(ax_exact, "y")
 
     # ------------------------------------------------------------------
@@ -404,13 +404,13 @@ def draw(doc: dict[str, Any], out_dir: Path) -> list[Path]:
     fig.legend(
         handles=handles,
         loc="upper center",
-        bbox_to_anchor=(0.5285, 0.832),
+        bbox_to_anchor=(0.525, 0.832),
         ncol=3,
         frameon=False,
-        fontsize=12.2,
-        handlelength=2.8,
-        columnspacing=1.35,
-        handletextpad=0.5,
+        fontsize=11.4,
+        handlelength=2.6,
+        columnspacing=1.15,
+        handletextpad=0.45,
     )
 
     return fs.save(fig, out_dir, STEM)

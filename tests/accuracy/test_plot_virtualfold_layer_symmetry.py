@@ -120,9 +120,9 @@ def test_render_writes_png_and_header_free_pdf_with_zero_forbidden_text(
     stdout = capsys.readouterr().out
     for expected in (
         f"[{pvs.STEM}]",
-        "4k 10FD raw (M=2, 10 recycles)",
-        "4k 10FD canonical (M=2, 10 recycles)",
-        "8k 8VB4 canonical (M=12, 1 recycle)",
+        "4k 10FD unaligned (M=2, 10 recycles)",
+        "4k 10FD copy-aligned (M=2, 10 recycles)",
+        "8k 8VB4 copy-aligned (M=12, 1 recycle)",
         "orbit_rmse% trunk=[1.983, 4.355]",
         "orbit_rmse% trunk=[0.734, 2.171]",
         "orbit_rmse% trunk=[1.387, 3.116]",
@@ -140,14 +140,10 @@ def test_render_writes_png_and_header_free_pdf_with_zero_forbidden_text(
     assert len(captured_fig_texts) == 2
     assert all(gid == pvs.fs._HEADER_GID for _, gid in captured_fig_texts)
     title_txt, subtitle_txt = captured_fig_texts[0][0], captured_fig_texts[1][0]
-    assert title_txt == pvs.TITLE
-    assert "NVIDIA H100 PCIe 80 GB" in subtitle_txt
-    assert "BF16" in subtitle_txt
-    assert "full-grid probe" in subtitle_txt
-    assert "1 sample" in subtitle_txt
-    assert "200 steps" in subtitle_txt
+    assert title_txt == "Pair symmetry across AlphaFold 3 layers"
+    assert subtitle_txt == "NVIDIA H100 PCIe 80 GB. 1 sample, 200 steps. Full-grid BF16 probe across 77 layers."
 
-    # Enforce zero forbidden text (no hostname, job IDs, commits, PCI bus, timing, "dense", paths, or internal tags).
+    # Enforce zero forbidden text (hostnames, job IDs, commits, PCI bus, timing, paths, internal tags, old jargon).
     combined_figure_text = "\n".join(captured_all_text)
     for forbidden in (
         "fuse1",
@@ -165,6 +161,12 @@ def test_render_writes_png_and_header_free_pdf_with_zero_forbidden_text(
         "1696.8",
         "dense",
         "canonical_dedup",
+        "canonical",
+        "raw",
+        "orbit",
+        "bf16 eps",
+        "global layer step",
+        "diff. (",
         "4k_10fd",
         "8k_8vb4",
         "/Users/",
@@ -182,16 +184,20 @@ def test_render_writes_png_and_header_free_pdf_with_zero_forbidden_text(
         pdf_txt = subprocess.run([pdftotext, str(pdf), "-"], capture_output=True, text=True, check=True).stdout
         assert pvs.TITLE not in pdf_txt, "header title leaked into PDF"
         assert "NVIDIA H100 PCIe 80 GB" not in pdf_txt, "header subtitle leaked into PDF"
-        assert "full-grid probe" not in pdf_txt, "header subtitle leaked into PDF"
+        assert "Full-grid BF16 probe across 77 layers" not in pdf_txt, "header subtitle leaked into PDF"
         for kept in (
-            "4k 10FD raw (M=2, 10 recycles)",
-            "4k 10FD canonical (M=2, 10 recycles)",
-            "8k 8VB4 canonical (M=12, 1 recycle)",
-            "BF16 eps (0.78%)",
+            "4k 10FD unaligned (M=2, 10 recycles)",
+            "4k 10FD copy-aligned (M=2, 10 recycles)",
+            "8k 8VB4 copy-aligned (M=12, 1 recycle)",
+            "BF16 precision (0.78%)",
             "Trunk (48)",
-            "Diff. (24)",
-            "(a) Inter-copy orbit relative RMSE",
-            "(b) Inter-copy exact-match fraction",
+            "Diffusion (24)",
+            "Conf.",
+            "Layer index",
+            "Relative difference (%)",
+            "Matching entries (|Δ| ≤ 1e-3, %)",
+            "(a) Pair difference across copies",
+            "(b) Matching entries across copies",
         ):
             assert kept in pdf_txt, f"expected PDF text {kept!r} missing:\n{pdf_txt}"
 
@@ -240,9 +246,9 @@ def test_plotted_curves_and_dividers_match_json_exactly(tmp_path: Path, monkeypa
 
     assert captured["legend_count"] == 1
     assert captured["legend_labels"] == [
-        "4k 10FD raw (M=2, 10 recycles)",
-        "4k 10FD canonical (M=2, 10 recycles)",
-        "8k 8VB4 canonical (M=12, 1 recycle)",
+        "4k 10FD unaligned (M=2, 10 recycles)",
+        "4k 10FD copy-aligned (M=2, 10 recycles)",
+        "8k 8VB4 copy-aligned (M=12, 1 recycle)",
     ]
 
     # Exact 77-layer x/y verification against JSON for all 3 curves on both panels.
@@ -295,8 +301,8 @@ def test_recomputes_from_perturbed_json_and_rejects_invalid_provenance(tmp_path:
     assert pvs.main(["--data", str(perturbed_path), "--out-dir", str(tmp_path)]) == 0
 
     assert "3 samples, 100 steps" in str(captured["subtitle"])
-    assert "4k 10FD canonical (M=2, 7 recycles)" in captured["legend"]
-    assert "1e-2" in str(captured["ylabel_b"])
+    assert "4k 10FD copy-aligned (M=2, 7 recycles)" in captured["legend"]
+    assert "Matching entries (|Δ| ≤ 1e-2, %)" == str(captured["ylabel_b"])
     assert captured["curve1_step10_orb"] == pytest.approx(4.9, abs=1e-12)
     assert captured["curve2_step69_ex"] == pytest.approx(39.1, abs=1e-12)
 
