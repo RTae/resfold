@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -17,10 +19,15 @@ from benchmarks.run import resfold_e2e as e2e_driver
 from src.models.af3 import OfficialAF3Config
 from src.models.af3 import diffusion as af3_dm
 from src.models.af3 import evoformer as af3_evo
+from src.models.af3 import fast_trunk as af3_fast_trunk
 from src.models.af3 import features as af3_features
+from src.models.af3 import trunk as af3_trunk
 from src.models.af3.model import Model as AF3Model
 from src.runtime.block_table import detect_block_table, expand_unit_to_1d, project_1d_to_unit
 from src.runtime.host_grid import HostGrid, active_pinned_bytes
+from src.runtime.pair_stream import PairStream
+from src.stacks import gpu as trunk_gpu
+from src.stacks import host as trunk_host
 from tests.ports.models.test_virtualfold_models import _af3_symmetric_batch
 
 
@@ -1042,3 +1049,564 @@ def test_job_script_dry_run_mode_plus_csv_and_resume(tmp_path: Path):
     )
     assert proc_bad_resume.returncode == 2
     assert "invalid RESUME" in proc_bad_resume.stderr
+
+
+# ------------------------------------------------------------------ Heatmap Export & Trunk-Only Tests
+
+
+def _make_directed_heteromer_a4_b4(
+    *,
+    la: int = 6,
+    lb: int = 10,
+    m_copies: int = 4,
+    pad_tokens: int = 3,
+    channels: int = 12,
+    seed: int = 41,
+):
+    """Build an interleaved 2-entity cyclic heteromer (A4 B4) with strong directed asymmetry Z[i,j] != Z[j,i]."""
+    unit_len = la + lb
+    n_valid = m_copies * unit_len
+    n_pad = n_valid + pad_tokens
+
+    asym = torch.zeros(n_pad, dtype=torch.long)
+    ent = torch.zeros(n_pad, dtype=torch.long)
+    sym = torch.zeros(n_pad, dtype=torch.long)
+    seq_mask = torch.zeros(n_pad, dtype=torch.bool)
+    seq_mask[:n_valid] = True
+
+    pos = 0
+    aid = 1
+    for u in range(m_copies):
+        asym[pos : pos + la] = aid
+        ent[pos : pos + la] = 1
+        sym[pos : pos + la] = u + 1
+        pos += la
+        aid += 1
+    for u in range(m_copies):
+        asym[pos : pos + lb] = aid
+        ent[pos : pos + lb] = 2
+        sym[pos : pos + lb] = u + 1
+        pos += lb
+        aid += 1
+
+    layout = detect_block_table(asym, ent, sym, valid_mask=seq_mask, device="cpu", use_cyclic_relsym=True)
+    assert layout.is_virtual
+    assert layout.m == m_copies
+    assert layout.unit_len == unit_len
+
+    gen = torch.Generator().manual_seed(seed)
+    ramp = torch.linspace(-1.5, 1.5, steps=unit_len, dtype=torch.float32)
+    directed_mat = (ramp[:, None] - 0.35 * ramp[None, :]) + 0.6 * torch.sin(
+        ramp[:, None] * 1.3 + 0.8 * ramp[None, :]
+    )
+    pc_dir = torch.randn((channels,), generator=gen, dtype=torch.float32)
+    pc_dir = pc_dir / pc_dir.norm()
+
+    orbits = []
+    for h in range(m_copies):
+        base = torch.randn((unit_len, unit_len, channels), generator=gen, dtype=torch.float32) * 0.25
+        # Strong directed cyclic signal: orbit h depends on directed (v - u) mod M and (i - j), never symmetric.
+        orbit_weight = float(h + 1) * 1.25
+        base = base + (orbit_weight * directed_mat[:, :, None] + float(h - 1.5) * 0.9) * pc_dir[None, None, :]
+        orbits.append(base)
+
+    grid = torch.randn((n_pad, n_pad, channels), generator=gen, dtype=torch.float32) * 4.0
+    u_idx = layout.unit_idx.long()
+    for u in range(m_copies):
+        for v in range(m_copies):
+            h = (v - u) % m_copies
+            grid[u_idx[u][:, None], u_idx[v][None, :]] = orbits[h]
+
+    # Verify raw tensor is truly directed / non-symmetric on valid tokens.
+    z_val = grid[:n_valid, :n_valid]
+    assert float((z_val - z_val.transpose(0, 1)).norm().item() / z_val.norm().item()) > 0.25
+    return layout, asym, ent, sym, seq_mask, grid.contiguous()
+
+
+def test_extract_pair_heatmap_artifact_directed_heteromer_backends_perturbation_and_npz_schema(tmp_path: Path):
+    layout, asym, ent, _sym, seq_mask, pair = _make_directed_heteromer_a4_b4(
+        la=6, lb=10, m_copies=4, pad_tokens=3, channels=12, seed=41,
+    )
+    common_kw = dict(
+        entity_id=ent,
+        asym_id=asym,
+        valid_mask=seq_mask,
+        heatmap_grid_bins=32,
+        chunk_rows=5,
+        case="4k_test",
+        pdb_id="TEST",
+        mode="canonical_dedup",
+        phase="trunk",
+        layer_idx=47,
+        recycles=10,
+        seed=1,
+        commit="deadbee",
+        gpu_name="cpu",
+    )
+
+    art_tensor = probe.extract_pair_heatmap_artifact(pair, layout, **common_kw)
+
+    with HostGrid(layout.n_pad, 12, torch.float32, layout="rows", pin=False) as hgrid_rows:
+        hgrid_rows.copy_from_dense(pair)
+        art_rows = probe.extract_pair_heatmap_artifact(hgrid_rows, layout, **common_kw)
+        pstream = PairStream(hgrid_rows, torch.device("cpu"), band_rows=8)
+        art_stream = probe.extract_pair_heatmap_artifact(pstream, layout, **common_kw)
+
+    with HostGrid(layout.n_pad, 12, torch.float32, layout="tiles", tile=8, pin=False) as hgrid_tiles:
+        hgrid_tiles.copy_from_dense(pair)
+        art_tiles = probe.extract_pair_heatmap_artifact(hgrid_tiles, layout, **common_kw)
+
+    assert active_pinned_bytes() == 0
+
+    # Exact numeric/byte agreement across torch.Tensor, HostGrid(rows), BandStream, and HostGrid(tiles).
+    array_keys = (
+        "flat_pc1",
+        "permuted_pc1",
+        "flat_l2",
+        "permuted_l2",
+        "cyclic_block_rel_rmse",
+        "cyclic_block_max_abs",
+        "flat_pixel_boundaries",
+        "entity_token_boundaries",
+    )
+    for other in (art_rows, art_stream, art_tiles):
+        for key in array_keys:
+            assert np.array_equal(art_tensor[key], other[key]), f"backend mismatch on {key}"
+        for mkey in (
+            "pc1_explained_var_ratio",
+            "pc1_asymmetry_ratio",
+            "orbit_rel_rmse",
+            "non_row0_max_rel_rmse",
+            "non_row0_mean_rel_rmse",
+            "bins_per_unit",
+            "grid_size",
+            "flat_run_entity_ids",
+            "flat_run_chain_counts",
+            "flat_run_token_counts",
+        ):
+            assert art_tensor["metadata"][mkey] == other["metadata"][mkey]
+
+    # Exact cyclic input properties.
+    meta = art_tensor["metadata"]
+    assert meta["bins_per_unit"] == 8
+    assert meta["grid_size"] == 32
+    assert art_tensor["cyclic_block_rel_rmse"].shape == (4, 4)
+    assert art_tensor["cyclic_block_rel_rmse"].dtype == np.float64
+    assert art_tensor["cyclic_block_max_abs"].shape == (4, 4)
+    assert art_tensor["cyclic_block_max_abs"].dtype == np.float64
+    assert np.all(art_tensor["cyclic_block_rel_rmse"] == 0.0)
+    assert np.all(art_tensor["cyclic_block_max_abs"] == 0.0)
+    assert meta["orbit_rel_rmse"] == 0.0
+    assert meta["non_row0_max_rel_rmse"] == 0.0
+    assert meta["non_row0_mean_rel_rmse"] == 0.0
+
+    # Exact block-circulant equality in permuted_pc1.
+    b = meta["bins_per_unit"]
+    perm_pc1 = art_tensor["permuted_pc1"]
+    assert perm_pc1.shape == (32, 32)
+    assert perm_pc1.dtype == np.float32
+    for u in range(4):
+        for v in range(4):
+            h = (v - u) % 4
+            assert np.array_equal(
+                perm_pc1[u * b : (u + 1) * b, v * b : (v + 1) * b],
+                perm_pc1[0:b, h * b : (h + 1) * b],
+            )
+
+    # Exact 2-entity boundaries (A4 = 24 tokens -> 12 pixels, B4 = 40 tokens -> 20 pixels).
+    assert np.array_equal(art_tensor["entity_token_boundaries"], np.array([0, 24, 64], dtype=np.int64))
+    assert np.array_equal(art_tensor["flat_pixel_boundaries"], np.array([0, 12, 32], dtype=np.int64))
+    assert meta["flat_run_entity_ids"] == [1, 2]
+    assert meta["flat_run_chain_counts"] == [4, 4]
+    assert meta["flat_run_token_counts"] == [24, 40]
+    assert 0.0 < meta["pc1_explained_var_ratio"] <= 1.0
+    assert meta["pc1_asymmetry_ratio"] > 0.1
+
+    # Perturb ONLY block (u=2, v=1) and confirm exact localization across Tensor and tiled HostGrid.
+    pert = pair.clone()
+    u_idx = layout.unit_idx.long()
+    pert[u_idx[2][:, None], u_idx[1][None, :]] += 2.5
+    art_pert = probe.extract_pair_heatmap_artifact(pert, layout, **common_kw)
+    with HostGrid(layout.n_pad, 12, torch.float32, layout="tiles", tile=8, pin=False) as hgrid_pert:
+        hgrid_pert.copy_from_dense(pert)
+        art_pert_tiles = probe.extract_pair_heatmap_artifact(hgrid_pert, layout, **common_kw)
+
+    for key in array_keys:
+        assert np.array_equal(art_pert[key], art_pert_tiles[key]), f"perturbed mismatch on {key}"
+
+    rel_mat = art_pert["cyclic_block_rel_rmse"]
+    max_mat = art_pert["cyclic_block_max_abs"]
+    assert rel_mat[2, 1] > 0.1
+    assert max_mat[2, 1] == pytest.approx(2.5, abs=1e-5)
+    for u in range(4):
+        for v in range(4):
+            if (u, v) != (2, 1):
+                assert rel_mat[u, v] == 0.0
+                assert max_mat[u, v] == 0.0
+    scalar_ref = probe.compute_pair_symmetry_metrics(pert, layout)
+    assert art_pert["metadata"]["orbit_rel_rmse"] == pytest.approx(scalar_ref["orbit_rel_rmse"], rel=1e-12, abs=1e-12)
+    assert art_pert["metadata"]["non_row0_max_rel_rmse"] == pytest.approx(float(rel_mat[2, 1]), rel=1e-12)
+    assert art_pert["metadata"]["non_row0_mean_rel_rmse"] == pytest.approx(float(rel_mat[2, 1]) / 12.0, rel=1e-12)
+
+    # Atomic .npz round-trip and pinned schema validation.
+    npz_path = tmp_path / "subdir" / "heatmap_4k_test.npz"
+    written = probe.save_pair_heatmap_npz(npz_path, art_pert)
+    assert written == npz_path
+    assert npz_path.is_file()
+
+    with np.load(npz_path, allow_pickle=False) as loaded:
+        assert set(loaded.files) == set(probe.HEATMAP_NPZ_ARRAY_KEYS)
+        assert loaded["flat_pc1"].dtype == np.float32 and loaded["flat_pc1"].shape == (32, 32)
+        assert loaded["permuted_pc1"].dtype == np.float32 and loaded["permuted_pc1"].shape == (32, 32)
+        assert loaded["flat_l2"].dtype == np.float32 and loaded["flat_l2"].shape == (32, 32)
+        assert loaded["permuted_l2"].dtype == np.float32 and loaded["permuted_l2"].shape == (32, 32)
+        assert loaded["cyclic_block_rel_rmse"].dtype == np.float64 and loaded["cyclic_block_rel_rmse"].shape == (4, 4)
+        assert loaded["cyclic_block_max_abs"].dtype == np.float64 and loaded["cyclic_block_max_abs"].shape == (4, 4)
+        assert loaded["flat_pixel_boundaries"].dtype == np.int64 and loaded["flat_pixel_boundaries"].shape == (3,)
+        assert loaded["entity_token_boundaries"].dtype == np.int64 and loaded["entity_token_boundaries"].shape == (3,)
+        for key in array_keys:
+            assert np.array_equal(loaded[key], art_pert[key])
+
+        meta_arr = loaded["metadata_json"]
+        assert meta_arr.ndim == 0
+        assert meta_arr.dtype.kind == "U"
+        parsed_meta = json.loads(str(meta_arr.item()))
+
+    expected_meta_keys = {
+        "schema_version",
+        "probe",
+        "timing_claims_permitted",
+        "exact_full_grid",
+        "case",
+        "pdb_id",
+        "mode",
+        "phase",
+        "layer_idx",
+        "m_copies",
+        "unit_len",
+        "n_valid",
+        "n_pad",
+        "channels",
+        "bins_per_unit",
+        "grid_size",
+        "entity_copy_counts",
+        "flat_run_entity_ids",
+        "flat_run_chain_counts",
+        "flat_run_token_counts",
+        "recycles",
+        "seed",
+        "dtype",
+        "execution",
+        "commit",
+        "gpu_name",
+        "pc1_explained_var_ratio",
+        "pc1_asymmetry_ratio",
+        "orbit_rel_rmse",
+        "non_row0_max_rel_rmse",
+        "non_row0_mean_rel_rmse",
+    }
+    assert expected_meta_keys.issubset(set(parsed_meta.keys()))
+    assert parsed_meta["schema_version"] == 1
+    assert parsed_meta["probe"] == "virtualfold_layer_symmetry_heatmap"
+    assert parsed_meta["timing_claims_permitted"] is False
+    assert parsed_meta["exact_full_grid"] is True
+    assert parsed_meta["case"] == "4k_test"
+    assert parsed_meta["pdb_id"] == "TEST"
+    assert parsed_meta["mode"] == "canonical_dedup"
+    assert parsed_meta["phase"] == "trunk"
+    assert parsed_meta["layer_idx"] == 47
+    assert parsed_meta["m_copies"] == 4
+    assert parsed_meta["unit_len"] == 16
+    assert parsed_meta["n_valid"] == 64
+    assert parsed_meta["n_pad"] == 67
+    assert parsed_meta["channels"] == 12
+    assert parsed_meta["bins_per_unit"] == 8
+    assert parsed_meta["grid_size"] == 32
+    assert parsed_meta["entity_copy_counts"] == {"1": 4, "2": 4}
+    assert parsed_meta["recycles"] == 10
+    assert parsed_meta["seed"] == 1
+    assert parsed_meta["dtype"] == "float32"
+    assert parsed_meta["execution"] == "gpu"
+    assert parsed_meta["commit"] == "deadbee"
+    assert parsed_meta["gpu_name"] == "cpu"
+
+
+def test_trunk_only_and_dump_heatmap_cli_mock_e2e_and_resume(tmp_path: Path, monkeypatch):
+    # 1. CLI parser defaults and explicit flags + multi-run heatmap path resolution.
+    ns_default = probe.build_parser().parse_args([])
+    assert ns_default.trunk_only is False
+    assert ns_default.dump_heatmap_npz is None
+    assert ns_default.heatmap_grid_bins == 192
+
+    hm_base = tmp_path / "layer47_heatmap.npz"
+    ns_flags = probe.build_parser().parse_args([
+        "--trunk-only",
+        "--dump-heatmap-npz",
+        str(hm_base),
+        "--heatmap-grid-bins",
+        "128",
+    ])
+    assert ns_flags.trunk_only is True
+    assert ns_flags.dump_heatmap_npz == hm_base
+    assert ns_flags.heatmap_grid_bins == 128
+
+    assert probe._resolve_heatmap_npz_path(hm_base, case_name="8k_8vb4", mode="raw", total_runs=1) == hm_base
+    assert probe._resolve_heatmap_npz_path(
+        hm_base, case_name="8k_8vb4", mode="canonical_dedup", total_runs=2,
+    ) == tmp_path / "layer47_heatmap_8k_8vb4_canonical_dedup.npz"
+
+    # 2. Tiny mock AF3 model verifying trunk_only=True skips sample_diffusion & confidence_heads,
+    #    closes HostGrid cleanly in stream mode, and dumps the final trunk layer .npz cleanly.
+    layout, asym, ent, sym, seq_mask, base_pair = _make_directed_heteromer_a4_b4(
+        la=4, lb=4, m_copies=4, pad_tokens=2, channels=8, seed=53,
+    )
+    batch = {
+        "asym_id": asym,
+        "entity_id": ent,
+        "sym_id": sym,
+        "seq_mask": seq_mask,
+    }
+
+    @dataclasses.dataclass(frozen=True)
+    class _MockTrunkOps:
+        pairformer_stack: object
+
+    call_log: dict[str, int] = {"sample_diffusion": 0, "confidence_heads": 0, "host_grids_closed": 0}
+    opened_grids: list[HostGrid] = []
+
+    class _MockAF3Model:
+        def __init__(self, params, config, precision, *, fast_policy=None, offload_whole_trunk=False, **_kw):
+            self.params = params
+            self.offload_whole_trunk = bool(offload_whole_trunk)
+            self.trunk_ops = _MockTrunkOps(pairformer_stack=self._default_pf_stack)
+
+        def _default_pf_stack(self, p_params, pair, single, pair_mask, s_mask, *, scope="", num_layers=None):
+            return pair, single
+
+        def atom_gathers(self, b):
+            return None
+
+        def create_target_feat(self, b, gathers=None):
+            gen = torch.Generator().manual_seed(7)
+            return torch.randn((layout.n_pad, 16), generator=gen, dtype=torch.float32)
+
+        def run_trunk(self, b, *, target_feat, num_recycles, generator, gathers=None):
+            single = torch.zeros((layout.n_pad, 16), dtype=torch.float32)
+            pair_mask = seq_mask[:, None] & seq_mask[None, :]
+            if self.offload_whole_trunk:
+                grid = HostGrid(layout.n_pad, 8, torch.float32, layout="rows", pin=False)
+                grid.copy_from_dense(base_pair)
+                opened_grids.append(grid)
+                stream = PairStream(grid, torch.device("cpu"), band_rows=8)
+                pair_obj: torch.Tensor | PairStream = stream
+            else:
+                pair_obj = base_pair.clone()
+            for _ in range(int(num_recycles) + 1):
+                pair_obj, single = self.trunk_ops.pairformer_stack(
+                    self.params,
+                    pair_obj,
+                    single,
+                    pair_mask,
+                    seq_mask,
+                    scope=af3_trunk.TRUNK_PAIRFORMER_SCOPE,
+                )
+            return {"pair": pair_obj.grid if isinstance(pair_obj, PairStream) else pair_obj, "single": single}
+
+        def sample_diffusion(self, b, embeddings, **kwargs):
+            call_log["sample_diffusion"] += 1
+            raise AssertionError("sample_diffusion must not be called when trunk_only=True")
+
+        def confidence_heads(self, b, embeddings, atom_positions):
+            call_log["confidence_heads"] += 1
+            raise AssertionError("confidence_heads must not be called when trunk_only=True")
+
+    monkeypatch.setattr(probe, "AF3Model", _MockAF3Model)
+    monkeypatch.setattr(af3_trunk, "_layers", lambda _p, _s, _n=None: [0, 1, 2])
+    monkeypatch.setattr(af3_fast_trunk, "pairformer_block", lambda scope, single=True: scope)
+    monkeypatch.setattr(
+        trunk_gpu,
+        "_pairformer_iteration",
+        lambda _w, pair_w, _pm, single_w, _sm, _pol, _conv: (pair_w, single_w),
+    )
+    monkeypatch.setattr(
+        trunk_host,
+        "_pairformer_iteration_chained",
+        lambda _w, _pair, _pm, single_w, _sm, _pol, _conv, **_kw: single_w,
+    )
+
+    for exec_mode in ("gpu", "stream"):
+        npz_out = tmp_path / f"mock_trunk_only_{exec_mode}.npz"
+        res = probe.probe_af3_case_mode(
+            object(),  # type: ignore[arg-type]
+            OfficialAF3Config(num_msa=4),
+            batch,
+            case_name="4k_10fd",
+            mode="canonical_dedup",
+            recycles=1,
+            steps=2,
+            samples=1,
+            seed=3,
+            backend="torch",
+            dtype=torch.float32,
+            execution=exec_mode,
+            device="cpu",
+            trunk_only=True,
+            dump_heatmap_npz=npz_out,
+            heatmap_grid_bins=16,
+        )
+        assert res["status"] == "ok"
+        assert res["trunk_only"] is True
+        assert res["coords_finite"] is None
+        assert res["heatmap_npz"] == str(npz_out)
+        assert res["active_pinned_bytes_after"] == 0
+        assert res["diagnostics"]["diffusion_static_calls"] == 0
+        assert res["summary"]["n_trunk_layers"] == 3
+        assert res["summary"]["n_diffusion_layers"] == 0
+        assert res["summary"]["n_conf_init"] == 0
+        assert res["summary"]["n_confidence_layers"] == 0
+        assert res["summary"]["diffusion_max_orbit_rel_rmse"] is None
+        assert res["summary"]["conf_init_orbit_rel_rmse"] is None
+        assert res["summary"]["confidence_max_orbit_rel_rmse"] is None
+        assert [row["layer_idx"] for row in res["layers"]] == [0, 1, 2]
+        assert npz_out.is_file()
+
+        with np.load(npz_out, allow_pickle=False) as loaded:
+            assert set(loaded.files) == set(probe.HEATMAP_NPZ_ARRAY_KEYS)
+            meta = json.loads(str(loaded["metadata_json"].item()))
+            assert meta["phase"] == "trunk"
+            assert meta["layer_idx"] == 2
+            assert meta["case"] == "4k_10fd"
+            assert meta["pdb_id"] == "10FD"
+            assert meta["mode"] == "canonical_dedup"
+            assert meta["execution"] == exec_mode
+            assert meta["grid_size"] == 16
+            assert meta["bins_per_unit"] == 4
+            assert meta["exact_full_grid"] is True
+            assert meta["timing_claims_permitted"] is False
+            assert np.all(loaded["cyclic_block_rel_rmse"] == 0.0)
+
+    assert call_log["sample_diffusion"] == 0
+    assert call_log["confidence_heads"] == 0
+    assert len(opened_grids) == 1 and opened_grids[0].closed is True
+
+    # 3. Verify run_probe & resume respect trunk_only and missing heatmap_npz cleanly.
+    fake_input = tmp_path / "mock_case.pkl.zst"
+    fake_input.write_bytes(b"placeholder")
+    out_json = tmp_path / "trunk_only.json"
+    out_csv = tmp_path / "trunk_only.csv"
+    hm_cli = tmp_path / "cli_heatmap.npz"
+
+    monkeypatch.setattr(e2e_driver, "_resolve_weights_path", lambda *_a, **_kw: tmp_path / "w.pt")
+    monkeypatch.setattr(e2e_driver, "_load_model_params", lambda *_a, **_kw: (object(), OfficialAF3Config(num_msa=4)))
+    monkeypatch.setattr(e2e_driver, "_load_batch_from_path", lambda *_a, **_kw: (batch, layout.n_pad, "fake"))
+
+    doc = probe.run_probe(
+        probe.build_parser().parse_args([
+            "--input", str(fake_input),
+            "--case-name", "4k_10fd",
+            "--mode", "canonical_dedup",
+            "--recycles", "1",
+            "--steps", "2",
+            "--samples", "1",
+            "--seed", "3",
+            "--device", "cpu",
+            "--backend", "torch",
+            "--dtype", "fp32",
+            "--trunk-only",
+            "--dump-heatmap-npz", str(hm_cli),
+            "--heatmap-grid-bins", "16",
+            "--out-json", str(out_json),
+            "--out-csv", str(out_csv),
+        ])
+    )
+    assert doc["trunk_only"] is True
+    assert hm_cli.is_file()
+    assert out_json.is_file() and out_csv.is_file()
+
+    # Completed trunk_only=True entry matches trunk_only=True, but must NOT satisfy trunk_only=False.
+    assert probe._is_completed_resume_entry(
+        doc["runs"],
+        doc["rows"],
+        case_name="4k_10fd",
+        mode="canonical_dedup",
+        recycles=1,
+        steps=2,
+        samples=1,
+        seed=3,
+        dtype_name="float32",
+        trunk_only=True,
+    )
+    assert not probe._is_completed_resume_entry(
+        doc["runs"],
+        doc["rows"],
+        case_name="4k_10fd",
+        mode="canonical_dedup",
+        recycles=1,
+        steps=2,
+        samples=1,
+        seed=3,
+        dtype_name="float32",
+        trunk_only=False,
+    )
+
+
+def test_job_script_dry_run_trunk_only_and_dump_heatmap_npz(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "benchmarks" / "cluster" / "virtualfold_layer_symmetry_probe_job.sh"
+    assert script.is_file()
+
+    strip_prefixes = (
+        "SLURM_", "SF_", "STAGE", "CASES", "EXTRA_PREPARED_DIRS", "MODE", "RESUME",
+        "TRUNK_ONLY", "DUMP_HEATMAP_NPZ", "HEATMAP_GRID_BINS",
+        "RECYCLES", "STEPS", "SAMPLES", "SEED", "BACKEND", "DTYPE",
+        "DIFFUSION_CACHE_DTYPE", "EXECUTION", "BAND_ROWS", "TRIMUL_BAND",
+        "MAX_ROWS", "EXACT_TOL", "CUDA_GRAPH", "WEIGHTS", "PY", "OUT_DIR",
+        "TMPDIR", "MPLCONFIGDIR", "XDG_CACHE_HOME",
+    )
+
+    def _clean_env(extra: dict[str, str]) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(strip_prefixes)}
+        env["SF_REPO"] = str(repo_root)
+        env["SF_DATA"] = str(tmp_path / "sf_data")
+        env["PY"] = sys.executable
+        env.update(extra)
+        return env
+
+    hm_out = tmp_path / "sf_data" / "measure" / "heatmap_8k_8vb4.npz"
+    out_dir = tmp_path / "dry_run_trunk_only"
+    proc = subprocess.run(
+        ["bash", str(script)],
+        env=_clean_env({
+            "STAGE": "check",
+            "CASES": "8k_8vb4",
+            "MODE": "raw",
+            "TRUNK_ONLY": "1",
+            "DUMP_HEATMAP_NPZ": str(hm_out),
+            "HEATMAP_GRID_BINS": "192",
+            "OUT_DIR": str(out_dir),
+        }),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert f"TRUNK_ONLY: 1  HEATMAP_GRID_BINS: 192  DUMP_HEATMAP_NPZ: {hm_out}" in proc.stdout
+    assert "CHECK_PARSED_TRUNK_ONLY=1" in proc.stdout
+    assert f"CHECK_PARSED_DUMP_HEATMAP_NPZ={hm_out}" in proc.stdout
+    assert "CHECK_PARSED_HEATMAP_GRID_BINS=192" in proc.stdout
+    assert "== done virtualfold_layer_symmetry_probe: dry-run check exit 0" in proc.stdout
+
+    # Invalid TRUNK_ONLY rejected loudly with exit 2.
+    proc_bad = subprocess.run(
+        ["bash", str(script)],
+        env=_clean_env({
+            "STAGE": "check",
+            "TRUNK_ONLY": "2",
+            "OUT_DIR": str(tmp_path / "dry_run_bad_trunk_only"),
+        }),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad.returncode == 2
+    assert "invalid TRUNK_ONLY" in proc_bad.stderr

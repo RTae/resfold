@@ -66,6 +66,9 @@ TRIMUL_BAND="${TRIMUL_BAND:-256}"
 MAX_ROWS="${MAX_ROWS:-0}"
 EXACT_TOL="${EXACT_TOL:-0.001}"
 CUDA_GRAPH="${CUDA_GRAPH:-0}"
+TRUNK_ONLY="${TRUNK_ONLY:-0}"
+DUMP_HEATMAP_NPZ="${DUMP_HEATMAP_NPZ:-}"
+HEATMAP_GRID_BINS="${HEATMAP_GRID_BINS:-192}"
 WEIGHTS="${WEIGHTS:-}"
 MIN_FREE_RAM_GIB="${MIN_FREE_RAM_GIB:-0}"
 
@@ -73,6 +76,14 @@ case "$RESUME" in
   0|1) ;;
   *)
     echo "ERROR: invalid RESUME='$RESUME' (expected 0 or 1)" >&2
+    exit 2
+    ;;
+esac
+
+case "$TRUNK_ONLY" in
+  0|1) ;;
+  *)
+    echo "ERROR: invalid TRUNK_ONLY='$TRUNK_ONLY' (expected 0 or 1)" >&2
     exit 2
     ;;
 esac
@@ -154,6 +165,14 @@ if [[ -d /mnt/fuse4_data/tae ]]; then
       exit 2
       ;;
   esac
+  if [[ -n "$DUMP_HEATMAP_NPZ" ]]; then
+    case "$DUMP_HEATMAP_NPZ" in
+      /home/*|[^/]*)
+        echo "ERROR: DUMP_HEATMAP_NPZ='$DUMP_HEATMAP_NPZ' must be an absolute path under \$SF_DATA, not /home" >&2
+        exit 2
+        ;;
+    esac
+  fi
 fi
 
 export TMPDIR="${TMPDIR:-$SF_DATA/tmp/virtualfold_layersym_${JOB_TAG}}"
@@ -206,6 +225,7 @@ echo "=== VirtualFold Layer Symmetry Probe ($STAGE / $RUN_TAG) ==="
 echo "STAGE: $STAGE  CASES: $CASES_CSV  MODE: $MODE_CSV  RESUME: $RESUME  RECYCLES: $RECYCLES  STEPS: $STEPS  SAMPLES: $SAMPLES  SEED: $SEED"
 echo "BACKEND: $BACKEND  DTYPE: $DTYPE  DIFFUSION_CACHE_DTYPE: $DIFFUSION_CACHE_DTYPE  EXECUTION: $EXECUTION"
 echo "BAND_ROWS: $BAND_ROWS  TRIMUL_BAND: $TRIMUL_BAND  MAX_ROWS: $MAX_ROWS  EXACT_TOL: $EXACT_TOL  CUDA_GRAPH: $CUDA_GRAPH"
+echo "TRUNK_ONLY: $TRUNK_ONLY  HEATMAP_GRID_BINS: $HEATMAP_GRID_BINS  DUMP_HEATMAP_NPZ: ${DUMP_HEATMAP_NPZ:-unset}"
 echo "SF_NODE: ${SF_NODE:-unset}  SF_CARD: ${SF_CARD:-unset}  SF_CARD_BUS: ${SF_CARD_BUS:-unset}  SF_REQUIRE_PCI_BUS: ${SF_REQUIRE_PCI_BUS:-unset}"
 echo "Commit: $commit ($GIT_HEAD)  GitDirty: $GIT_DIRTY"
 echo "Host: $(hostname)  Node: ${SLURM_NODELIST:-local}  SLURM_JOB_ID: $JOB_TAG"
@@ -264,19 +284,22 @@ PROBE_ARGS=(
   --trimul-band "$TRIMUL_BAND"
   --max-rows "$MAX_ROWS"
   --exact-tol "$EXACT_TOL"
+  --heatmap-grid-bins "$HEATMAP_GRID_BINS"
   --out-json "$OUT_DIR/layer_symmetry_probe.json"
   --out-csv "$OUT_DIR/layer_symmetry_probe.csv"
 )
 
 [[ "$RESUME" != "1" ]] || PROBE_ARGS+=(--resume)
+[[ "$TRUNK_ONLY" != "1" ]] || PROBE_ARGS+=(--trunk-only)
 [[ "$CUDA_GRAPH" != "1" ]] || PROBE_ARGS+=(--cuda-graph)
+[[ -z "$DUMP_HEATMAP_NPZ" ]] || PROBE_ARGS+=(--dump-heatmap-npz "$DUMP_HEATMAP_NPZ")
 [[ -z "$WEIGHTS" ]] || PROBE_ARGS+=(--weights "$WEIGHTS")
 [[ -z "$EXTRA_PREPARED_DIRS_CSV" ]] || PROBE_ARGS+=(--extra-prepared-dirs "$EXTRA_PREPARED_DIRS_CSV")
 
 if [[ "$STAGE" == "check" ]]; then
   bash -n "${BASH_SOURCE[0]}"
   "$PY" -u "$REPO/benchmarks/accuracy/virtualfold_layer_symmetry_probe.py" --help >/dev/null
-  "$PY" -u -c "import sys; from benchmarks.accuracy import virtualfold_layer_symmetry_probe as p; ns = p.build_parser().parse_args(sys.argv[1:]); print('CHECK_PARSED_MODES=' + ','.join(p._resolve_modes(ns.mode))); print('CHECK_PARSED_RESUME=' + str(int(bool(ns.resume))))" "${PROBE_ARGS[@]}" "$@"
+  "$PY" -u -c "import sys; from benchmarks.accuracy import virtualfold_layer_symmetry_probe as p; ns = p.build_parser().parse_args(sys.argv[1:]); print('CHECK_PARSED_MODES=' + ','.join(p._resolve_modes(ns.mode))); print('CHECK_PARSED_RESUME=' + str(int(bool(ns.resume)))); print('CHECK_PARSED_TRUNK_ONLY=' + str(int(bool(ns.trunk_only)))); print('CHECK_PARSED_DUMP_HEATMAP_NPZ=' + ('' if ns.dump_heatmap_npz is None else str(ns.dump_heatmap_npz))); print('CHECK_PARSED_HEATMAP_GRID_BINS=' + str(ns.heatmap_grid_bins))" "${PROBE_ARGS[@]}" "$@"
   echo "== done virtualfold_layer_symmetry_probe: dry-run check exit 0"
   exit 0
 fi

@@ -15,7 +15,9 @@ Supports ``--mode raw`` (unmodified AF3), ``--mode cyclic_relpos`` (cyclic ``(v 
 ``rel_sym`` wrapping plus inter-copy ``target_feat`` canonicalization via
 ``expand_unit_to_1d(project_1d_to_unit(target_feat, layout), layout)``), ``--mode both``
 (``raw,cyclic_relpos``, default), ``--mode all`` (all three), or any comma-separated list of valid
-modes, with safe ``--resume`` merging against an existing ``--out-json``.
+modes, with safe ``--resume`` merging against an existing ``--out-json``, optional ``--trunk-only``
+execution (stopping after Trunk Layer 47), and optional ``--dump-heatmap-npz`` export of the final
+Trunk layer's flat/permuted 2D activation maps and exact ``M x M`` cyclic block-RMSE matrix.
 Automatically selects dense GPU execution for ``N <= 4096`` and host-streamed execution
 (``offload_whole_trunk=True``, ``host_logits=True``) for larger complexes such as ``8k_8vb4``
 (``N = 8,256, M = 12``) so ``80 GB`` H100 never OOMs.
@@ -49,6 +51,7 @@ import time  # noqa: E402
 from collections.abc import Iterator, Mapping, Sequence  # noqa: E402
 from typing import Any  # noqa: E402
 
+import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from benchmarks.accuracy import gate79_sg_pairformer_probe as gate79  # noqa: E402
@@ -95,6 +98,20 @@ DEFAULT_PREPARED_DIR: Path = Path("/home/tae/protein-sequence-input-data")
 DEFAULT_EXACT_TOL: float = 1e-3
 DEFAULT_GPU_MAX_TOKENS: int = 4096
 DEFAULT_CHUNK_BYTES_BUDGET: int = 256 * 1024 * 1024  # 256 MiB cap on FP32 diff buffer
+DEFAULT_HEATMAP_GRID_BINS: int = 192
+HEATMAP_SCHEMA_VERSION: int = 1
+HEATMAP_PROBE_NAME: str = "virtualfold_layer_symmetry_heatmap"
+HEATMAP_NPZ_ARRAY_KEYS: tuple[str, ...] = (
+    "flat_pc1",
+    "permuted_pc1",
+    "flat_l2",
+    "permuted_l2",
+    "cyclic_block_rel_rmse",
+    "cyclic_block_max_abs",
+    "flat_pixel_boundaries",
+    "entity_token_boundaries",
+    "metadata_json",
+)
 GIB: float = float(2**30)
 DENOM_FLOOR: float = 1e-12
 
@@ -256,6 +273,36 @@ def _exact_int_eq(value: Any, expected: int) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and value == int(expected)
 
 
+def _infer_pdb_id(case_name: str, pdb_id: str | None = None) -> str:
+    if pdb_id is not None and str(pdb_id).strip():
+        return str(pdb_id).strip().upper()
+    cleaned = str(case_name).strip()
+    if not cleaned:
+        return ""
+    return cleaned.rsplit("_", 1)[-1].upper() if "_" in cleaned else cleaned.upper()
+
+
+def _fmt_opt_float(val: float | None) -> str:
+    return f"{val:.6f}" if val is not None else "n/a"
+
+
+def _resolve_heatmap_npz_path(
+    base_path: Path | None,
+    *,
+    case_name: str,
+    mode: str,
+    total_runs: int,
+) -> Path | None:
+    if base_path is None:
+        return None
+    path = Path(base_path)
+    if total_runs <= 1:
+        return path
+    suffix = path.suffix or ".npz"
+    stem = path.stem if path.suffix else path.name
+    return path.with_name(f"{stem}_{case_name}_{mode}{suffix}")
+
+
 def _load_resume_state(out_json: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -280,12 +327,16 @@ def _is_completed_resume_entry(
     samples: int,
     seed: int,
     dtype_name: str | None = None,
+    trunk_only: bool = False,
 ) -> bool:
     matching_run: Mapping[str, Any] | None = None
     for run in runs:
         if run.get("status") != "ok":
             continue
         if run.get("case") != case_name or run.get("mode") != mode:
+            continue
+        run_trunk_only = run.get("trunk_only", False)
+        if not isinstance(run_trunk_only, bool) or run_trunk_only != bool(trunk_only):
             continue
         if not (
             _exact_int_eq(run.get("recycles"), recycles)
@@ -616,6 +667,462 @@ def compute_pair_symmetry_metrics(
     }
 
 
+# ------------------------------------------------------------------ 2D Heatmap & Cyclic Block-RMSE Export
+
+
+def _extract_rows_cols(
+    source: torch.Tensor | HostGrid,
+    row_idx: torch.Tensor,
+    col_idx: torch.Tensor,
+    *,
+    eval_device: torch.device,
+) -> torch.Tensor:
+    """Gather ``[rb, cb, C]`` on ``eval_device`` from ``[N, N, C]`` or :class:`HostGrid`."""
+    if isinstance(source, HostGrid):
+        if source.closed or source.data is None:
+            raise RuntimeError("HostGrid is closed")
+        r_cpu = row_idx.detach().cpu().long()
+        c_cpu = col_idx.detach().cpu().long()
+        rb = int(r_cpu.numel())
+        cb = int(c_cpu.numel())
+        c_dim = source.channels
+        if source.layout == "rows":
+            view = source.data.view(source.n, source.n, c_dim)
+            sub = view.index_select(0, r_cpu).index_select(1, c_cpu)
+            return sub.to(device=eval_device, non_blocking=False) if eval_device.type != "cpu" else sub
+        out_cpu = torch.empty((rb, cb, c_dim), dtype=source.dtype)
+        for t0 in range(0, source.n, source.tile):
+            t1 = min(t0 + source.tile, source.n)
+            sel = (r_cpu >= t0) & (r_cpu < t1)
+            if not bool(sel.any()):
+                continue
+            pos = torch.nonzero(sel, as_tuple=False).squeeze(-1)
+            rel = r_cpu[pos] - t0
+            band = torch.empty((t1 - t0, source.n, c_dim), dtype=source.dtype)
+            source.load_rows(t0, t1, band)
+            out_cpu[pos] = band.index_select(0, rel).index_select(1, c_cpu)
+            del band
+        return out_cpu.to(device=eval_device, non_blocking=False) if eval_device.type != "cpu" else out_cpu
+
+    src_dev = source.device
+    r_idx = row_idx.to(device=src_dev, dtype=torch.long)
+    c_idx = col_idx.to(device=src_dev, dtype=torch.long)
+    sub = source.index_select(0, r_idx).index_select(1, c_idx)
+    if sub.device != eval_device:
+        sub = sub.to(device=eval_device, non_blocking=False)
+    return sub
+
+
+def _split_contiguous_bounds(total: int, num_bins: int, *, offset: int = 0) -> list[tuple[int, int]]:
+    splits = np.array_split(np.arange(total, dtype=np.int64), num_bins)
+    bounds: list[tuple[int, int]] = []
+    for arr in splits:
+        if arr.size == 0:
+            raise ValueError(f"empty bin when splitting {total} elements into {num_bins} bins")
+        bounds.append((offset + int(arr[0]), offset + int(arr[-1]) + 1))
+    return bounds
+
+
+def _extract_flat_entity_runs(
+    entity_id: torch.Tensor,
+    asym_id: torch.Tensor | None,
+    valid_mask: torch.Tensor | None,
+    layout: BlockTableLayout,
+) -> tuple[torch.Tensor, list[tuple[int, int]], list[int], list[int], list[int], list[int]]:
+    """Identify contiguous ``entity_id`` runs across valid flat tokens ``[0..n_valid-1]``."""
+    if valid_mask is not None:
+        mask_cpu = valid_mask.detach().cpu().to(torch.bool).reshape(-1)
+        valid_pos = torch.nonzero(mask_cpu, as_tuple=False).squeeze(-1).long()
+    else:
+        valid_pos = torch.nonzero(layout.tok_valid.detach().cpu().reshape(-1), as_tuple=False).squeeze(-1).long()
+    n_valid = int(valid_pos.numel())
+    if n_valid != layout.n_valid:
+        raise ValueError(f"valid token count ({n_valid}) != layout.n_valid ({layout.n_valid})")
+
+    ent_cpu = entity_id.detach().cpu().reshape(-1).long()
+    if int(ent_cpu.numel()) == layout.n_pad:
+        ent_valid = ent_cpu[valid_pos]
+    elif int(ent_cpu.numel()) == n_valid:
+        ent_valid = ent_cpu
+    else:
+        raise ValueError(
+            f"entity_id length ({int(ent_cpu.numel())}) must match layout.n_pad ({layout.n_pad}) "
+            f"or layout.n_valid ({n_valid})"
+        )
+
+    asym_valid: torch.Tensor | None = None
+    if asym_id is not None:
+        asym_cpu = asym_id.detach().cpu().reshape(-1).long()
+        if int(asym_cpu.numel()) == layout.n_pad:
+            asym_valid = asym_cpu[valid_pos]
+        elif int(asym_cpu.numel()) == n_valid:
+            asym_valid = asym_cpu
+        else:
+            raise ValueError(
+                f"asym_id length ({int(asym_cpu.numel())}) must match layout.n_pad ({layout.n_pad}) "
+                f"or layout.n_valid ({n_valid})"
+            )
+
+    if n_valid == 1:
+        starts = [0]
+        stops = [1]
+    else:
+        changes = (torch.nonzero(ent_valid[1:] != ent_valid[:-1], as_tuple=False).squeeze(-1) + 1).tolist()
+        starts = [0, *changes]
+        stops = [*changes, n_valid]
+
+    run_slices: list[tuple[int, int]] = []
+    entity_ids: list[int] = []
+    chain_counts: list[int] = []
+    token_counts: list[int] = []
+    for s, e in zip(starts, stops, strict=True):
+        run_slices.append((int(s), int(e)))
+        eid = int(ent_valid[s].item())
+        tok_cnt = int(e - s)
+        entity_ids.append(eid)
+        token_counts.append(tok_cnt)
+        if asym_valid is not None:
+            chain_counts.append(int(torch.unique(asym_valid[s:e]).numel()))
+        else:
+            ent_len = layout.entity_lengths.get(eid)
+            chain_counts.append(max(1, tok_cnt // int(ent_len)) if (ent_len and ent_len > 0) else 1)
+
+    entity_token_boundaries = [0, *stops]
+    return valid_pos, run_slices, entity_ids, chain_counts, token_counts, entity_token_boundaries
+
+
+def _allocate_flat_bins(run_token_counts: Sequence[int], grid_size: int) -> list[int]:
+    """Proportionally allocate ``grid_size`` bins across entity runs (each in ``[1, run_tokens]``)."""
+    num_runs = len(run_token_counts)
+    total_tokens = sum(run_token_counts)
+    if num_runs == 0 or total_tokens <= 0:
+        raise ValueError("flat entity runs must be non-empty")
+    if grid_size < num_runs:
+        raise ValueError(
+            f"grid_size ({grid_size}) must be >= number of contiguous flat entity runs ({num_runs})"
+        )
+    if grid_size > total_tokens:
+        raise ValueError(f"grid_size ({grid_size}) exceeds total valid tokens ({total_tokens})")
+    quotas = [grid_size * (cnt / total_tokens) for cnt in run_token_counts]
+    alloc = [min(cnt, max(1, int(math.floor(q)))) for cnt, q in zip(run_token_counts, quotas, strict=True)]
+    while sum(alloc) < grid_size:
+        idx = max(
+            (i for i in range(num_runs) if alloc[i] < run_token_counts[i]),
+            key=lambda i: (quotas[i] - alloc[i], run_token_counts[i], -i),
+        )
+        alloc[idx] += 1
+    while sum(alloc) > grid_size:
+        idx = min(
+            (i for i in range(num_runs) if alloc[i] > 1),
+            key=lambda i: (quotas[i] - alloc[i], -run_token_counts[i], i),
+        )
+        alloc[idx] -= 1
+    return alloc
+
+
+def _accumulate_unit_chunk(
+    blk: torch.Tensor,
+    u: int,
+    chunk_start: int,
+    chunk_stop: int,
+    local_bin_slices: Sequence[tuple[int, int]],
+    perm_sum: torch.Tensor,
+) -> None:
+    """Pool ``blk [rb, M, L, C]`` into ``perm_sum [M, B, M, B, C]`` for copy ``u``."""
+    rb, m, _unit_len, c_dim = blk.shape
+    b_cnt = len(local_bin_slices)
+    col_sum = torch.empty((rb, m, b_cnt, c_dim), device=blk.device, dtype=torch.float64)
+    for bc, (c0, c1) in enumerate(local_bin_slices):
+        col_sum[:, :, bc, :] = blk[:, :, c0:c1, :].sum(dim=2, dtype=torch.float64)
+    for br, (r0, r1) in enumerate(local_bin_slices):
+        lo = max(r0, chunk_start)
+        hi = min(r1, chunk_stop)
+        if lo < hi:
+            perm_sum[u, br].add_(col_sum[lo - chunk_start : hi - chunk_start].sum(dim=0, dtype=torch.float64))
+
+
+@torch.no_grad()
+def extract_pair_heatmap_artifact(
+    pair_source: torch.Tensor | HostGrid | BandStream,
+    layout: BlockTableLayout,
+    *,
+    entity_id: torch.Tensor,
+    asym_id: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
+    heatmap_grid_bins: int = DEFAULT_HEATMAP_GRID_BINS,
+    chunk_rows: int | None = None,
+    eval_device: torch.device | str | None = None,
+    case: str = "",
+    pdb_id: str | None = None,
+    mode: str = "raw",
+    phase: str = "trunk",
+    layer_idx: int = 0,
+    recycles: int = 0,
+    seed: int = 0,
+    dtype: str | None = None,
+    execution: str | None = None,
+    commit: str | None = None,
+    gpu_name: str = "cpu",
+) -> dict[str, Any]:
+    """Extract bounded-memory flat/permuted 2D activation maps and exact ``M x M`` cyclic block RMSE.
+
+    Works identically on ``torch.Tensor [N, N, C]``, ``HostGrid`` (``rows`` and ``tiles`` layouts),
+    and ``BandStream`` without ever materializing a full dense FP32 ``[N, N, C]`` copy.
+    """
+    if not layout.is_virtual or layout.m < 2:
+        raise ValueError(
+            f"heatmap extraction requires a symmetric multi-copy layout with M >= 2, "
+            f"got mode={layout.mode!r}, m={layout.m}"
+        )
+    if int(heatmap_grid_bins) < 1:
+        raise ValueError(f"heatmap_grid_bins must be >= 1, got {heatmap_grid_bins}")
+
+    source: torch.Tensor | HostGrid
+    if isinstance(pair_source, BandStream):
+        if not hasattr(pair_source, "grid") or not isinstance(pair_source.grid, HostGrid):
+            raise TypeError(f"unsupported BandStream without HostGrid: {type(pair_source).__name__}")
+        _sync_cuda(pair_source.device)
+        source = pair_source.grid
+    else:
+        source = pair_source
+
+    if isinstance(source, HostGrid):
+        n_side, c_dim = source.n, source.channels
+        eff_eval_dev = torch.device("cpu") if eval_device is None else torch.device(eval_device)
+        src_dtype_str = str(source.dtype).removeprefix("torch.")
+        default_exec = "stream"
+    elif isinstance(source, torch.Tensor):
+        if source.ndim != 3:
+            raise ValueError(f"expected 3D pair tensor [N, N, C], got {tuple(source.shape)}")
+        n0, n1, c_dim = (int(x) for x in source.shape)
+        if n0 != n1:
+            raise ValueError(f"pair grid must be square, got {tuple(source.shape)}")
+        n_side = n0
+        eff_eval_dev = source.device if eval_device is None else torch.device(eval_device)
+        src_dtype_str = str(source.dtype).removeprefix("torch.")
+        default_exec = "gpu"
+    else:
+        raise TypeError(f"unsupported pair_source type {type(pair_source).__name__}")
+
+    if n_side < layout.n_valid:
+        raise ValueError(f"pair side {n_side} is smaller than layout.n_valid {layout.n_valid}")
+
+    m = layout.m
+    unit_len = layout.unit_len
+    n_valid = layout.n_valid
+    bins_per_unit = max(1, min(unit_len, max(4, int(heatmap_grid_bins) // m)))
+    grid_size = m * bins_per_unit
+    local_bin_slices = _split_contiguous_bounds(unit_len, bins_per_unit)
+
+    (
+        valid_pos,
+        run_slices,
+        flat_run_entity_ids,
+        flat_run_chain_counts,
+        flat_run_token_counts,
+        entity_token_boundaries_list,
+    ) = _extract_flat_entity_runs(entity_id, asym_id, valid_mask, layout)
+    flat_run_bin_counts = _allocate_flat_bins(flat_run_token_counts, grid_size)
+
+    flat_pixel_boundaries_list = [0]
+    flat_bin_slices: list[tuple[int, int]] = []
+    for (tok_s, tok_e), n_bins in zip(run_slices, flat_run_bin_counts, strict=True):
+        flat_pixel_boundaries_list.append(flat_pixel_boundaries_list[-1] + n_bins)
+        flat_bin_slices.extend(_split_contiguous_bounds(tok_e - tok_s, n_bins, offset=tok_s))
+
+    # Pass 1: exact full-resolution M x M cyclic block metrics + downsampled permuted unit grid.
+    bytes_per_row = max(1, m * unit_len * c_dim * 4)
+    auto_chunk = max(1, min(128, DEFAULT_CHUNK_BYTES_BUDGET // bytes_per_row))
+    eff_chunk = min(unit_len, auto_chunk if chunk_rows is None else max(1, int(chunk_rows)))
+
+    unit_idx_cpu = layout.unit_idx.detach().cpu().long()
+    col_idx_cpu = unit_idx_cpu.reshape(-1).contiguous()
+    perm_by_u = {
+        u: torch.tensor([(v - u) % m for v in range(m)], dtype=torch.long, device=eff_eval_dev)
+        for u in range(1, m)
+    }
+
+    ref_sse = torch.zeros((m,), device=eff_eval_dev, dtype=torch.float64)
+    diff_sse = torch.zeros((m, m), device=eff_eval_dev, dtype=torch.float64)
+    max_abs = torch.zeros((m, m), device=eff_eval_dev, dtype=torch.float64)
+    perm_sum = torch.zeros((m, bins_per_unit, m, bins_per_unit, c_dim), device=eff_eval_dev, dtype=torch.float64)
+
+    for start in range(0, unit_len, eff_chunk):
+        stop = min(start + eff_chunk, unit_len)
+        rb = stop - start
+        r_slice = torch.arange(start, stop, dtype=torch.long)
+
+        ref_all = _extract_rows_cols(
+            source, unit_idx_cpu[0].index_select(0, r_slice), col_idx_cpu, eval_device=eff_eval_dev,
+        ).reshape(rb, m, unit_len, c_dim).float()
+        ref_sse.add_(ref_all.square().sum(dim=(0, 2, 3), dtype=torch.float64))
+        _accumulate_unit_chunk(ref_all, 0, start, stop, local_bin_slices, perm_sum)
+
+        for u in range(1, m):
+            blk_u = _extract_rows_cols(
+                source, unit_idx_cpu[u].index_select(0, r_slice), col_idx_cpu, eval_device=eff_eval_dev,
+            ).reshape(rb, m, unit_len, c_dim).float()
+            _accumulate_unit_chunk(blk_u, u, start, stop, local_bin_slices, perm_sum)
+
+            ref_u = ref_all.index_select(1, perm_by_u[u])
+            abs_diff = blk_u.sub(ref_u).abs_()
+            del blk_u, ref_u
+            diff_sse[u].add_(abs_diff.square().sum(dim=(0, 2, 3), dtype=torch.float64))
+            max_abs[u] = torch.maximum(max_abs[u], abs_diff.amax(dim=(0, 2, 3)).to(torch.float64))
+            del abs_diff
+        del ref_all
+
+    ref_sse_np = ref_sse.detach().cpu().numpy()
+    diff_sse_np = diff_sse.detach().cpu().numpy()
+    max_abs_np = max_abs.detach().cpu().numpy()
+    perm_sum_np = perm_sum.detach().cpu().numpy()
+    del ref_sse, diff_sse, max_abs, perm_sum
+
+    cyclic_block_rel_rmse = np.zeros((m, m), dtype=np.float64)
+    cyclic_block_max_abs = np.zeros((m, m), dtype=np.float64)
+    for u in range(1, m):
+        for v in range(m):
+            h = (v - u) % m
+            cyclic_block_rel_rmse[u, v] = _rel_rmse(float(diff_sse_np[u, v]), float(ref_sse_np[h]))
+            cyclic_block_max_abs[u, v] = float(max_abs_np[u, v])
+
+    orbit_rel_rmse = _rel_rmse(float(diff_sse_np[1:, :].sum()), float(m - 1) * float(ref_sse_np.sum()))
+    non_row0 = cyclic_block_rel_rmse[1:, :]
+    non_row0_max_rel_rmse = float(non_row0.max())
+    non_row0_mean_rel_rmse = float(non_row0.mean())
+
+    local_counts = np.array([e - s for s, e in local_bin_slices], dtype=np.float64)
+    perm_denom = local_counts[None, :, None, None, None] * local_counts[None, None, None, :, None]
+    perm_grid = (perm_sum_np / perm_denom).reshape(grid_size, grid_size, c_dim).astype(np.float32)
+
+    # Pass 2: downsampled flat-order activation grid across valid tokens [0..n_valid-1].
+    flat_bytes_per_row = max(1, n_valid * c_dim * 4)
+    flat_auto_chunk = max(1, min(128, DEFAULT_CHUNK_BYTES_BUDGET // flat_bytes_per_row))
+    flat_chunk = min(n_valid, flat_auto_chunk if chunk_rows is None else max(1, int(chunk_rows)))
+    flat_sum = torch.zeros((grid_size, grid_size, c_dim), device=eff_eval_dev, dtype=torch.float64)
+
+    for start in range(0, n_valid, flat_chunk):
+        stop = min(start + flat_chunk, n_valid)
+        rb = stop - start
+        rows_chunk = _extract_rows_cols(
+            source, valid_pos[start:stop], valid_pos, eval_device=eff_eval_dev,
+        ).float()
+        col_sum = torch.empty((rb, grid_size, c_dim), device=eff_eval_dev, dtype=torch.float64)
+        for bc, (c0, c1) in enumerate(flat_bin_slices):
+            col_sum[:, bc, :] = rows_chunk[:, c0:c1, :].sum(dim=1, dtype=torch.float64)
+        del rows_chunk
+        for br, (r0, r1) in enumerate(flat_bin_slices):
+            lo = max(r0, start)
+            hi = min(r1, stop)
+            if lo < hi:
+                flat_sum[br].add_(col_sum[lo - start : hi - start].sum(dim=0, dtype=torch.float64))
+        del col_sum
+
+    flat_sum_np = flat_sum.detach().cpu().numpy()
+    del flat_sum
+    flat_counts = np.array([e - s for s, e in flat_bin_slices], dtype=np.float64)
+    flat_grid = (flat_sum_np / (flat_counts[:, None, None] * flat_counts[None, :, None])).astype(np.float32)
+
+    # Shared SVD PC1 projection fit on centered perm_grid, applied to both flat_grid and perm_grid.
+    perm_f64 = perm_grid.astype(np.float64)
+    flat_f64 = flat_grid.astype(np.float64)
+    perm_mat = perm_f64.reshape(-1, c_dim)
+    mu = perm_mat.mean(axis=0)
+    centered = perm_mat - mu
+    _u_svd, s_vals, vh = np.linalg.svd(centered, full_matrices=False)
+    w = vh[0].copy()
+    if w[int(np.argmax(np.abs(w)))] < 0.0:
+        w = -w
+    total_var = float(np.sum(s_vals * s_vals))
+    pc1_explained_var_ratio = (
+        float(min(1.0, max(0.0, float(s_vals[0] * s_vals[0]) / total_var))) if total_var > 0.0 else 0.0
+    )
+
+    flat_pc1 = ((flat_f64 - mu) @ w).astype(np.float32)
+    permuted_pc1 = ((perm_f64 - mu) @ w).astype(np.float32)
+    flat_l2 = np.linalg.norm(flat_f64, axis=-1).astype(np.float32)
+    permuted_l2 = np.linalg.norm(perm_f64, axis=-1).astype(np.float32)
+
+    perm_pc1_f64 = permuted_pc1.astype(np.float64)
+    pc1_asymmetry_ratio = float(
+        np.linalg.norm(perm_pc1_f64 - perm_pc1_f64.T) / max(float(np.linalg.norm(perm_pc1_f64)), DENOM_FLOOR)
+    )
+
+    eff_commit = _git_commit() if commit is None else str(commit)
+    metadata: dict[str, Any] = {
+        "schema_version": HEATMAP_SCHEMA_VERSION,
+        "probe": HEATMAP_PROBE_NAME,
+        "timing_claims_permitted": False,
+        "exact_full_grid": True,
+        "case": str(case),
+        "pdb_id": _infer_pdb_id(case, pdb_id),
+        "mode": str(mode),
+        "phase": str(phase),
+        "layer_idx": int(layer_idx),
+        "m_copies": int(m),
+        "unit_len": int(unit_len),
+        "n_valid": int(n_valid),
+        "n_pad": int(layout.n_pad),
+        "channels": int(c_dim),
+        "bins_per_unit": int(bins_per_unit),
+        "grid_size": int(grid_size),
+        "entity_copy_counts": {str(k): int(v) for k, v in layout.entity_copy_counts.items()},
+        "flat_run_entity_ids": [int(x) for x in flat_run_entity_ids],
+        "flat_run_chain_counts": [int(x) for x in flat_run_chain_counts],
+        "flat_run_token_counts": [int(x) for x in flat_run_token_counts],
+        "recycles": int(recycles),
+        "seed": int(seed),
+        "dtype": src_dtype_str if dtype is None else str(dtype),
+        "execution": default_exec if execution is None else str(execution),
+        "commit": eff_commit,
+        "gpu_name": str(gpu_name),
+        "pc1_explained_var_ratio": pc1_explained_var_ratio,
+        "pc1_asymmetry_ratio": pc1_asymmetry_ratio,
+        "orbit_rel_rmse": float(orbit_rel_rmse),
+        "non_row0_max_rel_rmse": non_row0_max_rel_rmse,
+        "non_row0_mean_rel_rmse": non_row0_mean_rel_rmse,
+    }
+
+    return {
+        "flat_pc1": flat_pc1,
+        "permuted_pc1": permuted_pc1,
+        "flat_l2": flat_l2,
+        "permuted_l2": permuted_l2,
+        "cyclic_block_rel_rmse": cyclic_block_rel_rmse,
+        "cyclic_block_max_abs": cyclic_block_max_abs,
+        "flat_pixel_boundaries": np.asarray(flat_pixel_boundaries_list, dtype=np.int64),
+        "entity_token_boundaries": np.asarray(entity_token_boundaries_list, dtype=np.int64),
+        "metadata": metadata,
+    }
+
+
+def save_pair_heatmap_npz(path: Path | str, artifact: Mapping[str, Any]) -> Path:
+    """Atomically write the pinned heatmap ``.npz`` artifact via temp file + ``replace``."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".{out_path.stem}.{os.getpid()}.tmp.npz")
+    meta_json = np.array(json.dumps(artifact["metadata"], indent=2), dtype=np.str_)
+    try:
+        with tmp.open("wb") as fh:
+            np.savez_compressed(
+                fh,
+                flat_pc1=np.asarray(artifact["flat_pc1"], dtype=np.float32),
+                permuted_pc1=np.asarray(artifact["permuted_pc1"], dtype=np.float32),
+                flat_l2=np.asarray(artifact["flat_l2"], dtype=np.float32),
+                permuted_l2=np.asarray(artifact["permuted_l2"], dtype=np.float32),
+                cyclic_block_rel_rmse=np.asarray(artifact["cyclic_block_rel_rmse"], dtype=np.float64),
+                cyclic_block_max_abs=np.asarray(artifact["cyclic_block_max_abs"], dtype=np.float64),
+                flat_pixel_boundaries=np.asarray(artifact["flat_pixel_boundaries"], dtype=np.int64),
+                entity_token_boundaries=np.asarray(artifact["entity_token_boundaries"], dtype=np.int64),
+                metadata_json=meta_json,
+            )
+        tmp.replace(out_path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return out_path
+
+
 # ------------------------------------------------------------------ Cyclic RelPos Patch
 
 
@@ -845,6 +1352,10 @@ def probe_af3_case_mode(
     device: torch.device | str | None = None,
     commit: str | None = None,
     gpu_name: str | None = None,
+    trunk_only: bool = False,
+    dump_heatmap_npz: Path | None = None,
+    heatmap_grid_bins: int = DEFAULT_HEATMAP_GRID_BINS,
+    pdb_id: str | None = None,
 ) -> dict[str, Any]:
     """Run one read-only AF3 symmetry trace across Trunk, Diffusion bias ``L``, and Confidence."""
     if mode not in VALID_MODES:
@@ -855,6 +1366,11 @@ def probe_af3_case_mode(
         raise ValueError(f"steps must be >= 1, got {steps}")
     if samples < 1:
         raise ValueError(f"samples must be >= 1, got {samples}")
+    if int(heatmap_grid_bins) < 1:
+        raise ValueError(f"heatmap_grid_bins must be >= 1, got {heatmap_grid_bins}")
+
+    dump_heatmap_path = None if dump_heatmap_npz is None else Path(dump_heatmap_npz)
+    dtype_name = str(dtype).removeprefix("torch.")
 
     dev = torch.device(batch["seq_mask"].device if device is None else device)
     eff_backend = _resolve_backend(backend, dev)
@@ -914,6 +1430,8 @@ def probe_af3_case_mode(
         "trunk_init": None,
         "diffusion_static_calls": 0,
         "confidence_sample_idx": 0,
+        "heatmap_npz": None,
+        "heatmap_summary": None,
     }
     state: dict[str, int] = {"trunk_pass": 0, "conf_call": 0}
     orig_pf_stack = model.trunk_ops.pairformer_stack
@@ -966,6 +1484,43 @@ def probe_af3_case_mode(
         else:
             layers.append({"phase": "conf_init", "layer_idx": 0, **init_metrics})
 
+        def _maybe_dump_heatmap(pair_obj: torch.Tensor | BandStream, layer_idx: int) -> None:
+            if record_phase != "trunk" or layer_idx != len(blocks) - 1 or dump_heatmap_path is None:
+                return
+            artifact = extract_pair_heatmap_artifact(
+                pair_obj,
+                layout,
+                entity_id=batch["entity_id"],
+                asym_id=batch.get("asym_id"),
+                valid_mask=batch.get("seq_mask"),
+                heatmap_grid_bins=int(heatmap_grid_bins),
+                eval_device=dev,
+                case=case_name,
+                pdb_id=pdb_id,
+                mode=mode,
+                phase="trunk",
+                layer_idx=layer_idx,
+                recycles=int(recycles),
+                seed=int(seed),
+                dtype=dtype_name,
+                execution=eff_exec,
+                commit=eff_commit,
+                gpu_name=eff_gpu_name,
+            )
+            written = save_pair_heatmap_npz(dump_heatmap_path, artifact)
+            meta = artifact["metadata"]
+            diagnostics["heatmap_npz"] = str(written)
+            diagnostics["heatmap_summary"] = {
+                "layer_idx": meta["layer_idx"],
+                "bins_per_unit": meta["bins_per_unit"],
+                "grid_size": meta["grid_size"],
+                "pc1_explained_var_ratio": meta["pc1_explained_var_ratio"],
+                "pc1_asymmetry_ratio": meta["pc1_asymmetry_ratio"],
+                "orbit_rel_rmse": meta["orbit_rel_rmse"],
+                "non_row0_max_rel_rmse": meta["non_row0_max_rel_rmse"],
+                "non_row0_mean_rel_rmse": meta["non_row0_mean_rel_rmse"],
+            }
+
         if isinstance(pair, BandStream):
             trunk_host._check(pair, fast_policy, use_stream)
             single_w = working_copy(single, fast_policy.single_track_dtype, inplace=False)
@@ -997,6 +1552,7 @@ def probe_af3_case_mode(
                     eval_device=dev,
                 )
                 layers.append({"phase": record_phase, "layer_idx": k, **blk_metrics})
+                _maybe_dump_heatmap(pair, k)
             return pair, single_w
 
         pair_w = working_copy(pair, fast_policy.dtype, inplace=True)
@@ -1014,6 +1570,7 @@ def probe_af3_case_mode(
                 eval_device=dev,
             )
             layers.append({"phase": record_phase, "layer_idx": k, **blk_metrics})
+            _maybe_dump_heatmap(pair_w, k)
         return pair_w, single_w
 
     model.trunk_ops = dataclasses.replace(model.trunk_ops, pairformer_stack=_hooked_pairformer_stack)
@@ -1045,7 +1602,7 @@ def probe_af3_case_mode(
     phase_seconds: dict[str, float] = {}
     phase_peaks_alloc: dict[str, float | None] = {}
     phase_peaks_res: dict[str, float | None] = {}
-    coords_finite = False
+    coords_finite: bool | None = None if trunk_only else False
 
     _reset_peaks(dev)
     t_all0 = time.perf_counter()
@@ -1070,43 +1627,46 @@ def probe_af3_case_mode(
             generator=gen,
             gathers=gathers,
         )
-        _sync_cuda(dev)
-        phase_seconds["trunk"] = round(time.perf_counter() - t0, 4)
-        phase_peaks_alloc["trunk"], phase_peaks_res["trunk"] = _peaks_gib(dev)
-        _reset_peaks(dev)
-
-        sampling_kwargs: dict[str, Any] = {
-            "num_steps": steps,
-            "num_samples": samples,
-            "generator": gen,
-            "attention_backend": eff_backend,
-            "token_bias_projection": "triton",
-            "band_rows": band_rows,
-            "offload_whole": use_offload_whole_diff,
-            "cache_dtype": eff_diff_cache_dtype,
-            "host_logits": use_host_logits,
-            "cuda_graph": bool(cuda_graph and dev.type == "cuda" and steps > 1),
-        }
-        if gathers is not None:
-            sampling_kwargs["gathers"] = gathers
-
         try:
-            t1 = time.perf_counter()
-            diff_out = model.sample_diffusion(batch, embeddings, **sampling_kwargs)
             _sync_cuda(dev)
-            phase_seconds["diffusion"] = round(time.perf_counter() - t1, 4)
-            phase_peaks_alloc["diffusion"], phase_peaks_res["diffusion"] = _peaks_gib(dev)
+            phase_seconds["trunk"] = round(time.perf_counter() - t0, 4)
+            phase_peaks_alloc["trunk"], phase_peaks_res["trunk"] = _peaks_gib(dev)
             _reset_peaks(dev)
 
-            coords_finite = bool(diff_out["atom_positions"].isfinite().all().item())
-            restore_pair(embeddings, embeddings["single"].device)
+            if trunk_only:
+                coords_finite = None
+            else:
+                sampling_kwargs: dict[str, Any] = {
+                    "num_steps": steps,
+                    "num_samples": samples,
+                    "generator": gen,
+                    "attention_backend": eff_backend,
+                    "token_bias_projection": "triton",
+                    "band_rows": band_rows,
+                    "offload_whole": use_offload_whole_diff,
+                    "cache_dtype": eff_diff_cache_dtype,
+                    "host_logits": use_host_logits,
+                    "cuda_graph": bool(cuda_graph and dev.type == "cuda" and steps > 1),
+                }
+                if gathers is not None:
+                    sampling_kwargs["gathers"] = gathers
 
-            t2 = time.perf_counter()
-            conf_out = model.confidence_heads(batch, embeddings, diff_out["atom_positions"])
-            _sync_cuda(dev)
-            phase_seconds["confidence"] = round(time.perf_counter() - t2, 4)
-            phase_peaks_alloc["confidence"], phase_peaks_res["confidence"] = _peaks_gib(dev)
-            del diff_out, conf_out
+                t1 = time.perf_counter()
+                diff_out = model.sample_diffusion(batch, embeddings, **sampling_kwargs)
+                _sync_cuda(dev)
+                phase_seconds["diffusion"] = round(time.perf_counter() - t1, 4)
+                phase_peaks_alloc["diffusion"], phase_peaks_res["diffusion"] = _peaks_gib(dev)
+                _reset_peaks(dev)
+
+                coords_finite = bool(diff_out["atom_positions"].isfinite().all().item())
+                restore_pair(embeddings, embeddings["single"].device)
+
+                t2 = time.perf_counter()
+                conf_out = model.confidence_heads(batch, embeddings, diff_out["atom_positions"])
+                _sync_cuda(dev)
+                phase_seconds["confidence"] = round(time.perf_counter() - t2, 4)
+                phase_peaks_alloc["confidence"], phase_peaks_res["confidence"] = _peaks_gib(dev)
+                del diff_out, conf_out
         finally:
             close_pair(embeddings)
 
@@ -1135,9 +1695,11 @@ def probe_af3_case_mode(
         "case": case_name,
         "mode": mode,
         "status": "ok",
+        "trunk_only": bool(trunk_only),
+        "heatmap_npz": diagnostics["heatmap_npz"],
         "execution": eff_exec,
         "backend": eff_backend,
-        "dtype": str(dtype).removeprefix("torch."),
+        "dtype": dtype_name,
         "diffusion_cache_dtype": str(eff_diff_cache_dtype).removeprefix("torch."),
         "m_copies": int(layout.m),
         "unit_len": int(layout.unit_len),
@@ -1220,11 +1782,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--exact-tol", type=float, default=DEFAULT_EXACT_TOL, help="Tolerance for exact_match_frac")
     p.add_argument("--cuda-graph", action="store_true", help="Capture denoiser CUDA graph during diffusion sampling")
     p.add_argument(
+        "--trunk-only",
+        action="store_true",
+        help="Run only Trunk (layers 0..47) and skip Diffusion sampling and Confidence heads",
+    )
+    p.add_argument(
+        "--dump-heatmap-npz",
+        type=Path,
+        default=None,
+        help="Optional .npz output path for final Trunk layer 2D flat/permuted activation & cyclic block-RMSE maps",
+    )
+    p.add_argument(
+        "--heatmap-grid-bins",
+        type=int,
+        default=DEFAULT_HEATMAP_GRID_BINS,
+        help="Target downsampled grid size G for heatmap export (rounded to M * bins_per_unit)",
+    )
+    p.add_argument(
         "--resume",
         action="store_true",
         help=(
             "If --out-json exists, load completed 'ok' runs/rows, skip matching (case, mode, "
-            "recycles, steps, samples, seed) pairs, and atomically write merged outputs"
+            "recycles, steps, samples, seed, trunk_only) pairs, and atomically write merged outputs"
         ),
     )
     p.add_argument("--out-json", type=Path, default=None, help="Output JSON report path")
@@ -1269,6 +1848,12 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
     diff_cache_dtype = None if args.diffusion_cache_dtype == "auto" else _parse_dtype(args.diffusion_cache_dtype)
     modes = _resolve_modes(args.mode)
     inputs = _resolve_inputs(args)
+    trunk_only = bool(getattr(args, "trunk_only", False))
+    dump_heatmap_base = getattr(args, "dump_heatmap_npz", None)
+    heatmap_grid_bins = int(getattr(args, "heatmap_grid_bins", DEFAULT_HEATMAP_GRID_BINS))
+    if heatmap_grid_bins < 1:
+        raise ValueError(f"heatmap_grid_bins must be >= 1, got {heatmap_grid_bins}")
+    total_requested_runs = len(inputs) * len(modes)
 
     commit = _git_commit()
     gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
@@ -1293,6 +1878,9 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
             else str(diff_cache_dtype).removeprefix("torch.")
         ),
         "execution_policy": args.execution,
+        "trunk_only": trunk_only,
+        "dump_heatmap_npz": str(dump_heatmap_base) if dump_heatmap_base is not None else None,
+        "heatmap_grid_bins": heatmap_grid_bins,
         "recycles": int(args.recycles),
         "steps": int(args.steps),
         "samples": int(args.samples),
@@ -1309,7 +1897,13 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
     for case_name, bpath in inputs:
         case_pending: list[str] = []
         for mode in modes:
-            if args.resume and _is_completed_resume_entry(
+            heatmap_target = _resolve_heatmap_npz_path(
+                dump_heatmap_base,
+                case_name=case_name,
+                mode=mode,
+                total_runs=total_requested_runs,
+            )
+            completed = args.resume and _is_completed_resume_entry(
                 doc["runs"],
                 doc["rows"],
                 case_name=case_name,
@@ -1319,9 +1913,11 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
                 samples=int(args.samples),
                 seed=int(args.seed),
                 dtype_name=dtype_name,
-            ):
+                trunk_only=trunk_only,
+            )
+            if completed and (heatmap_target is None or heatmap_target.is_file()):
                 print(
-                    f"[LayerSymProbe] SKIP (resume) case={case_name} mode={mode} "
+                    f"[LayerSymProbe] SKIP (resume) case={case_name} mode={mode} trunk_only={int(trunk_only)} "
                     f"recycles={args.recycles} steps={args.steps} samples={args.samples} seed={args.seed}",
                     flush=True,
                 )
@@ -1345,9 +1941,16 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
     for case_name, bpath, case_modes in pending_by_case:
         batch, _tokens, _src = e2e_driver._load_batch_from_path("af3", bpath, device)
         for mode in case_modes:
+            heatmap_target = _resolve_heatmap_npz_path(
+                dump_heatmap_base,
+                case_name=case_name,
+                mode=mode,
+                total_runs=total_requested_runs,
+            )
             print(
-                f"[LayerSymProbe] START case={case_name} mode={mode} recycles={args.recycles} "
-                f"steps={args.steps} samples={args.samples}",
+                f"[LayerSymProbe] START case={case_name} mode={mode} trunk_only={int(trunk_only)} "
+                f"recycles={args.recycles} steps={args.steps} samples={args.samples}"
+                + (f" heatmap_npz={heatmap_target}" if heatmap_target is not None else ""),
                 flush=True,
             )
             try:
@@ -1373,21 +1976,25 @@ def run_probe(args: argparse.Namespace) -> dict[str, Any]:
                     device=device,
                     commit=commit,
                     gpu_name=gpu_name,
+                    trunk_only=trunk_only,
+                    dump_heatmap_npz=heatmap_target,
+                    heatmap_grid_bins=heatmap_grid_bins,
                 )
                 run_rows = run_res.pop("rows")
                 _upsert_run_and_rows(doc, case_name, mode, run_res, run_rows)
                 sm = run_res["summary"]
                 diag = run_res["diagnostics"]
                 print(
-                    f"[LayerSymProbe] DONE case={case_name} mode={mode} exec={run_res['execution']} "
-                    f"M={run_res['m_copies']} L={run_res['unit_len']} wall={run_res['wall_s']}s "
-                    f"peak={run_res['peak_allocated_gib']}GiB "
-                    f"raw_tf_rmse={diag['raw_target_feat_copy_rmse']:.6f} "
-                    f"tf_rmse={diag['target_feat_copy_rmse']:.6f} "
-                    f"trunk_max_orb={sm['trunk_max_orbit_rel_rmse']:.6f} "
-                    f"diff_max_orb={sm['diffusion_max_orbit_rel_rmse']:.6f} "
-                    f"conf_init_orb={sm['conf_init_orbit_rel_rmse']:.6f} "
-                    f"conf_max_orb={sm['confidence_max_orbit_rel_rmse']:.6f}",
+                    f"[LayerSymProbe] DONE case={case_name} mode={mode} trunk_only={int(trunk_only)} "
+                    f"exec={run_res['execution']} M={run_res['m_copies']} L={run_res['unit_len']} "
+                    f"wall={run_res['wall_s']}s peak={run_res['peak_allocated_gib']}GiB "
+                    f"raw_tf_rmse={_fmt_opt_float(diag['raw_target_feat_copy_rmse'])} "
+                    f"tf_rmse={_fmt_opt_float(diag['target_feat_copy_rmse'])} "
+                    f"trunk_max_orb={_fmt_opt_float(sm['trunk_max_orbit_rel_rmse'])} "
+                    f"diff_max_orb={_fmt_opt_float(sm['diffusion_max_orbit_rel_rmse'])} "
+                    f"conf_init_orb={_fmt_opt_float(sm['conf_init_orbit_rel_rmse'])} "
+                    f"conf_max_orb={_fmt_opt_float(sm['confidence_max_orbit_rel_rmse'])}"
+                    + (f" heatmap_npz={diag['heatmap_npz']}" if diag.get("heatmap_npz") else ""),
                     flush=True,
                 )
             except torch.cuda.OutOfMemoryError as exc:
